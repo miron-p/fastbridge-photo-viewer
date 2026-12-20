@@ -17,6 +17,7 @@ pub enum Diagnostic {
     Whites,
     Gray,
     Edges,
+    Dust(u8),
     Masking,
 }
 pub fn warning(rgb: [u8; 3], clip: [bool; 2], mode: Diagnostic) -> C {
@@ -48,6 +49,15 @@ pub fn gray(img: &Linear, x: u32, y: u32, r: &Recipe, mode: Diagnostic) -> C {
                 .abs()
                 .max((at(0, 1) - at(0, -1)).abs());
             crate::detail::edge_weight(grad * 65535., r.masking * 80.)
+        }
+        Diagnostic::Dust(s) => {
+            // Opposite samples suppress straight edges and linear gradients.
+            let ring = |k: i32| {
+                let h = (at(k, 0) - center).min(at(-k, 0) - center);
+                let v = (at(0, k) - center).min(at(0, -k) - center);
+                h.min(v)
+            };
+            ring(3).max(ring(7)) * (6. + s as f32 * 0.8)
         }
         Diagnostic::Edges => {
             let k = r.radius.ceil() as i32;

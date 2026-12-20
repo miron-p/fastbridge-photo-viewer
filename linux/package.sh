@@ -36,7 +36,7 @@ fi
 install -Dm644 LICENSE "$doc/copyright"
 install -m644 NOTICES.md THIRD-PARTY.csv RECOVERY.md EDITING.md MASKS-1.3.md PERF-1.3.md ROADMAP-2.0.md linux/README.md "$doc"
 install -d "$doc/tools"
-install -m644 tools/perf13_windows_x64*.csv "$doc/tools"
+install -m644 tools/perf13_windows_x64*.csv tools/perf18_windows_x64.csv "$doc/tools"
 python3 -c 'from notices import notices, source; import sys; sys.stdout.buffer.write(notices(source("THIRD-PARTY.csv"),"linux"))' >"$doc/Cargo.txt"
 gzip -n -9 "$doc/Cargo.txt"
 mkdir "$work/debian" "$root/DEBIAN"

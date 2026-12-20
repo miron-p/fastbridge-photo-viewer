@@ -29,6 +29,7 @@ compact! {
     camera_colour: bool,
     calibration: [i16; 9],
     refined_detail: bool,
+    process18: bool,
     temperature: f32,
     tint: f32,
     exposure: f32,

@@ -412,6 +412,14 @@ impl develop::Editor {
                             ui.checkbox(&mut self.recipe.recover, "Recover RAW highlights")
                                 .on_hover_text("Reload the RAW file to blend partially clipped channels. Fully clipped detail cannot be restored.");
                         }
+                        if i == 0 {
+                            ui.checkbox(&mut self.state.channels, "Show clipped RGB channels")
+                                .on_hover_text("Output clipping in channel colours. White means all three channels clip. Black means none.");
+                        }
+                        if i == 4 {
+                            ui.checkbox(&mut self.recipe.process18, "1.8 detail and highlight processing")
+                                .on_hover_text("Use shadow-aware denoising and halo control. With RAW recovery, estimate clipped colours and compress bright tones on CPU.");
+                        }
                         if i == 1 {
                             self.white_balance(ui, raw);
                         }
@@ -531,6 +539,10 @@ impl develop::Editor {
                 ui.selectable_value(&mut self.state.tab, 2, "Sync");
             }
             if self.state.loupe {
+                ui.checkbox(&mut self.state.split_loupe, "100% Before | After");
+                if self.state.split_loupe {
+                    return;
+                }
                 egui::ComboBox::from_id_salt("camera_loupe")
                     .width(58.)
                     .selected_text(format!("{}%", 100u32 << self.state.power))

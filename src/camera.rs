@@ -14,6 +14,7 @@ struct Canvas<'a> {
     source: [u32; 2],
     original: Option<&'a develop::Linear>,
     loupe_size: u32,
+    before: bool,
 }
 
 use egui::{Align, Key, Layout, Rect, Sense, Ui, Vec2, vec2};
@@ -49,6 +50,8 @@ pub struct State {
     sample_at: Option<[f32; 2]>,
     hover: Option<[f32; 2]>,
     loupe: bool,
+    pub(crate) split_loupe: bool,
+    channels: bool,
     center: Option<[f32; 2]>,
     power: u8,
     auto_angle: Option<Axis>,
@@ -58,11 +61,15 @@ pub struct State {
 }
 
 impl State {
+    pub(crate) fn compare_loupe(&self) -> bool {
+        self.loupe && self.split_loupe
+    }
     pub(crate) fn inherit_panels(&mut self, old: &mut State) {
         self.proof = std::mem::take(&mut old.proof);
         self.layout = std::mem::take(&mut old.layout);
         self.initialized = old.initialized;
         self.compact = old.compact;
+        self.split_loupe = old.split_loupe;
         self.basic = old.basic;
         self.tab = old.tab;
         self.advanced_ui = std::mem::take(&mut old.advanced_ui);
@@ -143,6 +150,7 @@ impl State {
             source,
             original,
             loupe_size,
+            before,
         } = view;
         let drawing = self.advanced_ui.drawing();
         let pointer_tool =
@@ -320,7 +328,11 @@ impl State {
                 return None;
             }
             let [u, v] = self.center.unwrap_or([0.5; 2]);
-            let power = 1u32 << self.power.min(2);
+            let power = if self.split_loupe {
+                1
+            } else {
+                1u32 << self.power.min(2)
+            };
             let edge = (loupe_size as f32)
                 .min(r.width().min(r.height()) - 10.)
                 .max(4.);
@@ -353,7 +365,12 @@ impl State {
                 "{}%   ·   {}",
                 power * 100,
                 if tile.is_some() {
-                    "Native"
+                    if self.split_loupe && !before {
+                        painter.vline(dst.center().x, dst.y_range(), (1., C::WHITE));
+                        "Before | After"
+                    } else {
+                        "Native"
+                    }
                 } else {
                     "Loading…"
                 }
@@ -1044,7 +1061,9 @@ impl develop::Editor {
             mode
         });
         self.diagnostic = if self.state.tab == 3 && self.state.advanced_ui.dust() && !self.before {
-            Diagnostic::Edges
+            Diagnostic::Dust(self.state.advanced_ui.sensitivity)
+        } else if self.state.channels && !self.before {
+            Diagnostic::Whites
         } else if self.alt_preview {
             diagnostic.unwrap_or(Diagnostic::Normal)
         } else {
@@ -1065,6 +1084,7 @@ impl develop::Editor {
                             source: self.source,
                             original: self.original.as_deref(),
                             loupe_size: self.loupe_size,
+                            before: self.before,
                         },
                     );
                     if self.state.sampler

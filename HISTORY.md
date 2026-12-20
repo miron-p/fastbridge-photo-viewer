@@ -31,6 +31,7 @@ FastBridge began as Grainstride. This timeline summarizes the original local mil
 | 1.5.0 | Shape tone, colour and detail inside a mask |
 | 1.6.0 | Guide a foreground, sky or magnetic lasso selection |
 | 1.7.0 | Refine eyes and portrait masks from hand-placed anchors |
+| 1.8.0 | Compare detail at 100%, protect highlight colour and refine repairs |
 
 ## Historical browsing measurements
 

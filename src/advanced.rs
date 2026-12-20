@@ -773,6 +773,7 @@ struct MatteKey {
 pub struct Controls {
     matte: Option<(Box<MatteKey>, egui::TextureHandle)>,
     dust: bool,
+    pub(crate) sensitivity: u8,
     target_axis: usize,
     per_colour: bool,
     all_axes: bool,
@@ -1132,7 +1133,25 @@ fn wheel(ui: &mut Ui, h: &mut i16, sat: &mut i16, size: f32) -> bool {
     res.is_pointer_button_down_on() || res.clicked()
 }
 fn spots_ui(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
-    ui.checkbox(&mut s.dust, "Visualize spots • edge contrast");
+    ui.checkbox(&mut s.dust, "Visualize dust");
+    if s.dust {
+        ui.add(egui::Slider::new(&mut s.sensitivity, 0..=100).text("Sensitivity"));
+    }
+    ui.horizontal(|ui| {
+        for (dir, label) in [(a.spots.len() - 1, "Previous spot"), (1, "Next spot")] {
+            if ui.button(label).clicked() {
+                let n = a.spots.len();
+                if let Some(i) = (1..=n)
+                    .map(|k| (s.spot + dir * k) % n)
+                    .find(|&i| a.spots[i].to.is_some())
+                {
+                    s.stop();
+                    s.spot = i;
+                    s.drawing = true;
+                }
+            }
+        }
+    });
     ui.horizontal_wrapped(|ui| {
         for (i, spot) in a.spots.iter().enumerate() {
             let label = format!("{}{}", i + 1, if spot.to.is_some() { " •" } else { "" });
@@ -1167,6 +1186,17 @@ fn spots_ui(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
             s.source_drag = None;
         }
     });
+    if let Some(from) = spot.from {
+        ui.horizontal(|ui| {
+            ui.small("Nudge source");
+            for (label, x, y) in [("←", -1., 0.), ("→", 1., 0.), ("↑", 0., -1.), ("↓", 0., 1.)]
+            {
+                if ui.button(label).clicked() {
+                    spot.move_to(pack(point(from) + egui::vec2(x, y) * 0.001));
+                }
+            }
+        });
+    }
     if s.edit_source && spot.used > 0 {
         ui.small("Drag a blue point to change the sampled path. Alt-drag moves the whole path.");
     } else {

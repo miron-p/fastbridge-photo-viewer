@@ -34,7 +34,7 @@ impl Recipe {
 // Exposure moves interior tones in log-odds space. The end points remain
 // stable, and the contrast pivot stays near middle gray. The other controls
 // use broad, overlapping basis functions with independent toe and shoulder.
-fn response(r: Recipe, x: f32, exposure: f32) -> f32 {
+fn response(r: &Recipe, x: f32, exposure: f32) -> f32 {
     let t = x / (x + (1. - x) * exposure);
     let b = 1. - t;
     let contrast = r.contrast * 0.022 * t * b * (t - 0.47);
@@ -67,7 +67,7 @@ pub(crate) fn mapping(r: Recipe) -> (Recipe, Cow<'static, [u16]>) {
     let table = transfer()
         .iter()
         .map(|&v| {
-            let y = response(r.clone(), v as f32 / 65535., ev);
+            let y = response(&r, v as f32 / 65535., ev);
             last = last.max((y * 65535.).round() as u16);
             last
         })

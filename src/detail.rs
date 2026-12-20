@@ -129,6 +129,7 @@ struct Noise {
     inv_y: f32,
     inv_c: f32,
     adaptive: bool,
+    modern: bool,
 }
 
 impl Noise {
@@ -137,12 +138,17 @@ impl Noise {
     #[inline]
     fn filter(&self, center: Sample, neighbors: [Sample; 4]) -> Sample {
         let [y, r, b] = center;
+        let dark = if self.modern {
+            (1. - y / 24576.).clamp(0., 1.)
+        } else {
+            0.
+        };
         let (mut sy, mut sr, mut sb, mut wy, mut wc) = (0., 0., 0., 1., 1.);
         for (i, [a, d, e]) in neighbors.into_iter().enumerate() {
             let (dy, dr, db) = (a - y, d - r, e - b);
             let spatial = if i < 2 { 0.8 } else { 0.35 };
             let ly = dy * dy * self.inv_y;
-            let lc = (dr * dr + db * db) * self.inv_c;
+            let lc = (dr * dr + db * db) * self.inv_c * (1. - 0.55 * dark);
             let a = spatial / (1. + ly * ly);
             let c = spatial / (1. + ly * ly + lc * lc);
             sy += dy * a;
@@ -151,14 +157,14 @@ impl Noise {
             wy += a;
             wc += c;
         }
-        let tint = self.color / wc;
+        let tint = (self.color * (1. + 0.5 * dark)).min(1.) / wc;
         // Opposite signs on both sides typically indicate a transition.
         // An isolated impulse has similar neighbours on either side.
         let amount = if self.adaptive {
             let a = neighbors[0][0] - y;
             let b = neighbors[1][0] - y;
             let impulse = (a * b / 4_000_000.).clamp(0., 1.);
-            (self.luma * (0.68 + 0.95 * impulse)).min(1.)
+            (self.luma * (0.68 + (0.95 + dark * 0.4) * impulse)).min(1.)
         } else {
             self.luma
         };
@@ -177,6 +183,7 @@ fn denoise(img: &mut Linear, r: Recipe, scale: f32) {
             color * scale.sqrt()
         },
         adaptive: r.refined_detail,
+        modern: r.process18,
         inv_y: (1600. + 5300. * luma.max(color * 0.45)).powi(-2),
         inv_c: (3000. + 10500. * color).powi(-2),
     };
@@ -269,6 +276,12 @@ fn sharpen(img: &mut Linear, r: Recipe, scale: f32) {
                     // Increase microcontrast while limiting halos on large steps.
                     delta *= 1. + 1.85 / (1. + (delta / 4600.).powi(2));
                     delta = delta.clamp(-y * 0.9, (65535. - y) * 0.9);
+                }
+                if r.process18 {
+                    let span =
+                        left.max(right).max(up).max(down) - left.min(right).min(up).min(down);
+                    let cap = 450. + 0.13 * span;
+                    delta = delta.clamp(-cap, cap);
                 }
                 for v in out {
                     *v = (*v as f32 + delta + 0.5) as u16;

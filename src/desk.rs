@@ -122,6 +122,7 @@ pub struct CameraPrefs {
     pub highlights: bool,
     pub alt_preview: bool,
     pub loupe_size: u32,
+    pub split_loupe: bool,
     pub show_detail: bool,
     pub show_optics: bool,
     pub show_grid: bool,
@@ -139,6 +140,7 @@ impl Default for CameraPrefs {
             highlights: false,
             alt_preview: true,
             loupe_size: 300,
+            split_loupe: false,
             show_detail: false,
             show_optics: false,
             show_grid: false,
@@ -1725,6 +1727,10 @@ impl Browser {
                             ui.add(
                                 egui::Slider::new(&mut p.camera.loupe_size, 160..=512)
                                     .text("Loupe size (px)"),
+                            );
+                            ui.checkbox(
+                                &mut p.camera.split_loupe,
+                                "Compare before and after in 100% loupe",
                             );
                             ui.checkbox(&mut p.camera.show_grid, "Show alignment grid on open");
                             ui.horizontal_wrapped(|ui| {

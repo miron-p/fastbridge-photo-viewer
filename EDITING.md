@@ -33,3 +33,29 @@ Select **Eye Assist** and click inside an iris. Inspect the proposed centre and 
 **Portrait** starts with a drag between eye anchors or a manual oval. Use Sample on the cheek to restrict the result by colour. Eye and lip exclusions use approximate geometry. Subtract a brush for glasses, stray hair or corrections. Find pair is experimental and searches only inside a user-drawn box. Check every suggestion. There is no background search, trained model or face identification.
 
 Testing includes synthetic irises, blank images and a [public NASA portrait from scikit-image](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut). These samples do not establish reliability for profiles, closed eyes, glasses, all lighting or a representative range of ages and skin tones.
+
+## v18
+
+In **Light**, enable **Show clipped RGB channels** to inspect output clipping. White means all three channels clip. With **Recover RAW highlights** enabled, the CPU renderer estimates missing channel values from nearby consistent colours, then applies a shared highlight shoulder. A soft shoulder can make clipping indicators disappear even where no detail remains. Fully saturated areas have no recoverable texture.
+
+**Detail** includes the 1.8 processing switch. New edits get stronger shadow noise control and limits on sharpening halos. Older recipes retain their processing until you opt in. This switch affects both detail and highlight recovery and travels with either group during synchronization. The tone table now borrows the recipe throughout generation.
+
+Choose the loupe and enable **100% Before | After**. The left half preserves crop, rotation and lens geometry on the same decoded source. The right half includes the adjustments. Set the default in Camera Raw preferences. Under repair tools, move between used spots, nudge the source and adjust dust sensitivity. Dust visualization finds local dark dips and can also flag real texture.
+
+### Rendering checks
+
+The local seven_family_sheet test compares 640-pixel CPU renders from the same neutral decode. Adjustments use +0.35 EV, shadows +18, highlights −24, colour noise 45, luminance noise 20 and sharpening 42. The counts below are individual channels at 65535 after rendering. They isolate downstream processing from changes in RAW decoding.
+
+| Sample | Neutral | Adjusted legacy | Adjusted 1.8 |
+|---|---:|---:|---:|
+| Canon 350D | 5780 | 2959 | 129 |
+| Nikon D40X | 734 | 617 | 29 |
+| Olympus E-P3 | 159 | 224 | 15 |
+| Pentax K-7 DNG | 0 | 0 | 0 |
+| Sony ILCE-7SM2 | 0 | 203 | 131 |
+| Fujifilm RAF | 3393 | 919 | 6 |
+| Sigma X3F | 0 | 0 | 0 |
+
+Visual review of the contact sheet showed softer bright water reflections and small changes to bright sky. The dark Sigma image remained dark. These thumbnails cannot establish fine-detail quality. The five pinned samples and two local extra fixtures are required for all seven rows.
+
+The digital 216-patch sRGB chart had maximum channel error 1 in 65535 on Windows x64. Synthetic warm, cool, neutral and bright ramps matched their native crops exactly. These checks cover arithmetic only. Physical chart captures, mixed-light portraits, tungsten and backlit field tests across all cameras remain open. The linear Display P3 floating-point patch experiment preserved extended values through a matrix round trip. The shipped renderer still uses 16-bit decoded RGB with transient floating-point processing and sRGB output.

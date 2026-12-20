@@ -1,4 +1,5 @@
 //! CPU reference renderer. Pixels remain linear through geometry and tone mapping.
+mod process;
 use super::*;
 use image::{ImageBuffer, Rgb};
 use rusqlite::OptionalExtension;
@@ -25,6 +26,8 @@ pub struct Recipe {
     pub calibration: [i16; 9],
     #[serde(default)]
     pub refined_detail: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub process18: bool,
     #[serde(default, skip_serializing_if = "advanced::neutral")]
     pub advanced: advanced::Advanced,
     pub temperature: f32,
@@ -62,6 +65,7 @@ impl Default for Recipe {
             camera_colour: true,
             calibration: [0; 9],
             refined_detail: true,
+            process18: true,
             advanced: Default::default(),
             temperature: 0.0,
             tint: 0.0,
@@ -170,6 +174,9 @@ impl Recipe {
         }
     }
     pub(crate) fn merge(mut self, from: Recipe, groups: [bool; 6]) -> Self {
+        if groups[0] || groups[4] {
+            self.process18 = from.process18;
+        }
         if groups[0] {
             self.soft_tone = from.soft_tone;
             self.recover = from.recover;
@@ -862,7 +869,9 @@ pub(crate) fn render_part(src: &Linear, r: Recipe, edge: u32, region: Option<[u3
     let calibrated = r.calibration != [0; 9];
     let matrix = r.calibration.map(|v| v as f32 / 4096.);
     let local = advanced::LinearMasks::new(&r, src);
-    let simple = local.is_none()
+    let recover = r.process18 && r.recover;
+    let simple = !recover
+        && local.is_none()
         && direct
         && !calibrated
         && gains == [1.; 3]
@@ -880,7 +889,12 @@ pub(crate) fn render_part(src: &Linear, r: Recipe, edge: u32, region: Option<[u3
             if simple {
                 return Rgb(raw.map(|v| lut[v as usize]));
             }
-            std::array::from_fn(|k| raw[k] as f32 * gains[k] / 65535.)
+            if recover {
+                let v = process::recover(src, x, y, raw.map(|v| v as f32));
+                std::array::from_fn(|k| v[k] * gains[k] / 65535.)
+            } else {
+                std::array::from_fn(|k| raw[k] as f32 * gains[k] / 65535.)
+            }
         } else {
             let u = ((x as f32 + 0.5) / dw as f32 * cw + l * ow - ow * 0.5) / zoom;
             let v = ((y as f32 + 0.5) / dh as f32 * ch + t * oh - oh * 0.5) / zoom;
@@ -901,10 +915,16 @@ pub(crate) fn render_part(src: &Linear, r: Recipe, edge: u32, region: Option<[u3
                 let xx = (x + 1).min(src.width() - 1);
                 let yy = (y + 1).min(src.height() - 1);
                 let (dx, dy) = (a.fract(), b.fract());
-                std::array::from_fn(|k| {
+                let v: [f32; 3] = std::array::from_fn(|k| {
                     let row = |j| src[(x, j)][k] as f32 * (1. - dx) + src[(xx, j)][k] as f32 * dx;
-                    (row(y) * (1. - dy) + row(yy) * dy) * gains[k] * gain / 65535.
-                })
+                    row(y) * (1. - dy) + row(yy) * dy
+                });
+                let v = if recover {
+                    process::recover(src, x, y, v)
+                } else {
+                    v
+                };
+                std::array::from_fn(|k| v[k] * gains[k] * gain / 65535.)
             };
             let mut c = sample(1.);
             if lens.fringe[0] != 0. {
@@ -963,13 +983,19 @@ pub(crate) fn render_part(src: &Linear, r: Recipe, edge: u32, region: Option<[u3
         };
         let chroma = (1. + r.saturation / 100.)
             * (1. + (1. - warm_share) * shadow_weight * r.vibrance / 100. * (1. - sat));
-        let mapped = c.map(|v| {
+        let linear = c.map(|v| {
             let value = lum + (v - lum) * chroma;
             let linear = (value * tone - 0.18) * (1. + r.contrast * 0.009)
                 + 0.18
                 + r.blacks * 0.00055 * lo * lo;
-            lut[(linear.clamp(0., 1.) * 65535.).round() as usize]
+            linear
         });
+        let mapped = if recover {
+            process::shoulder(linear)
+        } else {
+            linear
+        }
+        .map(|v| lut[(v.clamp(0., 1.) * 65535.).round() as usize]);
         Rgb(if warm_share > 0. {
             tone::vibrance(
                 mapped,
@@ -1095,6 +1121,7 @@ pub(crate) fn export_tagged(
 
 #[derive(Clone, PartialEq)]
 struct Request {
+    split: bool,
     recipe: Recipe,
     clip: [bool; 2],
     diagnostic: auto::Diagnostic,
@@ -1184,9 +1211,10 @@ fn display(img: &Linear, q: &Request, mut hist: Option<&mut Histogram>) -> egui:
                 h.add(rgb)
             }
             match q.diagnostic {
-                auto::Diagnostic::Gray | auto::Diagnostic::Edges | auto::Diagnostic::Masking => {
-                    auto::gray(img, x, y, &q.recipe, q.diagnostic)
-                }
+                auto::Diagnostic::Dust(_)
+                | auto::Diagnostic::Gray
+                | auto::Diagnostic::Edges
+                | auto::Diagnostic::Masking => auto::gray(img, x, y, &q.recipe, q.diagnostic),
                 mode => auto::warning(rgb, q.clip, mode),
             }
         })
@@ -1261,6 +1289,7 @@ fn worker(
                 let start = Instant::now();
                 let img = if let Some(g) = gpu.as_mut().filter(|_| {
                     q.gpu
+                        && !(q.recipe.process18 && q.recipe.recover)
                         && q.recipe.calibration == [0; 9]
                         && !advanced::linear(&q.recipe.advanced)
                         && !advanced::has_spots(&q.recipe.advanced)
@@ -1308,7 +1337,17 @@ fn worker(
                 ));
             }
             Job::Detail(q, area) => {
-                let img = native_tile(&src, q.recipe.clone(), area);
+                let mut img = native_tile(&src, q.recipe.clone(), area);
+                if q.split {
+                    let base = Recipe::default()
+                        .merge(q.recipe.clone(), [false, false, true, true, false, false]);
+                    let before = native_tile(&src, base, area);
+                    for (x, y, p) in img.enumerate_pixels_mut() {
+                        if x < area[2] / 2 {
+                            *p = before[(x, y)]
+                        }
+                    }
+                }
                 let image = display(&img, &q, None);
                 reply(Reply::Detail(q, area, image));
             }
@@ -1373,6 +1412,7 @@ impl Editor {
             state: {
                 let mut state = camera::State::default();
                 state.compact = prefs.compact;
+                state.split_loupe = prefs.split_loupe;
                 state
             },
             stamp: s,
@@ -1584,6 +1624,7 @@ impl Editor {
                     if q.recipe != self.current()
                         || q.clip != self.clipping
                         || q.diagnostic != self.diagnostic
+                        || q.split != (self.state.compare_loupe() && !self.before)
                         || q.gpu != self.gpu
                     {
                         continue;
@@ -1605,6 +1646,7 @@ impl Editor {
                         self.status = format!(
                             "{} · sRGB · {} × {} · {:.1} ms",
                             if q.gpu
+                                && !(q.recipe.process18 && q.recipe.recover)
                                 && q.recipe.calibration == [0; 9]
                                 && !advanced::linear(&q.recipe.advanced)
                                 && !advanced::has_spots(&q.recipe.advanced)
@@ -1630,6 +1672,7 @@ impl Editor {
                 Ok(Reply::Detail(q, area, img)) => {
                     self.busy = false;
                     if self.region == Some(area)
+                        && q.split == (self.state.compare_loupe() && !self.before)
                         && self.current() == q.recipe
                         && self.clipping == q.clip
                         && self.diagnostic == q.diagnostic
@@ -1699,6 +1742,7 @@ impl Editor {
             q.recipe != recipe
                 || q.clip != self.clipping
                 || q.diagnostic != self.diagnostic
+                || q.split != (self.state.compare_loupe() && !self.before)
                 || q.gpu != self.gpu
         });
         if changed || self.region.is_none() {
@@ -1707,6 +1751,7 @@ impl Editor {
         if !self.busy && !self.exporting && !self.failed && self.ready {
             let held = ctx.input(|i| i.pointer.primary_down());
             let q = Request {
+                split: self.state.compare_loupe() && !self.before,
                 recipe,
                 clip: self.clipping,
                 diagnostic: self.diagnostic,
@@ -2000,6 +2045,7 @@ mod regression07 {
                 display_chroma: false,
                 camera_colour: false,
                 refined_detail: false,
+                process18: false,
                 ..Default::default()
             }
         );

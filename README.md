@@ -5,7 +5,11 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
-## FastBridge 1.7.0
+## FastBridge 1.8.0
+
+This is the development version on main. The latest published installer may be older. For a specific commit, check its [native package build](https://github.com/miron-p/fastbridge-photo-viewer/actions/workflows/native.yml) for available artifacts.
+
+Compare detail at 100%, protect highlight colour and refine repairs. [Editing guide and limitations](EDITING.md#v18)
 
 Refine eyes and portrait masks from hand-placed anchors. [Editing guide and limitations](EDITING.md#v17)
 
@@ -23,9 +27,22 @@ The [native build workflow](https://github.com/miron-p/fastbridge-photo-viewer/a
 
 On touchscreens, pinch the thumbnail grid to resize images. Swipe left or right at Fit in Review, pinch to zoom, drag while enlarged and double-tap to switch between Fit and 100%. The editor and comparison views accept two-finger gestures. Enable **Preferences → Appearance → Larger controls for touchscreens** for bigger controls. Physical pen, touch and GPU behavior still needs checking on individual laptops.
 
+## Browsing measurements for 1.8
+
+Five paired Windows x64 rounds used the [1.3 protocol](PERF-1.3.md#protocol) with 2,048 paths built from five repeated public RAW captures, 256 visits per pass and separate profiles. Each build completed 2,560 visits. Values are medians of pass percentiles and maximum sampled working set. Times include presentation. The OS file cache was left intact.
+
+| Build | App cache | Median visit | p95 visit | Peak MB |
+|---|---|---:|---:|---:|
+| 1.3 | Fresh | 17.21 ms | 38.20 ms | 275.36 |
+| 1.8 | Fresh | 17.03 ms | 38.28 ms | 275.79 |
+| 1.3 | Reopened | 6.59 ms | 10.98 ms | 261.55 |
+| 1.8 | Reopened | 6.59 ms | 10.99 ms | 263.29 |
+
+Browsing performance was similar within this run. [Raw measurements](tools/perf18_windows_x64.csv) cover browsing without edits on one PC. Unique captures, external drives, editing and export can use more time or memory.
+
 ## Get started on Windows
 
-Download the MSI and run it on Windows x64. The installer is unsigned, so Windows may show an unknown publisher warning. Compare the output of `Get-FileHash .\FastBridge-Photo-Viewer-1.7.0-x64.msi` with the release checksum. The app needs the Microsoft Visual C++ x64 runtime and a compatible graphics driver.
+Download the MSI and run it on Windows x64. The installer is unsigned, so Windows may show an unknown publisher warning. Use `Get-FileHash` on your downloaded MSI and compare it with the checksum for that version. The app needs the Microsoft Visual C++ x64 runtime and a compatible graphics driver.
 
 Open **FastBridge Photo Viewer** from Start or the desktop. Choose **File → Open Folder**. Press **F1** to explore the shortcuts. You can also launch `fastbridge.exe "D:\Photos"`.
 
