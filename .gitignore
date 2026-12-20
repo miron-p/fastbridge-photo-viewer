@@ -4,3 +4,6 @@
 /runtime/
 /build.log
 /.cargo/config.toml
+
+/__pycache__/
+/FastBridge-choices.png
