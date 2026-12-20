@@ -5,6 +5,7 @@ mod groups;
 mod groups_ui;
 mod local;
 mod picker;
+mod portrait;
 pub(crate) use local::{LinearMasks, linear};
 mod selection;
 const MAX_LAYERS: usize = 128;
@@ -88,6 +89,8 @@ enum Kind {
     #[default]
     Off,
     Wand,
+    Eye,
+    Portrait,
     Foreground,
     Sky,
     Lasso,
@@ -100,6 +103,8 @@ enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Mask {
+    #[serde(skip_serializing_if = "portrait::Params::empty")]
+    portrait: portrait::Params,
     #[serde(skip_serializing_if = "local::Local::empty")]
     local: local::Local,
     #[serde(skip_serializing_if = "selection::Options::empty")]
@@ -136,6 +141,7 @@ struct Mask {
 impl Default for Mask {
     fn default() -> Self {
         Self {
+            portrait: Default::default(),
             local: Default::default(),
             select: Default::default(),
             locked: false,
@@ -207,7 +213,8 @@ pub fn valid(a: &Advanced) -> bool {
                 .chain(a.more.iter())
                 .all(|m| *m == Mask::default()))
         && a.layer_refs().all(|(_, m)| {
-            if !m.local.valid()
+            if !m.portrait.valid()
+                || !m.local.valid()
                 || !m.select.valid()
                 || m.flow > 100
                 || m.operation > 3
@@ -385,7 +392,10 @@ fn pack(p: Vec2) -> [u16; 2] {
 }
 impl Mask {
     fn spatial(&self) -> bool {
-        matches!(self.kind, Kind::Linear | Kind::Radial | Kind::Brush)
+        matches!(
+            self.kind,
+            Kind::Linear | Kind::Radial | Kind::Brush | Kind::Eye | Kind::Portrait
+        )
     }
     fn weight(&self, p: Vec2, aspect: Vec2, c: [f32; 3]) -> f32 {
         let a = point(self.points[0]) * aspect;
@@ -398,6 +408,7 @@ impl Mask {
         }
         let w = match self.kind {
             Kind::Off | Kind::Foreground | Kind::Sky | Kind::Lasso | Kind::Wand => return 0.,
+            Kind::Eye | Kind::Portrait => portrait::coverage(self, d, rel, c, soft),
             Kind::Linear => 1. - smooth((rel.dot(d) / d.length_sq() - 0.5) / soft.max(0.001) + 0.5),
             Kind::Radial => {
                 let radius = if self.axis == 100 {
@@ -536,7 +547,11 @@ pub fn apply_source(
         m.operation == 0
             && !m.hidden
             && m.kind != Kind::Off
-            && (m.exposure != 0 || m.saturation != 0 || m.light != [0; 5] || !m.local.empty())
+            && (m.exposure != 0
+                || m.saturation != 0
+                || m.light != [0; 5]
+                || !m.local.empty()
+                || m.portrait.red > 0)
     };
     let masks: Vec<_> = if a.layer_refs().any(|(_, m)| active(m)) {
         a.layer_refs()
@@ -678,6 +693,13 @@ pub fn apply_source(
                                         + bias * 0.006 * t * b);
                             }
                         }
+                        if m.kind == Kind::Eye && m.portrait.red > 0 {
+                            let neutral = (c[1] + c[2]) * 0.5;
+                            c[0] -= (c[0] - neutral).max(0.)
+                                * w
+                                * (m.portrait.red as f32 / 100.)
+                                * smooth((c[0] - neutral) * 5.);
+                        }
                         if !m.local.empty() {
                             m.local.apply(&mut c, w, p, source_pixels);
                         }
@@ -769,6 +791,8 @@ pub struct Controls {
     mask_hist: bool,
     mask_clip: bool,
     bins: [u32; 32],
+    face_mode: usize,
+    fit_note: String,
     guide: usize,
     loupe: bool,
     edge_aware: bool,
@@ -1557,6 +1581,8 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                 for (kind, label) in [
                     (Kind::Brush, "Brush"),
                     (Kind::Wand, "Wand"),
+                    (Kind::Eye, "Eye Assist"),
+                    (Kind::Portrait, "Portrait"),
                     (Kind::Foreground, "Foreground"),
                     (Kind::Sky, "Sky"),
                     (Kind::Lasso, "Magnetic lasso"),
@@ -1569,6 +1595,10 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                         if kind != m.kind {
                             m.locked = true;
                             m.kind = kind;
+                            s.fit_note.clear();
+                            s.face_mode = 0;
+                            m.portrait = Default::default();
+                            m.axis = 100;
                             s.guide = 0;
                             m.select = Default::default();
                             m.center = if kind == Kind::Color { 0 } else { 50 };
@@ -1582,7 +1612,9 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                     }
                 }
             });
-            if matches!(m.kind, Kind::Foreground | Kind::Sky | Kind::Lasso) {
+            if matches!(m.kind, Kind::Eye | Kind::Portrait) {
+                portrait::panel(ui, m, s);
+            } else if matches!(m.kind, Kind::Foreground | Kind::Sky | Kind::Lasso) {
                 selection::guided::panel(ui, m, s);
             } else if m.spatial() {
                 ui.toggle_value(&mut s.drawing, "Draw on photo");
@@ -1796,7 +1828,10 @@ impl Controls {
 }
 impl Mask {
     fn needs_source(&self) -> bool {
-        self.locked && (!self.spatial() || self.edge.iter().any(|&v| v != 0))
+        self.locked
+            && (matches!(self.kind, Kind::Eye | Kind::Portrait)
+                || !self.spatial()
+                || self.edge.iter().any(|&v| v != 0))
     }
 }
 fn source_color(src: &Linear, p: Vec2) -> [f32; 3] {
@@ -2096,7 +2131,7 @@ pub fn canvas(
         }
     }
     let down = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
-    if down || response.clicked() {
+    if down || response.clicked() || (m.kind == Kind::Portrait && response.drag_stopped()) {
         let (origin, pos, fresh) = ui.input(|i| {
             (
                 i.pointer.press_origin(),
@@ -2114,7 +2149,28 @@ pub fn canvas(
             {
                 picker::magnify(&painter, src, point(p), end, area);
             }
-            if matches!(m.kind, Kind::Foreground | Kind::Sky | Kind::Lasso) {
+            if matches!(m.kind, Kind::Portrait | Kind::Eye)
+                && original.is_some_and(|src| {
+                    portrait::handle(
+                        m,
+                        s,
+                        src,
+                        sensor(start),
+                        point(p),
+                        response.clicked(),
+                        response.drag_stopped(),
+                    )
+                })
+            {
+                if down && s.face_mode == 3 {
+                    painter.rect_stroke(
+                        Rect::from_two_pos(start, end),
+                        2.,
+                        (1.5, C::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            } else if matches!(m.kind, Kind::Foreground | Kind::Sky | Kind::Lasso) {
                 if let Some(src) = original {
                     selection::guided::draw(
                         m,

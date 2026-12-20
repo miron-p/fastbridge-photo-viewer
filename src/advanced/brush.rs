@@ -24,7 +24,7 @@ pub(super) fn encode(c: [f32; 3]) -> u16 {
     c.into_iter()
         .fold(1, |a, v| (a << 5) | (v.clamp(0., 1.) * 31.).round() as u16)
 }
-fn affinity(sample: u16, c: [f32; 3], range: u8) -> f32 {
+pub(super) fn affinity(sample: u16, c: [f32; 3], range: u8) -> f32 {
     if sample == 0 {
         return 1.;
     }

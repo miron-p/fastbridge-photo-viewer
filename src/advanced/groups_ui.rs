@@ -172,6 +172,8 @@ fn kind(m: &Mask) -> &'static str {
         Kind::Foreground => "Foreground",
         Kind::Sky => "Sky",
         Kind::Lasso => "Magnetic lasso",
+        Kind::Eye => "Eye Assist",
+        Kind::Portrait => "Portrait",
         Kind::Wand => "Wand",
         Kind::Off => "Empty",
     }

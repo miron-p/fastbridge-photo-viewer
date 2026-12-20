@@ -25,3 +25,11 @@ The optional histogram samples the visible masked area while drawing with the ov
 Choose **Foreground** and drag a box around the subject. Start with the subject near the middle. Keep and Remove strokes supply new seeds, including separated features. Invert for the background. Use another mark when similar colours meet, or when the selection is nearly empty. **Sky** selects a connected region from a click or top seed. Use Subtract for unwanted reflections. **Magnetic lasso** attracts your traced path to nearby contrast and closes it on release.
 
 The foreground tool uses a seeded watershed at up to 384 pixels and source-colour weighting along uncertain boundaries. The test suite compares the flood with an exhaustive minimum cut on a tiny separated target. This checks a simple case only. The tool does not recognize objects. Inspect hair, trees, overcast skies and reflections manually. Sky selection uses colour, brightness and connectivity with no sky classifier.
+
+## v17
+
+Select **Eye Assist** and click inside an iris. Inspect the proposed centre and axis ratio. Drag a fresh radius or move the centre, angle and axis pins manually. Upper and lower lid controls trim the mask. Catchlights are protected by default. Red-eye correction starts at zero. Add an Eye Assist component to share one adjustment across both eyes.
+
+**Portrait** starts with a drag between eye anchors or a manual oval. Use Sample on the cheek to restrict the result by colour. Eye and lip exclusions use approximate geometry. Subtract a brush for glasses, stray hair or corrections. Find pair is experimental and searches only inside a user-drawn box. Check every suggestion. There is no background search, trained model or face identification.
+
+Testing includes synthetic irises, blank images and a [public NASA portrait from scikit-image](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.astronaut). These samples do not establish reliability for profiles, closed eyes, glasses, all lighting or a representative range of ages and skin tones.

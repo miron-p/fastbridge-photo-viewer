@@ -33,7 +33,7 @@ pub(super) enum Drag {
 fn anchors(m: &Mask, asp: Vec2) -> [Vec2; 3] {
     let [a, b] = [point(m.points[0]), point(m.points[1])];
     let d = (b - a) * asp;
-    let third = if m.kind == Kind::Radial {
+    let third = if matches!(m.kind, Kind::Radial | Kind::Eye | Kind::Portrait) {
         a + vec2(-d.y, d.x) * (m.axis as f32 * 0.01) / asp
     } else {
         (a + b) * 0.5
@@ -41,7 +41,12 @@ fn anchors(m: &Mask, asp: Vec2) -> [Vec2; 3] {
     [a, b, third]
 }
 pub(super) fn handles(m: &Mask, projection: &Projection, image: Rect) -> Option<[egui::Pos2; 3]> {
-    if m.count != 2 || !matches!(m.kind, Kind::Linear | Kind::Radial) {
+    if m.count != 2
+        || !matches!(
+            m.kind,
+            Kind::Linear | Kind::Radial | Kind::Eye | Kind::Portrait
+        )
+    {
         return None;
     }
     let to_screen = |p| projection.unmap(p).map(|uv| image.min + uv * image.size());
@@ -51,7 +56,7 @@ pub(super) fn handles(m: &Mask, projection: &Projection, image: Rect) -> Option<
 pub(super) fn paint(painter: &egui::Painter, m: &Mask, [a, b, c]: [egui::Pos2; 3]) {
     for (width, col) in [(3., C::from_black_alpha(180)), (1., C::WHITE)] {
         painter.line_segment([a, b], (width, col));
-        if m.kind == Kind::Radial {
+        if matches!(m.kind, Kind::Radial | Kind::Eye | Kind::Portrait) {
             painter.line_segment([a, c], (width, col));
         }
     }
@@ -83,7 +88,7 @@ impl Drag {
         match (closest.map(|p| p.0), m.kind) {
             (Some(0), Kind::Linear) => Self::Start,
             (Some(1), _) => Self::End,
-            (Some(2), Kind::Radial) => Self::Axis,
+            (Some(2), Kind::Radial | Kind::Eye | Kind::Portrait) => Self::Axis,
             (Some(_), _) => Self::Shift {
                 origin,
                 a: point(m.points[0]),
