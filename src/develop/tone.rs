@@ -58,7 +58,7 @@ fn response(r: Recipe, x: f32, exposure: f32) -> f32 {
         .clamp(0., 1.)
 }
 pub(crate) fn mapping(r: Recipe) -> (Recipe, Cow<'static, [u16]>) {
-    let params = r.without_mapped_tone();
+    let params = r.clone().without_mapped_tone();
     if params == r {
         return (params, Cow::Borrowed(transfer()));
     }
@@ -67,7 +67,7 @@ pub(crate) fn mapping(r: Recipe) -> (Recipe, Cow<'static, [u16]>) {
     let table = transfer()
         .iter()
         .map(|&v| {
-            let y = response(r, v as f32 / 65535., ev);
+            let y = response(r.clone(), v as f32 / 65535., ev);
             last = last.max((y * 65535.).round() as u16);
             last
         })
@@ -82,7 +82,7 @@ mod tests {
     fn old_response_is_unchanged_and_new_response_is_ordered() {
         let old: Recipe = serde_json::from_str(r#"{"contrast":50}"#).unwrap();
         assert!(!old.soft_tone);
-        assert_eq!(mapping(old).0, old);
+        assert_eq!(mapping(old.clone()).0, old);
         assert_eq!(mapping(Recipe::default()).1.as_ref(), transfer());
         for ev in [-5., -1., 1., 5.] {
             let r = Recipe {

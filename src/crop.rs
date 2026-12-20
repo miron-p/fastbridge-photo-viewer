@@ -200,7 +200,7 @@ impl Workspace {
         if self.display.changed() {
             self.texture = None;
         }
-        let mut target = self.draft;
+        let mut target = self.draft.clone();
         if self.mode != Mode::Split {
             target.crop = [0.; 4]
         }
@@ -241,9 +241,9 @@ impl Workspace {
         let ctx = ctx.clone();
         let comparison = (self.mode == Mode::Split).then(|| {
             self.reference
-                .and_then(|i| versions.get(i).copied())
+                .and_then(|i| versions.get(i).cloned())
                 .unwrap_or_default()
-                .merge(target, [false, false, true, true, false, false])
+                .merge(target.clone(), [false, false, true, true, false, false])
         });
         std::thread::spawn(move || {
             let make = |recipe| {
@@ -260,7 +260,7 @@ impl Workspace {
                     pixels,
                 }
             };
-            let _ = tx.send((target, make(target), comparison.map(make)));
+            let _ = tx.send((target.clone(), make(target), comparison.map(make)));
             ctx.request_repaint();
         });
     }
@@ -298,7 +298,7 @@ impl Workspace {
                     }
                     if old != (self.ratio, self.swap) {
                         let b = Rect::from_min_size(Pos2::ZERO, size);
-                        let c = box_at(self.draft, b);
+                        let c = box_at(self.draft.clone(), b);
                         let ar = self.aspect(size);
                         let new = place(
                             b,
@@ -329,7 +329,7 @@ impl Workspace {
                         self.ratio = 0;
                         self.swap = false;
                     }
-                    let c = box_at(self.draft, Rect::from_min_size(Pos2::ZERO, size));
+                    let c = box_at(self.draft.clone(), Rect::from_min_size(Pos2::ZERO, size));
                     ui.label(format!("{:.0} × {:.0} px", c.width(), c.height()));
                 }
                 Mode::Guide => {
@@ -528,7 +528,7 @@ impl Workspace {
             apply = false;
         }
         if apply && !cancel && self.mode != Mode::Split {
-            *recipe = self.draft
+            *recipe = self.draft.clone()
         }
         apply || cancel
     }
@@ -571,16 +571,16 @@ impl Workspace {
         hit.on_hover_cursor(egui::CursorIcon::Crosshair);
     }
     fn crop(&mut self, ui: &Ui, hit: Response, b: Rect, size: Vec2) {
-        let c = box_at(self.draft, b);
+        let c = box_at(self.draft.clone(), b);
         if hit.drag_started()
             && let Some(s) = ui.input(|i| i.pointer.press_origin())
         {
-            self.drag = Some((handle(c, s), self.draft, s));
+            self.drag = Some((handle(c, s), self.draft.clone(), s));
         }
         if let Some((kind, original, s)) = &self.drag
             && let Some(p) = hit.interact_pointer_pos()
         {
-            let c = box_at(*original, b);
+            let c = box_at(original.clone(), b);
             let next = match *kind {
                 Drag::Rotate => {
                     let angle = (p - b.center()).angle() - (*s - b.center()).angle();
@@ -607,7 +607,7 @@ impl Workspace {
                 _ => egui::CursorIcon::ResizeNeSw,
             });
         }
-        let c = box_at(self.draft, b);
+        let c = box_at(self.draft.clone(), b);
         let p = ui.painter();
         for rect in [
             Rect::from_min_max(b.min, pos2(b.right(), c.top())),
@@ -675,7 +675,7 @@ mod tests {
         let mut recipe = Recipe::default();
         let next = resized(b, b, pos2(180., 155.), -1, -1, Some(1.));
         set_box(&mut recipe, b, next);
-        let c = box_at(recipe, b);
+        let c = box_at(recipe.clone(), b);
         assert!((c.width() - c.height()).abs() < 0.01);
         assert!(recipe.crop[0] > 0.45 && recipe.crop[1] > 0.45);
         assert!((c.max - b.max).length() < 0.01);

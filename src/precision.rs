@@ -123,11 +123,14 @@ impl View<'_> {
     pub fn paint(&self, ui: &Ui, uv: Vec2, picker: bool) -> Sample {
         let o = self.options;
         let recipe = if picker {
-            Recipe::default().merge(self.recipe, [false, false, true, true, false, false])
+            Recipe::default().merge(
+                self.recipe.clone(),
+                [false, false, true, true, false, false],
+            )
         } else {
-            self.recipe
+            self.recipe.clone()
         };
-        let [w, h] = dimensions(self.src, recipe);
+        let [w, h] = dimensions(self.src, recipe.clone());
         let x = ((uv.x * w as f32) as u32).min(w - 1);
         let y = ((uv.y * h as f32) as u32).min(h - 1);
         let edge = (o.size as f32)

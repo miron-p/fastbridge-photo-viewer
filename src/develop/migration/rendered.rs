@@ -48,7 +48,7 @@ fn migrated_rendering() {
             let orientation = decoder.orientation().unwrap();
             let mut reference = image::DynamicImage::from_decoder(decoder).unwrap();
             reference.apply_orientation(orientation);
-            let src = crate::decode::linear_recipe(&file, &Default::default(), r).unwrap();
+            let src = crate::decode::linear_recipe(&file, &Default::default(), r.clone()).unwrap();
             let margin = |v: u32, d: u32| v.saturating_sub(d) as f32 / (2. * v as f32);
             let x = margin(src.width(), reference.width());
             let y = margin(src.height(), reference.height());

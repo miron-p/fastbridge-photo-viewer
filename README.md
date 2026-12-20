@@ -5,7 +5,9 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
-## FastBridge 1.2.2
+## FastBridge 1.3.0
+
+Build [editable mask groups](MASKS-1.3.md) with brushes, gradients and colour or luminance ranges. Rename, hide and duplicate whole adjustments. Existing six-slot recipes still open. Keep a catalog backup before upgrading because earlier versions cannot read grouped edits. See the [browsing measurements](PERF-1.3.md) and [roadmap to 2.0](ROADMAP-2.0.md).
 
 Version 1.2.2 adds Sigma X3F, Sinar STI, Raspberry Pi RAW, monochrome and selected JPEG XL DNGs, and faster Canon HDR previews. It includes the Nikon High Efficiency support introduced in 1.2.1. See the [camera compatibility report](RAW.md) and [third-party notices](NOTICES.md).
 
@@ -15,7 +17,7 @@ On touchscreens, pinch the thumbnail grid to resize images. Swipe left or right 
 
 ## Get started on Windows
 
-Download the MSI and run it on Windows x64. The installer is unsigned, so Windows may show an unknown publisher warning. Compare the output of `Get-FileHash .\FastBridge-Photo-Viewer-1.2.2-x64.msi` with the release checksum. The app needs the Microsoft Visual C++ x64 runtime and a compatible graphics driver.
+Download the MSI and run it on Windows x64. The installer is unsigned, so Windows may show an unknown publisher warning. Compare the output of `Get-FileHash .\FastBridge-Photo-Viewer-1.3.0-x64.msi` with the release checksum. The app needs the Microsoft Visual C++ x64 runtime and a compatible graphics driver.
 
 Open **FastBridge Photo Viewer** from Start or the desktop. Choose **File → Open Folder**. Press **F1** to explore the shortcuts. You can also launch `fastbridge.exe "D:\Photos"`.
 

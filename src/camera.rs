@@ -89,6 +89,7 @@ impl State {
             }
             self.undo.push(previous);
             self.redo.clear();
+            develop::trim_live_history(&mut self.undo, &mut self.redo, false);
         }
         self.dragging = held;
     }
@@ -100,8 +101,8 @@ impl State {
             (&mut self.undo, &mut self.redo)
         };
         if let Some(next) = from.pop() {
-            to.push(*recipe);
-            *recipe = next;
+            to.push(std::mem::replace(recipe, next));
+            develop::trim_live_history(&mut self.undo, &mut self.redo, !redo);
             self.dragging = false;
         }
     }
@@ -163,7 +164,7 @@ impl State {
                 self.ruler.toggle();
             }
         } else if drawing && touch.single && ui.input(|i| i.pointer.primary_pressed()) {
-            self.touch_start = Some(Box::new(*recipe));
+            self.touch_start = Some(Box::new(recipe.clone()));
         } else if !touch.single || !drawing {
             self.touch_start = None;
         }
@@ -257,7 +258,7 @@ impl State {
                 image: image_rect,
                 bounds: r,
                 src,
-                recipe: *recipe,
+                recipe: recipe.clone(),
                 options,
             };
             if s.picker {
@@ -558,7 +559,7 @@ fn reset_group(r: Recipe, index: usize) -> Recipe {
 
 fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
     let name = PANELS[index];
-    let reset = reset_group(*r, index);
+    let reset = reset_group(r.clone(), index);
     ui.spacing_mut().item_spacing = vec2(5., 2.);
     let compact = state.compact || ui.ctx().screen_rect().height() < 810.;
     let slider = |ui: &mut Ui, label: &str, v: &mut f32, min, max, step| {
@@ -635,10 +636,16 @@ fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
             });
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Crop tool   C").clicked() {
-                    state.framing = Some(crate::crop::Workspace::new(crate::crop::Mode::Crop, *r));
+                    state.framing = Some(crate::crop::Workspace::new(
+                        crate::crop::Mode::Crop,
+                        r.clone(),
+                    ));
                 }
                 if ui.button("Guided perspective").clicked() {
-                    state.framing = Some(crate::crop::Workspace::new(crate::crop::Mode::Guide, *r));
+                    state.framing = Some(crate::crop::Workspace::new(
+                        crate::crop::Mode::Guide,
+                        r.clone(),
+                    ));
                 }
             });
             ui.strong("Perspective");
@@ -710,15 +717,18 @@ impl develop::Editor {
         if self.versions.is_empty() {
             ui.small("No saved versions yet.");
         }
-        for (i, &version) in self.versions.iter().enumerate().rev() {
+        for (i, version) in self.versions.iter().enumerate().rev() {
             let title = format!(
                 "Version {}     {:+.2} EV     Contrast {:+.0}",
                 i + 1,
                 version.exposure,
                 version.contrast
             );
-            if ui.selectable_label(self.recipe == version, title).clicked() {
-                self.recipe = version;
+            if ui
+                .selectable_label(&self.recipe == version, title)
+                .clicked()
+            {
+                self.recipe = version.clone();
                 self.before = false;
             }
         }
@@ -891,7 +901,7 @@ impl develop::Editor {
             && let Some(src) = self.original.as_ref()
         {
             self.region = None;
-            let previous = self.recipe;
+            let previous = self.recipe.clone();
             if workspace.ui(ctx, src, &self.versions, &mut self.recipe) {
                 self.state.framing = None;
                 if previous != self.recipe {
@@ -965,7 +975,7 @@ impl develop::Editor {
                 } else if i.key_pressed(Key::C) && ready {
                     self.state.framing = Some(crate::crop::Workspace::new(
                         crate::crop::Mode::Crop,
-                        self.recipe,
+                        self.recipe.clone(),
                     ));
                 } else if i.key_pressed(Key::W) {
                     self.toggle_picker();
@@ -987,7 +997,7 @@ impl develop::Editor {
         done |= std::mem::take(&mut self.roll.done);
         close |= std::mem::take(&mut self.roll.close);
         export |= std::mem::take(&mut self.roll.export);
-        let previous = self.recipe;
+        let previous = self.recipe.clone();
         if self.roll.command == Some(8) {
             self.roll.command = None;
             automatic = ready;
@@ -1204,15 +1214,15 @@ mod tests {
             exposure: 1.,
             ..Default::default()
         };
-        let result = reset_group(edit, 4);
+        let result = reset_group(edit.clone(), 4);
         assert_eq!(result.radius, 1.);
         assert_eq!(result.detail, 25.);
         assert_eq!(result.sharpening, 0.);
         assert_eq!(result.chroma, 0.);
         assert_eq!(result.vertical, 14.);
         assert_eq!(result.distortion, -37.);
-        assert_eq!(reset_group(edit, 3).distortion, 0.);
-        assert_eq!(reset_group(edit, 2).vertical, 0.);
+        assert_eq!(reset_group(edit.clone(), 3).distortion, 0.);
+        assert_eq!(reset_group(edit.clone(), 2).vertical, 0.);
         assert_eq!((0..PANELS.len()).fold(edit, reset_group), Recipe::default());
     }
 
@@ -1224,12 +1234,27 @@ mod tests {
         assert_eq!(tile_axis(5990., 7000., 6000), (5990, 10));
     }
     #[test]
+    fn undo_redo_between_legacy_and_grouped_masks() {
+        let mut state = State::default();
+        let old: Recipe =
+            serde_json::from_str(r#"{"advanced":{"masks":[{"kind":"Brush"},{}]}}"#).unwrap();
+        let grouped: Recipe = serde_json::from_str(
+            r#"{"advanced":{"groups":{"version":1,"layers":[[1,{"kind":"Brush"}],[9,{"operation":2,"kind":"Color","locked":true}]]}}}"#
+        ).unwrap();
+        let mut current = grouped.clone();
+        state.record(old.clone(), false);
+        state.step(&mut current, false);
+        assert_eq!(current, old);
+        state.step(&mut current, true);
+        assert_eq!(current, grouped);
+    }
+    #[test]
     fn drag_is_one_change_and_new_change_clears_redo() {
         let mut state = State::default();
         let mut recipe = Recipe::default();
-        state.record(recipe, true);
+        state.record(recipe.clone(), true);
         recipe.exposure = 0.5;
-        state.record(recipe, true);
+        state.record(recipe.clone(), true);
         recipe.exposure = 1.;
         state.step(&mut recipe, false);
         assert_eq!(recipe.exposure, 0.);

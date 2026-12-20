@@ -8,6 +8,8 @@ use std::{
     time::UNIX_EPOCH,
 };
 const MAGIC: &[u8; 8] = b"GRAIN004";
+// Long vector recipes can exceed the old 64 KiB cache identity limit.
+const MAX_IDENTITY: usize = 512 * 1024;
 const MAX_ENTRY: u64 = 28 * 1024 * 1024;
 
 static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -38,12 +40,17 @@ impl Hash for Key {
     }
 }
 impl Key {
+    pub fn unchanged(&self, path: &Path) -> bool {
+        Cache::key(path).is_some_and(|k| {
+            k.path == self.path && k.size == self.size && k.modified == self.modified
+        })
+    }
     pub fn at(mut self, edge: u32) -> Self {
         self.edge = edge;
         self
     }
-    pub fn edited(mut self, r: Option<crate::develop::Recipe>) -> Self {
-        self.revision = r.map(|v| serde_json::to_string(&v).expect("serializable recipe"));
+    pub fn edited(mut self, r: Option<&crate::develop::Recipe>) -> Self {
+        self.revision = r.map(|v| serde_json::to_string(v).expect("serializable recipe"));
         if r.is_some_and(|v| {
             (v.soft_tone && v.blacks > 0.) || (v.display_chroma && v.vibrance > 0.)
         }) && let Some(key) = self.revision.as_mut()
@@ -53,9 +60,7 @@ impl Key {
         self
     }
     fn valid(&self) -> bool {
-        Cache::key(&self.path).is_some_and(|k| {
-            k.size == self.size && k.modified == self.modified && k.path == self.path
-        })
+        self.unchanged(&self.path)
     }
 }
 #[derive(Clone)]
@@ -216,7 +221,7 @@ impl Cache {
             || w > k.edge as usize
             || h > k.edge as usize
             || (t && (w > 224 || h > 168))
-            || a > 65536
+            || a > MAX_IDENTITY
             || b > 1048576
             || c > 65536
         {
@@ -263,7 +268,7 @@ impl Cache {
         let pixels = compressed.as_deref().unwrap_or(img.as_raw());
         let len = 32 + id.len() + metadata.len() + dims.len() + pixels.len();
         if len as u64 > self.limit.load(Ordering::Relaxed).min(MAX_ENTRY)
-            || id.len() > 65536
+            || id.len() > MAX_IDENTITY
             || metadata.len() > 1048576
             || dims.len() > 65536
             || !k.valid()
@@ -284,7 +289,10 @@ impl Cache {
             return;
         };
         let result = (|| -> std::io::Result<()> {
-            f.write_all(MAGIC)?;
+            // Issue one small write for the entire header and identity.
+            // Keep the large pixel buffer separate to avoid copying it.
+            let mut prefix = Vec::with_capacity(len - pixels.len());
+            prefix.extend_from_slice(MAGIC);
             for v in [
                 img.width(),
                 img.height(),
@@ -292,12 +300,14 @@ impl Cache {
                 metadata.len() as u32,
                 dims.len() as u32,
             ] {
-                f.write_all(&v.to_le_bytes())?
+                prefix.extend_from_slice(&v.to_le_bytes());
             }
-            f.write_all(&[u8::from(t), u8::from(compressed.is_some()), 0, 0])?;
-            for bytes in [&id[..], metadata.as_bytes(), dims.as_bytes(), pixels] {
-                f.write_all(bytes)?
-            }
+            prefix.extend_from_slice(&[u8::from(t), u8::from(compressed.is_some()), 0, 0]);
+            prefix.extend_from_slice(&id);
+            prefix.extend_from_slice(metadata.as_bytes());
+            prefix.extend_from_slice(dims.as_bytes());
+            f.write_all(&prefix)?;
+            f.write_all(pixels)?;
             f.flush()?;
             drop(f);
             if !self.allows(k) {
@@ -454,7 +464,7 @@ mod tests {
         assert!(cache.read(&k.clone().at(1024), false).is_none());
         assert_eq!((m.as_str(), d.as_str()), ("meta", "3x2"));
         assert!(cache.read(&k, true).is_none());
-        let adjusted = k.clone().edited(Some(crate::develop::Recipe {
+        let adjusted = k.clone().edited(Some(&crate::develop::Recipe {
             exposure: 1.,
             ..Default::default()
         }));

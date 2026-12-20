@@ -348,7 +348,7 @@ impl develop::Editor {
                 continue;
             }
             let modified = match group {
-                Basic(i) => reset_group(self.recipe, i) != self.recipe,
+                Basic(i) => reset_group(self.recipe.clone(), i) != self.recipe,
                 Advanced(i) => crate::advanced::modified(&self.recipe.advanced, i),
             };
             ui.separator();

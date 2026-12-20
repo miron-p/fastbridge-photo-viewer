@@ -73,7 +73,7 @@ fn adobe_detail() {
                 }
                 let mut output = base.clone();
                 for img in &mut output {
-                    apply(img, r, 1.);
+                    apply(img, r.clone(), 1.);
                 }
                 measure(&output, channel) / measure(&base, channel)
             });

@@ -1,0 +1,100 @@
+"""Paired desktop RAW browsing trials. Run in an interactive desktop, outside the build."""
+import argparse
+import csv
+import hashlib
+import math
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FIELDS = ("round", "build", "cache", "sha256", "files", "visits", "scan_ms",
+          "ready_p50_ms", "ready_p95_ms", "visit_p50_ms", "visit_p95_ms",
+          "peak_MB", "max_private_or_anon_MB", "ram", "disk", "rendered")
+
+
+def populate(folder):
+    """Five verified public RAW captures, cycled over 2048 distinct paths."""
+    with (ROOT / "samples.csv").open(encoding="utf-8-sig", newline="") as src:
+        fixtures = list(csv.DictReader(src))
+    if len(fixtures) != 5:
+        raise ValueError("Expected five public RAW fixtures")
+    for index in range(2048):
+        row = fixtures[index % 5]
+        if Path(row["File"]).name != row["File"] or row["License"] != "CC0-1.0":
+            raise ValueError("Invalid fixture manifest")
+        suffix = Path(row["File"]).suffix
+        target = folder / f"{index:04}{suffix}"
+        if index < 5:
+            data = (ROOT / "samples" / row["File"]).read_bytes()
+            if hashlib.sha256(data).hexdigest() != row["SHA256"]:
+                raise ValueError("Incorrect sample checksum")
+            target.write_bytes(data)
+        else:
+            target.hardlink_to(folder / f"{index % 5:04}{suffix}")
+
+
+def trial(binary, folder, count, home):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
+    env.update(GRAINSTRIDE_BENCH="1", GRAINSTRIDE_VISITS=str(count),
+               GRAINSTRIDE_CACHE_HOME=home, GRAINSTRIDE_DATA_HOME=home)
+    result = subprocess.run([binary, folder], cwd=home, env=env, timeout=1800,
+                            capture_output=True, text=True, errors="replace")
+    if result.returncode:
+        raise RuntimeError(f"Viewer exited with {result.returncode}")
+    rows = [line.split(",") for line in result.stdout.splitlines()]
+    signature = next(r for r in rows if r[0] == "FILES")
+    ready = next(r for r in rows if r[0] == "READY")
+    scan = next(r[2] for r in rows if r[:2] == ["METRIC", "scan"])
+    cache = next(r[2:] for r in rows if r[:2] == ["CACHE", str(count)])
+    visits = [r for r in rows if r[:2] == ["METRIC", "visit"]]
+    if len(visits) != count or int(ready[1]) != count or int(signature[1]) != 2048:
+        raise ValueError(f"Incomplete run. {len(visits)} visits, {ready[1]} deliveries")
+    times = sorted(float(r[2]) for r in visits)
+    peak, private = (round(max(int(r[i]) for r in visits) / 1e6, 2) for i in [4, 5])
+    if not peak:
+        raise ValueError("Missing memory metrics")
+    return signature, (scan, ready[3], ready[4], round(statistics.median(times), 4),
+                       times[math.ceil(0.95 * count) - 1], peak, private, *cache)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("baseline", type=Path)
+    parser.add_argument("candidate", nargs="?", type=Path)
+    parser.add_argument("--rounds", default=5, type=int)
+    parser.add_argument("--visits", default=256, type=int)
+    args = parser.parse_args()
+    if args.rounds < 1 or not 1 <= args.visits <= 2048:
+        parser.error("Use positive rounds and 1 to 2048 visits")
+    builds = []
+    for label, binary in (("baseline", args.baseline), ("candidate", args.candidate)):
+        if binary:
+            builds.append((label, binary.resolve(strict=True),
+                           hashlib.sha256(binary.read_bytes()).hexdigest()))
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(FIELDS)
+    (ROOT / "target").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="perf13-") as root:
+        photos = Path(root) / "fixtures"
+        photos.mkdir()
+        populate(photos)
+        signature = None
+        for seq in range(args.rounds):
+            for label, binary, digest in builds[::(-1 if seq % 2 else 1)]:
+                with tempfile.TemporaryDirectory(dir=root) as home:
+                    for state in ("fresh", "reopened"):
+                        current, row = trial(binary, photos, args.visits, home)
+                        if signature and current != signature:
+                            raise ValueError("Folder order or content changed")
+                        signature = current
+                        writer.writerow([seq + 1, label, state, digest, current[1],
+                                         args.visits, *row])
+                        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

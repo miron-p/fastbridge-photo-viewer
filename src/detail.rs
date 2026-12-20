@@ -279,19 +279,19 @@ fn sharpen(img: &mut Linear, r: Recipe, scale: f32) {
 }
 
 pub fn apply(img: &mut Linear, r: Recipe, scale: f32) {
-    if !active(r) || img.width() == 0 || img.height() == 0 {
+    if !active(r.clone()) || img.width() == 0 || img.height() == 0 {
         return;
     }
     let scale = scale.clamp(0., 1.);
     if r.luminance > 0. || r.chroma > 0. {
-        denoise(img, r, scale);
+        denoise(img, r.clone(), scale);
         if r.refined_detail && r.chroma > 0. {
             denoise(
                 img,
                 Recipe {
                     luminance: 0.,
                     chroma: r.chroma * 0.65,
-                    ..r
+                    ..r.clone()
                 },
                 scale,
             );
@@ -325,7 +325,7 @@ mod tests {
         });
         let original = img.clone();
         let r = Recipe::default();
-        assert_eq!(halo(r), 0);
+        assert_eq!(halo(r.clone()), 0);
         apply(&mut img, r, 1.);
         assert_eq!(img, original);
         for size in [(1, 1), (3, 1), (1, 4), (48, 24)] {
@@ -389,7 +389,7 @@ mod tests {
             detail: 40.,
             ..Default::default()
         };
-        apply(&mut img, r, 1.);
+        apply(&mut img, r.clone(), 1.);
         assert!(img[(14, 5)][0] < 18000 && img[(15, 5)][0] > 44000);
         assert_ne!(img[(6, 6)], source[(6, 6)]);
         r.masking = 100.;
@@ -409,17 +409,17 @@ mod tests {
             ])
         });
         let r = all();
-        let h = halo(r);
+        let h = halo(r.clone());
         assert_eq!(h, 10);
         assert_eq!(
             halo(Recipe {
                 refined_detail: false,
-                ..r
+                ..r.clone()
             }),
             8
         );
         let mut tile = crop_imm(&img, 22 - h, 19 - h, 31 + 2 * h, 25 + 2 * h).to_image();
-        apply(&mut img, r, 1.);
+        apply(&mut img, r.clone(), 1.);
         apply(&mut tile, r, 1.);
         assert_eq!(
             crop_imm(&img, 22, 19, 31, 25).to_image(),

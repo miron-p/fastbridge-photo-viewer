@@ -1,0 +1,36 @@
+# Editable masks in FastBridge 1.3
+
+## Try a local adjustment
+
+1. Open a photo in the RAW editor. Select **Masking** and choose **+ Mask**. Name it, for example, Window.
+2. Select **Radial** and drag over the area. Lower Exposure on the main mask. Press **O** to toggle the overlay.
+3. Choose **+ Component**, select **Subtract** and brush over a foreground object to protect it. Use **Only selected component** to inspect the stroke. Hold Alt or Option while brushing to erase.
+4. To restrict the adjustment to bright areas, add a **Luminance** component, choose **Intersect**, sample the window and adjust Range. **Add** expands the region. Operations run from top to bottom. Invert applies to the selected shape.
+5. Select the main mask to hide, move, duplicate or delete the entire group. Select a child to edit it independently within its group. The main mask owns the adjustment sliders.
+6. Undo a change, redo it, press **Done**, reopen the photo and inspect it at 100% before export.
+
+## Compatibility
+
+Existing six-slot edits retain their original colour sampling. Unused rows are hidden. New ranges and edge-aware brush strokes use the decoded source before global tone adjustments. Changing exposure leaves the sampled boundary in place. A different source decode or camera profile can change sampled colours. Positions follow the uncropped image through crop and rotation.
+
+Group edits use FastBridge recipe version 9 with mask format 1. Keep a backup of your catalog before upgrading. Use 1.3 or later to reopen these edits, including photos whose saved history contains groups. Transfer editable settings through FastBridge JSON. The grouping data stays out of Adobe XMP. If the editor reports an unreadable record, preserve the original catalog and settings file for recovery.
+
+## Limits and performance
+
+- A photo can have up to 128 rows including components. Names hold 16 UTF-8 bytes. A brush component holds up to 15 strokes and 64 path points. Add a component for longer work.
+- The editor stores vector controls and sampled colours. Undo revisions share unchanged layers. Active undo and redo have an 8 MiB budget, with another 16 MiB for inactive draft histories combined. Saved history keeps up to 32 revisions within 4 MiB per photo. Old history can expire while current edits remain.
+- Browsing unedited files creates no group storage and runs no selection analysis. The browser indexes current edits without restoring undo stacks. Full-resolution editing and export can exceed the 400 MB browsing target.
+- This version includes manual and range-based selection. Connected selection and edge refinement are planned for 1.4. No AI or online service is used.
+
+## Editor memory check
+
+On Windows x64 the release build (0b096391) completed 50 open, adjust and discard cycles in each condition. Each run used a separate catalog and copies of five 420-pixel PNG previews derived from the public RAW samples. The grouped catalog used a luminance mask with a colour subtraction on every file. Both runs verified unchanged file contents. The grouped run also checked the proxy cache for a mask payload.
+
+| After closing the editor | First ten median | Last ten median | Highest sample |
+| --- | ---: | ---: | ---: |
+| Control working set | 180.23 MB | 180.88 MB | 183.97 MB |
+| Grouped working set | 181.20 MB | 182.80 MB | 186.40 MB |
+| Control GPU allocations | 5.11 MB | 5.77 MB | 5.77 MB |
+| Grouped GPU allocations | 5.24 MB | 5.64 MB | 5.64 MB |
+
+These are samples after returning to the browser. The test does not bound the active editor peak, measure pen latency or prove long-term leak freedom. Median editor cycle times were 76.30 ms for the control and 85.91 ms with grouped adjustments. To repeat from a Windows checkout, run the camera_families release test with the public fixtures, then run `python tools/mask_cycles.py target/release/fastbridge.exe`.

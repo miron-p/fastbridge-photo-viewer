@@ -661,7 +661,7 @@ impl Browser {
         if let Some((path, others, r)) = &self.desk.export_job {
             self.desk
                 .export_dialog
-                .ui(ctx, path, others, *r, &mut self.desk.message, None);
+                .ui(ctx, path, others, r.clone(), &mut self.desk.message, None);
             if !self.desk.export_dialog.retained() {
                 self.desk.export_job = None;
             }

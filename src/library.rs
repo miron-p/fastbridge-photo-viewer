@@ -237,7 +237,7 @@ impl Thumbs {
             let key = cache
                 .as_ref()
                 .and_then(|_| crate::disk::Cache::key(&path))
-                .map(|k| k.edited(edit));
+                .map(|k| k.edited(edit.as_ref()));
             if let (Some(cache), Some(k)) = (&cache, &key)
                 && let Some((img, _, _)) = cache.read(k, true)
             {

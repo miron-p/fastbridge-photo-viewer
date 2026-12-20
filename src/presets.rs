@@ -17,7 +17,7 @@ impl Library {
         match desk::db()
             .and_then(|db| desk::get::<BTreeMap<String, Recipe>>(&db, "develop-presets08"))
         {
-            Ok(items) if items.values().all(|v| v.validate().is_ok()) => Self {
+            Ok(items) if items.values().all(|v| v.clone().validate().is_ok()) => Self {
                 items,
                 ..Default::default()
             },
@@ -28,18 +28,23 @@ impl Library {
             },
         }
     }
-    fn save(&mut self, recipe: Recipe) {
+    fn save(&mut self, mut recipe: Recipe) {
         let key = self.label.trim().to_owned();
         if key.is_empty() {
             return;
         }
+        // Presets never apply local edits. Avoid retaining brush paths in every preset.
+        recipe.advanced.keep_masks(&Default::default());
+        let recipe = match recipe.validate() {
+            Ok(recipe) => recipe,
+            Err(error) => {
+                self.notice = error;
+                return;
+            }
+        };
         let mut next = self.items.clone();
         next.insert(key.clone(), recipe);
-        match recipe
-            .validate()
-            .and_then(|_| desk::db())
-            .and_then(|db| desk::put(&db, "develop-presets08", &next))
-        {
+        match desk::db().and_then(|db| desk::put(&db, "develop-presets08", &next)) {
             Ok(()) => {
                 self.items = next;
                 self.notice = format!("Saved {key}");
@@ -83,7 +88,7 @@ impl Editor {
                     ("High ISO", noise),
                 ] {
                     if ui.button(title).clicked() {
-                        self.recipe = self.recipe.merge(
+                        self.recipe = std::mem::take(&mut self.recipe).merge(
                             preset,
                             match title {
                                 "High ISO" => [false, false, false, false, true, false],
@@ -98,11 +103,10 @@ impl Editor {
                 ui.separator();
                 for (name, preset) in &self.presets.items {
                     if ui.button(name).clicked() {
-                        let advanced = self.recipe.advanced;
-                        self.recipe = self
-                            .recipe
-                            .merge(*preset, [true, true, false, true, true, true]);
-                        self.recipe.advanced.keep_masks(&advanced);
+                        let mut preset = preset.clone();
+                        preset.advanced.keep_masks(&self.recipe.advanced);
+                        self.recipe = std::mem::take(&mut self.recipe)
+                            .merge(preset, [true, true, false, true, true, true]);
                         self.before = false;
                         ui.close_menu();
                     }
@@ -127,7 +131,7 @@ impl Editor {
             )
             .clicked()
         {
-            self.presets.save(self.recipe);
+            self.presets.save(self.recipe.clone());
         }
         ui.small(&self.presets.notice);
     }

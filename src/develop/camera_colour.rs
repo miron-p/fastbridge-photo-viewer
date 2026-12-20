@@ -139,7 +139,8 @@ pub(super) mod tests {
         let old: Recipe = serde_json::from_str("{}").unwrap();
         assert!(!old.camera_colour && !old.refined_detail);
         assert!(
-            old.merge(recipe, [false, true, false, false, false, false])
+            old.clone()
+                .merge(recipe.clone(), [false, true, false, false, false, false])
                 .camera_colour
         );
         assert!(
@@ -237,9 +238,9 @@ pub(super) mod tests {
                     }
                     raw
                 } else {
-                    decode::linear_recipe(&path, &Default::default(), recipe).unwrap()
+                    decode::linear_recipe(&path, &Default::default(), recipe.clone()).unwrap()
                 };
-                let img = render(&src, recipe, 1024);
+                let img = render(&src, recipe.clone(), 1024);
                 drop(src);
                 if target.is_empty() {
                     target = patches(
@@ -310,7 +311,7 @@ pub(super) mod tests {
                     camera_colour,
                     ..Default::default()
                 };
-                let src = decode::linear_recipe(&path, &Default::default(), r).unwrap();
+                let src = decode::linear_recipe(&path, &Default::default(), r.clone()).unwrap();
                 let margin = |v: u32, d: u32| v.saturating_sub(d) as f32 / (2. * v as f32);
                 let x = margin(src.width(), dims.0);
                 let y = margin(src.height(), dims.1);

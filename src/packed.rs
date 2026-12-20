@@ -4,9 +4,71 @@
 use image::RgbaImage;
 
 pub fn encode(image: &RgbaImage) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(image.len() / 4 * 3 + 32);
-    let mut last = [0u8; 3];
-    for block in image.as_raw().chunks(32) {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("bmi2") && std::is_x86_feature_detected!("ssse3") {
+        // SAFETY: both optional instruction sets were detected above.
+        return unsafe { encode_bmi2(image) };
+    }
+    encode_scalar(image.as_raw(), [0; 3], buffer(image))
+}
+
+fn buffer(image: &RgbaImage) -> Vec<u8> {
+    Vec::with_capacity(image.len() / 4 * 3 + 32)
+}
+
+// Pack eight RGBA pixels at once, preserving the scalar bitstream. Work
+// directly in wrapping byte lanes, including the previous block's last pixel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "bmi2,ssse3")]
+fn encode_bmi2(image: &RgbaImage) -> Option<Vec<u8>> {
+    use std::arch::x86_64::*;
+    let mut out = buffer(image);
+    let zero = _mm_setzero_si128();
+    let mut prev = zero;
+    let greens = _mm_setr_epi8(1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1);
+    let planar = _mm_setr_epi8(1, 5, 9, 13, 0, 4, 8, 12, 2, 6, 10, 14, -1, -1, -1, -1);
+    let (blocks, tail) = image.as_raw().as_chunks::<32>();
+    for block in blocks {
+        let mut halves = [zero; 2];
+        for (dst, bytes) in halves.iter_mut().zip(block.as_chunks::<16>().0) {
+            // SAFETY: bytes is a complete 16-byte chunk. Alignment is unrestricted.
+            let rgba = unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) };
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(rgba, _mm_set1_epi8(-1))) & 0x8888 != 0x8888 {
+                return None;
+            }
+            let channels = _mm_sub_epi8(rgba, _mm_shuffle_epi8(rgba, greens));
+            let delta = _mm_sub_epi8(channels, _mm_alignr_epi8::<12>(channels, prev));
+            prev = channels;
+            let zigzag = _mm_xor_si128(_mm_add_epi8(delta, delta), _mm_cmpgt_epi8(zero, delta));
+            *dst = _mm_shuffle_epi8(zigzag, planar);
+        }
+        let rg = _mm_unpacklo_epi32(halves[0], halves[1]);
+        let b = _mm_unpackhi_epi32(halves[0], halves[1]);
+        let words = [
+            _mm_cvtsi128_si64(rg) as u64,
+            _mm_cvtsi128_si64(_mm_srli_si128::<8>(rg)) as u64,
+            _mm_cvtsi128_si64(b) as u64,
+        ];
+        let bits = words.map(|v| {
+            let v = v | (v >> 32);
+            let v = v | (v >> 16);
+            8 - ((v | (v >> 8)) as u8).leading_zeros() as usize
+        });
+        out.push((bits[0] | (bits[1] << 4)) as u8);
+        out.push(bits[2] as u8);
+        for k in 0..3 {
+            let n = bits[k];
+            let mask = ((1u64 << n) - 1) * 0x0101010101010101;
+            let packed = _pext_u64(words[k], mask);
+            out.extend_from_slice(&packed.to_le_bytes()[..n]);
+        }
+    }
+    let [r, g, b, _] = _mm_cvtsi128_si32(_mm_srli_si128::<12>(prev)).to_le_bytes();
+    encode_scalar(tail, [g, r, b], out)
+}
+
+fn encode_scalar(bytes: &[u8], mut last: [u8; 3], mut out: Vec<u8>) -> Option<Vec<u8>> {
+    for block in bytes.chunks(32) {
         let mut codes = [[0u8; 8]; 3];
         let mut mask = [0u8; 3];
         for (i, &[r, g, b, a]) in block.as_chunks::<4>().0.iter().enumerate() {
@@ -224,6 +286,10 @@ mod tests {
             });
             let mut dst = RgbaImage::new(w, 23);
             let mut data = encode(&src).unwrap();
+            assert_eq!(
+                Some(&data),
+                encode_scalar(src.as_raw(), [0; 3], Vec::new()).as_ref()
+            );
             decode(&data, &mut dst).unwrap();
             assert_eq!(src, dst);
             data.pop();
@@ -232,5 +298,10 @@ mod tests {
             assert!(decode(&data, &mut dst).is_none());
         }
         assert!(encode(&RgbaImage::new(1, 1)).is_none());
+        for i in 0..17 {
+            let mut img = RgbaImage::from_pixel(17, 1, image::Rgba([1, 2, 3, 255]));
+            img[(i, 0)][3] = 254;
+            assert!(encode(&img).is_none());
+        }
     }
 }

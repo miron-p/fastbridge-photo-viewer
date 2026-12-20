@@ -696,7 +696,7 @@ impl eframe::App for Browser {
                     });
                     self.hist_cache = None;
                     if let Some((path, recipe, photo)) = prime
-                        && self.store.edits.get(&path) == Some(recipe)
+                        && self.store.edits.get(&path) == Some(recipe.clone())
                     {
                         self.nav.tiles.put(
                             ctx,

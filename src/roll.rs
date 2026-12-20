@@ -1,7 +1,7 @@
 //! One active decode, compact per-photo draft history, one transaction on Done.
 use super::*;
 use develop::{Editor, Recipe};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 pub struct Draft {
     pub stamp: develop::Stamp,
     pub recipe: Recipe,
@@ -19,11 +19,36 @@ pub struct Session {
     pub presets_open: bool,
     pub command: Option<usize>,
     pub drafts: BTreeMap<PathBuf, Draft>,
+    pub(crate) draft_history: VecDeque<(PathBuf, usize)>,
     pub pins: Vec<[f32; 2]>,
     pub hidden: bool,
     pub snapshots: BTreeMap<String, Recipe>,
     pub title: String,
     pub loaded: bool,
+    pub(crate) snapshot_error: Option<String>,
+}
+impl Session {
+    // Limit only the history of inactive photos. Never evict unsaved edits or pins.
+    fn trim_drafts(&mut self, previous: &Path, active: &Path, limit: usize) {
+        self.draft_history.retain(|(file, _)| file != active);
+        if let Some(d) = self.drafts.get(previous) {
+            let bytes = develop::stack_bytes(&d.undo) + develop::stack_bytes(&d.redo);
+            if bytes > 0 {
+                self.draft_history.push_back((previous.to_owned(), bytes));
+            }
+        }
+        let mut bytes: usize = self.draft_history.iter().map(|(_, n)| *n).sum();
+        while bytes > limit {
+            let Some((file, cost)) = self.draft_history.pop_front() else {
+                break;
+            };
+            bytes -= cost;
+            if let Some(d) = self.drafts.get_mut(&file) {
+                d.undo = Vec::new();
+                d.redo = Vec::new();
+            }
+        }
+    }
 }
 impl Browser {
     pub fn edit_film(&mut self, ctx: &egui::Context) {
@@ -308,8 +333,8 @@ impl Browser {
             drafts.insert(
                 e.file.clone(),
                 Draft {
-                    recipe: e.recipe,
-                    initial: e.initial,
+                    recipe: std::mem::take(&mut e.recipe),
+                    initial: std::mem::take(&mut e.initial),
                     stamp: e.stamp,
                     undo: std::mem::take(&mut e.state.undo),
                     redo: std::mem::take(&mut e.state.redo),
@@ -324,6 +349,8 @@ impl Browser {
             new.roll.pins = d.pins;
         }
         new.roll.drafts = std::mem::take(drafts);
+        new.roll.draft_history = std::mem::take(&mut e.roll.draft_history);
+        new.roll.trim_drafts(&e.file, &p, 16 << 20);
         new.roll.hidden = e.roll.hidden;
         new.roll.filenames = e.roll.filenames;
         new.show_grid = e.show_grid;
@@ -340,12 +367,27 @@ impl Editor {
         let key = format!("snapshot08/{:?}/{:?}", catalog::key(&self.file), self.stamp);
         if !self.roll.loaded {
             self.roll.loaded = true;
-            match desk::db().and_then(|db| desk::get(&db, &key)) {
-                Ok(m) => self.roll.snapshots = m,
-                Err(e) => self.status = e,
+            let snapshots = desk::db()
+                .and_then(|db| desk::get::<BTreeMap<String, Recipe>>(&db, &key))
+                .and_then(|m| {
+                    for r in m.values() {
+                        r.check_ranges()?;
+                    }
+                    Ok(m)
+                });
+            match snapshots {
+                Ok(m) => {
+                    self.roll.snapshots = m;
+                    self.roll.snapshot_error = None;
+                }
+                Err(e) => self.roll.snapshot_error = Some(e),
             }
         }
         ui.strong("Snapshots");
+        if let Some(e) = &self.roll.snapshot_error {
+            ui.label(format!("Cannot read snapshots. Originals retained. {e}"));
+            return;
+        }
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.add(
@@ -365,7 +407,9 @@ impl Editor {
                 .on_hover_text("Saved independently of Done and Cancel")
                 .clicked()
             {
-                self.roll.snapshots.insert(name.to_owned(), self.recipe);
+                self.roll
+                    .snapshots
+                    .insert(name.to_owned(), self.recipe.clone());
                 self.roll.title.clear();
                 changed = true;
             }
@@ -373,8 +417,10 @@ impl Editor {
         let mut remove = None;
         for (k, v) in &self.roll.snapshots {
             ui.horizontal(|ui| {
-                if ui.selectable_label(self.recipe == *v, k).clicked() && v.validate().is_ok() {
-                    self.recipe = *v;
+                if ui.selectable_label(self.recipe == *v, k).clicked()
+                    && let Ok(valid) = v.clone().validate()
+                {
+                    self.recipe = valid;
                     self.before = false;
                 }
                 if ui
@@ -407,10 +453,41 @@ impl Editor {
                     ))
                     .clicked()
                 {
-                    self.recipe = *r;
+                    self.recipe = r.clone();
                     self.before = false;
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    #[test]
+    fn retired_drafts_keep_edits_and_pins_when_history_is_evicted() {
+        let mut roll = Session::default();
+        for file in ["a", "b"] {
+            roll.drafts.insert(
+                file.into(),
+                Draft {
+                    stamp: (1, 1),
+                    recipe: Recipe {
+                        exposure: 2.,
+                        ..Default::default()
+                    },
+                    initial: Recipe::default(),
+                    undo: vec![Recipe::default()],
+                    redo: vec![],
+                    pins: vec![[0.5, 0.5]],
+                },
+            );
+            roll.trim_drafts(Path::new(file), Path::new("active"), size_of::<Recipe>());
+        }
+        let a = &roll.drafts[Path::new("a")];
+        assert_eq!(a.undo.capacity(), 0);
+        assert_eq!(a.recipe.exposure, 2.);
+        assert_eq!(a.pins, [[0.5, 0.5]]);
+        assert_eq!(roll.drafts[Path::new("b")].undo.len(), 1);
     }
 }

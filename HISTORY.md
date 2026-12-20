@@ -26,6 +26,7 @@ FastBridge began as Grainstride. This timeline summarizes the original local mil
 | 1.2.0 preview | Native Windows and Ubuntu packages for ARM64 and x64, touch gestures and larger controls |
 | 1.2.1 | Nikon High Efficiency and High Efficiency★ NEFs, wider RAW recognition and iPhone DNG tests |
 | 1.2.2 | Sigma X3F, Sinar STI, Raspberry Pi RAW, monochrome and JPEG XL DNG support, Canon CR3 HDR previews and searchable camera catalog |
+| 1.3.0 | Named mask groups, source-based range selection, bounded history and paired browsing benchmarks |
 
 ## Historical browsing measurements
 

@@ -104,7 +104,7 @@ impl Browser {
                             }
                             let recipe = edits.get(path);
                             for (edge, tile) in [(1024, false), (2560, false), (2560, true)] {
-                                let k = key.clone().at(edge).edited(recipe);
+                                let k = key.clone().at(edge).edited(recipe.as_ref());
                                 if action == "Purge" {
                                     if cache.remove_current(&k, tile).is_err() {
                                         failures += 1;
@@ -118,7 +118,7 @@ impl Browser {
                                     failures += 1;
                                     continue;
                                 }
-                                let result = if let Some(r) = recipe {
+                                let result = if let Some(r) = recipe.clone() {
                                     develop::edited_photo(path, r, edge, false, &cancel)
                                 } else {
                                     crate::render_at(path, false, false, &cancel, edge)

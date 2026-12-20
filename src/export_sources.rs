@@ -192,13 +192,13 @@ fn local_sources_are_independent_even_when_first_is_active() {
         custom: "stale".into(),
         ..Default::default()
     };
-    assert_eq!(d.edits(&q, &p, r).unwrap().exposure, 2.);
+    assert_eq!(d.edits(&q, &p, r.clone()).unwrap().exposure, 2.);
     d.change_source(Some(vec![p.clone(), q.clone()]));
     assert!(!d.same && d.custom.is_empty() && d.selection);
-    assert!(d.edits(&p, &p, r).is_none());
+    assert!(d.edits(&p, &p, r.clone()).is_none());
     let frozen = d.local.clone().unwrap();
     d.change_source(None);
-    assert!(d.edits(&q, &p, r).is_none());
+    assert!(d.edits(&q, &p, r.clone()).is_none());
     assert_eq!(d.edits(&p, &p, r).unwrap().exposure, 2.);
     assert_eq!(frozen.as_slice(), [p, q]);
 }

@@ -70,7 +70,7 @@ impl Sheet {
         &self,
         paths: &[PathBuf],
         offset: usize,
-        first: Option<Recipe>,
+        mut first: Option<Recipe>,
         cancel: &speed::Cancel,
     ) -> Result<Vec<u8>> {
         let (w, h) = self.dimensions();
@@ -84,7 +84,7 @@ impl Sheet {
             if speed::cancelled(cancel) {
                 return Err("Stopped".into());
             }
-            let recipe = match first.filter(|_| i == 0) {
+            let recipe = match first.take() {
                 Some(r) => r,
                 None => develop::saved_recipe(path)?,
             };
@@ -119,7 +119,7 @@ impl Sheet {
         &self,
         path: &Path,
         files: &[PathBuf],
-        recipe: Option<Recipe>,
+        mut recipe: Option<Recipe>,
         cancel: &speed::Cancel,
     ) -> Result<()> {
         if files.is_empty() {
@@ -156,12 +156,7 @@ impl Sheet {
                 None,
             )?;
             for (i, chunk) in files.chunks(self.capacity()).enumerate() {
-                let bytes = self.page(
-                    chunk,
-                    i * self.capacity(),
-                    recipe.filter(|_| i == 0),
-                    cancel,
-                )?;
+                let bytes = self.page(chunk, i * self.capacity(), recipe.take(), cancel)?;
                 let id = 3 + i * 3;
                 object(
                     format!(
@@ -229,7 +224,7 @@ impl Dialog {
         ui: &mut egui::Ui,
         file: &Path,
         others: &[PathBuf],
-        recipe: Option<Recipe>,
+        recipe: Option<&Recipe>,
     ) {
         if self.busy() {
             return;
@@ -265,6 +260,7 @@ let path=path.with_extension("pdf");
 let settings=s.clone();let mut files=vec![file.to_owned()];files.extend_from_slice(others);
 let (tx,rx)=mpsc::channel();let cancel=speed::Cancel::default();let token=cancel.clone();
 let ctx=ui.ctx().clone();self.sheet_job=Some(Job{rx,cancel});
+let recipe = recipe.cloned();
 std::thread::spawn(move||{let result=settings.make(&path,&files,recipe,&token).map(|_|path);let _=tx.send(result);ctx.request_repaint();});
 }
 });

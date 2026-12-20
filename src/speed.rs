@@ -128,7 +128,19 @@ impl Store {
             let guard = epoch.clone();
             let waiting = queued.clone();
             std::thread::spawn(move || {
-                background_io();
+                // Background mode also throttles disk writes on Windows. The
+                // bounded preview queue can then overflow during rapid review.
+                // Keep CPU priority below the viewer with normal disk priority.
+                #[cfg(windows)]
+                {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: this pseudo-handle always refers to this writer.
+                    unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                    }
+                }
                 for w in rx {
                     waiting.fetch_sub(w.img.len(), Ordering::Relaxed);
                     if w.epoch == guard.load(Ordering::Acquire) {
@@ -184,10 +196,10 @@ impl Store {
         }
     }
     pub fn prime_edit(&self, path: &Path, recipe: crate::develop::Recipe, photo: Photo) {
-        if self.edits.get(path) != Some(recipe) {
+        if self.edits.get(path).as_ref() != Some(&recipe) {
             return;
         }
-        let Some(key) = Cache::key(path).map(|k| k.at(self.edge).edited(Some(recipe))) else {
+        let Some(key) = Cache::key(path).map(|k| k.at(self.edge).edited(Some(&recipe))) else {
             return;
         };
         if self.enabled && self.disk.as_ref().is_some_and(|cache| cache.allows(&key)) {
@@ -214,7 +226,7 @@ impl Store {
         }
         let epoch = self.epoch.load(Ordering::Acquire);
         let edit = self.edits.get(path);
-        let Some(key) = Cache::key(path).map(|k| k.at(self.edge).edited(edit)) else {
+        let Some(key) = Cache::key(path).map(|k| k.at(self.edge).edited(edit.as_ref())) else {
             return crate::render_at(path, false, tile, token, self.edge);
         };
         let cached = self.memory.lock().unwrap().get(&key);
@@ -249,11 +261,7 @@ impl Store {
             return Err("Superseded".into());
         }
         if source != 0 {
-            if Cache::key(path)
-                .map(|k| k.at(self.edge).edited(edit))
-                .as_ref()
-                != Some(&key)
-            {
+            if !key.unchanged(path) {
                 return Err("File changed during decode. Refresh to reload.".into());
             }
             if source == 2

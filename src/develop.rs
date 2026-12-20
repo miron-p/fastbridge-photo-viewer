@@ -9,7 +9,7 @@ type Result<T> = std::result::Result<T, String>;
 fn err(e: impl ToString) -> String {
     e.to_string()
 }
-#[derive(Copy, Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Recipe {
     // Missing in recipes from 0.8.3 and earlier. Preserve their original response.
@@ -94,11 +94,16 @@ impl Default for Recipe {
 pub(crate) type Stamp = (u64, u128);
 pub(crate) mod migration;
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Record {
+    // v9 bit zero describes the current recipe, bits 1..32 the saved revisions.
+    // This distinguishes a missing group payload from an intentionally blank edit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_revisions: Option<u64>,
     version: u32,
     stamp: Stamp,
     recipe: Recipe,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "history::restore")]
     history: Vec<Recipe>,
 }
 #[derive(Serialize, Deserialize)]
@@ -107,16 +112,24 @@ struct Portable {
     grainstride: u32,
     settings: Recipe,
 }
-const CURRENT_RECIPE: u32 = 8;
+const CURRENT_RECIPE: u32 = 9;
+mod history;
+pub(crate) use history::{stack_bytes, trim_live_history};
 impl Recipe {
     pub(crate) fn storage_version(&self) -> u32 {
-        if self.advanced.has_source_paths() {
+        if advanced::uses_groups(&self.advanced) {
             CURRENT_RECIPE
+        } else if self.advanced.has_source_paths() {
+            8
         } else {
             7
         }
     }
     pub(crate) fn validate(self) -> Result<Self> {
+        self.check_ranges()?;
+        Ok(self)
+    }
+    pub(crate) fn check_ranges(&self) -> Result<()> {
         let valid = [
             self.distortion,
             self.ca_red,
@@ -151,7 +164,7 @@ impl Recipe {
             && self.calibration.iter().all(|v| (-8192..=8192).contains(v))
             && advanced::valid(&self.advanced)
         {
-            Ok(self)
+            Ok(())
         } else {
             Err("Settings are outside the supported ranges".into())
         }
@@ -227,21 +240,29 @@ fn record(db: &rusqlite::Connection, p: &Path, s: Stamp) -> Result<Record> {
     let Some(v) = value else {
         return Ok(Record {
             version: 1,
+            group_revisions: None,
             stamp: s,
             recipe: Recipe::default(),
             history: vec![],
         });
     };
-    let rec: Record = serde_json::from_str(&v).map_err(err)?;
+    let rec: Record = serde_json::from_str(&v).map_err(|e| {
+        format!(
+            "Cannot read settings or masks for {}. Original settings retained. {e}",
+            name(p)
+        )
+    })?;
     if !(1..=CURRENT_RECIPE).contains(&rec.version) || rec.stamp != s {
         return Err(format!(
             "Source or recipe changed for {}. Original settings retained.",
             name(p)
         ));
     }
-    rec.recipe.validate()?;
+    rec.check_groups()?;
+    history::check_saved_size(&rec.history, v.len())?;
+    rec.recipe.check_ranges()?;
     for r in &rec.history {
-        r.validate()?;
+        r.check_ranges()?;
     }
     Ok(rec)
 }
@@ -262,16 +283,15 @@ fn persist(db: &rusqlite::Connection, p: &Path, s: Stamp, recipe: Recipe) -> Res
     if rec.recipe != Recipe::default() {
         rec.history.push(rec.recipe);
     }
-    if rec.history.len() > 32 {
-        rec.history.drain(..rec.history.len() - 32);
-    }
+    history::trim_saved(&mut rec.history)?;
     rec.recipe = recipe.validate()?;
-    // A prior independent healing path in history also requires a v8 reader.
+    rec.group_revisions = rec.groups();
+    // All versions retained in history must be readable too.
     rec.version = rec
         .history
         .iter()
         .map(Recipe::storage_version)
-        .fold(recipe.storage_version(), u32::max);
+        .fold(rec.recipe.storage_version(), u32::max);
     db.execute(
         "INSERT OR REPLACE INTO recipes VALUES(?,?)",
         rusqlite::params![catalog::key(p), serde_json::to_string(&rec).map_err(err)?],
@@ -290,7 +310,7 @@ fn sync_to(
     }
     for p in files {
         let s = stamp(p)?;
-        let dest = load(db, p, s)?.merge(r, groups);
+        let dest = load(db, p, s)?.merge(r.clone(), groups);
         persist(db, p, s, dest)?;
     }
     Ok(())
@@ -324,7 +344,7 @@ pub(crate) fn rotate_selection(files: &[PathBuf], clockwise: bool, edits: &Edits
         let r = if rec.recipe == Recipe::default() && rec.history.is_empty() {
             crate::profiles::initial(&tx, path).unwrap_or_default()
         } else {
-            rec.recipe
+            rec.recipe.clone()
         };
         persist(&tx, path, s, quarter_turn(r, clockwise))?;
     }
@@ -355,9 +375,9 @@ fn rotate_keeps_crop_perspective_and_sensor_mask_registered() {
             light: [0; 5],
         }],
     );
-    let expected = image::imageops::rotate90(&render(&source, r, 256));
-    let rotated = quarter_turn(r, true);
-    assert_eq!(quarter_turn(rotated, false), r);
+    let expected = image::imageops::rotate90(&render(&source, r.clone(), 256));
+    let rotated = quarter_turn(r.clone(), true);
+    assert_eq!(quarter_turn(rotated.clone(), false), r);
     let actual = render(&source, rotated, 256);
     assert_eq!(actual.dimensions(), expected.dimensions());
     let error = actual
@@ -385,6 +405,7 @@ impl Edits {
         // to 32 old recipes per row just to show the current preview.
         #[derive(Deserialize)]
         struct Current {
+            group_revisions: Option<u64>,
             version: u32,
             stamp: Stamp,
             recipe: Recipe,
@@ -396,8 +417,9 @@ impl Edits {
             let v = row.get_ref(1).map_err(err)?.as_str().map_err(err)?;
             if let Ok(rec) = serde_json::from_str::<Current>(v)
                 && (1..=CURRENT_RECIPE).contains(&rec.version)
+                && history::matches_current(rec.version, rec.group_revisions, &rec.recipe)
                 && rec.recipe != Recipe::default()
-                && rec.recipe.validate().is_ok()
+                && rec.recipe.check_ranges().is_ok()
             {
                 map.insert(row.get(0).map_err(err)?, (rec.stamp, rec.recipe.into()));
             }
@@ -487,7 +509,7 @@ impl Browser {
             .clicked();
         if paste || reset {
             let recipe = if paste {
-                self.copied.unwrap_or_default()
+                self.copied.clone().unwrap_or_default()
             } else {
                 Recipe::default()
             };
@@ -674,7 +696,7 @@ pub fn edited_pixels(
     edge: u32,
     token: &speed::Cancel,
 ) -> Result<RgbaImage> {
-    let src = decode::linear_recipe(path, token, recipe)?;
+    let src = decode::linear_recipe(path, token, recipe.clone())?;
     if speed::cancelled(token) {
         return Err("Superseded".into());
     }
@@ -690,11 +712,11 @@ pub fn edited_photo(
     token: &speed::Cancel,
 ) -> Result<Photo> {
     let start = Instant::now();
-    let src = decode::linear_recipe(path, token, r)?;
+    let src = decode::linear_recipe(path, token, r.clone())?;
     if speed::cancelled(token) {
         return Err("Superseded".into());
     }
-    let [w, h] = dimensions(&src, r);
+    let [w, h] = dimensions(&src, r.clone());
     let rgb = render(&src, r, edge);
     drop(src);
     let img = Arc::new(image::DynamicImage::ImageRgb16(rgb).into_rgba8());
@@ -727,34 +749,35 @@ pub(crate) mod camera_colour;
 mod tone;
 pub(crate) use tone::mapping;
 pub fn render(src: &Linear, r: Recipe, edge: u32) -> Linear {
-    let mut image = render_part(src, r, edge, None);
+    let mut image = render_part(src, r.clone(), edge, None);
     finish_detail(src, r, edge, &mut image);
     image
 }
 fn finish_detail(src: &Linear, r: Recipe, edge: u32, img: &mut Linear) {
-    if !detail::active(r) && advanced::neutral(&r.advanced) {
+    if !detail::active(r.clone()) && advanced::neutral(&r.advanced) {
         return;
     }
-    let [w, h] = dimensions(src, r);
+    let [w, h] = dimensions(src, r.clone());
     let scale = (edge as f32 / w.max(h) as f32).min(1.);
-    detail::apply(img, r, scale);
+    detail::apply(img, r.clone(), scale);
     let (a, b) = img.dimensions();
-    advanced::apply(
+    advanced::apply_source(
         img,
         r,
         scale,
         [0, 0, a, b],
         [src.width(), src.height()],
         [a, b],
+        Some(src),
     );
 }
 pub(crate) fn native_tile(src: &Linear, r: Recipe, area: [u32; 4]) -> Linear {
-    if !detail::active(r) && advanced::neutral(&r.advanced) {
+    if !detail::active(r.clone()) && advanced::neutral(&r.advanced) {
         return render_part(src, r, u32::MAX, Some(area));
     }
     let [x, y, w, h] = area;
-    let [width, height] = dimensions(src, r);
-    let margin = detail::halo(r) + advanced::halo(&r.advanced);
+    let [width, height] = dimensions(src, r.clone());
+    let margin = detail::halo(r.clone()) + advanced::halo(&r.advanced);
     let left = x.saturating_sub(margin);
     let top = y.saturating_sub(margin);
     let bounds = [
@@ -763,15 +786,16 @@ pub(crate) fn native_tile(src: &Linear, r: Recipe, area: [u32; 4]) -> Linear {
         (x + w + margin).min(width) - left,
         (y + h + margin).min(height) - top,
     ];
-    let mut tile = render_part(src, r, u32::MAX, Some(bounds));
-    detail::apply(&mut tile, r, 1.);
-    advanced::apply(
+    let mut tile = render_part(src, r.clone(), u32::MAX, Some(bounds));
+    detail::apply(&mut tile, r.clone(), 1.);
+    advanced::apply_source(
         &mut tile,
         r,
         1.,
         bounds,
         [src.width(), src.height()],
         [width, height],
+        Some(src),
     );
     image::imageops::crop_imm(&tile, x - left, y - top, w, h).to_image()
 }
@@ -801,7 +825,7 @@ pub(crate) fn render_part(src: &Linear, r: Recipe, edge: u32, region: Option<[u3
     let warm = (r.temperature / 150.).exp2();
     let tint = (r.tint / 180.).exp2();
     let gains = [ev * warm * tint, ev / tint, ev / warm * tint];
-    let lens = crate::optics::Lens::new(r, w, h);
+    let lens = crate::optics::Lens::new(r.clone(), w, h);
     let spots = advanced::prepare_spots(src, &r.advanced);
     let [x0, y0, rw, rh] = region.unwrap_or([0, 0, dw, dh]);
     // At sensor resolution with no geometry edits the grid is already
@@ -1040,7 +1064,7 @@ pub(crate) fn export_tagged(
     result
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Request {
     recipe: Recipe,
     clip: [bool; 2],
@@ -1184,7 +1208,7 @@ fn worker(
             break;
         }
         let wanted = match &job {
-            Job::Preview(q) | Job::Detail(q, _) => decode::RawSettings::from(q.recipe),
+            Job::Preview(q) | Job::Detail(q, _) => decode::RawSettings::from(&q.recipe),
         };
         if wanted != sensor_settings && decode::raw(&p) {
             // A CPU-only interval could recycle an earlier upload address.
@@ -1211,9 +1235,9 @@ fn worker(
                         && q.recipe.calibration == [0; 9]
                         && !advanced::has_spots(&q.recipe.advanced)
                 }) {
-                    match g.render(&src, q.recipe, q.edge) {
+                    match g.render(&src, q.recipe.clone(), q.edge) {
                         Ok(mut i) => {
-                            finish_detail(&src, q.recipe, q.edge, &mut i);
+                            finish_detail(&src, q.recipe.clone(), q.edge, &mut i);
                             i
                         }
                         Err(e) => {
@@ -1221,11 +1245,11 @@ fn worker(
                             q.gpu = false;
                             eprintln!("GPU fallback: {e}");
                             reply(Reply::Fallback(e));
-                            render(&src, q.recipe, q.edge)
+                            render(&src, q.recipe.clone(), q.edge)
                         }
                     }
                 } else {
-                    render(&src, q.recipe, q.edge)
+                    render(&src, q.recipe.clone(), q.edge)
                 };
                 if speed::cancelled(&token) {
                     return;
@@ -1245,7 +1269,7 @@ fn worker(
                     println!("Editor preview gpu={} edge={} {:.2} ms", q.gpu, q.edge, ms);
                 }
                 reply(Reply::Preview(
-                    q,
+                    q.clone(),
                     image,
                     clean,
                     hist,
@@ -1254,8 +1278,9 @@ fn worker(
                 ));
             }
             Job::Detail(q, area) => {
-                let img = native_tile(&src, q.recipe, area);
-                reply(Reply::Detail(q, area, display(&img, &q, None)));
+                let img = native_tile(&src, q.recipe.clone(), area);
+                let image = display(&img, &q, None);
+                reply(Reply::Detail(q, area, image));
             }
         }
     }
@@ -1275,15 +1300,16 @@ impl Editor {
         let defaulted = if rec.recipe == Recipe::default() && rec.history.is_empty() {
             crate::profiles::initial(&db, &file).unwrap_or_default()
         } else {
-            rec.recipe
+            rec.recipe.clone()
         };
         let (tx, jobs) = mpsc::channel();
         let (send, rx) = mpsc::channel();
         let cancel = speed::Cancel::default();
         let token = cancel.clone();
         let p = file.clone();
+        let sensor_settings = decode::RawSettings::from(&defaulted);
         std::thread::spawn(move || {
-            worker(p, defaulted.into(), rs, token, jobs, move |r| {
+            worker(p, sensor_settings, rs, token, jobs, move |r| {
                 let _ = send.send(r);
                 ctx.request_repaint();
             })
@@ -1300,7 +1326,7 @@ impl Editor {
             loupe_size: prefs.loupe_size.clamp(160, 512),
             alt_preview: prefs.alt_preview,
             original: None,
-            sensor_settings: defaulted.into(),
+            sensor_settings,
             source: [0; 2],
             output: Default::default(),
             defaults: defaults.clone(),
@@ -1350,7 +1376,7 @@ impl Editor {
     }
     // Only reuse a converged, overlay-free image matching the committed settings.
     pub fn browser_preview(&mut self, edge: u32) -> Option<(PathBuf, Recipe, Photo)> {
-        let q = self.last?;
+        let q = self.last.as_ref()?;
         if !self.saved || q.recipe != self.recipe || q.recipe == Recipe::default() {
             return None;
         }
@@ -1370,7 +1396,7 @@ impl Editor {
         };
         Some((
             self.file.clone(),
-            self.recipe,
+            self.recipe.clone(),
             Photo {
                 metadata: "Local development settings".into(),
                 dims: format!("{w} × {h}"),
@@ -1396,11 +1422,11 @@ impl Editor {
         let tx = c.transaction().map_err(err)?;
         for (file, draft) in &self.roll.drafts {
             if draft.recipe != draft.initial {
-                persist(&tx, file, draft.stamp, draft.recipe)?;
+                persist(&tx, file, draft.stamp, draft.recipe.clone())?;
             }
         }
-        persist(&tx, &self.file, self.stamp, self.recipe)?;
-        sync_to(&tx, &self.others, self.recipe, self.sync)?;
+        persist(&tx, &self.file, self.stamp, self.recipe.clone())?;
+        sync_to(&tx, &self.others, self.recipe.clone(), self.sync)?;
         tx.commit().map_err(err)?;
         self.saved = true;
         Ok(())
@@ -1415,7 +1441,7 @@ impl Editor {
         }
     }
     pub fn export_recipe(&mut self, path: PathBuf) {
-        self.status = match write_portable(&path, self.recipe) {
+        self.status = match write_portable(&path, self.recipe.clone()) {
             Ok(()) => format!("Saved {}", path.display()),
             Err(e) => e,
         }
@@ -1424,6 +1450,7 @@ impl Editor {
         let Some(src) = &self.original else { return };
         let base = self
             .recipe
+            .clone()
             .merge(Recipe::default(), [true, false, false, false, false, true]);
         let input = render_part(src, base, 400, None);
         self.status = if auto::tone(&input, &mut self.recipe) {
@@ -1437,7 +1464,7 @@ impl Editor {
         let Some(src) = &self.original else { return };
         let base = Recipe {
             angle: 0.,
-            ..self.recipe
+            ..self.recipe.clone()
         };
         let reference = render_part(src, base, 512, None);
         if let Some(angle) = auto::angle(&reference, axis) {
@@ -1480,7 +1507,7 @@ impl Editor {
         if self.before {
             Recipe::default()
         } else {
-            self.recipe
+            self.recipe.clone()
         }
     }
     pub(crate) fn settled_for_test(&self) -> bool {
@@ -1489,6 +1516,7 @@ impl Editor {
             && !self.busy
             && self
                 .last
+                .as_ref()
                 .is_some_and(|q| q.recipe == self.current() && q.edge == self.settled)
     }
     pub fn tick(&mut self, ctx: &egui::Context) -> bool {
@@ -1531,7 +1559,7 @@ impl Editor {
                         continue;
                     }
                     self.clean = clean;
-                    self.last = Some(q);
+                    self.last = Some(q.clone());
                     self.hist = *h;
                     self.dimensions = dims;
                     if q.edge < self.settled {
@@ -1603,6 +1631,7 @@ impl Editor {
                 || self.recipe == Recipe::default()
                 || self
                     .last
+                    .as_ref()
                     .is_some_and(|q| q.recipe == self.recipe && q.edge >= self.settled)
             {
                 self.finishing = false;
@@ -1626,15 +1655,16 @@ impl Editor {
             ctx,
             &self.file,
             &self.others,
-            self.recipe,
+            self.recipe.clone(),
             &mut self.status,
-            self.original
-                .as_ref()
-                .filter(|_| self.sensor_settings == self.recipe.into() || !decode::raw(&self.file)),
+            self.original.as_ref().filter(|_| {
+                self.sensor_settings == decode::RawSettings::from(&self.recipe)
+                    || !decode::raw(&self.file)
+            }),
         );
         self.exporting = self.output.busy();
         let recipe = self.current();
-        let changed = self.last.is_none_or(|q| {
+        let changed = self.last.as_ref().is_none_or(|q| {
             q.recipe != recipe
                 || q.clip != self.clipping
                 || q.diagnostic != self.diagnostic
@@ -1657,7 +1687,8 @@ impl Editor {
                 gpu: self.gpu,
             };
             if changed
-                || ((self.finishing || !held) && self.last.is_some_and(|last| last.edge != q.edge))
+                || ((self.finishing || !held)
+                    && self.last.as_ref().is_some_and(|last| last.edge != q.edge))
             {
                 self.busy = self.tx.send(Job::Preview(q)).is_ok();
             } else if let Some(area) = self.region
@@ -1678,15 +1709,18 @@ fn read_portable(path: &Path) -> Result<Recipe> {
     let mut data = Vec::new();
     std::fs::File::open(path)
         .map_err(err)?
-        .take(65537)
+        .take(history::PORTABLE_LIMIT as u64 + 1)
         .read_to_end(&mut data)
         .map_err(err)?;
-    if data.len() > 65536 {
+    if data.len() > history::PORTABLE_LIMIT {
         return Err("Settings file too large".into());
     }
     let v: Portable = serde_json::from_slice(&data).map_err(err)?;
     if !(1..=CURRENT_RECIPE).contains(&v.grainstride) {
         return Err("Unsupported settings version".into());
+    }
+    if (v.grainstride == CURRENT_RECIPE) != advanced::uses_groups(&v.settings.advanced) {
+        return Err("Missing or incompatible mask groups in settings".into());
     }
     v.settings.validate()
 }
@@ -1699,9 +1733,9 @@ fn write_portable(path: &Path, r: Recipe) -> Result<()> {
         settings: r.validate()?,
     };
     let mut bytes = serde_json::to_vec_pretty(&document).map_err(err)?;
-    if bytes.len() > 65536 {
+    if bytes.len() > history::PORTABLE_LIMIT {
         bytes = serde_json::to_vec(&document).map_err(err)?;
-        if bytes.len() > 65536 {
+        if bytes.len() > history::PORTABLE_LIMIT {
             return Err("Settings file too large".into());
         }
     }
@@ -1751,7 +1785,7 @@ mod tests {
             turns: 3,
             ..Default::default()
         };
-        persist(&catalog::open(&db).unwrap(), &file, s, recipe).unwrap();
+        persist(&catalog::open(&db).unwrap(), &file, s, recipe.clone()).unwrap();
         let c = catalog::open(&db).unwrap();
         let r = load(&c, &file, s).unwrap();
         assert_eq!(r, recipe);
@@ -1781,6 +1815,9 @@ mod tests {
                 let out = dir.join("test.tiff");
                 let s = stamp(&p).unwrap();
                 let recipe = Recipe {
+                    advanced: serde_json::from_str(
+                        r#"{"groups":{"version":1,"layers":[[7,{"kind":"Luminance","locked":true,"exposure":40}],[8,{"operation":2,"kind":"Color","locked":true}]]}}"#
+                    ).unwrap(),
                     exposure: 0.25,
                     distortion: 28.,
                     ca_red: 18.,
@@ -1799,8 +1836,12 @@ mod tests {
                     crop: [0.05, 0.02, 0.1, 0.02],
                     ..Default::default()
                 };
-                persist(&catalog::open(&db).unwrap(), &p, s, recipe).unwrap();
+                persist(&catalog::open(&db).unwrap(), &p, s, recipe.clone()).unwrap();
                 let r = load(&catalog::open(&db).unwrap(), &p, s).unwrap();
+                assert_eq!(r, recipe);
+                let portable = dir.join("masks.json");
+                write_portable(&portable, r.clone()).unwrap();
+                assert_eq!(read_portable(&portable).unwrap(), r);
                 let rendered = render(&src, r, u32::MAX);
                 export(&out, &rendered).unwrap();
                 let read = image::open(&out).unwrap();
@@ -1858,11 +1899,14 @@ mod regression06 {
             ..Default::default()
         };
         let portable = dir.join("edit.json");
-        write_portable(&portable, recipe).unwrap();
+        write_portable(&portable, recipe.clone()).unwrap();
         assert!(write_portable(&portable, Recipe::default()).is_err());
         assert_eq!(read_portable(&portable).unwrap(), recipe);
         let mut v: Portable = serde_json::from_slice(&std::fs::read(&portable).unwrap()).unwrap();
         assert_eq!(v.grainstride, 7);
+        v.grainstride = CURRENT_RECIPE;
+        std::fs::write(&portable, serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(read_portable(&portable).is_err(), "v9 requires mask groups");
         v.grainstride = CURRENT_RECIPE + 1;
         std::fs::write(&portable, serde_json::to_vec(&v).unwrap()).unwrap();
         assert!(read_portable(&portable).is_err());
@@ -1875,9 +1919,9 @@ mod regression06 {
             let original = std::fs::read(&p).unwrap();
             let s = stamp(&p).unwrap();
             let src = decode::linear(&p, &Default::default()).unwrap();
-            let full = render(&src, recipe, u32::MAX);
+            let full = render(&src, recipe.clone(), u32::MAX);
             assert!(
-                native_tile(&src, recipe, [12, 23, 44, 55])
+                native_tile(&src, recipe.clone(), [12, 23, 44, 55])
                     == image::imageops::crop_imm(&full, 12, 23, 44, 55).to_image()
             );
             let conn = catalog::open(&db).unwrap();
@@ -1896,16 +1940,16 @@ mod regression06 {
             .unwrap();
             let updated = Recipe {
                 exposure: 0.,
-                ..recipe
+                ..recipe.clone()
             };
             assert_eq!(load(&conn, &p, s).unwrap(), updated);
             persist(&conn, &p, s, Recipe::default()).unwrap();
             drop(conn);
             let conn = catalog::open(&db).unwrap();
             let rec = record(&conn, &p, s).unwrap();
-            assert_eq!(rec.history, vec![recipe, updated]);
+            assert_eq!(rec.history, vec![recipe.clone(), updated]);
             assert_eq!(rec.recipe, Recipe::default());
-            assert!(persist(&conn, &p, (s.0 + 1, s.1), recipe).is_err());
+            assert!(persist(&conn, &p, (s.0 + 1, s.1), recipe.clone()).is_err());
             assert_eq!(std::fs::read(&p).unwrap(), original);
         }
         std::fs::remove_dir_all(dir).unwrap();
@@ -1968,7 +2012,7 @@ mod regression07 {
             luminance: 32.,
             ..Default::default()
         };
-        let full = render(&image, r, u32::MAX);
+        let full = render(&image, r.clone(), u32::MAX);
         let (w, h) = full.dimensions();
         for [x, y, a, b] in [
             [0, 0, 20, 20],
@@ -1976,7 +2020,7 @@ mod regression07 {
             [w - 51, h - 38, 51, 38],
             [1, 1, 1, 1],
         ] {
-            let tile = native_tile(&image, r, [x, y, a, b]);
+            let tile = native_tile(&image, r.clone(), [x, y, a, b]);
             assert!(
                 tile == image::imageops::crop_imm(&full, x, y, a, b).to_image(),
                 "{x},{y}"

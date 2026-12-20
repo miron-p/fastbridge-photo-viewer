@@ -66,12 +66,12 @@ mod tests {
             turns: 1,
             ..Default::default()
         };
-        let index = Indexed::from(basic);
+        let index = Indexed::from(basic.clone());
         assert!(index.advanced.is_none());
         assert_eq!(basic, index.expand());
         let advanced: advanced::Advanced = serde_json::from_str(r#"{"effects":[3,2,1]}"#).unwrap();
         let complex = Recipe { advanced, ..basic };
-        let second = Indexed::from(complex);
+        let second = Indexed::from(complex.clone());
         let copy = second.clone();
         assert_eq!(copy.expand(), complex);
         assert!(Arc::ptr_eq(
@@ -102,7 +102,7 @@ mod tests {
         let count = 100_000;
         bench::sample("idle", 0.);
         let simple: HashMap<Vec<u8>, (Stamp, Indexed)> = (0..count)
-            .map(|i| (key(i), ((100, 5), basic.into())))
+            .map(|i| (key(i), ((100, 5), basic.clone().into())))
             .collect();
         bench::sample("indexed", before.elapsed().as_secs_f64() * 1000.);
         let now = Instant::now();
@@ -114,15 +114,28 @@ mod tests {
         let advanced: advanced::Advanced = serde_json::from_str(r#"{"effects":[3,2,1]}"#).unwrap();
         let now = Instant::now();
         let color: HashMap<Vec<u8>, (Stamp, Indexed)> = (0..count)
-            .map(|i| (key(i), ((100, 5), Recipe { advanced, ..basic }.into())))
+            .map(|i| {
+                (
+                    key(i),
+                    (
+                        (100, 5),
+                        Recipe {
+                            advanced: advanced.clone(),
+                            ..basic
+                        }
+                        .into(),
+                    ),
+                )
+            })
             .collect();
         bench::sample("color", now.elapsed().as_secs_f64() * 1000.);
         assert_eq!(color[&key(99999)].1.expand().advanced, advanced);
         drop(color);
         // Same paths and values with the old in-bucket storage.
         let now = Instant::now();
-        let old: HashMap<Vec<u8>, (Stamp, Recipe)> =
-            (0..count).map(|i| (key(i), ((100, 5), basic))).collect();
+        let old: HashMap<Vec<u8>, (Stamp, Recipe)> = (0..count)
+            .map(|i| (key(i), ((100, 5), basic.clone())))
+            .collect();
         bench::sample("inline", now.elapsed().as_secs_f64() * 1000.);
         assert_eq!(old[&key(99999)].1, basic);
         drop(old);

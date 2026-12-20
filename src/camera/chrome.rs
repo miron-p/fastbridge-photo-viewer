@@ -380,7 +380,7 @@ impl Editor {
                         } else {
                             crate::crop::Mode::Split
                         },
-                        self.recipe,
+                        self.recipe.clone(),
                     ))
                 }
                 3 => self.toggle_loupe(),

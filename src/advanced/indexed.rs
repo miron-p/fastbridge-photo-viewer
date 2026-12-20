@@ -1,5 +1,5 @@
 //! Preserve slot positions, including hidden masks and incomplete drafts.
-//! Rendering still uses the fixed-size Advanced value.
+//! New masks share their immutable layer bank.
 use super::{Advanced, Finish, Mask, Spot};
 #[derive(PartialEq)]
 pub(crate) struct Compact {
@@ -12,6 +12,7 @@ pub(crate) struct Compact {
     blend_offset: i8,
     effects: [i8; 3],
     finish: Finish,
+    groups: Option<super::groups::Bank>,
     masks: Box<[(usize, Mask)]>,
     spots: Box<[(usize, Spot)]>,
 }
@@ -34,6 +35,7 @@ impl From<Advanced> for Compact {
             blend_offset,
             effects,
             finish,
+            groups,
             masks,
             more,
             spots,
@@ -48,6 +50,7 @@ impl From<Advanced> for Compact {
             blend_offset,
             effects,
             finish,
+            groups,
             masks: sparse(masks.into_iter().chain(more)),
             spots: sparse(spots.into_iter()),
         }
@@ -65,6 +68,7 @@ impl Compact {
             blend_offset: self.blend_offset,
             effects: self.effects,
             finish: self.finish,
+            groups: self.groups.clone(),
             masks: Default::default(),
             more: Default::default(),
             spots: Default::default(),
@@ -87,7 +91,7 @@ fn sparse_edits_preserve_hidden_masks_and_independent_sources() {
     let mut a = Advanced::default();
     a.curves[2][4] = -4;
     a.balance = 15;
-    let color = Compact::from(a);
+    let color = Compact::from(a.clone());
     assert!(color.masks.is_empty() && color.spots.is_empty());
     assert_eq!(color.expand(), a);
     assert!(size_of::<Compact>() < 256);
@@ -98,7 +102,7 @@ fn sparse_edits_preserve_hidden_masks_and_independent_sources() {
     a.spots[2].used = 1;
     a.spots[2].path[0] = [12000, 5000];
     a.spots[2].source = Some([[100, 300]; 12]);
-    let stored = Compact::from(a);
+    let stored = Compact::from(a.clone());
     assert_eq!((stored.masks.len(), stored.spots.len()), (2, 1));
     assert_eq!(stored.expand(), a);
     println!("COLOR_BYTES {}", size_of::<Compact>());

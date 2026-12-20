@@ -733,7 +733,12 @@ impl Batch {
         }
     }
     fn recipe_for(&self, i: usize) -> Result<Recipe> {
-        match self.recipe.filter(|_| i == 0 || self.same) {
+        match self
+            .recipe
+            .as_ref()
+            .filter(|_| i == 0 || self.same)
+            .cloned()
+        {
             Some(r) => Ok(r),
             None => develop::saved_recipe(&self.files[i]),
         }
@@ -781,7 +786,7 @@ impl Batch {
         if dest.try_exists().map_err(err)? {
             return Err(format!("{} already exists", name(&dest)));
         }
-        let recipe = *edits.as_ref().map_err(Clone::clone)?;
+        let recipe = edits.as_ref().map_err(Clone::clone)?.clone();
         if speed::cancelled(token) {
             return Err("Stopped".into());
         }
@@ -793,7 +798,7 @@ impl Batch {
         {
             develop::render(source, recipe, self.prefs.long_edge())
         } else {
-            let decoded = decode::linear_recipe(path, token, recipe)?;
+            let decoded = decode::linear_settings(path, token, (&recipe).into())?;
             decode_time = started.elapsed();
             if speed::cancelled(token) {
                 return Err("Stopped".into());
@@ -1049,7 +1054,7 @@ fn native_grid_parallel_matches_tile() {
         exposure: 1.,
         ..Default::default()
     };
-    let full = develop::render(&src, recipe, u32::MAX);
+    let full = develop::render(&src, recipe.clone(), u32::MAX);
     let tile = develop::render_part(&src, recipe, u32::MAX, Some([500, 997, 16, 9]));
     for (x, y, pixel) in tile.enumerate_pixels() {
         assert_eq!(*pixel, full[(500 + x, 997 + y)]);
@@ -2042,7 +2047,7 @@ impl Dialog {
                     .show(ui, |ui| {
                         workflow = dialog.workflow_ui(ui, file, others);
                         dialog.options(ui, file, others);
-                        dialog.sheet_options(ui, file, others, local.is_none().then_some(recipe));
+                        dialog.sheet_options(ui, file, others, local.is_none().then_some(&recipe));
                         if !dialog.history.is_empty() {
                             ui.collapsing("Queue history", |ui| {
                                 for row in &dialog.history {
@@ -2181,7 +2186,7 @@ impl Dialog {
                     for prefs in jobs.drain(1..) {
                         next.push(Batch {
                             files: files.clone(),
-                            recipe,
+                            recipe: recipe.clone(),
                             same,
                             source: None,
                             folder: self.folder.clone(),

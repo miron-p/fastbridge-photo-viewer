@@ -1,6 +1,10 @@
 //! Display-referred adjustments. Brush and gradient positions are stored
 //! in the uncropped sensor frame, shared by fit, native and export paths.
 mod brush;
+mod groups;
+mod groups_ui;
+const MAX_LAYERS: usize = 128;
+pub(crate) use groups::{history_bytes, uses_groups};
 mod indexed;
 pub(crate) use indexed::Compact;
 mod finish;
@@ -17,7 +21,7 @@ use finish::{Finish, Spot};
 pub use finish::{has_spots, prepare_spots, retouch};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Advanced {
     // Nine evenly spaced knots, with offsets in 1/256 units.
@@ -29,6 +33,8 @@ pub struct Advanced {
     balance: i8,
     blend_offset: i8,
     effects: [i8; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    groups: Option<groups::Bank>,
     masks: [Mask; 2],
     #[serde(deserialize_with = "more_masks")]
     more: [Mask; 4],
@@ -58,6 +64,8 @@ enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Mask {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    locked: bool,
     name: [u8; 16],
     hidden: bool,
     operation: u8,
@@ -88,6 +96,7 @@ struct Mask {
 impl Default for Mask {
     fn default() -> Self {
         Self {
+            locked: false,
             name: [0; 16],
             hidden: false,
             operation: 0,
@@ -114,6 +123,7 @@ impl Advanced {
         self.spots.iter().any(|spot| spot.source.is_some())
     }
     pub fn keep_masks(&mut self, old: &Self) {
+        self.groups = old.groups.clone();
         self.masks = old.masks;
         self.more = old.more;
         self.spots = old.spots;
@@ -149,7 +159,8 @@ pub fn valid(a: &Advanced) -> bool {
                 && s.used as usize <= s.path.len()
                 && (s.source.is_none() || (s.used > 0 && s.to.is_some() && s.from.is_some()))
         })
-        && a.masks.iter().chain(&a.more).all(|m| {
+        && (a.groups.is_none() || a.masks.iter().chain(&a.more).all(|m| *m == Mask::default()))
+        && a.layer_refs().all(|(_, m)| {
             if m.flow > 100 || m.operation > 3 || std::str::from_utf8(&m.name).is_err() {
                 return false;
             }
@@ -230,15 +241,6 @@ fn combine(w: f32, next: f32, op: u8) -> f32 {
         2 => w * (1. - next),
         3 => w * next,
         _ => next,
-    }
-}
-impl Advanced {
-    fn mask_mut(&mut self, i: usize) -> &mut Mask {
-        if i < 2 {
-            &mut self.masks[i]
-        } else {
-            &mut self.more[i - 2]
-        }
     }
 }
 fn smooth(t: f32) -> f32 {
@@ -429,6 +431,17 @@ pub fn apply(
     source: [u32; 2],
     output: [u32; 2],
 ) {
+    apply_source(img, r, scale, area, source, output, None)
+}
+pub fn apply_source(
+    img: &mut Linear,
+    r: Recipe,
+    scale: f32,
+    area: [u32; 4],
+    source: [u32; 2],
+    output: [u32; 2],
+    original: Option<&Linear>,
+) {
     let a = &r.advanced;
     if neutral(a) || img.width() == 0 || img.height() == 0 {
         return;
@@ -473,10 +486,9 @@ pub fn apply(
             && m.kind != Kind::Off
             && (m.exposure != 0 || m.saturation != 0 || m.light != [0; 5])
     };
-    let masks: Vec<_> = if a.masks.iter().chain(&a.more).any(active) {
-        a.masks
-            .iter()
-            .chain(&a.more)
+    let masks: Vec<_> = if a.layer_refs().any(|(_, m)| active(m)) {
+        a.layer_refs()
+            .map(|(_, m)| m)
             .filter(|m| m.operation == 0 || (!m.hidden && m.kind != Kind::Off))
             .map(|m| (m, (m.exposure as f32 / 220.).exp2() - 1.))
             .collect()
@@ -486,7 +498,8 @@ pub fn apply(
     if !a.finish.active() && !curves && !mixed && !grade && haze == 0. && masks.is_empty() {
         return;
     }
-    let projection = Projection::new(r, source);
+    let original = original.filter(|_| masks.iter().any(|(m, _)| m.needs_source()));
+    let projection = Projection::new(r.clone(), source);
     let size = vec2(output[0] as f32, output[1] as f32);
     let width = img.width() as usize;
     let height = img.height() as usize;
@@ -534,6 +547,7 @@ pub fn apply(
                     );
                     let p = projection.map(xy / size);
                     let base = c.map(|v| v.clamp(0., 1.));
+                    let raw = original.map(|src| source_color(src, p)).unwrap_or(base);
                     let mut i = 0;
                     while i < masks.len() {
                         let (m, ev) = masks[i];
@@ -541,11 +555,16 @@ pub fn apply(
                         if !active(m) {
                             continue;
                         }
-                        let mut w = m.weight(p, projection.aspect(), base) * m.flow as f32 * 0.01;
+                        let mut w =
+                            m.weight(p, projection.aspect(), if m.locked { raw } else { base })
+                                * m.flow as f32
+                                * 0.01;
                         while i < masks.len() && masks[i].0.operation != 0 {
                             let f = masks[i].0;
                             let next =
-                                f.weight(p, projection.aspect(), base) * f.flow as f32 * 0.01;
+                                f.weight(p, projection.aspect(), if f.locked { raw } else { base })
+                                    * f.flow as f32
+                                    * 0.01;
                             w = combine(w, next, f.operation);
                             i += 1;
                         }
@@ -664,6 +683,7 @@ pub struct Controls {
     channel: usize,
     color: usize,
     tone: usize,
+    mask_id: u64,
     mask: usize,
     drawing: bool,
     erase: bool,
@@ -991,93 +1011,6 @@ fn wheel(ui: &mut Ui, h: &mut i16, sat: &mut i16, size: f32) -> bool {
     ui.painter().circle_stroke(at, 5., (1., C::WHITE));
     res.is_pointer_button_down_on() || res.clicked()
 }
-fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
-    ui.horizontal_wrapped(|ui| {
-        for (i, m) in a.masks.iter().chain(&a.more).enumerate() {
-            let name = std::str::from_utf8(&m.name)
-                .unwrap_or_default()
-                .trim_end_matches('\0');
-            let t = if name.is_empty() {
-                format!("Mask {}", i + 1)
-            } else {
-                name.to_string()
-            };
-            if ui.selectable_value(&mut s.mask, i, t).changed() {
-                s.stop();
-                s.drawing = m.kind != Kind::Off;
-            }
-        }
-    });
-    let i = s.mask;
-    let mut current = *a.mask_mut(i);
-    let mut name = String::from_utf8_lossy(&current.name)
-        .trim_end_matches('\0')
-        .to_string();
-    ui.horizontal(|ui| {
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut name)
-                    .desired_width(120.)
-                    .hint_text("Mask name"),
-            )
-            .changed()
-            && name.len() <= 16
-        {
-            current.name = [0; 16];
-            current.name[..name.len()].copy_from_slice(name.as_bytes());
-        }
-        ui.checkbox(&mut current.hidden, "Hide");
-    });
-    *a.mask_mut(i) = current;
-    ui.horizontal_wrapped(|ui| {
-        for (available, label, target) in [
-            (i > 0, "Up", i.saturating_sub(1)),
-            (i + 1 < SLOTS, "Down", i + 1),
-        ] {
-            if ui
-                .add_enabled(available, egui::Button::new(label))
-                .clicked()
-            {
-                *a.mask_mut(i) = *a.mask_mut(target);
-                *a.mask_mut(target) = current;
-                s.mask = target;
-                s.stop();
-                s.drawing = current.kind != Kind::Off;
-            }
-        }
-        let empty = (0..SLOTS).find(|j| a.mask_mut(*j).kind == Kind::Off);
-        if let Some(target) = empty
-            && current.kind != Kind::Off
-            && ui.button("Duplicate").clicked()
-        {
-            *a.mask_mut(target) = current;
-            s.mask = target;
-            s.stop();
-            s.drawing = true;
-        }
-    });
-    let m = a.mask_mut(s.mask);
-    if s.mask == 0 {
-        m.operation = 0;
-    } else {
-        ui.small("Combine with the preceding adjustment");
-        ui.horizontal_wrapped(|ui| {
-            for (i, label) in ["New", "Add", "Subtract", "Intersect"].iter().enumerate() {
-                ui.selectable_value(&mut m.operation, i as u8, *label);
-            }
-        });
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!(
-            "Overlay ({})",
-            crate::hotkeys::hint(ui.ctx(), true, "O")
-        ));
-        for (i, name) in ["Red", "Blue", "None"].iter().enumerate() {
-            ui.selectable_value(&mut s.overlay, i, *name);
-        }
-        ui.checkbox(&mut s.component_only, "Only selected component");
-    });
-}
 fn spots_ui(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
     ui.checkbox(&mut s.dust, "Visualize spots • edge contrast");
     ui.horizontal_wrapped(|ui| {
@@ -1200,7 +1133,7 @@ fn split_tone(ui: &mut Ui, a: &mut Advanced) {
     });
 }
 pub fn modified(a: &Advanced, i: usize) -> bool {
-    let mut clean = *a;
+    let mut clean = a.clone();
     reset(&mut clean, i);
     clean != *a
 }
@@ -1227,6 +1160,7 @@ pub fn reset(a: &mut Advanced, i: usize) {
             a.effects = [0; 3];
         }
         4 => {
+            a.groups = None;
             a.masks = Default::default();
             a.more = Default::default();
         }
@@ -1512,8 +1446,9 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
             }
         }
         _ => {
-            mask_list(ui, a, s);
-            let m = a.mask_mut(s.mask);
+            groups_ui::mask_list(ui, a, s);
+            let mut draft = *a.mask_at(s.mask);
+            let m = &mut draft;
             if !ui.ctx().wants_keyboard_input()
                 && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::O))
             {
@@ -1532,6 +1467,7 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                 ] {
                     if ui.selectable_label(m.kind == kind, label).clicked() {
                         if kind != m.kind {
+                            m.locked = true;
                             m.kind = kind;
                             m.center = if kind == Kind::Color { 0 } else { 50 };
                             m.count = 0;
@@ -1622,12 +1558,14 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                     }
                     slider(ui, "Saturation", &mut m.saturation, -100..=100, 0);
                 }
-                if ui.button("Remove mask").clicked() {
-                    *m = Mask::default();
-                    s.stop();
-                }
             } else {
                 ui.small("Choose a mask tool to begin.");
+            }
+            if *a.mask_at(s.mask) != draft {
+                if a.groups.is_none() {
+                    a.replace_layers(a.layers());
+                }
+                *a.mask_mut(s.mask) = draft;
             }
         }
     }
@@ -1647,14 +1585,10 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
 // Scalar coverage is evaluated in the renderer's order, starting at the
 // preceding New layer. The selected component can be isolated for inspection.
 fn overlay_group(a: &Advanced, slot: usize, solo: bool) -> Vec<&Mask> {
-    let masks = [
-        &a.masks[0],
-        &a.masks[1],
-        &a.more[0],
-        &a.more[1],
-        &a.more[2],
-        &a.more[3],
-    ];
+    let masks: Vec<_> = a.layer_refs().map(|(_, m)| m).collect();
+    if slot >= masks.len() {
+        return vec![];
+    }
     if solo {
         return vec![masks[slot]];
     }
@@ -1673,9 +1607,13 @@ fn overlay_group(a: &Advanced, slot: usize, solo: bool) -> Vec<&Mask> {
         .filter(|m| !m.hidden && m.kind != Kind::Off)
         .collect()
 }
+#[cfg(test)]
 fn overlay_weight(group: &[&Mask], sensor: Vec2, aspect: Vec2, c: [f32; 3]) -> f32 {
+    overlay_colors(group, sensor, aspect, c, c)
+}
+fn overlay_colors(group: &[&Mask], sensor: Vec2, aspect: Vec2, c: [f32; 3], raw: [f32; 3]) -> f32 {
     group.iter().enumerate().fold(0., |w, (i, m)| {
-        let next = m.weight(sensor, aspect, c) * m.flow as f32 * 0.01;
+        let next = m.weight(sensor, aspect, if m.locked { raw } else { c }) * m.flow as f32 * 0.01;
         if i == 0 {
             next
         } else {
@@ -1694,10 +1632,27 @@ impl Controls {
         &self
             .mask_base
             .get_or_insert_with(|| {
-                Box::new((source_key, recipe, develop::render(src, recipe, 768)))
+                Box::new((
+                    source_key,
+                    recipe.clone(),
+                    develop::render(src, recipe, 768),
+                ))
             })
             .2
     }
+}
+impl Mask {
+    fn needs_source(&self) -> bool {
+        self.locked && (!self.spatial() || self.edge.iter().any(|&v| v != 0))
+    }
+}
+fn source_color(src: &Linear, p: Vec2) -> [f32; 3] {
+    let x = (p.x * src.width() as f32) as u32;
+    let y = (p.y * src.height() as f32) as u32;
+    let lut = develop::transfer();
+    src[(x.min(src.width() - 1), y.min(src.height() - 1))]
+        .0
+        .map(|v| lut[v as usize] as f32 / 65535.)
 }
 fn base_color(src: &Linear, at: Vec2) -> [f32; 3] {
     let uv = at.clamp(Vec2::ZERO, Vec2::splat(1.))
@@ -1718,7 +1673,7 @@ pub fn canvas(
     if source.contains(&0) || !s.drawing || !image.is_positive() {
         return;
     }
-    let projection = Projection::new(*r, source);
+    let projection = Projection::new(r.clone(), source);
     if matches!(s.section, 0 | 1 | 6) {
         let click = response.clicked();
         let pressed =
@@ -1730,7 +1685,7 @@ pub fn canvas(
             && let Some(src) = original
         {
             let at = (p - image.min) / image.size();
-            let mut recipe = *r;
+            let mut recipe = r.clone();
             recipe.advanced = Default::default();
             let dims = (projection.oriented * projection.extent)
                 .round()
@@ -1928,10 +1883,18 @@ pub fn canvas(
     }
 
     let sensor = |p: egui::Pos2| projection.map((p - image.min) / image.size());
-    let mut sample_recipe = *r;
+    let mut sample_recipe = r.clone();
+    sample_recipe.advanced.groups = None;
     sample_recipe.advanced.masks = Default::default();
     sample_recipe.advanced.more = Default::default();
-    let m = r.advanced.mask_mut(s.mask);
+    if let Some(i) = r.advanced.layer_refs().position(|(id, _)| id == s.mask_id) {
+        s.mask = i;
+    } else if s.mask_id != 0 || s.mask >= r.advanced.layer_refs().count() {
+        s.stop();
+        return;
+    }
+    let mut draft = *r.advanced.mask_at(s.mask);
+    let m = &mut draft;
     if m.kind == Kind::Off {
         s.stop();
         return;
@@ -1989,10 +1952,14 @@ pub fn canvas(
                         && s.edge_aware
                         && let Some(src) = original
                     {
-                        let c = base_color(
-                            s.adjusted_base(src, sample_recipe),
-                            (start - image.min) / image.size(),
-                        );
+                        let c = if m.locked {
+                            source_color(src, sensor(start))
+                        } else {
+                            base_color(
+                                s.adjusted_base(src, sample_recipe.clone()),
+                                (start - image.min) / image.size(),
+                            )
+                        };
                         m.edge[m.strokes() - 1] = brush::encode(c);
                     }
                 }
@@ -2013,29 +1980,33 @@ pub fn canvas(
                 && response.clicked()
                 && let Some(src) = original
             {
-                let dims = (projection.oriented * projection.extent)
-                    .round()
-                    .max(Vec2::splat(1.));
-                let px = ((end - image.min) / image.size() * dims)
-                    .floor()
-                    .min(dims - Vec2::splat(1.));
-                let mut sample = develop::render_part(
-                    src,
-                    sample_recipe,
-                    u32::MAX,
-                    Some([px.x as u32, px.y as u32, 1, 1]),
-                );
-                sample_recipe.advanced.finish = Default::default();
-                sample_recipe.advanced.effects[0..2].fill(0);
-                apply(
-                    &mut sample,
-                    sample_recipe,
-                    1.,
-                    [px.x as u32, px.y as u32, 1, 1],
-                    source,
-                    [dims.x as u32, dims.y as u32],
-                );
-                let c = sample[(0, 0)].0.map(|v| v as f32 / 65535.);
+                let c = if m.locked {
+                    source_color(src, sensor(end))
+                } else {
+                    let dims = (projection.oriented * projection.extent)
+                        .round()
+                        .max(Vec2::splat(1.));
+                    let px = ((end - image.min) / image.size() * dims)
+                        .floor()
+                        .min(dims - Vec2::splat(1.));
+                    let mut sample = develop::render_part(
+                        src,
+                        sample_recipe.clone(),
+                        u32::MAX,
+                        Some([px.x as u32, px.y as u32, 1, 1]),
+                    );
+                    sample_recipe.advanced.finish = Default::default();
+                    sample_recipe.advanced.effects[0..2].fill(0);
+                    apply(
+                        &mut sample,
+                        sample_recipe.clone(),
+                        1.,
+                        [px.x as u32, px.y as u32, 1, 1],
+                        source,
+                        [dims.x as u32, dims.y as u32],
+                    );
+                    sample[(0, 0)].0.map(|v| v as f32 / 65535.)
+                };
                 if m.kind == Kind::Color {
                     let [h, sat, _] = hsl(c);
                     if sat >= 0.015 {
@@ -2051,6 +2022,9 @@ pub fn canvas(
         s.painting = false;
         s.gradient = None;
     }
+    if *r.advanced.mask_at(s.mask) != *m {
+        *r.advanced.mask_mut(s.mask) = *m;
+    }
     if let Some(pins) = handles::handles(m, &projection, image) {
         handles::paint(&painter, m, pins);
     }
@@ -2063,7 +2037,7 @@ pub fn canvas(
     }
     let blue = s.overlay == 1;
     let key = MatteKey {
-        recipe: *r,
+        recipe: r.clone(),
         image,
         area,
         source: original.map_or(0, |v| v.as_ptr() as usize),
@@ -2080,9 +2054,10 @@ pub fn canvas(
         painter.image(texture.id(), area, uv, C::WHITE);
         return;
     }
+    let raw = original.filter(|_| group.iter().any(|m| m.needs_source()));
     let base = if group
         .iter()
-        .any(|m| !m.spatial() || m.edge.iter().any(|&v| v != 0))
+        .any(|m| !m.locked && (!m.spatial() || m.edge.iter().any(|&v| v != 0)))
     {
         original.map(|src| s.adjusted_base(src, sample_recipe))
     } else {
@@ -2103,7 +2078,13 @@ pub fn canvas(
             let c = base
                 .map(|src| base_color(src, (pos - image.min) / image.size()))
                 .unwrap_or([0.; 3]);
-            let w = overlay_weight(&group, p, projection.aspect(), c);
+            let w = overlay_colors(
+                &group,
+                p,
+                projection.aspect(),
+                c,
+                raw.map(|v| source_color(v, p)).unwrap_or(c),
+            );
             *pixel = if blue {
                 C::from_rgba_unmultiplied(40, 150, 255, (w * 100.) as u8)
             } else {
@@ -2175,7 +2156,7 @@ mod tests {
         r.advanced.grade[0] = [240, 50];
         r.advanced.grade[2] = [30, 50];
         let mut img = Linear::from_fn(2, 1, |x, _| Rgb([if x == 0 { 12000 } else { 53000 }; 3]));
-        apply(&mut img, r, 1., [0, 0, 2, 1], [2, 1], [2, 1]);
+        apply(&mut img, r.clone(), 1., [0, 0, 2, 1], [2, 1], [2, 1]);
         assert!(img[(0, 0)][2] > img[(0, 0)][0]);
         assert!(img[(1, 0)][0] > img[(1, 0)][2]);
         assert_eq!(r.advanced.grade[1], [0, 0]);
@@ -2186,7 +2167,7 @@ mod tests {
             let mut r = Recipe::default();
             r.advanced.curves[channel][4] = 40;
             let mut img = Linear::from_pixel(2, 2, Rgb([32768; 3]));
-            apply(&mut img, r, 1., [0, 0, 2, 2], [2, 2], [2, 2]);
+            apply(&mut img, r.clone(), 1., [0, 0, 2, 2], [2, 2], [2, 2]);
             for (k, v) in img[(0, 0)].0.into_iter().enumerate() {
                 if channel == 0 || k + 1 == channel {
                     assert!(v > 42000)
@@ -2209,7 +2190,7 @@ mod tests {
         assert!(neutral(&r.advanced));
         r.advanced.lightness[1] = 40;
         let mut img = Linear::from_fn(3, 1, |x, _| Rgb([[0, 32768, 65535][x as usize]; 3]));
-        apply(&mut img, r, 1., [0, 0, 3, 1], [3, 1], [3, 1]);
+        apply(&mut img, r.clone(), 1., [0, 0, 3, 1], [3, 1], [3, 1]);
         assert_eq!(img[(0, 0)].0, [0; 3]);
         assert!(img[(1, 0)][0] > 36000);
         assert_eq!(img[(2, 0)].0, [65535; 3]);
@@ -2269,7 +2250,7 @@ mod tests {
         s.radius = 40;
         s.append(pack(vec2(0.5, 0.5)));
         s.append(pack(vec2(0.75, 0.5)));
-        let before = a;
+        let before = a.clone();
         let s = &mut a.spots[0];
         s.reshape(1, pack(vec2(0.5, 0.8)));
         assert_eq!(s.path, before.spots[0].path);
@@ -2286,7 +2267,7 @@ mod tests {
         assert!((sample(&a, 50.) - 80.).abs() < 0.01);
         assert!((sample(&a, 37.5) - 50.).abs() < 0.01);
         assert!((sample(&a, 75.) - 20.).abs() < 0.01);
-        let mut healed = a;
+        let mut healed = a.clone();
         healed.spots[0].heal = true;
         for x in [25., 37.5, 50., 62.5, 75.] {
             assert!((sample(&healed, x) - 50.).abs() < 0.01);
@@ -2298,7 +2279,7 @@ mod tests {
         assert!(!before.has_source_paths());
         assert_eq!(
             Recipe {
-                advanced: a,
+                advanced: a.clone(),
                 ..Default::default()
             }
             .storage_version(),
@@ -2306,7 +2287,7 @@ mod tests {
         );
         assert_eq!(
             Recipe {
-                advanced: before,
+                advanced: before.clone(),
                 ..Default::default()
             }
             .storage_version(),
@@ -2328,7 +2309,7 @@ mod tests {
             Rgb([if x == 50 && y == 50 { 0 } else { 24000 }; 3])
         });
         let mut recipe = Recipe::default();
-        let old = develop::render(&src, recipe, 101);
+        let old = develop::render(&src, recipe.clone(), 101);
         for heal in [true, false] {
             recipe.advanced.spots[0] = Spot {
                 to: Some(pack(vec2(0.5, 0.5))),
@@ -2337,7 +2318,7 @@ mod tests {
                 heal,
                 ..Default::default()
             };
-            let processed = develop::render(&src, recipe, 101);
+            let processed = develop::render(&src, recipe.clone(), 101);
             assert_eq!(processed[(50, 50)], old[(20, 20)]);
             assert_eq!(processed[(0, 0)], old[(0, 0)]);
             assert_eq!(src[(50, 50)][0], 0);
@@ -2446,7 +2427,7 @@ mod tests {
         assert!((at(&r, false) - 0.4).abs() < 0.0001);
         assert!((at(&r, true) - 0.6).abs() < 0.0001);
         let mut img = Linear::from_pixel(1, 1, Rgb([20000; 3]));
-        apply(&mut img, r, 1., [0, 0, 1, 1], [1, 1], [1, 1]);
+        apply(&mut img, r.clone(), 1., [0, 0, 1, 1], [1, 1], [1, 1]);
         let expected = 20000. * (1. + ((100_f32 / 220.).exp2() - 1.) * at(&r, false));
         assert!((img[(0, 0)][0] as f32 - expected).abs() < 1.1);
         r.advanced.masks[1].hidden = true;
@@ -2492,7 +2473,7 @@ mod tests {
             Rgb([(x * 511) as u16, (y * 640) as u16, ((x + y) * 333) as u16])
         });
         let mut tile = crop_imm(&full, 7, 10, 62, 81).to_image();
-        apply(&mut full, r, 1., [0, 0, 81, 91], [91, 81], [81, 91]);
+        apply(&mut full, r.clone(), 1., [0, 0, 81, 91], [91, 81], [81, 91]);
         apply(&mut tile, r, 1., [7, 10, 62, 81], [91, 81], [81, 91]);
         assert!(
             crop_imm(&tile, 12, 12, 38, 69).to_image()

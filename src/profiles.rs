@@ -160,7 +160,7 @@ pub fn initial(db: &rusqlite::Connection, file: &Path) -> Option<Recipe> {
     }
     let cam = camera(file)?;
     let mut recipe = rules
-        .iter()
+        .into_iter()
         .rev()
         .find(|r| r.matches(&cam))
         .and_then(|rule| rule.recipe.validate().ok())
@@ -425,7 +425,8 @@ impl Panel {
                     },
                     low: self.low,
                     high: self.high,
-                    recipe: Recipe::default().merge(*r, [true, true, false, false, true, false]),
+                    recipe: Recipe::default()
+                        .merge(r.clone(), [true, true, false, false, true, false]),
                 });
                 next = Some(list);
             }
@@ -435,9 +436,10 @@ impl Panel {
                     if ui
                         .add_enabled(rule.matches(c), egui::Button::new("Preview"))
                         .clicked()
-                        && let Ok(value) = rule.recipe.validate()
+                        && let Ok(value) = rule.recipe.clone().validate()
                     {
-                        *r = r.merge(value, [true, true, false, false, true, false]);
+                        *r =
+                            std::mem::take(r).merge(value, [true, true, false, false, true, false]);
                     }
                     if ui.button("Delete rule").clicked() {
                         let mut list = self.rules.clone();

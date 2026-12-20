@@ -1,0 +1,442 @@
+//! A root and its following operators form a single adjustment. Reordering
+//! or duplicating the root must never strand its subtract/intersect strokes.
+use super::{Advanced, Controls, Kind, MAX_LAYERS, Mask, Ui, egui};
+use std::ops::Range;
+
+type Row = (u64, Mask);
+const OPS: [&str; 4] = ["Mask", "Add", "Subtract", "Intersect"];
+
+fn group(rows: &[Row], index: usize) -> Range<usize> {
+    let first = rows[..=index]
+        .iter()
+        .rposition(|(_, m)| m.operation == 0)
+        .unwrap_or(0);
+    let end = (index + 1..rows.len())
+        .find(|&i| rows[i].1.operation == 0)
+        .unwrap_or(rows.len());
+    first..end
+}
+
+// Hide spare legacy slots. Keep a blank root if an existing component
+// depends on it. Selecting a mask alone must not rewrite a legacy recipe.
+fn visible(rows: &[Row]) -> Vec<usize> {
+    let mut list: Vec<_> = (0..rows.len())
+        .filter(|&i| {
+            rows[i].0 > 6
+                || rows[i].1 != Mask::default()
+                || rows.get(i + 1).is_some_and(|(_, next)| next.operation != 0)
+        })
+        .collect();
+    if list.is_empty() {
+        list.push(0)
+    }
+    list
+}
+
+fn locate(rows: &[Row], selected: u64, fallback: usize) -> usize {
+    rows.iter()
+        .position(|(id, _)| *id == selected)
+        .unwrap_or(fallback.min(rows.len() - 1))
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    New,
+    Add,
+    Up,
+    Down,
+    Duplicate,
+    Delete,
+}
+
+fn allowed(rows: &[Row], i: usize, action: Action) -> bool {
+    let g = group(rows, i);
+    let root = i == g.start;
+    match action {
+        Action::New => rows.len() < MAX_LAYERS,
+        Action::Add => rows.len() < MAX_LAYERS && rows[g.start].1.kind != Kind::Off,
+        Action::Up => {
+            if root {
+                g.start > 0
+            } else {
+                i > g.start + 1
+            }
+        }
+        Action::Down => {
+            if root {
+                g.end < rows.len()
+            } else {
+                i + 1 < g.end
+            }
+        }
+        Action::Duplicate => {
+            rows.len() + if root { g.len() } else { 1 } <= MAX_LAYERS && rows[i].1.kind != Kind::Off
+        }
+        Action::Delete => rows.len() > 1 || rows[i].1 != Mask::default(),
+    }
+}
+
+fn apply(rows: &mut Vec<Row>, i: usize, action: Action, mut fresh: impl FnMut() -> u64) -> usize {
+    if !allowed(rows, i, action) {
+        return i;
+    }
+    let g = group(rows, i);
+    let root = i == g.start;
+    let unit = if root { g.clone() } else { i..i + 1 };
+    match action {
+        Action::New | Action::Add => {
+            let component = matches!(action, Action::Add);
+            let item = Mask {
+                locked: true,
+                kind: Kind::Brush,
+                operation: u8::from(component),
+                ..Default::default()
+            };
+            if rows.len() == 1 && rows[0].1 == Mask::default() {
+                rows[0].1 = item;
+                return 0;
+            }
+            rows.insert(g.end, (fresh(), item));
+            g.end
+        }
+        Action::Up => {
+            let previous = if root {
+                group(rows, i - 1).start
+            } else {
+                i - 1
+            };
+            rows[previous..unit.end].rotate_right(unit.len());
+            previous
+        }
+        Action::Down => {
+            let end = if root { group(rows, g.end).end } else { i + 2 };
+            rows[i..end].rotate_left(unit.len());
+            end - unit.len()
+        }
+        Action::Duplicate => {
+            let end = unit.end;
+            let mut copy = rows[unit].to_vec();
+            for row in &mut copy {
+                row.0 = fresh();
+            }
+            let original = mask_name(&copy[0].1);
+            if !original.is_empty() {
+                let mut name = original.to_string();
+                while name.len() + 5 > 16 {
+                    name.pop();
+                }
+                set_name(&mut copy[0].1, &format!("{name} copy"));
+            }
+            rows.splice(end..end, copy);
+            end
+        }
+        Action::Delete => {
+            rows.drain(unit);
+            if rows.is_empty() {
+                rows.push((fresh(), Mask::default()));
+            }
+            if root && i >= rows.len() {
+                group(rows, rows.len() - 1).start
+            } else if !root && i + 1 == g.end {
+                i - 1
+            } else {
+                i
+            }
+        }
+    }
+}
+
+fn mask_name(m: &Mask) -> &str {
+    std::str::from_utf8(&m.name)
+        .unwrap_or_default()
+        .trim_end_matches('\0')
+}
+fn set_name(m: &mut Mask, name: &str) {
+    m.name.fill(0);
+    m.name[..name.len()].copy_from_slice(name.as_bytes());
+}
+fn kind(m: &Mask) -> &'static str {
+    match m.kind {
+        Kind::Linear => "Linear",
+        Kind::Radial => "Radial",
+        Kind::Brush => "Brush",
+        Kind::Color => "Color",
+        Kind::Luminance => "Luminance",
+        Kind::Off => "Empty",
+    }
+}
+
+fn select(s: &mut Controls, row: &Row) {
+    s.stop();
+    s.erase = false;
+    s.mask_id = row.0;
+    s.drawing = row.1.kind != Kind::Off && !row.1.hidden;
+}
+
+pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
+    let mut rows = a.layers();
+    let slots = visible(&rows);
+    let mut shown: Vec<_> = slots.iter().map(|&i| rows[i].clone()).collect();
+    let fallback = slots.iter().position(|i| *i == s.mask).unwrap_or(0);
+    let mut i = locate(&shown, s.mask_id, fallback);
+    if s.mask_id != 0 && s.mask_id != shown[i].0 {
+        s.stop();
+    }
+    let mut changed = false;
+    let mut action = None;
+    let mut reveal = false;
+    ui.scope(|ui| {
+        let h = ui.spacing().interact_size.y.max(25.);
+        ui.spacing_mut().interact_size.y = h;
+        ui.horizontal_wrapped(|ui| {
+            for (op, label, hint) in [
+                (
+                    Action::New,
+                    "+ Mask",
+                    "Start a new adjustment below this group",
+                ),
+                (
+                    Action::Add,
+                    "+ Component",
+                    "Add a shape sharing this mask's adjustment",
+                ),
+            ] {
+                if ui
+                    .add_enabled(allowed(&shown, i, op), egui::Button::new(label))
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    action = Some(op);
+                }
+            }
+        });
+        if let Some(op) = action.take() {
+            i = apply(&mut shown, i, op, || a.new_id());
+            select(s, &shown[i]);
+            changed = true;
+            reveal = true;
+        }
+        let pitch = h + ui.spacing().item_spacing.y;
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("mask-groups")
+            .max_height(5. * pitch)
+            .auto_shrink([false, true]);
+        if reveal {
+            area = area.vertical_scroll_offset(i.saturating_sub(3) as f32 * pitch);
+        }
+        area.show_rows(ui, h, shown.len(), |ui, range| {
+            for j in range {
+                let (id, mask) = &shown[j];
+                let child = mask.operation != 0;
+                let name = mask_name(mask);
+                let label = if child {
+                    format!(
+                        "{} · {}",
+                        OPS[mask.operation as usize],
+                        if name.is_empty() { kind(mask) } else { name }
+                    )
+                } else if name.is_empty() {
+                    format!(
+                        "Mask {} · {}",
+                        shown[..=j].iter().filter(|(_, r)| r.operation == 0).count(),
+                        kind(mask)
+                    )
+                } else {
+                    name.to_string()
+                };
+                let label = if mask.hidden {
+                    format!("{label} (hidden)")
+                } else {
+                    label
+                };
+                ui.push_id(*id, |ui| {
+                    ui.horizontal(|ui| {
+                        if child {
+                            ui.add_space(16.);
+                        }
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let text = egui::RichText::new(&label);
+                        let text = if child { text } else { text.strong() };
+                        let text = if mask.hidden { text.weak() } else { text };
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), h],
+                                egui::SelectableLabel::new(i == j, text),
+                            )
+                            .on_hover_text(label)
+                            .clicked()
+                        {
+                            i = j;
+                            select(s, &shown[j]);
+                        }
+                    });
+                });
+            }
+        });
+        let (id, m) = &mut shown[i];
+        let root = m.operation == 0;
+        ui.push_id(*id, |ui| {
+            let mut name = mask_name(m).to_string();
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut name)
+                            .desired_width((ui.available_width() - 75.).max(60.))
+                            .hint_text(if root { "Mask name" } else { "Component name" }),
+                    )
+                    .changed()
+                {
+                    while name.len() > 16 {
+                        name.pop();
+                    }
+                    if name != mask_name(m) {
+                        set_name(m, &name);
+                        changed = true;
+                    }
+                }
+                if ui.checkbox(&mut m.hidden, "Hide").changed() {
+                    changed = true;
+                    if m.hidden {
+                        s.stop();
+                    }
+                }
+            });
+            if !root {
+                ui.horizontal_wrapped(|ui| {
+                    for (n, title) in OPS.iter().enumerate().skip(1) {
+                        changed |= ui
+                            .selectable_value(&mut m.operation, n as u8, *title)
+                            .changed();
+                    }
+                });
+            }
+        });
+        let count = group(&shown, i).len();
+        ui.horizontal_wrapped(|ui| {
+            for (op, title) in [
+                (Action::Up, "Up"),
+                (Action::Down, "Down"),
+                (Action::Duplicate, "Duplicate"),
+                (Action::Delete, "Delete"),
+            ] {
+                let title = if matches!(op, Action::Delete) && root && count > 1 {
+                    "Delete group"
+                } else {
+                    title
+                };
+                if ui
+                    .add_enabled(allowed(&shown, i, op), egui::Button::new(title))
+                    .clicked()
+                {
+                    action = Some(op);
+                }
+            }
+        });
+        if shown.len() >= MAX_LAYERS {
+            ui.small("Mask limit reached. Delete a mask or component to add another.");
+        }
+    });
+    if let Some(op) = action {
+        i = apply(&mut shown, i, op, || a.new_id());
+        select(s, &shown[i]);
+        reveal = true;
+        changed = true;
+    }
+    s.mask_id = shown[i].0;
+    if reveal {
+        s.mask = i;
+        a.replace_layers(shown);
+    } else {
+        s.mask = slots[i];
+        if changed {
+            rows[s.mask] = shown[i].clone();
+            a.replace_layers(rows);
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!(
+            "Overlay ({})",
+            crate::hotkeys::hint(ui.ctx(), true, "O")
+        ));
+        for (i, name) in ["Red", "Blue", "None"].iter().enumerate() {
+            ui.selectable_value(&mut s.overlay, i, *name);
+        }
+        ui.checkbox(&mut s.component_only, "Only selected component");
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(id: u64, operation: u8) -> Row {
+        (
+            id,
+            Mask {
+                kind: Kind::Brush,
+                locked: true,
+                operation,
+                ..Default::default()
+            },
+        )
+    }
+    fn ids(rows: &[Row]) -> Vec<u64> {
+        rows.iter().map(|r| r.0).collect()
+    }
+
+    #[test]
+    fn reorder_whole_groups_and_constrain_components() {
+        let mut rows = vec![row(7, 0), row(8, 1), row(9, 2), row(10, 0), row(11, 3)];
+        let i = apply(&mut rows, 0, Action::Down, || unreachable!());
+        assert_eq!(i, 2);
+        assert_eq!(ids(&rows), [10, 11, 7, 8, 9]);
+        assert_eq!(locate(&rows, 8, 1), 3);
+        assert!(!allowed(&rows, 3, Action::Up));
+        assert!(!allowed(&rows, 4, Action::Down));
+        assert_eq!(apply(&mut rows, 4, Action::Up, || unreachable!()), 3);
+        assert_eq!(ids(&rows), [10, 11, 7, 9, 8]);
+        assert_eq!(apply(&mut rows, 2, Action::Up, || unreachable!()), 0);
+        assert_eq!(ids(&rows), [7, 9, 8, 10, 11]);
+    }
+    #[test]
+    fn duplicate_creates_independent_ids_and_safe_names() {
+        let mut rows = vec![row(7, 0), row(8, 1), row(9, 2)];
+        set_name(&mut rows[0].1, "éééééééé");
+        let mut id = 9;
+        let i = apply(&mut rows, 0, Action::Duplicate, || {
+            id += 1;
+            id
+        });
+        assert_eq!(i, 3);
+        assert_eq!(ids(&rows), [7, 8, 9, 10, 11, 12]);
+        assert_eq!(mask_name(&rows[i].1), "ééééé copy");
+        rows[4].1.hidden = true;
+        assert!(!rows[1].1.hidden);
+        assert_eq!(apply(&mut rows, i, Action::Delete, || unreachable!()), 0);
+        assert_eq!(ids(&rows), [7, 8, 9]);
+        assert_eq!(apply(&mut rows, 0, Action::Delete, || 13), 0);
+        assert_eq!(rows, [(13, Mask::default())]);
+    }
+    #[test]
+    fn blank_legacy_slots_do_not_discard_hidden_groups() {
+        let mut rows: Vec<_> = (1..=6).map(|id| (id, Mask::default())).collect();
+        assert_eq!(visible(&rows), [0]);
+        rows[4] = row(5, 0);
+        rows[4].1.hidden = true;
+        rows[5] = row(6, 3);
+        assert_eq!(visible(&rows), [4, 5]);
+        rows[4].1 = Mask::default();
+        assert_eq!(visible(&rows), [4, 5]);
+    }
+    #[test]
+    fn append_component_and_enforce_capacity() {
+        let mut rows = vec![row(7, 0), row(8, 3), row(9, 0)];
+        assert_eq!(apply(&mut rows, 0, Action::Add, || 10), 2);
+        assert_eq!(rows[2], row(10, 1));
+        assert_eq!(apply(&mut rows, 1, Action::New, || 11), 3);
+        assert_eq!(rows[3], row(11, 0));
+        let full: Vec<_> = (0..MAX_LAYERS).map(|i| row(7 + i as u64, 0)).collect();
+        for action in [Action::Add, Action::New, Action::Duplicate] {
+            assert!(!allowed(&full, 0, action));
+        }
+    }
+}

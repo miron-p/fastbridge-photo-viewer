@@ -145,7 +145,7 @@ impl Adjust {
                 ..Default::default()
             },
         ] {
-            let actual = self.render(&src, r, 231)?;
+            let actual = self.render(&src, r.clone(), 231)?;
             let expected = develop::render(&src, r, 231);
             if actual.dimensions() != expected.dimensions() {
                 return Err("GPU dimensions differ".into());
@@ -172,7 +172,7 @@ impl Adjust {
                     exposure: 0.45,
                     ..Default::default()
                 };
-                let actual = self.render(&pixels, r, 513)?;
+                let actual = self.render(&pixels, r.clone(), 513)?;
                 let expected = develop::render(&pixels, r, 513);
                 if actual.dimensions() != expected.dimensions() {
                     return Err("Reused texture size".into());
@@ -418,7 +418,7 @@ impl Adjust {
             let ev = r.exposure.exp2();
             let warm = (r.temperature / 150.).exp2();
             let tint = (r.tint / 180.).exp2();
-            let lens = crate::optics::Lens::new(r, w, h);
+            let lens = crate::optics::Lens::new(r.clone(), w, h);
             let params = [
                 w,
                 h,

@@ -519,6 +519,11 @@ pub(crate) struct RawSettings {
 }
 impl From<crate::develop::Recipe> for RawSettings {
     fn from(r: crate::develop::Recipe) -> Self {
+        Self::from(&r)
+    }
+}
+impl From<&crate::develop::Recipe> for RawSettings {
+    fn from(r: &crate::develop::Recipe) -> Self {
         Self {
             recover: r.recover,
             camera_colour: r.camera_colour,

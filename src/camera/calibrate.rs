@@ -137,9 +137,11 @@ impl develop::Editor {
         }) {
             let mut values = Vec::new();
             for &uv in &self.roll.pins {
-                let r =
-                    Recipe::default().merge(self.recipe, [false, false, true, true, false, false]);
-                let [w, h] = develop::dimensions(src, r);
+                let r = Recipe::default().merge(
+                    self.recipe.clone(),
+                    [false, false, true, true, false, false],
+                );
+                let [w, h] = develop::dimensions(src, r.clone());
                 let area = [
                     ((uv[0] * w as f32) as u32).min(w - 1),
                     ((uv[1] * h as f32) as u32).min(h - 1),
@@ -149,13 +151,13 @@ impl develop::Editor {
                 let before = develop::render_part(src, r, u32::MAX, Some(area))[(0, 0)]
                     .0
                     .map(|v| (v >> 8) as u8);
-                let after = develop::native_tile(src, self.recipe, area)[(0, 0)]
+                let after = develop::native_tile(src, self.recipe.clone(), area)[(0, 0)]
                     .0
                     .map(|v| (v >> 8) as u8);
                 values.push((before, after));
             }
             self.state.pin_cache = Some(Box::new(Readings {
-                recipe: self.recipe,
+                recipe: self.recipe.clone(),
                 source: std::sync::Arc::downgrade(src),
                 pins: self.roll.pins.clone(),
                 values,
@@ -542,12 +544,12 @@ mod tests {
         };
         let mut changed = Recipe {
             temperature: relative(3000., 6500.),
-            ..original
+            ..original.clone()
         };
         charts.sync(&original, &mut changed, Some(3000.), true, None);
         assert_eq!(changed.calibration, [100; 9]);
         let mut state = State::default();
-        state.record(original, false);
+        state.record(original.clone(), false);
         state.step(&mut changed, false);
         charts.sync(&original, &mut changed, Some(6500.), true, None);
         assert_eq!(changed, original);
