@@ -18,10 +18,17 @@ pub enum Diagnostic {
     Gray,
     Edges,
     Dust(u8),
+    Focus(u8),
+    Red,
+    Green,
+    Blue,
     Masking,
 }
 pub fn warning(rgb: [u8; 3], clip: [bool; 2], mode: Diagnostic) -> C {
     let [r, g, b] = match mode {
+        Diagnostic::Red => [rgb[0]; 3],
+        Diagnostic::Green => [rgb[1]; 3],
+        Diagnostic::Blue => [rgb[2]; 3],
         Diagnostic::Whites => rgb.map(|v| if v == 255 { 255 } else { 0 }),
         Diagnostic::Blacks => rgb.map(|v| if v == 0 { 0 } else { 255 }),
         _ if clip[1] && rgb.contains(&255) => return C::RED,
@@ -49,6 +56,27 @@ pub fn gray(img: &Linear, x: u32, y: u32, r: &Recipe, mode: Diagnostic) -> C {
                 .abs()
                 .max((at(0, 1) - at(0, -1)).abs());
             crate::detail::edge_weight(grad * 65535., r.masking * 80.)
+        }
+        Diagnostic::Focus(s) => {
+            // Mark fine contrast that persists over adjacent scanlines.
+            // Wide smooth transitions have little second derivative.
+            let response = |a: f32, b: f32| ((center - a) + (center - b)).abs().min((a - b).abs());
+            let hx = response(at(-1, 0), at(1, 0));
+            let hy = response(at(0, -1), at(0, 1));
+            let threshold = 0.16 - 0.0014 * s.min(100) as f32;
+            let supported = if hx > hy {
+                (at(-1, 1) - at(1, 1))
+                    .abs()
+                    .max((at(-1, -1) - at(1, -1)).abs())
+            } else {
+                (at(1, -1) - at(1, 1))
+                    .abs()
+                    .max((at(-1, -1) - at(-1, 1)).abs())
+            };
+            if hx.max(hy) > threshold && supported > threshold {
+                return C::from_rgb(50, 255, 140);
+            }
+            center * 0.78
         }
         Diagnostic::Dust(s) => {
             // Opposite samples suppress straight edges and linear gradients.
@@ -244,4 +272,20 @@ mod tests {
             assert!((angle(&i, Axis::Both).unwrap() - expected).abs() < 0.6);
         }
     }
+}
+
+#[test]
+fn focus_on_edges_only() {
+    let img = Linear::from_fn(11, 11, |x, _| {
+        image::Rgb([if x < 5 { 1000 } else { 51000 }; 3])
+    });
+    let r = Recipe::default();
+    let edge = gray(&img, 5, 5, &r, Diagnostic::Focus(60));
+    assert!(edge.g() > edge.r());
+    let flat = gray(&img, 7, 5, &r, Diagnostic::Focus(60));
+    assert_eq!(flat.g(), flat.r());
+    assert_eq!(
+        warning([40, 70, 90], [false; 2], Diagnostic::Green),
+        C::from_gray(70)
+    );
 }

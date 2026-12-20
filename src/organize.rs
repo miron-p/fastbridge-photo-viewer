@@ -2,6 +2,45 @@ use super::*;
 use catalog::{Event, Mark, Rows, Task, key};
 use egui::{Key, Ui};
 use std::collections::{HashSet, VecDeque};
+fn fresh_rating_key(event: &egui::Event, action: usize) -> bool {
+    let egui::Event::Key {
+        key,
+        pressed: true,
+        repeat: false,
+        ..
+    } = event
+    else {
+        return false;
+    };
+    match action {
+        0..=5 => {
+            *key == [
+                Key::Num0,
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+            ][action]
+        }
+        11 => matches!(key, Key::X | Key::Delete),
+        _ => false,
+    }
+}
+#[test]
+fn held_rating_cannot_cascade() {
+    let event = |key, repeat| egui::Event::Key {
+        key,
+        pressed: true,
+        repeat,
+        physical_key: None,
+        modifiers: Default::default(),
+    };
+    assert!(fresh_rating_key(&event(Key::Num4, false), 4));
+    assert!(!fresh_rating_key(&event(Key::Num4, true), 4));
+    assert!(!fresh_rating_key(&event(Key::Num4, false), 3));
+    assert!(fresh_rating_key(&event(Key::X, false), 11));
+}
 const LABELS: [(&str, C); 5] = [
     ("Red", C::from_rgb(240, 105, 99)),
     ("Yellow", C::from_rgb(240, 190, 70)),
@@ -629,7 +668,16 @@ impl Browser {
         } else {
             return;
         };
+        let advance = self.desk.captions.advance
+            && self.desk.multi.is_empty()
+            && matches!(action, 0..=5 | 11);
+        if advance && !ctx.input(|i| i.events.iter().any(|e| fresh_rating_key(e, action))) {
+            return;
+        }
         self.label_action(action);
+        if advance && self.org.editable() && self.selected + 1 < self.paths.len() {
+            self.select(self.selected + 1);
+        }
         ctx.request_repaint();
     }
     pub fn label_action(&mut self, action: usize) {

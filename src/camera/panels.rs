@@ -185,6 +185,34 @@ const GROUPS: [(Group, &str); 12] = [
     (Advanced(5), "Repair"),
 ];
 
+const TERMS: [&str; 12] = [
+    "light exposure contrast shadows whites blacks highlights recovery clipping brightness",
+    "color colour saturation vibrance temperature tint white balance wb kelvin",
+    "effects grain texture clarity dehaze vignette",
+    "curve curves tone rgb red green blue points",
+    "color colour mixer hsl hue saturation luminance",
+    "color colour grading shadows midtones highlights wheels",
+    "split toning balance hue",
+    "detail sharpening sharpness radius noise reduction chroma luminance denoise",
+    "optics lens distortion vignette aberration",
+    "geometry perspective angle rotate straighten horizontal vertical",
+    "mask masking portrait eyes iris brush radial gradient lasso wand foreground sky selection range",
+    "repair heal clone dust spots remove defringe",
+];
+fn matches_tool(index: usize, query: &str) -> bool {
+    query
+        .split_whitespace()
+        .all(|word| TERMS[index].contains(word))
+}
+#[test]
+fn find_panels_by_effect() {
+    for (i, (_, label)) in GROUPS.iter().enumerate() {
+        assert!(matches_tool(i, &label.to_lowercase()))
+    }
+    assert!(matches_tool(10, "iris brush"));
+    assert!(!matches_tool(8, "tone curve"));
+    assert!(matches_tool(3, "tone curve"));
+}
 impl State {
     fn current_group(&self) -> Option<Group> {
         match self.tab {
@@ -341,16 +369,27 @@ impl develop::Editor {
             });
         }
         let mut switch = None;
+        let query = self.state.search.trim().to_lowercase();
+        let mut visible = 0;
         for index in self.state.layout.current.panels {
             let (group, label) = GROUPS[index];
             let open = self.state.current_group() == Some(group);
-            if self.state.layout.current.hidden[index] && !open {
+            if !matches_tool(index, &query)
+                || (self.state.layout.current.hidden[index]
+                    && !open
+                    && query.is_empty()
+                    && !self.state.changed_only)
+            {
                 continue;
             }
             let modified = match group {
                 Basic(i) => reset_group(self.recipe.clone(), i) != self.recipe,
                 Advanced(i) => crate::advanced::modified(&self.recipe.advanced, i),
             };
+            if self.state.changed_only && !modified && !open {
+                continue;
+            }
+            visible += 1;
             ui.separator();
             let short = self.state.compact || ui.ctx().screen_rect().height() < 810.;
             let (r, header) = ui.allocate_exact_size(
@@ -434,6 +473,9 @@ impl develop::Editor {
                 });
             }
         }
+        if visible == 0 {
+            ui.weak("No matching panels");
+        }
         if let Some(next) = switch {
             self.state.show_group(next);
             ui.ctx().request_repaint();
@@ -491,6 +533,8 @@ impl develop::Editor {
                 )
                 .clicked()
             {
+                self.state.search.clear();
+                self.state.changed_only = false;
                 self.state.show_group(Some(Basic(0)));
             }
             ui.menu_button("Panels", |ui| self.state.panel_menu(ui));
@@ -583,6 +627,77 @@ impl develop::Editor {
                 crate::accent(),
                 format!("Sync on Done   ·   {} other photos", self.sync_count),
             );
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.small("Preview");
+            let mut mode = self.state.preview;
+            let normal = Diagnostic::Normal;
+            let focus = Diagnostic::Focus(self.state.focus_strength);
+            for (v, label, hint) in [
+                (normal, "RGB", "Normal preview"),
+                (Diagnostic::Red, "R", "Red channel"),
+                (Diagnostic::Green, "G", "Green channel"),
+                (Diagnostic::Blue, "B", "Blue channel"),
+                (Diagnostic::Gray, "Y", "Brightness"),
+                (
+                    focus,
+                    "Focus",
+                    "Shift+F • Green marks fine contrast. Check at 100%. Noise can also register.",
+                ),
+            ] {
+                if ui
+                    .selectable_label(mode == v && !self.state.channels, label)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    mode = v;
+                    self.state.channels = false;
+                }
+            }
+            self.state.preview = mode;
+        });
+        if matches!(self.state.preview, Diagnostic::Focus(_)) {
+            ui.add(egui::Slider::new(&mut self.state.focus_strength, 0..=100).text("Sensitivity"));
+            self.state.preview = Diagnostic::Focus(self.state.focus_strength);
+        }
+        if matches!(self.state.tab, 0 | 3) {
+            ui.horizontal(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.state.search)
+                        .desired_width((ui.available_width() - 108.).max(60.))
+                        .hint_text("Find tool  Ctrl+F"),
+                );
+                if std::mem::take(&mut self.state.find_tool) {
+                    field.request_focus();
+                }
+                if field.changed() {
+                    self.state.show_group(None);
+                }
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let q = self.state.search.trim().to_lowercase();
+                    if !q.is_empty()
+                        && let Some(i) = (0..GROUPS.len()).find(|&i| matches_tool(i, &q))
+                    {
+                        self.state.changed_only = false;
+                        self.state.show_group(Some(GROUPS[i].0));
+                    }
+                }
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Clear filters")
+                    .clicked()
+                {
+                    self.state.search.clear();
+                    self.state.changed_only = false;
+                }
+                if ui
+                    .toggle_value(&mut self.state.changed_only, "Changed")
+                    .on_hover_text("Show panels with changes")
+                    .changed()
+                {
+                    self.state.show_group(None);
+                }
+            });
         }
         egui::ScrollArea::vertical()
             .id_salt((

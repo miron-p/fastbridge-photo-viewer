@@ -66,6 +66,7 @@ pub struct Captions {
     pub only: bool,
     pub filename: bool,
     pub badges: bool,
+    pub advance: bool,
     pub extra: Caption,
 }
 impl Default for Captions {
@@ -76,6 +77,7 @@ impl Default for Captions {
             only: false,
             filename: true,
             badges: true,
+            advance: false,
             extra: Caption::None,
         }
     }
@@ -96,6 +98,7 @@ impl Captions {
             format!("Thumbnails Only   {}", keys.tab_hint(TabAction::Thumbnails)),
         );
         ui.checkbox(&mut self.filename, "Show filenames");
+        ui.checkbox(&mut self.advance, "Advance after keyboard rating or reject");
         ui.checkbox(&mut self.badges, "Show ratings, labels and edit badges");
         order::columns_ui(ui, &mut self.columns);
         ui.label("Additional line below each thumbnail");
@@ -123,6 +126,7 @@ pub struct CameraPrefs {
     pub alt_preview: bool,
     pub loupe_size: u32,
     pub split_loupe: bool,
+    pub focus_strength: u8,
     pub show_detail: bool,
     pub show_optics: bool,
     pub show_grid: bool,
@@ -141,6 +145,7 @@ impl Default for CameraPrefs {
             alt_preview: true,
             loupe_size: 300,
             split_loupe: false,
+            focus_strength: 60,
             show_detail: false,
             show_optics: false,
             show_grid: false,
@@ -1075,6 +1080,11 @@ impl Browser {
                     });
 
                     ui.menu_button("Label", |ui| {
+                        ui.checkbox(
+                            &mut self.desk.captions.advance,
+                            "Advance after keyboard rating or reject",
+                        );
+                        ui.separator();
                         if command(ui, "Increase Rating", "Ctrl+.") {
                             self.label_action(14);
                         }
@@ -1682,7 +1692,7 @@ impl Browser {
                         }
                         if show(
                             5,
-                            "thumbnails captions filename label badge keyword file type rating folder spacing",
+                            "thumbnails captions filename label badge keyword file type rating folder spacing auto advance reject culling",
                         ) {
                             ui.heading("Thumbnails");
                             p.layout.captions.ui(ui, &p.keys);
@@ -1700,7 +1710,7 @@ impl Browser {
                         }
                         if show(
                             4,
-                            "camera raw develop editor gpu acceleration clipping shadow highlight adaptive preview resolution quality slider jpeg heic avif tiff loupe alt option whites blacks shadows highlights clipping optics geometry grid detail sharpening noise reduction lens correction",
+                            "camera raw develop editor gpu acceleration clipping shadow highlight adaptive preview resolution quality slider focus peaking sensitivity jpeg heic avif tiff loupe alt option whites blacks shadows highlights clipping optics geometry grid detail sharpening noise reduction lens correction",
                         ) {
                             ui.heading("Camera Raw");
                             ui.small(
@@ -1731,6 +1741,10 @@ impl Browser {
                             ui.checkbox(
                                 &mut p.camera.split_loupe,
                                 "Compare before and after in 100% loupe",
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut p.camera.focus_strength, 0..=100)
+                                    .text("Focus peaking sensitivity"),
                             );
                             ui.checkbox(&mut p.camera.show_grid, "Show alignment grid on open");
                             ui.horizontal_wrapped(|ui| {

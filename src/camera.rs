@@ -52,6 +52,11 @@ pub struct State {
     loupe: bool,
     pub(crate) split_loupe: bool,
     channels: bool,
+    preview: Diagnostic,
+    pub(crate) focus_strength: u8,
+    search: String,
+    changed_only: bool,
+    find_tool: bool,
     center: Option<[f32; 2]>,
     power: u8,
     auto_angle: Option<Axis>,
@@ -70,6 +75,8 @@ impl State {
         self.initialized = old.initialized;
         self.compact = old.compact;
         self.split_loupe = old.split_loupe;
+        self.preview = old.preview;
+        self.focus_strength = old.focus_strength;
         self.basic = old.basic;
         self.tab = old.tab;
         self.advanced_ui = std::mem::take(&mut old.advanced_ui);
@@ -963,6 +970,11 @@ impl develop::Editor {
                     }
                 }
                 if i.modifiers.command {
+                    if i.key_pressed(Key::F) {
+                        self.state.find_tool = true;
+                        self.state.tab = 0;
+                        self.state.changed_only = false;
+                    }
                     if i.key_pressed(Key::Z) || i.key_pressed(Key::Y) {
                         self.state
                             .step(&mut self.recipe, i.modifiers.shift || i.key_pressed(Key::Y));
@@ -978,6 +990,13 @@ impl develop::Editor {
                     if i.key_pressed(Key::Num0) {
                         self.state.fit();
                     }
+                } else if i.modifiers.shift && i.key_pressed(Key::F) {
+                    self.state.preview = if matches!(self.state.preview, Diagnostic::Focus(_)) {
+                        Diagnostic::Normal
+                    } else {
+                        Diagnostic::Focus(self.state.focus_strength)
+                    };
+                    self.state.channels = false;
                 } else if i.key_pressed(Key::Backslash) || i.key_pressed(Key::P) {
                     self.before = !self.before;
                 } else if i.key_pressed(Key::Z) {
@@ -1064,10 +1083,12 @@ impl develop::Editor {
             Diagnostic::Dust(self.state.advanced_ui.sensitivity)
         } else if self.state.channels && !self.before {
             Diagnostic::Whites
-        } else if self.alt_preview {
-            diagnostic.unwrap_or(Diagnostic::Normal)
-        } else {
+        } else if self.before {
             Diagnostic::Normal
+        } else if self.alt_preview {
+            diagnostic.unwrap_or(self.state.preview)
+        } else {
+            self.state.preview
         };
         egui::CentralPanel::default()
             .frame(frame.fill(crate::bg()).inner_margin(18.))

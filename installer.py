@@ -105,7 +105,7 @@ for path in ["target/release/libraw.dll","LICENSE","README.md","NOTICES.md","HIS
     install(main,path)
 traces = component(add(app, "Directory", Id="PerformanceData", Name="tools"))
 folders["CmpPerformanceData"] = "tools/"
-for trace in ["perf13_windows_x64.csv", "perf13_windows_x64_final.csv", "perf13_windows_x64_release.csv", "perf18_windows_x64.csv"]:
+for trace in ["perf13_windows_x64.csv", "perf13_windows_x64_final.csv", "perf13_windows_x64_release.csv", "perf18_windows_x64.csv", "perf181_windows_x64.csv"]:
     install(traces, Path("tools") / trace)
 deps = component(legal)
 install(deps,OUT/"Cargo.txt")

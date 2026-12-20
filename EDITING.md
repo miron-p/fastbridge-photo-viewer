@@ -59,3 +59,13 @@ The local seven_family_sheet test compares 640-pixel CPU renders from the same n
 Visual review of the contact sheet showed softer bright water reflections and small changes to bright sky. The dark Sigma image remained dark. These thumbnails cannot establish fine-detail quality. The five pinned samples and two local extra fixtures are required for all seven rows.
 
 The digital 216-patch sRGB chart had maximum channel error 1 in 65535 on Windows x64. Synthetic warm, cool, neutral and bright ramps matched their native crops exactly. These checks cover arithmetic only. Physical chart captures, mixed-light portraits, tungsten and backlit field tests across all cameras remain open. The linear Display P3 floating-point patch experiment preserved extended values through a matrix round trip. The shipped renderer still uses 16-bit decoded RGB with transient floating-point processing and sRGB output.
+
+## v181
+
+**Find an adjustment** with Ctrl+F in the editor. Search by effect, including iris, denoise, WB or tone curve. Enter opens the first matching panel. Hidden panels can be discovered this way. Changed filters by differences from defaults, so a legacy processing setting may also appear. The open panel stays available while resetting controls. Click × to clear both filters.
+
+**Inspect the image** using RGB, R, G, B and Y above the panels. The channel views are grayscale. Shift+F toggles Focus. Green marks strong fine contrast on the current render. Inspect the native view or loupe at 100% and adjust sensitivity to avoid mistaking noise for focus. Preferences → Camera Raw sets the starting sensitivity. Previews never enter the saved recipe or export.
+
+**Cull with the keyboard** by enabling Advance after keyboard rating or reject in Label or thumbnail preferences. Use 0–5 or X. Advance is off by default, ignores key repeats, stops at the last photo and leaves multiple selections alone. Mouse clicks and menu ratings keep their existing behavior.
+
+The panel finder draws on [darktable module search and grouping](https://docs.darktable.org/usermanual/5.6/en/darkroom/organization/overview/). Channel inspection and focus peaking draw on [RawTherapee preview modes](https://rawpedia.pixls.us/preview_modes/). The implementation uses local contrast and no trained models.

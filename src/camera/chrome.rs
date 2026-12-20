@@ -360,6 +360,8 @@ impl Editor {
             && ready
         {
             if action >= 9 && action != 14 {
+                self.state.search.clear();
+                self.state.changed_only = false;
                 self.state.jump = true;
                 self.state.ruler.clear();
                 self.state.picker = false;

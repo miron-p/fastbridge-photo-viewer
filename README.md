@@ -5,9 +5,11 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
-## FastBridge 1.8.0
+## FastBridge 1.8.1
 
 This is the development version on main. The latest published installer may be older. For a specific commit, check its [native package build](https://github.com/miron-p/fastbridge-photo-viewer/actions/workflows/native.yml) for available artifacts.
+
+Find tools by name or effect with **Ctrl+F**, show only **Changed** panels, inspect sharp edges with **Shift+F** and switch between RGB channels. For faster culling, enable **Label → Advance after keyboard rating or reject**. [Workflow guide](EDITING.md#v181)
 
 Compare detail at 100%, protect highlight colour and refine repairs. [Editing guide and limitations](EDITING.md#v18)
 
@@ -39,6 +41,8 @@ Five paired Windows x64 rounds used the [1.3 protocol](PERF-1.3.md#protocol) wit
 | 1.8 | Reopened | 6.59 ms | 10.99 ms | 263.29 |
 
 Browsing performance was similar within this run. [Raw measurements](tools/perf18_windows_x64.csv) cover browsing without edits on one PC. Unique captures, external drives, editing and export can use more time or memory.
+
+A separate [1.8.1 verification run](tools/perf181_windows_x64.csv) completed three rounds using the same workload. Median visits were 17.51 ms fresh and 6.52 ms reopened. Maximum sampled working set was 274.48 MB while browsing. The separate Nikon editor smoke test reached 559.82 MB. The 400 MB target applies to browsing.
 
 ## Get started on Windows
 

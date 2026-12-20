@@ -1211,7 +1211,8 @@ fn display(img: &Linear, q: &Request, mut hist: Option<&mut Histogram>) -> egui:
                 h.add(rgb)
             }
             match q.diagnostic {
-                auto::Diagnostic::Dust(_)
+                auto::Diagnostic::Focus(_)
+                | auto::Diagnostic::Dust(_)
                 | auto::Diagnostic::Gray
                 | auto::Diagnostic::Edges
                 | auto::Diagnostic::Masking => auto::gray(img, x, y, &q.recipe, q.diagnostic),
@@ -1413,6 +1414,7 @@ impl Editor {
                 let mut state = camera::State::default();
                 state.compact = prefs.compact;
                 state.split_loupe = prefs.split_loupe;
+                state.focus_strength = prefs.focus_strength.min(100);
                 state
             },
             stamp: s,
