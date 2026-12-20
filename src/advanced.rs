@@ -88,6 +88,9 @@ enum Kind {
     #[default]
     Off,
     Wand,
+    Foreground,
+    Sky,
+    Lasso,
     Linear,
     Radial,
     Brush,
@@ -394,7 +397,7 @@ impl Mask {
             return 0.;
         }
         let w = match self.kind {
-            Kind::Off | Kind::Wand => return 0.,
+            Kind::Off | Kind::Foreground | Kind::Sky | Kind::Lasso | Kind::Wand => return 0.,
             Kind::Linear => 1. - smooth((rel.dot(d) / d.length_sq() - 0.5) / soft.max(0.001) + 0.5),
             Kind::Radial => {
                 let radius = if self.axis == 100 {
@@ -766,6 +769,7 @@ pub struct Controls {
     mask_hist: bool,
     mask_clip: bool,
     bins: [u32; 32],
+    guide: usize,
     loupe: bool,
     edge_aware: bool,
     gradient: Option<handles::Drag>,
@@ -1553,6 +1557,9 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                 for (kind, label) in [
                     (Kind::Brush, "Brush"),
                     (Kind::Wand, "Wand"),
+                    (Kind::Foreground, "Foreground"),
+                    (Kind::Sky, "Sky"),
+                    (Kind::Lasso, "Magnetic lasso"),
                     (Kind::Linear, "Linear"),
                     (Kind::Radial, "Radial"),
                     (Kind::Luminance, "Luminance"),
@@ -1562,6 +1569,7 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                         if kind != m.kind {
                             m.locked = true;
                             m.kind = kind;
+                            s.guide = 0;
                             m.select = Default::default();
                             m.center = if kind == Kind::Color { 0 } else { 50 };
                             m.count = 0;
@@ -1574,7 +1582,9 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                     }
                 }
             });
-            if m.spatial() {
+            if matches!(m.kind, Kind::Foreground | Kind::Sky | Kind::Lasso) {
+                selection::guided::panel(ui, m, s);
+            } else if m.spatial() {
                 ui.toggle_value(&mut s.drawing, "Draw on photo");
                 ui.small(if m.kind == Kind::Brush {
                     "Hold Alt / Option to erase. Feather and Flow affect the whole brush."
@@ -1641,7 +1651,12 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                 }
             }
             if m.kind != Kind::Off {
-                if m.select.connected || m.kind == Kind::Wand {
+                if m.select.connected
+                    || matches!(
+                        m.kind,
+                        Kind::Wand | Kind::Sky | Kind::Lasso | Kind::Foreground
+                    )
+                {
                     slider(ui, "Smooth", &mut m.select.smooth, 0..=6, 0);
                     slider(ui, "Expand / contract", &mut m.select.grow, -8..=8, 0);
                 }
@@ -2099,7 +2114,24 @@ pub fn canvas(
             {
                 picker::magnify(&painter, src, point(p), end, area);
             }
-            if m.kind == Kind::Wand {
+            if matches!(m.kind, Kind::Foreground | Kind::Sky | Kind::Lasso) {
+                if let Some(src) = original {
+                    selection::guided::draw(
+                        m,
+                        s,
+                        src,
+                        sensor(start),
+                        p,
+                        fresh,
+                        response.clicked(),
+                        erase,
+                    );
+                }
+                if down && m.kind == Kind::Foreground && s.guide == 0 {
+                    let rect = Rect::from_two_pos(start, end);
+                    painter.rect_stroke(rect, 2., (1.5, C::WHITE), egui::StrokeKind::Inside);
+                }
+            } else if m.kind == Kind::Wand {
                 if response.clicked() {
                     m.points[0] = p;
                     m.count = 1;

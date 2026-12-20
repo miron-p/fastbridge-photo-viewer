@@ -1,5 +1,7 @@
 //! Seeded selection in uncropped source space. Scratch storage belongs to one render.
 use super::*;
+#[path = "guided.rs"]
+pub(super) mod guided;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -23,6 +25,7 @@ pub(super) struct Field {
     width: usize,
     height: usize,
     data: Vec<u8>,
+    guide: Vec<[u8; 3]>,
 }
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -68,7 +71,7 @@ impl Field {
         (a + (row(y + 1) - a) * q.y.fract()) / 255.
     }
     fn refine(&mut self, m: &Mask) {
-        if m.select.grow == 0 && m.select.smooth == 0 && (m.kind != Kind::Wand || m.feather < 20) {
+        if m.select.grow == 0 && m.select.smooth == 0 && (m.kind == Kind::Brush || m.feather < 20) {
             return;
         }
         let n = self.data.len();
@@ -76,7 +79,7 @@ impl Field {
         let steps = m.select.grow.unsigned_abs();
         for pass in 0..steps
             + m.select.smooth
-            + if m.kind == Kind::Wand {
+            + if m.kind != Kind::Brush {
                 m.feather / 20
             } else {
                 0
@@ -113,7 +116,13 @@ pub(super) fn build(
     if cancelled() {
         return None;
     }
-    if m.count == 0 || !(m.kind == Kind::Wand || m.kind == Kind::Brush && m.select.connected) {
+    if matches!(m.kind, Kind::Foreground | Kind::Lasso) {
+        return guided::build(m, src?, cancelled);
+    }
+    if m.count == 0
+        || !(matches!(m.kind, Kind::Wand | Kind::Sky)
+            || m.kind == Kind::Brush && m.select.connected)
+    {
         return None;
     }
     let src = src?;
@@ -152,6 +161,7 @@ pub(super) fn build(
         width,
         height,
         data: vec![0; n],
+        guide: Vec::new(),
     };
     let tolerance = 0.012 + m.range as f32 * 0.006;
     let mut queue = std::collections::VecDeque::new();
@@ -160,7 +170,7 @@ pub(super) fn build(
     let mut shape = *m;
     shape.edge.fill(0);
     for start in 0..m.count as usize {
-        if start != 0 && (m.kind == Kind::Wand || m.starts[start] == 0) {
+        if start != 0 && (matches!(m.kind, Kind::Wand | Kind::Sky) || m.starts[start] == 0) {
             continue;
         }
         let erase = m.starts[start] < 0;
@@ -234,7 +244,18 @@ pub(super) fn build(
 }
 pub(super) fn weight(m: &Mask, field: Option<&Field>, p: Vec2, aspect: Vec2, c: [f32; 3]) -> f32 {
     if let Some(f) = field {
-        let w = f.sample(p);
+        let mut w = f.sample(p);
+        if !f.guide.is_empty() && w > 0. && w < 1. && m.select.grow == 0 {
+            let index = f.index(p);
+            let (mut value, mut sum) = (0., 0.);
+            for i in neighbors(index, f.width, f.data.len()).chain([index]) {
+                let d = distance(c, f.guide[i].map(|v| v as f32 / 255.));
+                let affinity = 1. / (0.001 + d * d);
+                value += f.data[i] as f32 * affinity;
+                sum += affinity;
+            }
+            w = value / (255. * sum);
+        }
         if m.invert { 1. - w } else { w }
     } else {
         m.weight(p, aspect, c)
@@ -243,6 +264,7 @@ pub(super) fn weight(m: &Mask, field: Option<&Field>, p: Vec2, aspect: Vec2, c: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn red_sign_stays_outside_connected_selection() {
         let src = Linear::from_fn(81, 41, |x, _| {

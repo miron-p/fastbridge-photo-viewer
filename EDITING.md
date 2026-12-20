@@ -19,3 +19,9 @@ Select the main row of a mask. **Local effects and detail** controls texture, cl
 Enable **Linear exposure and white balance** to apply those changes before tone mapping with the CPU reference renderer. It evaluates coverage from source colours. Existing display-based masks retain their original rendering by default. Local detail reads nearby source pixels without writing outside the selection.
 
 The optional histogram samples the visible masked area while drawing with the overlay enabled. **Show source clipping** marks black in blue and any clipped channel in red. These are decoded source values, separate from the final image histogram.
+
+## v16
+
+Choose **Foreground** and drag a box around the subject. Start with the subject near the middle. Keep and Remove strokes supply new seeds, including separated features. Invert for the background. Use another mark when similar colours meet, or when the selection is nearly empty. **Sky** selects a connected region from a click or top seed. Use Subtract for unwanted reflections. **Magnetic lasso** attracts your traced path to nearby contrast and closes it on release.
+
+The foreground tool uses a seeded watershed at up to 384 pixels and source-colour weighting along uncertain boundaries. The test suite compares the flood with an exhaustive minimum cut on a tiny separated target. This checks a simple case only. The tool does not recognize objects. Inspect hair, trees, overcast skies and reflections manually. Sky selection uses colour, brightness and connectivity with no sky classifier.

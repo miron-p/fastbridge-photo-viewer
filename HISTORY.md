@@ -29,6 +29,7 @@ FastBridge began as Grainstride. This timeline summarizes the original local mil
 | 1.3.0 | Named mask groups, source-based range selection, bounded history and paired browsing benchmarks |
 | 1.4.0 | Select connected colours with the wand or brush and refine the edges |
 | 1.5.0 | Shape tone, colour and detail inside a mask |
+| 1.6.0 | Guide a foreground, sky or magnetic lasso selection |
 
 ## Historical browsing measurements
 
