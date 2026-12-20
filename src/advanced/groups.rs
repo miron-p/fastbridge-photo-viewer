@@ -85,7 +85,15 @@ pub(crate) fn uses_groups(a: &Advanced) -> bool {
 }
 pub(crate) fn history_bytes(a: &Advanced, prev: Option<&Advanced>) -> usize {
     let Some(Bank(rows)) = &a.groups else {
-        return 0;
+        return if a.more.0.as_ref().is_some_and(|bank| {
+            !prev
+                .and_then(|v| v.more.0.as_ref())
+                .is_some_and(|p| Arc::ptr_eq(bank, p))
+        }) {
+            size_of::<[Mask; 4]>() + 2 * size_of::<usize>()
+        } else {
+            0
+        };
     };
     let old = prev.and_then(|a| a.groups.as_ref());
     if old.is_some_and(|b| Arc::ptr_eq(rows, &b.0)) {
@@ -108,7 +116,7 @@ impl Advanced {
             .chain(
                 self.masks
                     .iter()
-                    .chain(&self.more)
+                    .chain(self.more.iter())
                     .take(if self.groups.is_some() { 0 } else { SLOTS })
                     .enumerate()
                     .map(|(i, m)| (1 + i as u64, m)),

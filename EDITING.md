@@ -11,3 +11,11 @@ Select **Masking** and choose **+ Mask**. Try Fine, Soft, Hard or Wash. Right-cl
 The connected field uses an image-relative grid up to 640 pixels along its longest side, restricted to the stroke bounds for brushes. Refinement units refer to that grid. Very fine boundaries can disappear. The result is resampled in source space for every output tile. Superseded browser jobs can cancel during selection. The editor overlay still computes synchronously.
 
 The brush hierarchy, overlay and brush controls were reviewed on the Nikon D40X sample in Camera Raw 19.1 from Bridge. The quick palette takes inspiration from [Krita](https://docs.krita.org/en/reference_manual/popup-palette.html).
+
+## v15
+
+Select the main row of a mask. **Local effects and detail** controls texture, clarity, dehaze, sharpness and noise reduction. **Local curve** has nine draggable points. Double-click a point to reset it. Use the master Curve panel for RGB or individual channels, independent resets, numeric output and targeted dragging on the photo.
+
+Enable **Linear exposure and white balance** to apply those changes before tone mapping with the CPU reference renderer. It evaluates coverage from source colours. Existing display-based masks retain their original rendering by default. Local detail reads nearby source pixels without writing outside the selection.
+
+The optional histogram samples the visible masked area while drawing with the overlay enabled. **Show source clipping** marks black in blue and any clipped channel in red. These are decoded source values, separate from the final image histogram.

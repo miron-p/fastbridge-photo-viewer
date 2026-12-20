@@ -28,6 +28,7 @@ FastBridge began as Grainstride. This timeline summarizes the original local mil
 | 1.2.2 | Sigma X3F, Sinar STI, Raspberry Pi RAW, monochrome and JPEG XL DNG support, Canon CR3 HDR previews and searchable camera catalog |
 | 1.3.0 | Named mask groups, source-based range selection, bounded history and paired browsing benchmarks |
 | 1.4.0 | Select connected colours with the wand or brush and refine the edges |
+| 1.5.0 | Shape tone, colour and detail inside a mask |
 
 ## Historical browsing measurements
 

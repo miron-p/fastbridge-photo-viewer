@@ -861,7 +861,9 @@ pub(crate) fn render_part(src: &Linear, r: Recipe, edge: u32, region: Option<[u3
         && spots.is_empty();
     let calibrated = r.calibration != [0; 9];
     let matrix = r.calibration.map(|v| v as f32 / 4096.);
-    let simple = direct
+    let local = advanced::LinearMasks::new(&r, src);
+    let simple = local.is_none()
+        && direct
         && !calibrated
         && gains == [1.; 3]
         && r.saturation == 0.
@@ -914,6 +916,16 @@ pub(crate) fn render_part(src: &Linear, r: Recipe, edge: u32, region: Option<[u3
             if !spots.is_empty() {
                 advanced::retouch(&spots, src, [u + w * 0.5, v + h * 0.5], &mut c, gains, gain);
             }
+            c
+        };
+        let c = if let Some(local) = &local {
+            local.apply(
+                src,
+                (x as f32 + 0.5) / dw as f32,
+                (y as f32 + 0.5) / dh as f32,
+                c,
+            )
+        } else {
             c
         };
         let c = if calibrated {
@@ -1250,6 +1262,7 @@ fn worker(
                 let img = if let Some(g) = gpu.as_mut().filter(|_| {
                     q.gpu
                         && q.recipe.calibration == [0; 9]
+                        && !advanced::linear(&q.recipe.advanced)
                         && !advanced::has_spots(&q.recipe.advanced)
                 }) {
                     match g.render(&src, q.recipe.clone(), q.edge) {
@@ -1593,6 +1606,7 @@ impl Editor {
                             "{} · sRGB · {} × {} · {:.1} ms",
                             if q.gpu
                                 && q.recipe.calibration == [0; 9]
+                                && !advanced::linear(&q.recipe.advanced)
                                 && !advanced::has_spots(&q.recipe.advanced)
                             {
                                 "GPU"

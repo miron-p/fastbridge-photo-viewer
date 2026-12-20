@@ -51,7 +51,7 @@ impl From<Advanced> for Compact {
             effects,
             finish,
             groups,
-            masks: sparse(masks.into_iter().chain(more)),
+            masks: sparse(masks.into_iter().chain(more.iter().copied())),
             spots: sparse(spots.into_iter()),
         }
     }

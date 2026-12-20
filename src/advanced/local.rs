@@ -1,0 +1,214 @@
+//! Local tone and detail. Spatial taps read the immutable source so a tile
+//! and a full-frame export have identical support at their borders.
+use super::*;
+#[derive(Default, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Local {
+    pub linear: bool,
+    sliders: [i8; 5],
+    curve: [i16; 9],
+}
+impl Local {
+    pub fn empty(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn valid(&self) -> bool {
+        self.sliders.iter().all(|v| v.unsigned_abs() <= 100)
+            && self
+                .curve
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| (0..=256).contains(&(v as i32 + 32 * i as i32)))
+    }
+    pub fn panel(&mut self, ui: &mut Ui) {
+        ui.checkbox(&mut self.linear, "Linear exposure and white balance")
+            .on_hover_text("Apply before tone mapping using source-based coverage. CPU preview.");
+        ui.collapsing("Local effects and detail", |ui| {
+            for (i, (v, name)) in self
+                .sliders
+                .iter_mut()
+                .zip([
+                    "Texture",
+                    "Clarity",
+                    "Dehaze",
+                    "Sharpness",
+                    "Noise reduction",
+                ])
+                .enumerate()
+            {
+                slider(ui, name, v, if i == 4 { 0..=100 } else { -100..=100 }, 0);
+            }
+        });
+        ui.collapsing("Local curve", |ui| {
+            let (r, res) = ui.allocate_exact_size(
+                vec2(ui.available_width(), 120.),
+                egui::Sense::click_and_drag(),
+            );
+            if let Some(p) = res.interact_pointer_pos() {
+                let i = ((p.x - r.left()) * 8. / r.width()).round().clamp(0., 8.) as usize;
+                self.curve[i] = if res.double_clicked() {
+                    0
+                } else {
+                    ((r.bottom() - p.y) * 256. / r.height())
+                        .round()
+                        .clamp(0., 256.) as i16
+                        - i as i16 * 32
+                };
+            }
+            ui.painter().rect_filled(r, 3., C::from_gray(34));
+            ui.painter()
+                .line_segment([r.left_bottom(), r.right_top()], (1., C::GRAY));
+            let pos = |x: f32| {
+                pos2(
+                    r.left() + x * r.width(),
+                    r.bottom() - curve(&self.curve, x) * r.height(),
+                )
+            };
+            ui.painter().add(egui::Shape::line(
+                (0..=128).map(|i| pos(i as f32 / 128.)).collect(),
+                (1.5, C::LIGHT_BLUE),
+            ));
+            for i in 0..=8 {
+                ui.painter().circle_filled(pos(i as f32 / 8.), 3., C::WHITE);
+            }
+            if ui.button("Reset local curve").clicked() {
+                self.curve = [0; 9];
+            }
+        });
+    }
+    pub fn apply(&self, c: &mut [f32; 3], w: f32, p: Vec2, src: Option<&Linear>) {
+        let [texture, clarity, haze, sharp, noise] = self.sliders.map(|v| v as f32 * 0.01);
+        if let Some(src) = src
+            && (texture != 0. || clarity != 0. || sharp != 0. || noise != 0.)
+        {
+            let center = source_color(src, p);
+            let step = vec2(1. / src.width() as f32, 1. / src.height() as f32);
+            for (radius, gain) in [(1., sharp), (3., texture * 0.7), (12., clarity * 0.65)] {
+                if gain == 0. && (radius != 1. || noise == 0.) {
+                    continue;
+                }
+                let mut delta = [0.; 3];
+                for direction in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
+                    let neighbor = source_color(src, p + direction * step * radius);
+                    for i in 0..3 {
+                        delta[i] += (center[i] - neighbor[i]) * 0.25;
+                    }
+                }
+                let detail = luma(delta);
+                let denoise = if radius == 1. {
+                    noise / (1. + (detail * 18.).powi(2))
+                } else {
+                    0.
+                };
+                for i in 0..3 {
+                    c[i] += w * (detail * gain - delta[i] * denoise);
+                }
+            }
+        }
+        if haze != 0. {
+            let veil = haze * c[0].min(c[1]).min(c[2]).clamp(0., 0.85) * 0.7;
+            for v in c.iter_mut() {
+                *v += w * ((*v - veil) / (1. - veil) - *v);
+            }
+        }
+        if self.curve != [0; 9] {
+            for v in c.iter_mut() {
+                *v += w * (curve(&self.curve, v.clamp(0., 1.)) - *v);
+            }
+        }
+    }
+}
+pub(crate) fn linear(a: &Advanced) -> bool {
+    a.groups.is_some()
+        && a.layer_refs()
+            .any(|(_, m)| m.operation == 0 && !m.hidden && m.kind != Kind::Off && m.local.linear)
+}
+pub(crate) struct LinearMasks<'a> {
+    projection: Projection,
+    groups: Vec<(Vec<&'a Mask>, Vec<Option<selection::Field>>, [f32; 3])>,
+}
+impl<'a> LinearMasks<'a> {
+    pub(crate) fn new(r: &'a Recipe, src: &Linear) -> Option<Self> {
+        if !linear(&r.advanced) {
+            return None;
+        }
+        let mut groups = Vec::new();
+        for (i, (_, m)) in r.advanced.layer_refs().enumerate() {
+            if !m.hidden && m.local.linear && m.operation == 0 && m.kind != Kind::Off {
+                let group = overlay_group(&r.advanced, i, false);
+                let fields = group
+                    .iter()
+                    .map(|mask| selection::prepare(mask, Some(src)))
+                    .collect();
+                let ev = (m.exposure as f32 / 100.).exp2();
+                let warm = (m.light[3] as f32 / 150.).exp2();
+                let tint = (m.light[4] as f32 / 180.).exp2();
+                groups.push((
+                    group,
+                    fields,
+                    [ev * warm * tint, ev / tint, ev / warm * tint],
+                ));
+            }
+        }
+        Some(Self {
+            projection: Projection::new(r.clone(), [src.width(), src.height()]),
+            groups,
+        })
+    }
+    pub(crate) fn apply(&self, src: &Linear, x: f32, y: f32, mut rgb: [f32; 3]) -> [f32; 3] {
+        let p = self.projection.map(vec2(x, y));
+        let c = source_color(src, p);
+        for (group, fields, gains) in &self.groups {
+            let w = overlay_colors(group, fields, p, self.projection.aspect(), c, c);
+            for i in 0..3 {
+                rgb[i] *= 1. + w * (gains[i] - 1.);
+            }
+        }
+        rgb
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_linear_and_detail_stay_inside_and_match_tile() {
+        let src = Linear::from_fn(80, 60, |x, y| {
+            image::Rgb([6000 + x as u16 * 90, 7000 + y as u16 * 80, 11000])
+        });
+        let mut r = Recipe::default();
+        let orig = develop::render(&src, r.clone(), u32::MAX);
+        let mut m = Mask {
+            kind: Kind::Linear,
+            locked: true,
+            exposure: 80,
+            count: 2,
+            ..Default::default()
+        };
+        m.points[0] = pack(vec2(0.1, 0.5));
+        m.points[1] = pack(vec2(0.6, 0.5));
+        m.light[3] = 11;
+        m.local.linear = true;
+        m.local.sliders = [40, 50, 12, 30, 40];
+        m.local.curve[3] = 12;
+        r.advanced.replace_layers(vec![(7, m)]);
+        let full = develop::render(&src, r.clone(), u32::MAX);
+        assert_ne!(orig[(4, 10)], full[(4, 10)]);
+        for x in 55..80 {
+            for y in 0..60 {
+                assert_eq!(orig[(x, y)], full[(x, y)]);
+            }
+        }
+        let tile = develop::native_tile(&src, r, [11, 7, 40, 33]);
+        assert_eq!(
+            tile,
+            image::imageops::crop_imm(&full, 11, 7, 40, 33).to_image()
+        );
+    }
+    #[test]
+    fn invalid_local_curves_are_rejected() {
+        let mut a = Local::default();
+        a.curve[8] = 5;
+        assert!(!a.valid());
+    }
+}

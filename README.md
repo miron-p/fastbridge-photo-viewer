@@ -5,7 +5,9 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
-## FastBridge 1.4.0
+## FastBridge 1.5.0
+
+Shape tone, colour and detail inside a mask. [Editing guide and limitations](EDITING.md#v15)
 
 Select connected colours with the wand or brush and refine the edges. [Editing guide and limitations](EDITING.md#v14)
 
@@ -19,7 +21,7 @@ On touchscreens, pinch the thumbnail grid to resize images. Swipe left or right 
 
 ## Get started on Windows
 
-Download the MSI and run it on Windows x64. The installer is unsigned, so Windows may show an unknown publisher warning. Compare the output of `Get-FileHash .\FastBridge-Photo-Viewer-1.4.0-x64.msi` with the release checksum. The app needs the Microsoft Visual C++ x64 runtime and a compatible graphics driver.
+Download the MSI and run it on Windows x64. The installer is unsigned, so Windows may show an unknown publisher warning. Compare the output of `Get-FileHash .\FastBridge-Photo-Viewer-1.5.0-x64.msi` with the release checksum. The app needs the Microsoft Visual C++ x64 runtime and a compatible graphics driver.
 
 Open **FastBridge Photo Viewer** from Start or the desktop. Choose **File → Open Folder**. Press **F1** to explore the shortcuts. You can also launch `fastbridge.exe "D:\Photos"`.
 

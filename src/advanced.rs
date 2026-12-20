@@ -3,7 +3,9 @@
 mod brush;
 mod groups;
 mod groups_ui;
+mod local;
 mod picker;
+pub(crate) use local::{LinearMasks, linear};
 mod selection;
 const MAX_LAYERS: usize = 128;
 pub(crate) use groups::{history_bytes, uses_groups};
@@ -39,19 +41,47 @@ pub struct Advanced {
     groups: Option<groups::Bank>,
     masks: [Mask; 2],
     #[serde(deserialize_with = "more_masks")]
-    more: [Mask; 4],
+    more: Spare,
     finish: Finish,
     spots: [Spot; 6],
 }
+// Only materialize the four extra legacy slots for old files using them.
+// Keep the original JSON representation for cache and recipe compatibility.
+#[derive(Clone, Debug, Default)]
+struct Spare(Option<std::sync::Arc<[Mask; 4]>>);
+impl std::ops::Deref for Spare {
+    type Target = [Mask; 4];
+    fn deref(&self) -> &Self::Target {
+        static EMPTY: std::sync::LazyLock<[Mask; 4]> = std::sync::LazyLock::new(Default::default);
+        self.0.as_deref().unwrap_or(&EMPTY)
+    }
+}
+impl std::ops::DerefMut for Spare {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::sync::Arc::make_mut(self.0.get_or_insert_with(Default::default))
+    }
+}
+impl PartialEq for Spare {
+    fn eq(&self, b: &Self) -> bool {
+        self.0.is_none() && b.0.is_none() || **self == **b
+    }
+}
+impl Serialize for Spare {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(s)
+    }
+}
 const SLOTS: usize = 6;
-fn more_masks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[Mask; 4], D::Error> {
+fn more_masks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Spare, D::Error> {
     let masks = Vec::<Mask>::deserialize(d)?;
     if !matches!(masks.len(), 2 | 4) {
         return Err(serde::de::Error::custom("invalid mask bank"));
     }
     let mut out = [Mask::default(); 4];
     out[..masks.len()].copy_from_slice(&masks);
-    Ok(out)
+    Ok(Spare(
+        (out != [Mask::default(); 4]).then(|| std::sync::Arc::new(out)),
+    ))
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 enum Kind {
@@ -67,6 +97,8 @@ enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Mask {
+    #[serde(skip_serializing_if = "local::Local::empty")]
+    local: local::Local,
     #[serde(skip_serializing_if = "selection::Options::empty")]
     select: selection::Options,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -101,6 +133,7 @@ struct Mask {
 impl Default for Mask {
     fn default() -> Self {
         Self {
+            local: Default::default(),
             select: Default::default(),
             locked: false,
             name: [0; 16],
@@ -131,7 +164,7 @@ impl Advanced {
     pub fn keep_masks(&mut self, old: &Self) {
         self.groups = old.groups.clone();
         self.masks = old.masks;
-        self.more = old.more;
+        self.more = old.more.clone();
         self.spots = old.spots;
     }
 }
@@ -165,9 +198,14 @@ pub fn valid(a: &Advanced) -> bool {
                 && s.used as usize <= s.path.len()
                 && (s.source.is_none() || (s.used > 0 && s.to.is_some() && s.from.is_some()))
         })
-        && (a.groups.is_none() || a.masks.iter().chain(&a.more).all(|m| *m == Mask::default()))
+        && (a.groups.is_none()
+            || a.masks
+                .iter()
+                .chain(a.more.iter())
+                .all(|m| *m == Mask::default()))
         && a.layer_refs().all(|(_, m)| {
-            if !m.select.valid()
+            if !m.local.valid()
+                || !m.select.valid()
                 || m.flow > 100
                 || m.operation > 3
                 || std::str::from_utf8(&m.name).is_err()
@@ -495,13 +533,22 @@ pub fn apply_source(
         m.operation == 0
             && !m.hidden
             && m.kind != Kind::Off
-            && (m.exposure != 0 || m.saturation != 0 || m.light != [0; 5])
+            && (m.exposure != 0 || m.saturation != 0 || m.light != [0; 5] || !m.local.empty())
     };
     let masks: Vec<_> = if a.layer_refs().any(|(_, m)| active(m)) {
         a.layer_refs()
             .map(|(_, m)| m)
             .filter(|m| m.operation == 0 || (!m.hidden && m.kind != Kind::Off))
-            .map(|m| (m, (m.exposure as f32 / 220.).exp2() - 1.))
+            .map(|m| {
+                (
+                    m,
+                    if m.local.linear {
+                        0.
+                    } else {
+                        (m.exposure as f32 / 220.).exp2() - 1.
+                    },
+                )
+            })
             .collect()
     } else {
         Vec::new()
@@ -516,6 +563,7 @@ pub fn apply_source(
     if token.is_some_and(crate::speed::cancelled) {
         return;
     }
+    let source_pixels = original;
     let original = original.filter(|_| masks.iter().any(|(m, _)| m.needs_source()));
     let projection = Projection::new(r.clone(), source);
     let size = vec2(output[0] as f32, output[1] as f32);
@@ -606,6 +654,11 @@ pub fn apply_source(
                         });
                         if m.light != [0; 5] {
                             let [contrast, high, low, temp, tint] = m.light.map(f32::from);
+                            let (temp, tint) = if m.local.linear {
+                                (0., 0.)
+                            } else {
+                                (temp, tint)
+                            };
                             let cast = [temp - 0.25 * tint, -0.65 * tint, -temp - 0.25 * tint];
                             for (v, bias) in c.iter_mut().zip(cast) {
                                 let t = v.clamp(0., 1.);
@@ -621,6 +674,9 @@ pub fn apply_source(
                                         + low * shadow
                                         + bias * 0.006 * t * b);
                             }
+                        }
+                        if !m.local.empty() {
+                            m.local.apply(&mut c, w, p, source_pixels);
                         }
                     }
                 }
@@ -683,6 +739,8 @@ struct MatteKey {
     slot: usize,
     solo: bool,
     blue: bool,
+    histogram: bool,
+    clip: bool,
     edges: bool,
     live: bool,
 }
@@ -705,6 +763,9 @@ pub struct Controls {
     spot: usize,
     overlay: usize,
     component_only: bool,
+    mask_hist: bool,
+    mask_clip: bool,
+    bins: [u32; 32],
     loupe: bool,
     edge_aware: bool,
     gradient: Option<handles::Drag>,
@@ -1599,6 +1660,27 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                         slider(ui, label, v, -100..=100, 0);
                     }
                     slider(ui, "Saturation", &mut m.saturation, -100..=100, 0);
+                    m.local.panel(ui);
+                    ui.checkbox(&mut s.mask_hist, "Selected source histogram");
+                    if s.mask_hist {
+                        ui.checkbox(&mut s.mask_clip, "Show source clipping");
+                        let (rect, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 58.),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(rect, 3., C::from_gray(31));
+                        let peak = s.bins.iter().copied().max().unwrap_or(1).max(1) as f32;
+                        for (i, &v) in s.bins.iter().enumerate() {
+                            let x = rect.left() + rect.width() * (i as f32 + 0.5) / 32.;
+                            ui.painter().vline(
+                                x,
+                                rect.bottom() - rect.height() * (v as f32 / peak).sqrt()
+                                    ..=rect.bottom(),
+                                (rect.width() / 34., C::LIGHT_BLUE),
+                            );
+                        }
+                        ui.small("Visible selection · source luminance. Enable drawing and overlay to update.");
+                    }
                 }
             } else {
                 ui.small("Choose a mask tool to begin.");
@@ -2122,6 +2204,8 @@ pub fn canvas(
         slot: s.mask,
         solo: s.component_only,
         blue,
+        histogram: s.mask_hist,
+        clip: s.mask_clip,
         edges: s.overlay == 3,
         live: down,
     };
@@ -2136,7 +2220,9 @@ pub fn canvas(
         .iter()
         .map(|m| selection::prepare(m, original))
         .collect();
-    let raw = original.filter(|_| group.iter().any(|m| m.needs_source()));
+    let mut bins = [0u32; 32];
+    let (histogram, clip) = (s.mask_hist, s.mask_clip);
+    let raw = original.filter(|_| s.mask_hist || group.iter().any(|m| m.needs_source()));
     let base = if group
         .iter()
         .any(|m| !m.locked && (!m.spatial() || m.edge.iter().any(|&v| v != 0)))
@@ -2168,6 +2254,21 @@ pub fn canvas(
                 c,
                 raw.map(|v| source_color(v, p)).unwrap_or(c),
             );
+            if histogram && w > 0. {
+                let rgb = raw.map(|v| source_color(v, p)).unwrap_or(c);
+                let bin = (luma(rgb) * 31.).round() as usize;
+                bins[bin.min(31)] += (w * 100.).round() as u32;
+                if clip {
+                    *pixel = if rgb.iter().any(|&v| v >= 0.9999) {
+                        C::RED
+                    } else if rgb.iter().all(|&v| v < 0.001) {
+                        C::BLUE
+                    } else {
+                        C::TRANSPARENT
+                    };
+                    continue;
+                }
+            }
             *pixel = if blue {
                 C::from_rgba_unmultiplied(40, 150, 255, (w * 100.) as u8)
             } else {
@@ -2175,7 +2276,8 @@ pub fn canvas(
             };
         }
     }
-    if s.overlay == 3 {
+    s.bins = bins;
+    if s.overlay == 3 && !(s.mask_hist && s.mask_clip) {
         let copy = matte.pixels.clone();
         for (i, pixel) in matte.pixels.iter_mut().enumerate() {
             let a = copy[i].a();
