@@ -43,6 +43,7 @@ fn locate(rows: &[Row], selected: u64, fallback: usize) -> usize {
 enum Action {
     New,
     Add,
+    Subtract,
     Up,
     Down,
     Duplicate,
@@ -54,7 +55,9 @@ fn allowed(rows: &[Row], i: usize, action: Action) -> bool {
     let root = i == g.start;
     match action {
         Action::New => rows.len() < MAX_LAYERS,
-        Action::Add => rows.len() < MAX_LAYERS && rows[g.start].1.kind != Kind::Off,
+        Action::Add | Action::Subtract => {
+            rows.len() < MAX_LAYERS && rows[g.start].1.kind != Kind::Off
+        }
         Action::Up => {
             if root {
                 g.start > 0
@@ -84,12 +87,16 @@ fn apply(rows: &mut Vec<Row>, i: usize, action: Action, mut fresh: impl FnMut() 
     let root = i == g.start;
     let unit = if root { g.clone() } else { i..i + 1 };
     match action {
-        Action::New | Action::Add => {
-            let component = matches!(action, Action::Add);
+        Action::New | Action::Add | Action::Subtract => {
+            let component = matches!(action, Action::Add | Action::Subtract);
             let item = Mask {
                 locked: true,
                 kind: Kind::Brush,
-                operation: u8::from(component),
+                operation: if matches!(action, Action::Subtract) {
+                    2
+                } else {
+                    u8::from(component)
+                },
                 ..Default::default()
             };
             if rows.len() == 1 && rows[0].1 == Mask::default() {
@@ -162,6 +169,7 @@ fn kind(m: &Mask) -> &'static str {
         Kind::Brush => "Brush",
         Kind::Color => "Color",
         Kind::Luminance => "Luminance",
+        Kind::Wand => "Wand",
         Kind::Off => "Empty",
     }
 }
@@ -197,8 +205,13 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                 ),
                 (
                     Action::Add,
-                    "+ Component",
+                    "Add",
                     "Add a shape sharing this mask's adjustment",
+                ),
+                (
+                    Action::Subtract,
+                    "Subtract",
+                    "Exclude a shape from this adjustment",
                 ),
             ] {
                 if ui
@@ -358,7 +371,7 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
             "Overlay ({})",
             crate::hotkeys::hint(ui.ctx(), true, "O")
         ));
-        for (i, name) in ["Red", "Blue", "None"].iter().enumerate() {
+        for (i, name) in ["Red", "Blue", "None", "Edges"].iter().enumerate() {
             ui.selectable_value(&mut s.overlay, i, *name);
         }
         ui.checkbox(&mut s.component_only, "Only selected component");

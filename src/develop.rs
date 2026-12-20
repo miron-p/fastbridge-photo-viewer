@@ -700,7 +700,10 @@ pub fn edited_pixels(
     if speed::cancelled(token) {
         return Err("Superseded".into());
     }
-    let rgb = render(&src, recipe, edge);
+    let rgb = render_checked(&src, recipe, edge, Some(token));
+    if speed::cancelled(token) {
+        return Err("Superseded".into());
+    }
     drop(src);
     Ok(image::DynamicImage::ImageRgb16(rgb).into_rgba8())
 }
@@ -717,7 +720,10 @@ pub fn edited_photo(
         return Err("Superseded".into());
     }
     let [w, h] = dimensions(&src, r.clone());
-    let rgb = render(&src, r, edge);
+    let rgb = render_checked(&src, r, edge, Some(token));
+    if speed::cancelled(token) {
+        return Err("Superseded".into());
+    }
     drop(src);
     let img = Arc::new(image::DynamicImage::ImageRgb16(rgb).into_rgba8());
     let thumb = tile.then(|| library::tile(&small_preview(&img)));
@@ -749,11 +755,20 @@ pub(crate) mod camera_colour;
 mod tone;
 pub(crate) use tone::mapping;
 pub fn render(src: &Linear, r: Recipe, edge: u32) -> Linear {
+    render_checked(src, r, edge, None)
+}
+fn render_checked(src: &Linear, r: Recipe, edge: u32, token: Option<&speed::Cancel>) -> Linear {
     let mut image = render_part(src, r.clone(), edge, None);
-    finish_detail(src, r, edge, &mut image);
+    finish_detail(src, r, edge, &mut image, token);
     image
 }
-fn finish_detail(src: &Linear, r: Recipe, edge: u32, img: &mut Linear) {
+fn finish_detail(
+    src: &Linear,
+    r: Recipe,
+    edge: u32,
+    img: &mut Linear,
+    token: Option<&speed::Cancel>,
+) {
     if !detail::active(r.clone()) && advanced::neutral(&r.advanced) {
         return;
     }
@@ -769,6 +784,7 @@ fn finish_detail(src: &Linear, r: Recipe, edge: u32, img: &mut Linear) {
         [src.width(), src.height()],
         [a, b],
         Some(src),
+        token,
     );
 }
 pub(crate) fn native_tile(src: &Linear, r: Recipe, area: [u32; 4]) -> Linear {
@@ -796,6 +812,7 @@ pub(crate) fn native_tile(src: &Linear, r: Recipe, area: [u32; 4]) -> Linear {
         [src.width(), src.height()],
         [width, height],
         Some(src),
+        None,
     );
     image::imageops::crop_imm(&tile, x - left, y - top, w, h).to_image()
 }
@@ -1237,7 +1254,7 @@ fn worker(
                 }) {
                     match g.render(&src, q.recipe.clone(), q.edge) {
                         Ok(mut i) => {
-                            finish_detail(&src, q.recipe.clone(), q.edge, &mut i);
+                            finish_detail(&src, q.recipe.clone(), q.edge, &mut i, None);
                             i
                         }
                         Err(e) => {

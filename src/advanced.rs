@@ -3,6 +3,8 @@
 mod brush;
 mod groups;
 mod groups_ui;
+mod picker;
+mod selection;
 const MAX_LAYERS: usize = 128;
 pub(crate) use groups::{history_bytes, uses_groups};
 mod indexed;
@@ -55,6 +57,7 @@ fn more_masks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[Mask; 4], D::Er
 enum Kind {
     #[default]
     Off,
+    Wand,
     Linear,
     Radial,
     Brush,
@@ -64,6 +67,8 @@ enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Mask {
+    #[serde(skip_serializing_if = "selection::Options::empty")]
+    select: selection::Options,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     locked: bool,
     name: [u8; 16],
@@ -96,6 +101,7 @@ struct Mask {
 impl Default for Mask {
     fn default() -> Self {
         Self {
+            select: Default::default(),
             locked: false,
             name: [0; 16],
             hidden: false,
@@ -161,7 +167,11 @@ pub fn valid(a: &Advanced) -> bool {
         })
         && (a.groups.is_none() || a.masks.iter().chain(&a.more).all(|m| *m == Mask::default()))
         && a.layer_refs().all(|(_, m)| {
-            if m.flow > 100 || m.operation > 3 || std::str::from_utf8(&m.name).is_err() {
+            if !m.select.valid()
+                || m.flow > 100
+                || m.operation > 3
+                || std::str::from_utf8(&m.name).is_err()
+            {
                 return false;
             }
             m.count as usize <= m.points.len()
@@ -346,7 +356,7 @@ impl Mask {
             return 0.;
         }
         let w = match self.kind {
-            Kind::Off => return 0.,
+            Kind::Off | Kind::Wand => return 0.,
             Kind::Linear => 1. - smooth((rel.dot(d) / d.length_sq() - 0.5) / soft.max(0.001) + 0.5),
             Kind::Radial => {
                 let radius = if self.axis == 100 {
@@ -431,7 +441,7 @@ pub fn apply(
     source: [u32; 2],
     output: [u32; 2],
 ) {
-    apply_source(img, r, scale, area, source, output, None)
+    apply_source(img, r, scale, area, source, output, None, None)
 }
 pub fn apply_source(
     img: &mut Linear,
@@ -441,6 +451,7 @@ pub fn apply_source(
     source: [u32; 2],
     output: [u32; 2],
     original: Option<&Linear>,
+    token: Option<&crate::speed::Cancel>,
 ) {
     let a = &r.advanced;
     if neutral(a) || img.width() == 0 || img.height() == 0 {
@@ -498,6 +509,13 @@ pub fn apply_source(
     if !a.finish.active() && !curves && !mixed && !grade && haze == 0. && masks.is_empty() {
         return;
     }
+    let fields: Vec<_> = masks
+        .iter()
+        .map(|(m, _)| selection::build(m, original, token))
+        .collect();
+    if token.is_some_and(crate::speed::cancelled) {
+        return;
+    }
     let original = original.filter(|_| masks.iter().any(|(m, _)| m.needs_source()));
     let projection = Projection::new(r.clone(), source);
     let size = vec2(output[0] as f32, output[1] as f32);
@@ -505,6 +523,9 @@ pub fn apply_source(
     let height = img.height() as usize;
     let run = |start: usize, pixels: &mut [u16]| {
         for (row, line) in pixels.chunks_exact_mut(width * 3).enumerate() {
+            if token.is_some_and(crate::speed::cancelled) {
+                return;
+            }
             for (x, pixel) in line.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                 let mut c: [f32; 3] = std::array::from_fn(|k| {
                     let v = if curves {
@@ -555,16 +576,24 @@ pub fn apply_source(
                         if !active(m) {
                             continue;
                         }
-                        let mut w =
-                            m.weight(p, projection.aspect(), if m.locked { raw } else { base })
-                                * m.flow as f32
-                                * 0.01;
+                        let mut w = selection::weight(
+                            m,
+                            fields[i - 1].as_ref(),
+                            p,
+                            projection.aspect(),
+                            if m.locked { raw } else { base },
+                        ) * m.flow as f32
+                            * 0.01;
                         while i < masks.len() && masks[i].0.operation != 0 {
                             let f = masks[i].0;
-                            let next =
-                                f.weight(p, projection.aspect(), if f.locked { raw } else { base })
-                                    * f.flow as f32
-                                    * 0.01;
+                            let next = selection::weight(
+                                f,
+                                fields[i].as_ref(),
+                                p,
+                                projection.aspect(),
+                                if f.locked { raw } else { base },
+                            ) * f.flow as f32
+                                * 0.01;
                             w = combine(w, next, f.operation);
                             i += 1;
                         }
@@ -654,6 +683,7 @@ struct MatteKey {
     slot: usize,
     solo: bool,
     blue: bool,
+    edges: bool,
     live: bool,
 }
 #[derive(Default)]
@@ -675,6 +705,7 @@ pub struct Controls {
     spot: usize,
     overlay: usize,
     component_only: bool,
+    loupe: bool,
     edge_aware: bool,
     gradient: Option<handles::Drag>,
     mask_base: Option<Box<(usize, Recipe, Linear)>>,
@@ -1460,6 +1491,7 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
             ui.horizontal_wrapped(|ui| {
                 for (kind, label) in [
                     (Kind::Brush, "Brush"),
+                    (Kind::Wand, "Wand"),
                     (Kind::Linear, "Linear"),
                     (Kind::Radial, "Radial"),
                     (Kind::Luminance, "Luminance"),
@@ -1469,6 +1501,7 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                         if kind != m.kind {
                             m.locked = true;
                             m.kind = kind;
+                            m.select = Default::default();
                             m.center = if kind == Kind::Color { 0 } else { 50 };
                             m.count = 0;
                             m.points.fill([0; 2]);
@@ -1505,10 +1538,10 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                             m.undo_stroke();
                         }
                     });
+                    picker::tools(ui, m, s);
                     let n = m.strokes();
                     ui.small(format!("{n} / {} strokes", brush::CAPACITY));
-                    ui.checkbox(&mut s.edge_aware,"Auto Mask").on_hover_text("New strokes follow the starting color and brightness. Start each stroke inside the desired edge.");
-                    if s.edge_aware || m.edge.iter().any(|&v| v != 0) {
+                    if m.select.connected || s.edge_aware || m.edge.iter().any(|&v| v != 0) {
                         slider(ui, "Tolerance", &mut m.range, 1..=100, 25);
                     }
                     if n >= brush::CAPACITY {
@@ -1537,11 +1570,20 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                 if m.kind == Kind::Luminance {
                     slider(ui, "Brightness", &mut m.center, 0..=100, 50);
                 }
-                if m.kind != Kind::Off {
+                if m.kind == Kind::Wand {
+                    ui.checkbox(&mut m.select.global, "Include disconnected colors");
+                    ui.checkbox(&mut s.loupe, "Contact loupe");
+                    ui.small("Click a region to sample it. Add a component for another region.");
+                    slider(ui, "Tolerance", &mut m.range, 1..=100, 25);
+                } else if m.kind != Kind::Off {
                     slider(ui, "Range", &mut m.range, 1..=100, 25);
                 }
             }
             if m.kind != Kind::Off {
+                if m.select.connected || m.kind == Kind::Wand {
+                    slider(ui, "Smooth", &mut m.select.smooth, 0..=6, 0);
+                    slider(ui, "Expand / contract", &mut m.select.grow, -8..=8, 0);
+                }
                 slider(ui, "Feather", &mut m.feather, 0..=100, 50);
                 ui.checkbox(&mut m.invert, "Invert mask");
                 ui.separator();
@@ -1609,11 +1651,25 @@ fn overlay_group(a: &Advanced, slot: usize, solo: bool) -> Vec<&Mask> {
 }
 #[cfg(test)]
 fn overlay_weight(group: &[&Mask], sensor: Vec2, aspect: Vec2, c: [f32; 3]) -> f32 {
-    overlay_colors(group, sensor, aspect, c, c)
+    overlay_colors(group, &[], sensor, aspect, c, c)
 }
-fn overlay_colors(group: &[&Mask], sensor: Vec2, aspect: Vec2, c: [f32; 3], raw: [f32; 3]) -> f32 {
+fn overlay_colors(
+    group: &[&Mask],
+    fields: &[Option<selection::Field>],
+    sensor: Vec2,
+    aspect: Vec2,
+    c: [f32; 3],
+    raw: [f32; 3],
+) -> f32 {
     group.iter().enumerate().fold(0., |w, (i, m)| {
-        let next = m.weight(sensor, aspect, if m.locked { raw } else { c }) * m.flow as f32 * 0.01;
+        let next = selection::weight(
+            m,
+            fields.get(i).and_then(Option::as_ref),
+            sensor,
+            aspect,
+            if m.locked { raw } else { c },
+        ) * m.flow as f32
+            * 0.01;
         if i == 0 {
             next
         } else {
@@ -1904,6 +1960,16 @@ pub fn canvas(
         return;
     }
     let painter = ui.painter().with_clip_rect(area);
+    if m.kind == Kind::Brush {
+        response.context_menu(|ui| {
+            ui.strong("Brush");
+            picker::presets(ui, m, s);
+            slider(ui, "Size", &mut m.radius, 1..=50, 6);
+            slider(ui, "Feather", &mut m.feather, 0..=100, 50);
+            slider(ui, "Flow", &mut m.flow, 0..=100, 100);
+            ui.checkbox(&mut s.erase, "Erase");
+        });
+    }
     let erase = s.erase || ui.input(|i| i.modifiers.alt);
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -1945,7 +2011,18 @@ pub fn canvas(
             && let Some(start) = origin.or(pos).filter(|p| image.contains(*p))
         {
             let p = pack(sensor(image.clamp(end)));
-            if m.kind == Kind::Brush {
+            if s.loupe
+                && down
+                && let Some(src) = original
+            {
+                picker::magnify(&painter, src, point(p), end, area);
+            }
+            if m.kind == Kind::Wand {
+                if response.clicked() {
+                    m.points[0] = p;
+                    m.count = 1;
+                }
+            } else if m.kind == Kind::Brush {
                 if fresh || (response.clicked() && !s.painting) {
                     s.painting = m.begin(pack(sensor(start)), erase);
                     if s.painting
@@ -2045,6 +2122,7 @@ pub fn canvas(
         slot: s.mask,
         solo: s.component_only,
         blue,
+        edges: s.overlay == 3,
         live: down,
     };
     let uv = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
@@ -2054,6 +2132,10 @@ pub fn canvas(
         painter.image(texture.id(), area, uv, C::WHITE);
         return;
     }
+    let fields: Vec<_> = group
+        .iter()
+        .map(|m| selection::prepare(m, original))
+        .collect();
     let raw = original.filter(|_| group.iter().any(|m| m.needs_source()));
     let base = if group
         .iter()
@@ -2080,6 +2162,7 @@ pub fn canvas(
                 .unwrap_or([0.; 3]);
             let w = overlay_colors(
                 &group,
+                &fields,
                 p,
                 projection.aspect(),
                 c,
@@ -2089,6 +2172,19 @@ pub fn canvas(
                 C::from_rgba_unmultiplied(40, 150, 255, (w * 100.) as u8)
             } else {
                 C::from_rgba_unmultiplied(255, 45, 38, (w * 100.) as u8)
+            };
+        }
+    }
+    if s.overlay == 3 {
+        let copy = matte.pixels.clone();
+        for (i, pixel) in matte.pixels.iter_mut().enumerate() {
+            let a = copy[i].a();
+            *pixel = if (i % size[0] != 0 && a.abs_diff(copy[i - 1].a()) > 8)
+                || (i >= size[0] && a.abs_diff(copy[i - size[0]].a()) > 8)
+            {
+                C::YELLOW
+            } else {
+                C::TRANSPARENT
             };
         }
     }

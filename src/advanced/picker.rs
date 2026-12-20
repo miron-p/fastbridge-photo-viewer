@@ -1,0 +1,116 @@
+use super::*;
+// Draw brush swatches with the same smooth falloff as the mask renderer.
+pub(super) fn presets(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
+    ui.horizontal_wrapped(|ui| {
+        for (title, r, f, flow) in [
+            ("Fine", 2, 18, 100),
+            ("Soft", 8, 92, 55),
+            ("Hard", 5, 0, 100),
+            ("Wash", 16, 75, 25),
+        ] {
+            let active = m.radius == r && m.feather == f && m.flow == flow;
+            let (rect, res) = ui.allocate_exact_size(vec2(48., 54.), egui::Sense::click());
+            let style = ui.style().interact_selectable(&res, active);
+            let ink = style.fg_stroke.color;
+            let p = ui.painter();
+            p.rect_filled(rect, 5., style.bg_fill);
+            let center = rect.center_top() + vec2(0., 18.);
+            let radius = 7. + (r as f32).sqrt() * 1.7;
+            for i in (1..=16).rev() {
+                let t = i as f32 / 16.;
+                let a = smooth((1.05 - t) / (f as f32 * 0.01).max(0.01));
+                p.circle_filled(
+                    center,
+                    radius * t,
+                    ink.gamma_multiply(a * (flow as f32 * 0.004 + 0.12)),
+                );
+            }
+            p.text(
+                rect.center_bottom() - vec2(0., 4.),
+                egui::Align2::CENTER_BOTTOM,
+                title,
+                egui::FontId::proportional(11.),
+                ink,
+            );
+            if res
+                .on_hover_text(format!("Radius {r}%   Feather {f}%   Flow {flow}%"))
+                .clicked()
+            {
+                if m.count > 0 && m.starts[0] == 0 {
+                    m.starts[0] = m.radius as i8
+                }
+                m.radius = r;
+                m.feather = f;
+                m.flow = flow;
+                s.drawing = true;
+                s.erase = false;
+            }
+        }
+    });
+}
+pub(super) fn tools(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
+    presets(ui, m, s);
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(!m.select.connected && !s.edge_aware, "Free")
+            .clicked()
+        {
+            m.select.connected = false;
+            s.edge_aware = false;
+        }
+        if ui
+            .selectable_label(!m.select.connected && s.edge_aware, "Sample")
+            .on_hover_text("New strokes follow their starting color")
+            .clicked()
+        {
+            m.select.connected = false;
+            s.edge_aware = true;
+        }
+        if ui
+            .selectable_label(m.select.connected, "Connected")
+            .on_hover_text("Follow neighboring colors inside each stroke")
+            .clicked()
+        {
+            m.select.connected = true;
+            s.edge_aware = false;
+        }
+    });
+    ui.checkbox(&mut s.loupe, "Contact loupe");
+}
+pub(super) fn magnify(
+    painter: &egui::Painter,
+    src: &Linear,
+    at: Vec2,
+    pos: egui::Pos2,
+    area: Rect,
+) {
+    let c = area.clamp(
+        pos + vec2(
+            if pos.x + 150. > area.right() {
+                -94.
+            } else {
+                94.
+            },
+            if pos.y - 146. < area.top() { 90. } else { -90. },
+        ),
+    );
+    let dim = vec2(src.width() as f32, src.height() as f32);
+    for y in -12..=12 {
+        for x in -12..=12 {
+            let d = vec2(x as f32, y as f32);
+            if d.length_sq() > 144. {
+                continue;
+            }
+            let [r, g, b] = source_color(src, at + d / dim).map(|v| (v * 255.) as u8);
+            painter.rect_filled(
+                Rect::from_center_size(c + d * 4., Vec2::splat(4.2)),
+                0.,
+                C::from_rgb(r, g, b),
+            );
+        }
+    }
+    painter.circle_stroke(c, 49., (3., C::BLACK));
+    painter.circle_stroke(c, 50., (1., C::WHITE));
+    painter.circle_stroke(c, 4., (2., C::BLACK));
+    painter.circle_stroke(c, 5., (1., C::WHITE));
+}
