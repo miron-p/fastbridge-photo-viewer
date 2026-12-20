@@ -1,0 +1,43 @@
+# Moving a shoot from Adobe
+
+1. Back up the FastBridge catalog and the original files with their XMP sidecars. Keep your existing Adobe collection until you have checked representative photographs. If edits exist only in a Lightroom catalog, first save them to XMP using the source application. FastBridge does not read Lightroom databases.
+2. Open the folder, select the photos and choose **File → Adobe Migration Report…**. This explicit scan reads XMP even when automatic XMP reading during browsing is disabled. A matching sidecar takes precedence over an embedded packet. Resolve ambiguous stems before importing RAW and JPEG pairs.
+3. The **Mapped** tab lists transferable edits with no reported omissions. **Partial** means the file also has unsupported fields, such as a mask or camera profile. **Unavailable** includes missing, invalid, already rendered, neutral and protected recipes. Click **Details** for a full explanation. **Save full report** creates a new text file containing file paths and the scan results.
+4. Choose individual rows or **Select mapped edits**. To select all partially supported edits, switch to Partial and choose **Select partial edits**. Changing the tab clears the selection. **Review imports** lists every path and the number with omissions. **Confirm import** rechecks the sources and writes only new catalog recipes in one transaction. Originals and XMP remain untouched. Adobe history, virtual copies, catalogs, collections and presets are excluded.
+5. Check the result in Camera Raw with Ctrl+R. Compare against a copy exported by Adobe at the same size, colour space and crop. Review skin tones, highlights, shadow detail and saturated colours. Keep rendered reference files for edits that must retain their appearance.
+
+## Undo a trial migration
+
+Select the imported photographs in the browser and reopen the report. Choose **Undo imports** and check the files to restore. Review the list, then confirm. The catalog tracks which imported recipes have stayed untouched, even after reopening FastBridge. Editing, replacing, deleting or relinking a recipe invalidates its undo entry. If any selected record changes after review, the entire undo is cancelled. Only the imported recipe is removed. Original photos, marks, XMP and other edits stay intact. Imports from builds without this tracking need your catalog backup.
+
+## What transfers
+
+The importer recognizes Exposure, Contrast, Highlights, Shadows, Whites and Blacks from Process 2012, Saturation, Vibrance, sharpening amount, radius, detail and masking, luminance and colour noise reduction, Texture, Clarity 2012 and Dehaze. It also recognizes the eight HSL colour bands, split-toning shadows and highlights, midtone and global grading, four grading luminance controls, blending and balance.
+
+RGB, red, green and blue Process 2012 point curves are resampled onto FastBridge’s nine knots. Steep or densely spaced control points may look different. Colour rendering and slider response differ between engines. Unrotated normalized crops transfer approximately for RAW files with a confirmed upright camera header. Validate edges because decoders can use different sensor bounds. Adobe profiles, lens profiles, unsupported masks, healing, rotated crops and unrecognized fields remain in the source packet. Local adjustments are never treated as global sliders.
+
+### White balance and exposure
+
+**As Shot** keeps the decoded camera balance even when Adobe also records numeric Temperature and Tint values. The Exposure 2012 slider transfers independently in stops. FastBridge does not add the DNG BaselineExposure tag to this adjustment. Decoder brightness and highlight handling may still differ.
+
+For supported sensor DNGs, the importer estimates the as-shot white point from AsShotNeutral and the two camera colour matrices. The report shows the estimated starting point and the requested temperature and tint. The importer converts the target into relative red, green and blue gains. FastBridge applies its controls after decoding, so the resulting sliders and colours are approximate. Check skin, neutral grey and highlights against an Adobe export.
+
+This paired transfer requires a three-channel DNG calibrated for illuminants A and D65 in that order, unity analog balance and no additional camera calibration transform. Both white points must be within 2500–10000 K and ±80 tint, with gains that fit the editor. An unsupported DNG pair is reported and skipped together. A rendered D50 white point in a lossy LinearRaw DNG does not establish a sensor neutral. Standalone tint, incremental tint and tint in other camera formats remain unsupported. A standalone 2000–25000 K target can transfer as a relative temperature when a usable header reference exists.
+
+In two DJI FC220 sensor DNGs the matrix estimates were approximately 5604 K / +4.8 and 4864 K / +8.2. The corresponding embedded Adobe As Shot values were 5600 K / +5 and 4850 K / +8. This compares white point metadata only. The bundled Pentax K-7 DNG supplies a second camera for checking neutral round trips and independent exposure transfer.
+
+### Local gradients
+
+**Details** and **Save full report** identify each correction by its position in the XMP list. When present, they show the correction name, first mask name and mask type. Skipped entries show the first reason the importer could not transfer them, such as a brush, disabled correction, unsupported effect, combined components or out-of-frame coordinates. The report details up to 32 entries rejected during list parsing per file and counts the remainder. Names are shortened to 48 characters. Invalid list structures may only have a list-level explanation.
+
+Up to six independent corrections can transfer from a single XMP correction list on upright RAW files. Each correction must have one active, full-strength gradient. Linear gradients require distinct normalized full and zero points. Version 2 radial gradients require an explicit inside/outside flag, zero rotation, default midpoint and roundness, in-frame bounds, EXIF pixel dimensions and an axis ratio from 5% to 200%. FastBridge converts the normalized bounding box into a pixel-space ellipse. Check the center, feather, direction and edges against an Adobe reference. XMP geometry, feather and rendering are approximate.
+
+Supported local effects are Exposure 2012 within three stops either way, saturation, contrast, highlights, shadows, temperature and tint. The report lists each transferred layer separately, including when there are no global edits. A correction with another active effect, brush, combined selection, invalid coordinate, nonstandard blend mode or unsupported structure is skipped as a unit. Ambiguous correction lists, rotated crops, unknown orientation and unsupported perspective transforms prevent gradient transfer. Original files and XMP retain every source edit.
+
+The [XMP interoperability notes](https://github.com/whitmanjack/lightcraft_lightroom/blob/main/docs/xmp-interop.md) describe local slider scaling. The [radial compatibility notes](https://git.aesthetiful.com/storytold/lightcraft/commit/b5169e907c26fb09d6a649b9f2c39c068d85f191) discuss radial version differences. [An annotated Lightroom example](https://blog.schlotz.net/know-your-masks/) illustrates the nested correction format.
+
+Ratings, labels and keywords have their own **Read XMP** preference. See [File Info](METADATA-1.0.md) before writing any changes back. On a machine with a detected Photoshop installation the File menu and the browser context menu can open original files directly. Export an edited copy first to pass FastBridge rendering to another application.
+
+## Visual checks
+
+Compare a few representative renders before migrating a large shoot. Check contrast on DNG files, the strength of lifted blacks and vibrance on skin and dark colours. The comparison used one scene per family. Preserve rendered references for critical edits.
