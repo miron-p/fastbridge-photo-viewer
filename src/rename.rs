@@ -172,7 +172,7 @@ fn rollback(c: &mut Connection, steps: &[Step]) -> Result<()> {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(err)?;
     if get::<Vec<Step>>(&tx, "journal")? != steps {
-        return Err("Journal changed. Reopen Grainstride.".into());
+        return Err("Journal changed. Reopen FastBridge.".into());
     }
     for s in steps.iter().rev() {
         if s.from.try_exists().map_err(err)? {

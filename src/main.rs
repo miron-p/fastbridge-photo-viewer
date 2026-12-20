@@ -1191,6 +1191,16 @@ fn main() -> eframe::Result {
     }
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon({
+                let icon = image::load_from_memory(include_bytes!("../assets/fastbridge.png"))
+                    .expect("bundled icon")
+                    .into_rgba8();
+                egui::IconData {
+                    width: icon.width(),
+                    height: icon.height(),
+                    rgba: icon.into_raw(),
+                }
+            })
             .with_inner_size(
                 if smoke && std::env::var_os("GRAINSTRIDE_SMALL_TEST").is_some() {
                     [960., 600.]
@@ -1237,7 +1247,7 @@ fn main() -> eframe::Result {
         });
     }
     eframe::run_native(
-        "Grainstride",
+        "FastBridge Photo Viewer",
         options,
         Box::new(move |cc| Ok(Box::new(Browser::new(cc, dir, smoke, cpu)))),
     )

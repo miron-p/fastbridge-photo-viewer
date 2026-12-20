@@ -61,7 +61,7 @@ fn backup(c: &Connection, dir: &Path) -> Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(err)?
         .as_nanos();
-    let path = dir.join(format!("Grainstride-{stamp}.sqlite3"));
+    let path = dir.join(format!("FastBridge-{stamp}.sqlite3"));
     if path.try_exists().map_err(err)? {
         return Err("Backup already exists".into());
     }
@@ -260,7 +260,7 @@ fn apply(
     desk::put(&tx, "stacks", &stacks)?;
     tx.commit().map_err(err)?;
     Ok(format!(
-        "{} paths relinked. Reopen Grainstride to refresh stacks and edits. Backup • {}",
+        "{} paths relinked. Reopen FastBridge to refresh stacks and edits. Backup • {}",
         mapping.len(),
         file.display()
     ))
@@ -313,18 +313,18 @@ impl Dialog {
     return;
   }
   egui::ScrollArea::vertical().id_salt("catalog_tools").max_height((ctx.screen_rect().height()-170.).max(200.)).show(ui,|ui|{
-   ui.small("Finish pending edits and close other Grainstride windows first. Backups include the catalog, not originals or sidecars.");
+   ui.small("Finish pending edits and close other FastBridge windows first. Backups include the catalog, not originals or sidecars.");
    if ui.button("Save verified catalog backup…").clicked()&&let Some(dir)=rfd::FileDialog::new().pick_folder(){
     self.job=Some(thread::spawn(move||backup(&desk::db()?,&dir).map(|p|Outcome::Done(format!("Verified • {}",p.display())))));
     return
    }
    ui.small("Restore a trusted backup to a separate profile. Choose an empty local folder. Your current catalog stays open and unchanged.");
    if ui.button("Restore backup to new profile…").clicked()
-      && let Some(src)=rfd::FileDialog::new().set_title("Choose your verified Grainstride backup").add_filter("Catalog backup",&["sqlite3"]).pick_file()
+      && let Some(src)=rfd::FileDialog::new().set_title("Choose your verified FastBridge backup").add_filter("Catalog backup",&["sqlite3"]).pick_file()
       && let Some(home)=rfd::FileDialog::new().set_title("Choose an empty folder for the restored profile").pick_folder() {
       self.job=Some(thread::spawn(move||{
           let path=recovery::restore(&src,&home)?;
-          Ok(Outcome::Done(format!("Verified • {}. To open this profile, set GRAINSTRIDE_DATA_HOME to {} before starting Grainstride. See RECOVERY.md.",path.display(),home.display())))
+          Ok(Outcome::Done(format!("Verified • {}. To open this profile, set GRAINSTRIDE_DATA_HOME to {} before starting FastBridge. See RECOVERY.md.",path.display(),home.display())))
       }));
       return
    }

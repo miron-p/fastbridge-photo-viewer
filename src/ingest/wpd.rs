@@ -137,7 +137,7 @@ impl Session {
             let client: IPortableDeviceValues =
                 CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER).map_err(err)?;
             client
-                .SetStringValue(&WPD_CLIENT_NAME, w!("Grainstride"))
+                .SetStringValue(&WPD_CLIENT_NAME, w!("FastBridge"))
                 .map_err(err)?;
             client
                 .SetUnsignedIntegerValue(&WPD_CLIENT_MAJOR_VERSION, 1)

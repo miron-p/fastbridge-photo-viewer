@@ -739,7 +739,7 @@ impl develop::Editor {
             if ui.button("Load settings…").clicked() {
                 ui.close_menu();
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Grainstride settings", &["json"])
+                    .add_filter("FastBridge settings", &["json"])
                     .pick_file()
                 {
                     self.import_recipe(path);
@@ -750,7 +750,7 @@ impl develop::Editor {
                 ui.close_menu();
                 let stem = self.file.file_stem().unwrap_or_default().to_string_lossy();
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Grainstride settings", &["json"])
+                    .add_filter("FastBridge settings", &["json"])
                     .set_file_name(format!("{stem}.grainstride.json"))
                     .save_file()
                 {

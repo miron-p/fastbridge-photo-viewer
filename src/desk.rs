@@ -861,7 +861,7 @@ impl Browser {
             .frame(egui::Frame::NONE.fill(bg()).inner_margin(5.))
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
-                    ui.colored_label(accent(), Text::new("Grainstride").strong().size(16.));
+                    ui.colored_label(accent(), Text::new("FastBridge").strong().size(16.));
                     ui.menu_button("File", |ui| {
                         if command(
                             ui,
@@ -1144,7 +1144,12 @@ impl Browser {
                         if command(ui, "Keyboard Shortcuts", "F1") {
                             self.key_list();
                         }
-                        ui.label(concat!("Grainstride ", env!("CARGO_PKG_VERSION")));
+                        ui.separator();
+                        ui.strong(concat!(
+                            "FastBridge Photo Viewer ",
+                            env!("CARGO_PKG_VERSION")
+                        ));
+                        ui.label(env!("CARGO_PKG_DESCRIPTION"));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let search = ui.add(

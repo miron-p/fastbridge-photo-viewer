@@ -1557,17 +1557,14 @@ mod tests {
             panic!("Expected recovery report")
         };
         assert!(resumed.receipts.is_empty() && !resumed.eligible);
-        let recovery = s
-            .backup
-            .join("Grainstride Recovered")
-            .join("test-photo.jpg");
+        let recovery = s.backup.join("FastBridge Recovered").join("test-photo.jpg");
         assert_eq!(fs::read(&backup).unwrap(), b"jpeg");
         assert!(equal(&src, &recovery, &w).unwrap());
         assert_eq!(preview_repair().writes, 0);
         fs::write(&recovery, b"jpeg place").unwrap();
         let retry = s
             .backup
-            .join("Grainstride Recovered (2)")
+            .join("FastBridge Recovered (2)")
             .join("test-photo.jpg");
         let paused = preview_repair();
         assert_eq!(paused.writes, 1);

@@ -281,7 +281,7 @@ impl Bindings {
                 self.message.clear();
             }
             if !self.editor {
-                for (bridge, title) in [(false, "Grainstride"), (true, "Bridge preset")] {
+                for (bridge, title) in [(false, "FastBridge"), (true, "Bridge preset")] {
                     if ui
                         .selectable_label(self.bridge == bridge, title)
                         .on_hover_text("Switch browser layout and clear custom browser remaps")

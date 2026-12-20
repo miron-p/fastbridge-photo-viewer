@@ -1083,7 +1083,7 @@ fn export_five_families() {
     let Some(root) = std::env::var_os("GRAINSTRIDE_BATCH").map(PathBuf::from) else {
         return;
     };
-    let folder = root.join(format!("Grainstride-{}", std::process::id()));
+    let folder = root.join(format!("FastBridge-{}", std::process::id()));
     fs::create_dir(&folder).unwrap();
     let token = speed::Cancel::default();
     let start = std::time::Instant::now();
@@ -1149,7 +1149,7 @@ fn export_detail_families() {
     let Some(root) = std::env::var_os("GRAINSTRIDE_DETAIL_BATCH").map(PathBuf::from) else {
         return;
     };
-    let folder = root.join(format!("Grainstride-{}", std::process::id()));
+    let folder = root.join(format!("FastBridge-{}", std::process::id()));
     fs::create_dir(&folder).unwrap();
     let token = speed::Cancel::default();
     let start = std::time::Instant::now();

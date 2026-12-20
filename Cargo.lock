@@ -1149,6 +1149,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dab93c7205280c4785c44517fe84d99751b81f6deb8450cb196da6be88e332bb"
 
 [[package]]
+name = "fastbridge"
+version = "1.1.0"
+dependencies = [
+ "ab_glyph",
+ "avif-decode",
+ "cc",
+ "eframe",
+ "heic-decoder",
+ "image",
+ "kamadak-exif",
+ "moxcms",
+ "pollster",
+ "raw-window-handle",
+ "rfd",
+ "roxmltree",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tiff",
+ "wgpu",
+ "windows",
+ "windows-sys 0.61.2",
+ "x11rb",
+]
+
+[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1495,32 +1521,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fdf242682df893b86f33a73828fb09ca4b2d3bb6cc95249707fc684d27484b91"
 dependencies = [
  "bitflags 2.13.2",
-]
-
-[[package]]
-name = "grainstride"
-version = "1.0.1"
-dependencies = [
- "ab_glyph",
- "avif-decode",
- "cc",
- "eframe",
- "heic-decoder",
- "image",
- "kamadak-exif",
- "moxcms",
- "pollster",
- "raw-window-handle",
- "rfd",
- "roxmltree",
- "rusqlite",
- "serde",
- "serde_json",
- "tiff",
- "wgpu",
- "windows",
- "windows-sys 0.61.2",
- "x11rb",
 ]
 
 [[package]]

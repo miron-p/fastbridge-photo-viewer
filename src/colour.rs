@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn display_does_not_change_source() {
         let path = std::env::temp_dir().join(format!(
-            "Grainstride-{}-{}.icc",
+            "FastBridge-{}-{}.icc",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

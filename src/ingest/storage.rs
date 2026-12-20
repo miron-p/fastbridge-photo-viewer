@@ -90,8 +90,8 @@ fn target(dir: &Path, rel: &Path, e: &Entry, work: &Work) -> Result<Target> {
         work.active()?;
         let path = match attempt {
             0 => dir.join(rel),
-            1 => dir.join("Grainstride Recovered").join(rel),
-            n => dir.join(format!("Grainstride Recovered ({n})")).join(rel),
+            1 => dir.join("FastBridge Recovered").join(rel),
+            n => dir.join(format!("FastBridge Recovered ({n})")).join(rel),
         };
         if !path.try_exists().map_err(err)? {
             return Ok(Target {

@@ -479,7 +479,7 @@ impl Dialog {
         let modal=egui::Modal::new("migration".into()).show(ctx,|ui|{
             ui.set_width((ctx.screen_rect().width()-70.).clamp(280.,930.));
             ui.heading("Adobe Migration Report");
-            ui.label("Translations are approximate. Original photos and XMP stay untouched. Existing Grainstride edits are protected.");
+            ui.label("Translations are approximate. Original photos and XMP stay untouched. Existing FastBridge edits are protected.");
             ui.add(egui::Label::new(&self.status).truncate()).on_hover_text(&self.status);
             if self.job.is_some(){
                 ui.spinner();ctx.request_repaint_after(std::time::Duration::from_millis(100));

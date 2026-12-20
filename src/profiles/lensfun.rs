@@ -345,6 +345,10 @@ impl Browser {
         if !self.loaded {
             self.loaded = true;
             self.bundled = std::env::current_exe().ok().and_then(|exe| {
+                let installed = exe.parent()?.join("lenses");
+                if installed.is_dir() {
+                    return Some(installed);
+                }
                 let root = exe.parent()?.parent()?.parent()?;
                 let dir = root.join("vendor/lensfun-0.3.4/usr/share/lensfun/version_1");
                 dir.is_dir().then_some(dir)

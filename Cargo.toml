@@ -1,6 +1,9 @@
 [package]
-name = "grainstride"
-version = "1.0.1"
+name = "fastbridge"
+version = "1.1.0"
+description = "A fast desktop photo viewer, built with Rust."
+license = "MIT"
+repository = "https://github.com/miron-p/fastbridge-photo-viewer"
 edition = "2024"
 publish = false
 

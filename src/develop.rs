@@ -1017,7 +1017,7 @@ pub(crate) fn export_tagged(
             .encoder()
             .write_tag(
                 Tag::ImageDescription,
-                format!("Grainstride / {}", space.name()).as_str(),
+                format!("FastBridge / {}", space.name()).as_str(),
             )
             .map_err(err)?;
         image.write_data(img.as_raw()).map_err(err)?;

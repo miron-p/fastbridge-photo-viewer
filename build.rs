@@ -18,6 +18,9 @@ fn main() {
         );
         println!("cargo:rustc-link-lib=dylib=libraw");
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        if env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc" {
+            windows_resources(&out);
+        }
         let dir = out
             .ancestors()
             .find(|p| p.file_name().is_some_and(|s| s == "build"))
@@ -41,4 +44,46 @@ fn main() {
         println!("cargo:rustc-link-lib=jpeg");
     }
     shim.compile("grainstride_metadata");
+}
+
+fn windows_resources(out: &std::path::Path) {
+    for file in ["assets/windows.rc", "assets/fastbridge.ico"] {
+        println!("cargo:rerun-if-changed={file}");
+    }
+    println!("cargo:rerun-if-env-changed=RC");
+    let compiler = env::var_os("RC")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let kits = PathBuf::from(env::var_os("ProgramFiles(x86)")?).join("Windows Kits/10/bin");
+            let arch = if env::consts::ARCH == "aarch64" {
+                "arm64"
+            } else {
+                "x64"
+            };
+            fs::read_dir(kits)
+                .ok()?
+                .flatten()
+                .map(|d| d.path().join(arch).join("rc.exe"))
+                .filter(|p| p.is_file())
+                .max()
+        })
+        .unwrap_or_else(|| "rc.exe".into());
+    let res = out.join("fastbridge.res");
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let rc = fs::read_to_string("assets/windows.rc")
+        .unwrap()
+        .replace("FILE_VERSION", &format!("{},0", version.replace('.', ",")))
+        .replace("APP_VERSION", &version);
+    let source = out.join("windows.rc");
+    fs::write(&source, rc).unwrap();
+    assert!(
+        std::process::Command::new(compiler)
+            .args(["/nologo", "/fo"])
+            .arg(&res)
+            .arg(&source)
+            .status()
+            .expect("Install the Windows SDK or set RC")
+            .success()
+    );
+    println!("cargo:rustc-link-arg-bins={}", res.display());
 }

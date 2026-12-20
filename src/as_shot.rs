@@ -311,7 +311,7 @@ impl DngWhite {
         {
             return None;
         }
-        // Solve for Grainstride's opposing red/blue and green/magenta
+        // Solve for FastBridge's opposing red/blue and green/magenta
         // gains independently of the global exposure multiplier.
         let temp = 75. * (red / blue).log2();
         let tint = 90. * ((red * blue).sqrt() / green).log2();
