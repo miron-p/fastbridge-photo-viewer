@@ -1,0 +1,1215 @@
+mod calibrate;
+mod chrome;
+mod histogram;
+mod panels;
+use super::*;
+use crate::auto::{Axis, Diagnostic};
+use develop::Recipe;
+struct Canvas<'a> {
+    texture: &'a egui::TextureHandle,
+    dims: [u32; 2],
+    grid: bool,
+    detail: Option<&'a ([u32; 4], egui::TextureHandle)>,
+    recipe: &'a mut Recipe,
+    source: [u32; 2],
+    original: Option<&'a develop::Linear>,
+    loupe_size: u32,
+}
+
+use egui::{Align, Key, Layout, Rect, Sense, Ui, Vec2, vec2};
+
+#[derive(Default)]
+pub struct State {
+    pub(crate) proof: crate::colour::proof::Proof,
+    layout: panels::Layouts,
+    sample_rect: Option<Rect>,
+    pub(crate) undo: Vec<Recipe>,
+    pub(crate) redo: Vec<Recipe>,
+    dragging: bool,
+    zoom: f32,
+    pan: Vec2,
+    native: bool,
+    pub(crate) tab: u8,
+    initialized: bool,
+    basic: Option<usize>,
+    pub(crate) compact: bool,
+    pub(crate) jump: bool,
+    color_restore: Option<f32>,
+    ruler: crate::ruler::Ruler,
+    picker: bool,
+    picked: Option<crate::precision::Sample>,
+    precision: Option<crate::precision::Options>,
+    sampler: bool,
+    pins_loaded: bool,
+    pin_cache: Option<Box<calibrate::Readings>>,
+    kelvin: Option<f32>,
+    pub(crate) as_shot: Option<crate::decode::as_shot::Reading>,
+    charts: calibrate::Charts,
+    sample_at: Option<[f32; 2]>,
+    hover: Option<[f32; 2]>,
+    loupe: bool,
+    center: Option<[f32; 2]>,
+    power: u8,
+    auto_angle: Option<Axis>,
+    pub(crate) framing: Option<crate::crop::Workspace>,
+    profiles: crate::profiles::Panel,
+    pub advanced_ui: crate::advanced::Controls,
+}
+
+impl State {
+    pub(crate) fn inherit_panels(&mut self, old: &mut State) {
+        self.proof = std::mem::take(&mut old.proof);
+        self.layout = std::mem::take(&mut old.layout);
+        self.initialized = old.initialized;
+        self.compact = old.compact;
+        self.basic = old.basic;
+        self.tab = old.tab;
+        self.advanced_ui = std::mem::take(&mut old.advanced_ui);
+        self.advanced_ui.stop();
+    }
+    fn toggle_sampler(&mut self) {
+        self.sampler = !self.sampler;
+        self.ruler.clear();
+        self.loupe = false;
+        self.picker = false;
+        self.advanced_ui.stop();
+    }
+    fn toggle_ruler(&mut self) {
+        self.sampler = false;
+        self.loupe = false;
+        self.picker = false;
+        self.advanced_ui.stop();
+        self.ruler.toggle();
+    }
+    fn record(&mut self, previous: Recipe, held: bool) {
+        if !self.dragging {
+            if self.undo.len() == 100 {
+                self.undo.remove(0);
+            }
+            self.undo.push(previous);
+            self.redo.clear();
+        }
+        self.dragging = held;
+    }
+
+    fn step(&mut self, recipe: &mut Recipe, redo: bool) {
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        if let Some(next) = from.pop() {
+            to.push(*recipe);
+            *recipe = next;
+            self.dragging = false;
+        }
+    }
+
+    fn fit(&mut self) {
+        self.loupe = false;
+        self.native = false;
+        self.zoom = 1.;
+        self.pan = Vec2::ZERO;
+    }
+
+    fn magnify(&mut self, factor: f32, anchor: Vec2) {
+        self.native = false;
+        let old = self.zoom.max(1.);
+        self.zoom = (old * factor).clamp(1., 16.);
+        self.pan = anchor + (self.pan - anchor) * (self.zoom / old);
+        if self.zoom == 1. {
+            self.fit();
+        }
+    }
+
+    pub fn toggle_native(&mut self) {
+        self.loupe = false;
+        if self.native {
+            self.fit()
+        } else {
+            self.native = true;
+        }
+    }
+
+    fn canvas(&mut self, ui: &mut Ui, view: Canvas<'_>) -> Option<[u32; 4]> {
+        let Canvas {
+            texture,
+            dims,
+            grid,
+            detail,
+            recipe,
+            source,
+            original,
+            loupe_size,
+        } = view;
+        let drawing = self.advanced_ui.drawing();
+        let pointer_tool =
+            self.picker || self.sampler || self.loupe || drawing || self.ruler.active;
+        self.hover = None;
+        let (r, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        if !r.is_positive() {
+            return None;
+        }
+        let anchor = response.hover_pos().unwrap_or(r.center()) - r.center();
+        let ppp = ui.ctx().pixels_per_point();
+        let full = if dims.contains(&0) {
+            texture.size_vec2()
+        } else {
+            vec2(dims[0] as f32, dims[1] as f32)
+        };
+        let fit = (r.width() / full.x).min(r.height() / full.y);
+        if !pointer_tool && response.double_clicked() {
+            self.toggle_native();
+        }
+        if self.native {
+            let next = 1. / (fit * ppp);
+            if !pointer_tool && response.double_clicked() {
+                self.pan = anchor + (self.pan - anchor) * (next / self.zoom.max(1.));
+            }
+            self.zoom = next;
+        }
+        if response.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0. {
+                self.magnify((scroll * 0.004).exp(), anchor);
+            }
+        }
+        if !pointer_tool && response.dragged() {
+            self.pan += response.drag_delta();
+        }
+        if pointer_tool {
+            response
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::Crosshair);
+        } else if self.zoom > 1. {
+            response.clone().on_hover_cursor(egui::CursorIcon::Grab);
+        }
+        let size = if self.native {
+            full / ppp
+        } else {
+            full * fit * self.zoom.max(1.)
+        };
+        let range = (size - r.size()).max(Vec2::ZERO) * 0.5;
+        self.pan = self.pan.clamp(-range, range);
+        let mut origin = r.center() + self.pan - size * 0.5;
+        if self.native {
+            origin.x = (origin.x * ppp).round() / ppp;
+            origin.y = (origin.y * ppp).round() / ppp;
+        }
+        let painter = ui.painter_at(r);
+        let uv = Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
+        painter.image(
+            texture.id(),
+            Rect::from_min_size(origin, size),
+            uv,
+            C::WHITE,
+        );
+        let image_rect = Rect::from_min_size(origin, size);
+        self.sample_rect = Some(image_rect);
+        if let Some(pos) = response
+            .interact_pointer_pos()
+            .or_else(|| response.hover_pos())
+            .filter(|p| image_rect.contains(*p) && r.contains(*p))
+        {
+            let at = (pos - origin) / size;
+            self.hover = Some([at.x, at.y]);
+            if self.sampler && response.clicked() {
+                self.sample_at = self.hover;
+            }
+            if self.loupe && (response.is_pointer_button_down_on() || response.clicked()) {
+                self.center = self.hover;
+            }
+        }
+        let tools = |s: &mut Self, recipe: &mut Recipe, ui: &Ui| {
+            if !s.picker && !s.ruler.active {
+                return;
+            }
+            let Some(src) = original else { return };
+            let options = s.precision.unwrap_or_default();
+            let view = crate::precision::View {
+                image: image_rect,
+                bounds: r,
+                src,
+                recipe: *recipe,
+                options,
+            };
+            if s.picker {
+                if let Some([x, y]) = s.hover {
+                    let sample = view.paint(ui, vec2(x, y), true);
+                    if response.clicked() {
+                        s.picked = Some(sample);
+                        if sample.balance.is_some() && !options.stay {
+                            s.picker = false;
+                        }
+                    }
+                }
+            } else {
+                s.ruler.show(
+                    ui,
+                    &response,
+                    image_rect,
+                    &mut recipe.angle,
+                    dims,
+                    Some(&view),
+                );
+            }
+        };
+        // A two-tone alignment grid stays visible over shadows and highlights in either theme.
+        let overlay = || {
+            if !grid {
+                return;
+            }
+            let area = Rect::from_min_size(origin, size).intersect(r);
+            if !area.is_positive() {
+                return;
+            }
+            for stroke in [
+                egui::Stroke::new(2_f32, C::from_black_alpha(95)),
+                egui::Stroke::new(1_f32, C::from_white_alpha(150)),
+            ] {
+                for k in 1..12 {
+                    let f = k as f32 / 12.;
+                    painter.vline(area.left() + area.width() * f, area.y_range(), stroke);
+                    painter.hline(area.x_range(), area.top() + area.height() * f, stroke);
+                }
+            }
+        };
+        if !self.native || dims.contains(&0) || self.loupe {
+            overlay();
+            tools(self, recipe, ui);
+            if drawing {
+                crate::advanced::canvas(
+                    ui,
+                    &response,
+                    image_rect,
+                    recipe,
+                    &mut self.advanced_ui,
+                    source,
+                    original,
+                );
+            }
+            if !self.loupe || dims.contains(&0) {
+                return None;
+            }
+            let [u, v] = self.center.unwrap_or([0.5; 2]);
+            let power = 1u32 << self.power.min(2);
+            let edge = (loupe_size as f32)
+                .min(r.width().min(r.height()) - 10.)
+                .max(4.);
+            let count = (edge * ppp / power as f32).round().clamp(1., 2048.) as u32;
+            let (x, w) = loupe_axis(u, dims[0], count);
+            let (y, h) = loupe_axis(v, dims[1], count);
+            let region = [x, y, w, h];
+            let extent = vec2(w as f32, h as f32) * power as f32 / ppp;
+            let margin = (extent * 0.5).min(r.size() * 0.5);
+            let target = (origin + vec2(u, v) * size).clamp(r.min + margin, r.max - margin);
+            let dst = Rect::from_center_size(target, extent);
+            let tile = detail.filter(|(bounds, _)| *bounds == region);
+            if let Some((_, tile)) = tile {
+                painter.image(tile.id(), dst, uv, C::WHITE);
+            } else {
+                let crop = Rect::from_min_size(
+                    (vec2(x as f32, y as f32) / full).to_pos2(),
+                    vec2(w as f32, h as f32) / full,
+                );
+                painter.image(texture.id(), dst, crop, C::WHITE);
+            }
+            painter.rect_stroke(
+                dst.expand(1.),
+                3.,
+                (3_f32, C::BLACK),
+                egui::StrokeKind::Outside,
+            );
+            painter.rect_stroke(dst, 2., (1_f32, C::WHITE), egui::StrokeKind::Outside);
+            let caption = format!(
+                "{}%   ·   {}",
+                power * 100,
+                if tile.is_some() {
+                    "Native"
+                } else {
+                    "Loading…"
+                }
+            );
+            let text = painter.layout_no_wrap(caption, egui::FontId::proportional(11.), C::WHITE);
+            let at = dst.min + vec2(6., 5.);
+            painter.rect_filled(
+                Rect::from_min_size(at, text.size()).expand(4.),
+                2.,
+                C::from_black_alpha(200),
+            );
+            painter.galley(at, text, C::WHITE);
+            return Some(region);
+        }
+        let top = (r.min - origin) * ppp;
+        let bottom = (r.max - origin) * ppp;
+        let (x, w) = tile_axis(top.x, bottom.x, dims[0]);
+        let (y, h) = tile_axis(top.y, bottom.y, dims[1]);
+        let region = [x, y, w, h];
+        let caption = if let Some((_, tile)) = detail.filter(|(bounds, _)| *bounds == region) {
+            let start = origin + vec2(x as f32, y as f32) / ppp;
+            painter.image(
+                tile.id(),
+                Rect::from_min_size(start, vec2(w as f32, h as f32) / ppp),
+                uv,
+                C::WHITE,
+            );
+            if top.x.max(0.) + 2048. < bottom.x.min(full.x)
+                || top.y.max(0.) + 2048. < bottom.y.min(full.y)
+            {
+                "100%   ·   Native center   /   Preview edges"
+            } else {
+                "100%   ·   Native detail"
+            }
+        } else {
+            "100%   ·   Loading detail…"
+        };
+        overlay();
+        let label =
+            painter.layout_no_wrap(caption.into(), egui::FontId::proportional(12.), crate::fg());
+        let at = r.left_bottom() + vec2(12., -28.);
+        painter.rect_filled(
+            Rect::from_min_size(at, label.size()).expand(5.),
+            4.,
+            crate::panel(),
+        );
+        painter.galley(at, label, crate::fg());
+        if drawing {
+            crate::advanced::canvas(
+                ui,
+                &response,
+                image_rect,
+                recipe,
+                &mut self.advanced_ui,
+                source,
+                original,
+            );
+        }
+        tools(self, recipe, ui);
+        Some(region)
+    }
+}
+
+fn loupe_axis(at: f32, length: u32, count: u32) -> (u32, u32) {
+    let n = count.min(length);
+    let start = ((at * length as f32).round() as u32)
+        .saturating_sub(n / 2)
+        .min(length - n);
+    (start, n)
+}
+
+fn tile_axis(low: f32, high: f32, length: u32) -> (u32, u32) {
+    let start = (low.floor() as u32).min(length.saturating_sub(1));
+    let end = (high.ceil() as u32).min(length).max(start + 1);
+    let extent = end - start;
+    let count = extent.min(2048);
+    (start + (extent - count) / 2, count)
+}
+
+fn reset_value(label: &str) -> f32 {
+    match label {
+        "Radius" => Recipe::default().radius,
+        "Detail" => Recipe::default().detail,
+        _ => 0.,
+    }
+}
+fn diagnostic(label: &str) -> Option<Diagnostic> {
+    Some(match label {
+        "Whites" | "Highlights" | "Exposure" => Diagnostic::Whites,
+        "Shadows" | "Blacks" => Diagnostic::Blacks,
+        "Amount" => Diagnostic::Gray,
+        "Radius" | "Detail" => Diagnostic::Edges,
+        "Masking" => Diagnostic::Masking,
+        _ => return None,
+    })
+}
+fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f64, compact: bool) {
+    let number = |ui: &mut Ui, value: &mut f32| {
+        ui.add_sized(
+            [51., 18.],
+            egui::DragValue::new(value)
+                .speed(step)
+                .range(min..=max)
+                .fixed_decimals(if step < 1. { 2 } else { 0 }),
+        );
+    };
+    let title = |ui: &mut Ui, value: &mut f32| {
+        if ui
+            .add_sized(
+                [85., 18.],
+                egui::Label::new(label)
+                    .halign(Align::Min)
+                    .sense(Sense::click()),
+            )
+            .on_hover_text("Double-click the name to reset")
+            .double_clicked()
+        {
+            *value = reset_value(label);
+        }
+    };
+    if !compact {
+        ui.horizontal(|ui| {
+            title(ui, value);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| number(ui, value));
+        });
+    }
+    ui.horizontal(|ui| {
+        if compact {
+            title(ui, value);
+        }
+        ui.spacing_mut().interact_size.y = if compact { 18. } else { 12. };
+        ui.spacing_mut().slider_width =
+            (ui.available_width() - if compact { 58. } else { 0. }).max(60.);
+        let response = ui.add(
+            egui::Slider::new(value, min..=max)
+                .step_by(step)
+                .trailing_fill(false)
+                .show_value(false),
+        );
+        if ui.is_rect_visible(response.rect) && ui.is_enabled() {
+            let rect = response.rect;
+            let rail = rect.shrink2(vec2(rect.height() / 2., 0.));
+            let (left, right) = match label {
+                "Temperature" => (C::from_rgb(95, 155, 236), C::from_rgb(243, 211, 85)),
+                "Tint" => (C::from_rgb(99, 190, 118), C::from_rgb(216, 109, 211)),
+                _ => (crate::muted(), crate::fg()),
+            };
+            let painter = ui.painter();
+            painter.rect_filled(rect, 0., crate::panel());
+            let y = rail.center().y;
+            painter.hline(rail.left()..=rail.center().x, y, (2., left));
+            painter.hline(rail.center().x..=rail.right(), y, (2., right));
+            let x = egui::remap_clamp(*value, min..=max, rail.x_range());
+            let fill = if response.hovered() || response.has_focus() || response.dragged() {
+                crate::accent()
+            } else {
+                crate::fg()
+            };
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(x, y - 5.),
+                    egui::pos2(x - 5., y + 5.),
+                    egui::pos2(x + 5., y + 5.),
+                ],
+                fill,
+                (1., crate::bg()),
+            ));
+        }
+        // egui sliders use Sense::drag, so they do not emit Response::double_clicked.
+        if response.contains_pointer()
+            && ui.input(|i| {
+                i.pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+            })
+        {
+            *value = reset_value(label);
+        }
+        let help = if let Some(mode) = diagnostic(label) {
+            if response.is_pointer_button_down_on() && ui.input(|i| i.modifiers.alt) {
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new("camera-alt"), mode));
+            }
+            "Double-click to reset  ·  Alt / Option-drag for a diagnostic view"
+        } else {
+            "Double-click to reset"
+        };
+        response.clone().on_hover_text(help);
+        response
+            .widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), label));
+
+        if compact {
+            number(ui, value);
+        }
+    });
+}
+
+const PANELS: [&str; 5] = ["Light", "Color", "Geometry", "Optics", "Detail"];
+fn reset_group(r: Recipe, index: usize) -> Recipe {
+    let mut groups = [false; 6];
+    groups[index] = true;
+    r.merge(Recipe::default(), groups)
+}
+
+fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
+    let name = PANELS[index];
+    let reset = reset_group(*r, index);
+    ui.spacing_mut().item_spacing = vec2(5., 2.);
+    let compact = state.compact || ui.ctx().screen_rect().height() < 810.;
+    let slider = |ui: &mut Ui, label: &str, v: &mut f32, min, max, step| {
+        slider(ui, label, v, min, max, step, compact)
+    };
+    match index {
+        0 => {
+            slider(ui, "Exposure", &mut r.exposure, -5., 5., 0.05);
+            slider(ui, "Contrast", &mut r.contrast, -100., 100., 1.);
+            slider(ui, "Highlights", &mut r.highlights, -100., 100., 1.);
+            slider(ui, "Shadows", &mut r.shadows, -100., 100., 1.);
+            slider(ui, "Whites", &mut r.whites, -100., 100., 1.);
+            slider(ui, "Blacks", &mut r.blacks, -100., 100., 1.);
+        }
+        1 => {
+            slider(ui, "Temperature", &mut r.temperature, -100., 100., 1.);
+            slider(ui, "Tint", &mut r.tint, -100., 100., 1.);
+            slider(ui, "Vibrance", &mut r.vibrance, -100., 100., 1.);
+            slider(ui, "Saturation", &mut r.saturation, -100., 100., 1.);
+        }
+        4 => {
+            ui.horizontal(|ui| {
+                ui.strong("Sharpening");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .selectable_label(state.native, "Inspect at 100%")
+                        .on_hover_text(crate::hotkeys::tool_hint(
+                            ui.ctx(),
+                            "Toggle native detail   Z",
+                        ))
+                        .clicked()
+                    {
+                        state.toggle_native();
+                    }
+                });
+            });
+            slider(ui, "Amount", &mut r.sharpening, 0., 150., 1.);
+            slider(ui, "Radius", &mut r.radius, 0.5, 3., 0.1);
+            slider(ui, "Detail", &mut r.detail, 0., 100., 1.);
+            slider(ui, "Masking", &mut r.masking, 0., 100., 1.);
+            ui.add_space(4.);
+            ui.strong("Noise Reduction");
+            slider(ui, "Luminance", &mut r.luminance, 0., 100., 1.);
+            slider(ui, "Color", &mut r.chroma, 0., 100., 1.);
+        }
+        3 => {
+            ui.strong("Manual lens corrections");
+            slider(ui, "Distortion", &mut r.distortion, -100., 100., 1.);
+            ui.small("Move right for barrel distortion, left for pincushion.");
+            slider(ui, "Vignette", &mut r.vignette, -100., 100., 1.);
+            ui.small("Positive values lighten the corners.");
+            ui.add_space(4.);
+            ui.strong("Chromatic Aberration");
+            slider(ui, "Red shift", &mut r.ca_red, -100., 100., 1.);
+            slider(ui, "Blue shift", &mut r.ca_blue, -100., 100., 1.);
+            ui.small("Inspect high-contrast edges near corners at 100%.");
+        }
+        _ => {
+            ui.strong("Auto straighten");
+            ui.horizontal_wrapped(|ui| {
+                for (name, mode) in [
+                    ("Level", Axis::Horizontal),
+                    ("Vertical", Axis::Vertical),
+                    ("Both", Axis::Both),
+                ] {
+                    if ui
+                        .button(name)
+                        .on_hover_text("Find strong lines and adjust the straighten angle")
+                        .clicked()
+                    {
+                        state.auto_angle = Some(mode);
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Crop tool   C").clicked() {
+                    state.framing = Some(crate::crop::Workspace::new(crate::crop::Mode::Crop, *r));
+                }
+                if ui.button("Guided perspective").clicked() {
+                    state.framing = Some(crate::crop::Workspace::new(crate::crop::Mode::Guide, *r));
+                }
+            });
+            ui.strong("Perspective");
+            slider(ui, "Vertical", &mut r.vertical, -100., 100., 1.);
+            slider(ui, "Horizontal", &mut r.horizontal, -100., 100., 1.);
+            ui.small("Press G for an alignment grid.");
+            ui.add_space(4.);
+            ui.strong("Crop & Straighten");
+            if ui
+                .selectable_label(state.ruler.active, "Straighten tool   A")
+                .on_hover_text("Click two points or drag along an edge")
+                .clicked()
+            {
+                state.toggle_ruler();
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Rotate left").clicked() {
+                    r.turns = (r.turns + 3) % 4;
+                }
+                if ui.button("Rotate right").clicked() {
+                    r.turns = (r.turns + 1) % 4;
+                }
+                ui.small(format!("{}°", u16::from(r.turns) * 90));
+            });
+            slider(ui, "Straighten", &mut r.angle, -45., 45., 0.1);
+            ui.small("Trim each edge (%)");
+            for (i, label) in ["Left", "Top", "Right", "Bottom"].into_iter().enumerate() {
+                let limit = (98.99 - r.crop[(i + 2) % 4] * 100.).max(0.01);
+                let value = &mut r.crop[i];
+                let mut percent = *value * 100.;
+                slider(ui, label, &mut percent, 0., limit, 0.1);
+                if percent != *value * 100. {
+                    *value = percent / 100.;
+                }
+            }
+            if ui.button("Reset crop and rotation").clicked() {
+                r.crop = [0.; 4];
+                r.turns = 0;
+                r.angle = 0.;
+            }
+        }
+    }
+    if ui
+        .add_enabled(
+            *r != reset,
+            egui::Button::new(format!("Reset {name}")).small(),
+        )
+        .clicked()
+    {
+        *r = reset;
+    }
+}
+
+impl develop::Editor {
+    fn history_panel(&mut self, ui: &mut Ui) {
+        self.snapshot_controls(ui);
+        ui.add_space(6.);
+        ui.small(
+            "Recall a saved edit. Done saves the result. Undo restores the previous settings.",
+        );
+        ui.separator();
+        if ui
+            .selectable_label(self.recipe == Recipe::default(), "Original")
+            .clicked()
+        {
+            self.recipe = Recipe::default();
+            self.before = false;
+        }
+        if self.versions.is_empty() {
+            ui.small("No saved versions yet.");
+        }
+        for (i, &version) in self.versions.iter().enumerate().rev() {
+            let title = format!(
+                "Version {}     {:+.2} EV     Contrast {:+.0}",
+                i + 1,
+                version.exposure,
+                version.contrast
+            );
+            if ui.selectable_label(self.recipe == version, title).clicked() {
+                self.recipe = version;
+                self.before = false;
+            }
+        }
+    }
+
+    fn sync_panel(&mut self, ui: &mut Ui) {
+        ui.add_space(6.);
+        ui.label(format!("{} other selected photos", self.sync_count));
+        ui.small("Done copies the checked groups to the other photos. Unchecked settings stay unchanged.");
+        ui.separator();
+        for (field, title, help) in [
+            (0, "Light", "Exposure, contrast and tonal range"),
+            (1, "Color", "White balance, vibrance and saturation"),
+            (5, "Advanced", "Curves, colour grading, effects and masks"),
+            (4, "Detail", "Sharpening and noise reduction"),
+            (
+                3,
+                "Optics",
+                "Distortion, chromatic aberration and vignetting",
+            ),
+            (
+                2,
+                "Geometry",
+                "Perspective, crop, rotation and straightening",
+            ),
+        ] {
+            ui.checkbox(&mut self.sync[field], title);
+            ui.small(help);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button("Select all").clicked() {
+                self.sync.fill(true);
+            }
+            if ui.button("Clear").clicked() {
+                self.sync.fill(false);
+            }
+        });
+    }
+
+    fn recipe_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("Presets", |ui| {
+            self.preset_ui(ui);
+            ui.separator();
+            if ui.button("Load settings…").clicked() {
+                ui.close_menu();
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Grainstride settings", &["json"])
+                    .pick_file()
+                {
+                    self.import_recipe(path);
+                    self.before = false;
+                }
+            }
+            if ui.button("Save settings as…").clicked() {
+                ui.close_menu();
+                let stem = self.file.file_stem().unwrap_or_default().to_string_lossy();
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Grainstride settings", &["json"])
+                    .set_file_name(format!("{stem}.grainstride.json"))
+                    .save_file()
+                {
+                    self.export_recipe(path);
+                }
+            }
+        });
+    }
+
+    fn clipping_buttons(&mut self, ui: &mut Ui) {
+        let start = ui.next_widget_position();
+        let width = ui.available_width();
+        let height = if ui.ctx().screen_rect().height() < 680. {
+            57.
+        } else {
+            92.
+        };
+        self.hist.draw(ui, height);
+        if self.texture.is_some() && !self.exporting && !self.output.visible() {
+            histogram::edit(
+                ui,
+                Rect::from_min_size(start, vec2(width, height)),
+                &mut self.recipe,
+            );
+        }
+        let clipped = self.hist.clipped();
+        for (i, label) in ["Shadow clipping", "Highlight clipping"].iter().enumerate() {
+            let x = if i == 0 {
+                start.x + 2.
+            } else {
+                start.x + width - 24.
+            };
+            let rect = Rect::from_min_size(egui::pos2(x, start.y + 2.), vec2(22., 20.));
+            let hit = ui
+                .interact(rect, ui.id().with(label), Sense::click())
+                .on_hover_text(format!(
+                    "{label}  ·  {}  ·  {} toggles both",
+                    if clipped[i] {
+                        "Clipped pixels detected"
+                    } else {
+                        "No clipping"
+                    },
+                    crate::hotkeys::hint(ui.ctx(), true, "J")
+                ));
+            hit.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::Checkbox,
+                    true,
+                    self.clipping[i],
+                    *label,
+                )
+            });
+            if hit.clicked() {
+                self.clipping[i] = !self.clipping[i];
+            }
+            let paint = ui.painter();
+            let c = if i == 0 {
+                C::from_rgb(60, 125, 255)
+            } else {
+                C::from_rgb(245, 67, 61)
+            };
+            let color = if self.clipping[i] {
+                c
+            } else if hit.hovered() {
+                fg()
+            } else {
+                muted()
+            };
+            paint.rect_filled(rect, 2., panel());
+            paint.rect_stroke(
+                rect,
+                2.,
+                (if self.clipping[i] { 2_f32 } else { 1_f32 }, color),
+                egui::StrokeKind::Inside,
+            );
+            let ctr = rect.center();
+            paint.add(egui::Shape::convex_polygon(
+                vec![ctr + vec2(-6., 4.), ctr + vec2(6., 4.), ctr + vec2(0., -5.)],
+                if clipped[i] { color } else { C::TRANSPARENT },
+                (1_f32, color),
+            ));
+        }
+    }
+    fn toggle_clipping(&mut self) {
+        self.clipping = [!self.clipping.iter().all(|b| *b); 2];
+    }
+    fn toggle_loupe(&mut self) {
+        self.state.ruler.clear();
+        self.state.loupe = !self.state.loupe;
+        self.state.advanced_ui.stop();
+        self.state.picker = false;
+        self.state.sampler = false;
+        if self.state.loupe {
+            self.state.native = false;
+            self.state.zoom = 1.;
+            self.state.pan = Vec2::ZERO;
+        }
+    }
+    fn toggle_picker(&mut self) {
+        self.state.ruler.clear();
+        self.state.sampler = false;
+        self.before = false;
+        self.state.picker = !self.state.picker;
+        self.state.advanced_ui.stop();
+        self.state.loupe = false;
+    }
+    pub fn ui(&mut self, ctx: &egui::Context) -> bool {
+        self.restore_pins();
+        self.state.layout.load();
+        if let Some(workspace) = self.state.framing.as_mut()
+            && let Some(src) = self.original.as_ref()
+        {
+            self.region = None;
+            let previous = self.recipe;
+            if workspace.ui(ctx, src, &self.versions, &mut self.recipe) {
+                self.state.framing = None;
+                if previous != self.recipe {
+                    self.state.dragging = false;
+                    self.state.record(previous, false);
+                    self.state.fit();
+                    self.before = false;
+                }
+                ctx.request_repaint();
+            }
+            return false;
+        }
+        let mut close = false;
+        let mut done = false;
+        let mut export = false;
+        let modal = self.output.visible();
+        let ready = self.texture.is_some() && !self.exporting && !modal;
+        let mut automatic = false;
+        if !self.state.initialized
+            && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("tools")
+        {
+            self.show_detail = true;
+            self.toggle_loupe();
+            self.clipping = [true; 2];
+        }
+        if !ctx.wants_keyboard_input() && !self.exporting && !modal {
+            ctx.input(|i| {
+                if i.key_pressed(Key::Escape) {
+                    if self.state.picker
+                        || self.state.sampler
+                        || self.state.loupe
+                        || self.state.ruler.active
+                        || self.state.advanced_ui.drawing()
+                    {
+                        self.state.ruler.clear();
+                        self.state.picker = false;
+                        self.state.sampler = false;
+                        self.state.loupe = false;
+                        self.state.advanced_ui.stop();
+                    } else {
+                        close = true;
+                    }
+                }
+                if i.modifiers.command {
+                    if i.key_pressed(Key::Z) || i.key_pressed(Key::Y) {
+                        self.state
+                            .step(&mut self.recipe, i.modifiers.shift || i.key_pressed(Key::Y));
+                        self.before = false;
+                    }
+                    if i.key_pressed(Key::S) {
+                        export = ready;
+                    }
+                    if i.key_pressed(Key::Num1) {
+                        self.state.loupe = false;
+                        self.state.native = true;
+                    }
+                    if i.key_pressed(Key::Num0) {
+                        self.state.fit();
+                    }
+                } else if i.key_pressed(Key::Backslash) || i.key_pressed(Key::P) {
+                    self.before = !self.before;
+                } else if i.key_pressed(Key::Z) {
+                    self.state.toggle_native();
+                } else if i.key_pressed(Key::G) {
+                    self.show_grid = !self.show_grid;
+                } else if i.key_pressed(Key::J) {
+                    self.toggle_clipping();
+                } else if i.key_pressed(Key::A) {
+                    self.state.toggle_ruler();
+                    self.before = false;
+                } else if i.key_pressed(Key::C) && ready {
+                    self.state.framing = Some(crate::crop::Workspace::new(
+                        crate::crop::Mode::Crop,
+                        self.recipe,
+                    ));
+                } else if i.key_pressed(Key::W) {
+                    self.toggle_picker();
+                } else if i.key_pressed(Key::L) {
+                    self.toggle_loupe();
+                } else if i.key_pressed(Key::Enter) && !self.state.ruler.active {
+                    done = ready;
+                }
+                if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+                    self.state.magnify(1.25, Vec2::ZERO);
+                } else if i.key_pressed(Key::Minus) {
+                    self.state.magnify(0.8, Vec2::ZERO);
+                }
+            });
+        }
+        let raw = decode::raw(&self.file);
+        let frame = egui::Frame::NONE.fill(crate::panel()).inner_margin(10.);
+
+        done |= std::mem::take(&mut self.roll.done);
+        close |= std::mem::take(&mut self.roll.close);
+        export |= std::mem::take(&mut self.roll.export);
+        let previous = self.recipe;
+        if self.roll.command == Some(8) {
+            self.roll.command = None;
+            automatic = ready;
+        }
+        self.chrome(ctx);
+        egui::SidePanel::right("raw_edit")
+            .default_width(318.)
+            .width_range(285.0..=475.)
+            .frame(frame)
+            .show(ctx, |ui| {
+                self.edit_panel(ui, ready, raw, &mut automatic);
+            });
+        if automatic {
+            self.auto_tone();
+        }
+        if self.state.framing.is_some() {
+            self.state.ruler.clear();
+            self.state.picker = false;
+            self.state.sampler = false;
+            self.state.loupe = false;
+            self.state.advanced_ui.stop();
+            ctx.request_repaint();
+        }
+        if let Some(axis) = self.state.auto_angle.take() {
+            self.state.ruler.clear();
+            self.straighten(axis);
+        }
+        if self.state.tab != 3 {
+            self.state.advanced_ui.stop();
+        }
+        if self.recipe.turns != previous.turns {
+            self.state.ruler.clear();
+        }
+        if self.state.advanced_ui.drawing() {
+            self.state.ruler.clear();
+            self.state.loupe = false;
+            self.state.picker = false;
+            self.state.sampler = false;
+        }
+        let diagnostic = ctx.data_mut(|d| {
+            let id = egui::Id::new("camera-alt");
+            let mode = d.get_temp::<Diagnostic>(id);
+            d.remove::<Diagnostic>(id);
+            mode
+        });
+        self.diagnostic = if self.state.tab == 3 && self.state.advanced_ui.dust() && !self.before {
+            Diagnostic::Edges
+        } else if self.alt_preview {
+            diagnostic.unwrap_or(Diagnostic::Normal)
+        } else {
+            Diagnostic::Normal
+        };
+        egui::CentralPanel::default()
+            .frame(frame.fill(crate::bg()).inner_margin(18.))
+            .show(ctx, |ui| {
+                if let Some(t) = &self.texture {
+                    self.region = self.state.canvas(
+                        ui,
+                        Canvas {
+                            texture: t,
+                            dims: self.dimensions,
+                            grid: self.show_grid,
+                            detail: self.detail.as_ref(),
+                            recipe: &mut self.recipe,
+                            source: self.source,
+                            original: self.original.as_deref(),
+                            loupe_size: self.loupe_size,
+                        },
+                    );
+                    if self.state.sampler
+                        && let Some(r) = self.state.sample_rect
+                    {
+                        let painter = ui.painter_at(ui.max_rect());
+                        for (i, &uv) in self.roll.pins.iter().enumerate() {
+                            let point = r.min + egui::vec2(uv[0], uv[1]) * r.size();
+                            painter.circle_stroke(point, 4., (1.5, C::WHITE));
+                            painter.circle_filled(point + vec2(10., -10.), 9., C::BLACK);
+                            painter.text(
+                                point + vec2(10., -10.),
+                                egui::Align2::CENTER_CENTER,
+                                (i + 1).to_string(),
+                                egui::FontId::proportional(11.),
+                                C::WHITE,
+                            );
+                        }
+                    }
+                } else {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(&self.status);
+                    });
+                }
+            });
+        if let Some(uv) = self.state.sample_at.take()
+            && self.roll.pins.len() < 9
+        {
+            self.roll.pins.push(uv);
+            self.save_pins();
+        }
+        if let Some(sample) = self.state.picked.take()
+            && ready
+        {
+            self.pick_white(sample);
+        }
+        self.sync_chart(&previous);
+        if self.recipe != previous {
+            self.before = false;
+            self.state
+                .record(previous, ctx.input(|i| i.pointer.primary_down()));
+        } else if !ctx.input(|i| i.pointer.primary_down()) {
+            self.state.dragging = false;
+        }
+        if export && ready {
+            self.state.ruler.clear();
+            self.output.open(&self.defaults);
+            done = false;
+            close = false;
+        }
+        if done && ready {
+            match self.save() {
+                Ok(()) => close = true,
+                Err(e) => {
+                    self.status = e;
+                    close = false;
+                }
+            }
+        }
+        close && !self.exporting && !self.output.visible()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn loupe_clamps_and_slider_defaults() {
+        assert_eq!(loupe_axis(0., 900, 200), (0, 200));
+        assert_eq!(loupe_axis(1., 900, 200), (700, 200));
+        assert_eq!(loupe_axis(0.5, 50, 128), (0, 50));
+        assert_eq!(reset_value("Whites"), 0.);
+        assert_eq!(reset_value("Radius"), 1.);
+        assert_eq!(reset_value("Detail"), 25.);
+        assert!(matches!(diagnostic("Blacks"), Some(Diagnostic::Blacks)));
+        assert!(matches!(diagnostic("Masking"), Some(Diagnostic::Masking)));
+    }
+    #[test]
+    fn alt_drag_and_track_double_click() {
+        let ctx = egui::Context::default();
+        let pos = egui::pos2(135., 36.);
+        let mut value = 23.;
+        let mut frame = |time: f64, pressed: Option<bool>| {
+            let modifiers = egui::Modifiers::ALT;
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                });
+            }
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(350., 100.))),
+                    time: Some(time),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        slider(ui, "Whites", &mut value, -100., 100., 1., false);
+                    });
+                },
+            );
+            value
+        };
+        frame(0., None);
+        assert!(frame(0.1, Some(true)) < 0.);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<Diagnostic>(egui::Id::new("camera-alt"))),
+            Some(Diagnostic::Whites)
+        );
+        frame(0.13, Some(false));
+        frame(0.18, Some(true));
+        assert_eq!(frame(0.21, Some(false)), 0.);
+    }
+    #[test]
+    fn filmstrip_preserves_the_panel_without_copying_history() {
+        let mut current = State {
+            tab: 3,
+            compact: true,
+            initialized: true,
+            ..Default::default()
+        };
+        current.advanced_ui.open(2);
+        current.undo.push(Recipe::default());
+        current.picker = true;
+        let mut next = State::default();
+        next.inherit_panels(&mut current);
+        assert!(next.compact && next.initialized);
+        assert_eq!((next.tab, next.advanced_ui.section()), (3, 2));
+        assert!(!next.picker && next.undo.is_empty());
+        assert_eq!(current.undo.len(), 1);
+    }
+    #[test]
+    fn group_resets_are_independent() {
+        let edit = Recipe {
+            sharpening: 65.,
+            radius: 2.5,
+            detail: 44.,
+            chroma: 15.,
+            vertical: 14.,
+            distortion: -37.,
+            exposure: 1.,
+            ..Default::default()
+        };
+        let result = reset_group(edit, 4);
+        assert_eq!(result.radius, 1.);
+        assert_eq!(result.detail, 25.);
+        assert_eq!(result.sharpening, 0.);
+        assert_eq!(result.chroma, 0.);
+        assert_eq!(result.vertical, 14.);
+        assert_eq!(result.distortion, -37.);
+        assert_eq!(reset_group(edit, 3).distortion, 0.);
+        assert_eq!(reset_group(edit, 2).vertical, 0.);
+        assert_eq!((0..PANELS.len()).fold(edit, reset_group), Recipe::default());
+    }
+
+    #[test]
+    fn detail_region_clamps_at_edges_and_centers_large_views() {
+        assert_eq!(tile_axis(-400., 810., 640), (0, 640));
+        assert_eq!(tile_axis(16.1, 980.3, 720), (16, 704));
+        assert_eq!(tile_axis(0., 4096., 6000), (1024, 2048));
+        assert_eq!(tile_axis(5990., 7000., 6000), (5990, 10));
+    }
+    #[test]
+    fn drag_is_one_change_and_new_change_clears_redo() {
+        let mut state = State::default();
+        let mut recipe = Recipe::default();
+        state.record(recipe, true);
+        recipe.exposure = 0.5;
+        state.record(recipe, true);
+        recipe.exposure = 1.;
+        state.step(&mut recipe, false);
+        assert_eq!(recipe.exposure, 0.);
+        state.step(&mut recipe, true);
+        assert_eq!(recipe.exposure, 1.);
+        state.step(&mut recipe, false);
+        state.record(recipe, false);
+        assert!(state.redo.is_empty());
+    }
+}

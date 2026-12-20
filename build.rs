@@ -1,0 +1,44 @@
+use std::{env, fs, path::PathBuf};
+fn main() {
+    let mut shim = cc::Build::new();
+    shim.file("src/metadata.c");
+    println!("cargo:rerun-if-changed=src/metadata.c");
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
+        let base = PathBuf::from(
+            env::var_os("LIBRAW_DIR").unwrap_or_else(|| "vendor/LibRaw-0.22.3".into()),
+        )
+        .canonicalize()
+        .expect("Run setup.ps1 first");
+        shim.include(base.to_string_lossy().trim_start_matches(r"\\?\"));
+        println!("cargo:rerun-if-env-changed=LIBRAW_DIR");
+        println!("cargo:rerun-if-changed={}", base.display());
+        println!(
+            "cargo:rustc-link-search=native={}",
+            base.join("lib").display()
+        );
+        println!("cargo:rustc-link-lib=dylib=libraw");
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        let dir = out
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|s| s == "build"))
+            .unwrap()
+            .parent()
+            .unwrap();
+        for dest in [dir.to_owned(), dir.join("deps")] {
+            fs::create_dir_all(&dest).unwrap();
+            let src = base.join("bin/libraw.dll");
+            let dll = dest.join("libraw.dll");
+            if fs::read(&dll).ok().as_ref() != Some(&fs::read(&src).unwrap()) {
+                fs::copy(src, dll).unwrap();
+            }
+        }
+    } else {
+        println!("cargo:rustc-link-lib=raw");
+    }
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux" {
+        shim.file("src/scaled_linux.c");
+        println!("cargo:rerun-if-changed=src/scaled_linux.c");
+        println!("cargo:rustc-link-lib=jpeg");
+    }
+    shim.compile("grainstride_metadata");
+}

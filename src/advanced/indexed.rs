@@ -1,0 +1,105 @@
+//! Preserve slot positions, including hidden masks and incomplete drafts.
+//! Rendering still uses the fixed-size Advanced value.
+use super::{Advanced, Finish, Mask, Spot};
+#[derive(PartialEq)]
+pub(crate) struct Compact {
+    curves: [[i16; 9]; 4],
+    mixer: [[i8; 3]; 8],
+    grade: [[i16; 2]; 3],
+    global: [i16; 2],
+    lightness: [i8; 4],
+    balance: i8,
+    blend_offset: i8,
+    effects: [i8; 3],
+    finish: Finish,
+    masks: Box<[(usize, Mask)]>,
+    spots: Box<[(usize, Spot)]>,
+}
+fn sparse<T: Default + PartialEq>(values: impl Iterator<Item = T>) -> Box<[(usize, T)]> {
+    let neutral = T::default();
+    values
+        .enumerate()
+        .filter(|(_, slot)| *slot != neutral)
+        .collect()
+}
+impl From<Advanced> for Compact {
+    fn from(a: Advanced) -> Self {
+        let Advanced {
+            curves,
+            mixer,
+            grade,
+            global,
+            lightness,
+            balance,
+            blend_offset,
+            effects,
+            finish,
+            masks,
+            more,
+            spots,
+        } = a;
+        Self {
+            curves,
+            mixer,
+            grade,
+            global,
+            lightness,
+            balance,
+            blend_offset,
+            effects,
+            finish,
+            masks: sparse(masks.into_iter().chain(more)),
+            spots: sparse(spots.into_iter()),
+        }
+    }
+}
+impl Compact {
+    pub(crate) fn expand(&self) -> Advanced {
+        let mut a = Advanced {
+            curves: self.curves,
+            mixer: self.mixer,
+            grade: self.grade,
+            global: self.global,
+            lightness: self.lightness,
+            balance: self.balance,
+            blend_offset: self.blend_offset,
+            effects: self.effects,
+            finish: self.finish,
+            masks: Default::default(),
+            more: Default::default(),
+            spots: Default::default(),
+        };
+        for &(i, v) in &self.masks {
+            if i < a.masks.len() {
+                a.masks[i] = v;
+            } else {
+                a.more[i - a.masks.len()] = v;
+            }
+        }
+        for &(i, v) in &self.spots {
+            a.spots[i] = v;
+        }
+        a
+    }
+}
+#[test]
+fn sparse_edits_preserve_hidden_masks_and_independent_sources() {
+    let mut a = Advanced::default();
+    a.curves[2][4] = -4;
+    a.balance = 15;
+    let color = Compact::from(a);
+    assert!(color.masks.is_empty() && color.spots.is_empty());
+    assert_eq!(color.expand(), a);
+    assert!(size_of::<Compact>() < 256);
+    a.masks[1].hidden = true;
+    a.more[3].name[0] = b'A';
+    a.spots[2].from = Some([400, 10]);
+    a.spots[2].to = Some([3000, 3500]);
+    a.spots[2].used = 1;
+    a.spots[2].path[0] = [12000, 5000];
+    a.spots[2].source = Some([[100, 300]; 12]);
+    let stored = Compact::from(a);
+    assert_eq!((stored.masks.len(), stored.spots.len()), (2, 1));
+    assert_eq!(stored.expand(), a);
+    println!("COLOR_BYTES {}", size_of::<Compact>());
+}

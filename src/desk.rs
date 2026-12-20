@@ -1,0 +1,2174 @@
+use super::*;
+#[path = "desk_actions.rs"]
+mod actions;
+#[path = "maintenance.rs"]
+mod maintenance;
+#[path = "productivity.rs"]
+mod productivity;
+use crate::browser_ui::edited_badge;
+use actions::Slides;
+use egui::{Key, Modifiers, Ui, vec2};
+use hotkeys::TabAction;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+pub fn db() -> Result<Connection, String> {
+    catalog::open(&catalog::location().ok_or("No catalog location")?)
+}
+pub fn get<T: serde::de::DeserializeOwned + Default>(c: &Connection, k: &str) -> Result<T, String> {
+    let v: Option<String> = c
+        .query_row("SELECT v FROM browser04 WHERE k=?", [k], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match v {
+        Some(v) => serde_json::from_str(&v).map_err(|e| e.to_string()),
+        None => Ok(T::default()),
+    }
+}
+pub fn put(c: &Connection, k: &str, v: &impl Serialize) -> Result<(), String> {
+    let s = serde_json::to_string(v).map_err(|e| e.to_string())?;
+    c.execute("INSERT OR REPLACE INTO browser04 VALUES (?,?)", [k, &s])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Layout {
+    preset: Workspace,
+    captions: Captions,
+    details: bool,
+    dock: dock::Dock,
+    focus: bool,
+    film: bool,
+    hidden: bool,
+    edge: f32,
+}
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            preset: Default::default(),
+            captions: Default::default(),
+            dock: Default::default(),
+            details: false,
+            focus: false,
+            film: false,
+            hidden: false,
+            edge: 155.,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Captions {
+    pub order: order::Order,
+    pub columns: Vec<usize>,
+    pub only: bool,
+    pub filename: bool,
+    pub badges: bool,
+    pub extra: Caption,
+}
+impl Default for Captions {
+    fn default() -> Self {
+        Self {
+            order: Default::default(),
+            columns: vec![0, 1],
+            only: false,
+            filename: true,
+            badges: true,
+            extra: Caption::None,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Caption {
+    None,
+    Folder,
+    Format,
+    Keywords,
+    Camera,
+    Label,
+}
+impl Captions {
+    fn ui(&mut self, ui: &mut Ui, keys: &crate::hotkeys::Keys) {
+        ui.checkbox(
+            &mut self.only,
+            format!("Thumbnails Only   {}", keys.tab_hint(TabAction::Thumbnails)),
+        );
+        ui.checkbox(&mut self.filename, "Show filenames");
+        ui.checkbox(&mut self.badges, "Show ratings, labels and edit badges");
+        order::columns_ui(ui, &mut self.columns);
+        ui.label("Additional line below each thumbnail");
+        ui.horizontal_wrapped(|ui| {
+            for (v, s) in [
+                (Caption::None, "None"),
+                (Caption::Folder, "Folder"),
+                (Caption::Format, "File type"),
+                (Caption::Keywords, "Keywords"),
+                (Caption::Camera, "Camera / lens / time"),
+                (Caption::Label, "Label"),
+            ] {
+                ui.selectable_value(&mut self.extra, v, s);
+            }
+        });
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraPrefs {
+    pub compact: bool,
+    pub filenames: bool,
+    pub shadows: bool,
+    pub highlights: bool,
+    pub alt_preview: bool,
+    pub loupe_size: u32,
+    pub show_detail: bool,
+    pub show_optics: bool,
+    pub show_grid: bool,
+    pub gpu: bool,
+    pub clipping: bool,
+    pub adaptive: bool,
+    pub edge: u32,
+}
+impl Default for CameraPrefs {
+    fn default() -> Self {
+        Self {
+            shadows: false,
+            compact: false,
+            filenames: false,
+            highlights: false,
+            alt_preview: true,
+            loupe_size: 300,
+            show_detail: false,
+            show_optics: false,
+            show_grid: false,
+            gpu: true,
+            clipping: false,
+            adaptive: true,
+            edge: 1600,
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Prefs {
+    import: ingest::Defaults,
+    slides: Slides,
+    monitor: Option<PathBuf>,
+    keys: hotkeys::Keys,
+    startup: u8,
+    output_defaults: output::Defaults,
+    appearance: theme::Appearance,
+    camera: CameraPrefs,
+    layout: Layout,
+    pairs: bool,
+    ram: usize,
+    ahead: usize,
+    disk: bool,
+    disk_gib: u64,
+    #[serde(skip)]
+    xmp: bool,
+}
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            import: Default::default(),
+            monitor: None,
+            keys: Default::default(),
+            startup: 1,
+            slides: Slides::default(),
+            output_defaults: Default::default(),
+            appearance: Default::default(),
+            camera: Default::default(),
+            layout: Layout::default(),
+            pairs: false,
+            ram: speed::DEFAULT_MIB,
+            ahead: 2,
+            disk: true,
+            disk_gib: 3,
+            xmp: true,
+        }
+    }
+}
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Tab {
+    #[serde(default)]
+    scroll: f32,
+    folder: PathBuf,
+    target: Option<PathBuf>,
+    recursive: bool,
+    filter: organize::Filter,
+    layout: Layout,
+}
+#[derive(Default)]
+pub struct Desk {
+    pub(crate) panel_rects: [Option<egui::Rect>; 4],
+    pub(crate) maximized: Option<Maximized>,
+    pub scrub: Option<PathBuf>,
+    pub scroll: f32,
+    pub restore: Option<f32>,
+    closed: Vec<Tab>,
+    pub tools: productivity::Tools,
+    pub maintenance: maintenance::Maintenance,
+    slides: Slides,
+    recent: Vec<PathBuf>,
+    playing: Option<Instant>,
+    paused: bool,
+    monitor: Option<PathBuf>,
+    pub keys: hotkeys::Keys,
+    startup: u8,
+    pub output_defaults: output::Defaults,
+    pub export_dialog: output::Dialog,
+    pub(crate) export_job: Option<(PathBuf, Vec<PathBuf>, develop::Recipe)>,
+    preset: Workspace,
+    appearance: theme::Appearance,
+    pub camera: CameraPrefs,
+    disk_gib: u64,
+    pub popup: context::ImageMenu,
+    pub multi: BTreeSet<PathBuf>,
+    pub anchor: Option<usize>,
+    first: Option<PathBuf>,
+    pub hidden: bool,
+    pub return_focus: bool,
+    pub panel_key: bool,
+    focus_search: bool,
+    pub film: bool,
+    pub details: bool,
+    pub captions: Captions,
+    pairs: bool,
+    pub manual: Vec<Vec<PathBuf>>,
+    pub groups: HashMap<PathBuf, Arc<Vec<PathBuf>>>,
+    pub expanded: HashSet<PathBuf>,
+    tabs: Vec<Tab>,
+    tab: usize,
+    layouts: Vec<(String, Layout)>,
+    layout_name: String,
+    current: usize,
+    pub compare: compare::Comparison,
+    pub rename: rename::Dialog,
+    draft: Option<Prefs>,
+    section: usize,
+    search: String,
+    pub message: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Maximized {
+    Content,
+    Group(usize),
+}
+impl Desk {
+    fn maximize_at(&mut self, pos: Option<egui::Pos2>) {
+        if self.maximized.take().is_none() {
+            self.maximized = Some(
+                pos.and_then(|p| {
+                    self.panel_rects
+                        .iter()
+                        .position(|rect| rect.is_some_and(|r| r.contains(p)))
+                })
+                .map_or(Maximized::Content, Maximized::Group),
+            );
+        }
+    }
+    fn display_stack(&mut self, current: Option<&Path>, open: bool, all: bool) -> bool {
+        if all {
+            if open {
+                self.expanded.extend(self.groups.keys().cloned());
+            } else {
+                self.expanded.clear();
+            }
+            return true;
+        }
+        let Some(p) = current.filter(|p| self.groups.contains_key(*p)) else {
+            return false;
+        };
+        if self.expanded.contains(p) != open {
+            self.toggle_group(p);
+        }
+        true
+    }
+    pub(crate) fn grid_scroll(&self) -> f32 {
+        self.restore.unwrap_or(self.scroll)
+    }
+    pub(crate) fn restore_grid(
+        &mut self,
+        ready: bool,
+        settled: bool,
+        interacted: bool,
+    ) -> Option<f32> {
+        if interacted {
+            self.restore = None;
+        }
+        if !ready {
+            return None;
+        }
+        if settled {
+            self.restore.take()
+        } else {
+            self.restore
+        }
+    }
+    pub fn appearance_preview(&self, settings: bool) -> theme::Appearance {
+        if settings && let Some(p) = &self.draft {
+            return p.appearance;
+        }
+        self.appearance
+    }
+    pub fn clear_folder(&mut self) {
+        self.playing = None;
+        self.popup = Default::default();
+        self.multi.clear();
+        self.anchor = None;
+        self.first = None;
+        self.groups.clear();
+        self.expanded.clear();
+        self.compare = Default::default();
+    }
+    pub fn grouped(&self) -> bool {
+        self.pairs || !self.manual.is_empty()
+    }
+    pub fn toggle_group(&mut self, path: &Path) {
+        if let Some(g) = self.groups.get(path) {
+            let close = self.expanded.contains(path);
+            for p in g.iter() {
+                if close {
+                    self.expanded.remove(p);
+                } else {
+                    self.expanded.insert(p.clone());
+                }
+            }
+        }
+    }
+    pub fn regroup(&mut self, paths: &mut Vec<PathBuf>) {
+        self.groups.clear();
+        if !self.grouped() {
+            return;
+        }
+        let mut hidden = HashSet::new();
+        let mut add = |group: Vec<PathBuf>| {
+            if group.len() < 2 {
+                return;
+            }
+            let g = Arc::new(group);
+            for (i, p) in g.iter().enumerate() {
+                if i > 0 && !self.expanded.contains(p) {
+                    hidden.insert(p.clone());
+                }
+                self.groups.insert(p.clone(), g.clone());
+            }
+        };
+        let mut used = HashSet::new();
+        for g in &self.manual {
+            used.extend(g.iter());
+            add(g
+                .iter()
+                .filter(|p| paths.binary_search(p).is_ok())
+                .cloned()
+                .collect());
+        }
+        if self.pairs {
+            let mut stems = HashMap::<_, Vec<_>>::new();
+            for p in paths.iter().filter(|p| !used.contains(p)) {
+                if decode::raw(p) || jpeg(p) {
+                    stems
+                        .entry((
+                            p.parent(),
+                            p.file_stem().unwrap_or_default().to_ascii_lowercase(),
+                        ))
+                        .or_default()
+                        .push(p);
+                }
+            }
+            for g in stems.values() {
+                if g.len() == 2 && jpeg(g[0]) != jpeg(g[1]) {
+                    let i = usize::from(jpeg(g[0]));
+                    add(vec![g[i].clone(), g[1 - i].clone()]);
+                }
+            }
+        }
+        paths.retain(|p| !hidden.contains(p));
+    }
+}
+pub fn jpeg(p: &Path) -> bool {
+    p.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| x.eq_ignore_ascii_case("jpg") || x.eq_ignore_ascii_case("jpeg"))
+}
+impl Browser {
+    pub fn init_desk(&mut self) {
+        self.desk.tabs.push(Tab::default());
+        let result = (|| -> Result<(), String> {
+            let c = db()?;
+            self.desk.rename.recover(&c)?;
+            self.desk.maintenance.excluded = get(&c, "cache_excluded").unwrap_or_default();
+            self.desk.recent = get(&c, "recent087").unwrap_or_default();
+            self.desk.manual = get(&c, "stacks")?;
+            self.desk.layouts = get(&c, "layouts")?;
+            let mut p: Prefs = get(&c, "prefs")?;
+            p.xmp = self.org.read_xmp;
+            self.apply_prefs(p);
+            self.desk.tools.watch(c)
+        })();
+        if let Err(e) = result {
+            self.desk.message = e;
+        }
+    }
+    fn layout(&self) -> Layout {
+        Layout {
+            dock: self.dock.clone(),
+            preset: self.desk.preset,
+            captions: self.desk.captions.clone(),
+            details: self.desk.details,
+            focus: self.nav.focus,
+            edge: self.nav.edge,
+            hidden: self.desk.hidden,
+            film: self.desk.film,
+        }
+    }
+    fn load_layout(&mut self, l: Layout) {
+        self.desk.maximized = None;
+        self.dock = l.dock;
+        self.desk.preset = l.preset;
+        self.desk.captions = l.captions;
+        self.org.dirty = true;
+        self.desk.details = l.details;
+        self.nav.focus = l.focus;
+        self.nav.edge = l.edge.clamp(130., 300.);
+        self.desk.hidden = l.hidden;
+        self.desk.film = l.film;
+        self.nav.reveal = true;
+        self.desk.compare = Default::default();
+    }
+    fn apply_prefs(&mut self, p: Prefs) {
+        self.ingest.defaults = p.import;
+        if self.desk.monitor != p.monitor {
+            match colour::monitor(p.monitor.as_deref()) {
+                Ok(()) => {
+                    self.desk.monitor = p.monitor;
+                    // The next frame invalidates every display cache together.
+                    self.nav.ctx.request_repaint();
+                }
+                Err(e) => self.desk.message = e,
+            }
+        }
+        self.desk.keys = p.keys;
+        self.desk.keys.publish(&self.nav.ctx);
+        self.desk.startup = p.startup;
+        self.desk.slides = p.slides;
+        self.desk.appearance = p.appearance;
+        self.desk.output_defaults = p.output_defaults;
+        self.desk.camera = p.camera;
+        if self.desk.camera.clipping {
+            self.desk.camera.shadows = true;
+            self.desk.camera.highlights = true;
+            self.desk.camera.clipping = false;
+        }
+        self.load_layout(p.layout);
+        self.budget = p.ram.min(256);
+        self.store.resize(self.preview_budget());
+        self.desk.disk_gib = p.disk_gib.clamp(1, 32);
+        if let Some(cache) = &self.store.disk {
+            cache.set_budget(self.desk.disk_gib);
+        }
+        self.ahead.cancel();
+        self.ahead.depth = p.ahead.min(6);
+        self.desk.maintenance.enabled = p.disk && std::env::var_os("GRAINSTRIDE_NO_DISK").is_none();
+        self.apply_folder_cache();
+        if self.desk.pairs != p.pairs {
+            self.desk.pairs = p.pairs;
+            self.org.dirty = true;
+        }
+        if self.org.read_xmp != p.xmp {
+            self.org.read_xmp = p.xmp;
+            self.org
+                .toggle_xmp(&self.nav.ctx, &self.paths, self.nav.scan.is_some());
+        }
+    }
+    pub fn choose(&mut self, mut i: usize, m: Modifiers) {
+        if i >= self.paths.len() {
+            return;
+        }
+        let d = &mut self.desk;
+        if m.alt
+            && let Some(group) = d.groups.get(&self.paths[i])
+        {
+            d.multi = group.iter().cloned().collect();
+            d.expanded.extend(d.multi.iter().cloned());
+            self.org.dirty = true;
+        } else if m.shift {
+            let a = (*d.anchor.get_or_insert(self.selected)).min(self.paths.len() - 1);
+            if d.multi.is_empty() {
+                d.first = Some(self.paths[a].clone());
+            }
+            if !m.command {
+                d.multi.clear();
+            }
+            d.multi
+                .extend(self.paths[a.min(i)..=a.max(i)].iter().cloned());
+        } else if m.command {
+            if d.multi.is_empty() {
+                d.multi.insert(self.paths[self.selected].clone());
+                d.first = Some(self.paths[self.selected].clone());
+            }
+            if !d.multi.insert(self.paths[i].clone()) && d.multi.len() > 1 {
+                d.multi.remove(&self.paths[i]);
+                i = self
+                    .paths
+                    .iter()
+                    .position(|p| p == d.multi.first().unwrap())
+                    .unwrap_or(i);
+            }
+            d.anchor = Some(i);
+        } else {
+            d.multi.clear();
+            d.anchor = Some(i);
+            d.first = Some(self.paths[i].clone());
+        }
+        if self.selected != i {
+            self.select(i);
+        }
+    }
+    pub fn selection(&self) -> Vec<PathBuf> {
+        if self.desk.multi.is_empty() {
+            return self.paths.get(self.selected).cloned().into_iter().collect();
+        }
+        let mut v: Vec<_> = self.desk.multi.iter().cloned().collect();
+        if let Some(p) = &self.desk.first
+            && let Ok(i) = v.binary_search(p)
+        {
+            v.swap(0, i);
+        }
+        v
+    }
+    pub fn stack(&mut self, remove: bool) {
+        let g = self.selection();
+        if g.is_empty() || (!remove && g.len() < 2) {
+            self.desk.message = "Select two or more photos first".into();
+            return;
+        }
+        let mut groups = self.desk.manual.clone();
+        let selected: HashSet<_> = g.iter().collect();
+        groups.retain(|group| !group.iter().any(|p| selected.contains(p)));
+        if !remove {
+            groups.push(g.clone());
+        }
+        match db().and_then(|c| put(&c, "stacks", &groups)) {
+            Err(e) => self.desk.message = e,
+            Ok(()) => {
+                self.desk.manual = groups;
+                self.desk.expanded.clear();
+                self.org.dirty = true;
+                if let Some(i) = self.paths.iter().position(|p| p == &g[0]) {
+                    self.choose(i, Modifiers::NONE);
+                }
+            }
+        }
+    }
+    fn tab(&mut self, index: usize, close: bool) {
+        let at = self.desk.tab;
+        if close && self.desk.tabs.len() == 1 {
+            return;
+        }
+        let t = Tab {
+            scroll: self.desk.grid_scroll(),
+            folder: self.nav.folder.clone(),
+            target: self.paths.get(self.selected).cloned(),
+            recursive: self.nav.recursive,
+            filter: self.org.filter.clone(),
+            layout: self.layout(),
+        };
+        self.desk.tabs[at] = t.clone();
+        if index == self.desk.tabs.len() {
+            self.desk.tabs.push(t);
+            self.desk.tab = index;
+            return;
+        }
+        if close {
+            let old = self.desk.tabs.remove(at);
+            self.desk.keep_closed(old);
+        }
+        self.desk.tab = index.min(self.desk.tabs.len() - 1);
+        let t = self.desk.tabs[self.desk.tab].clone();
+        self.nav.recursive = t.recursive;
+        if t.filter.roots.is_empty() {
+            self.navigate(t.folder);
+        } else {
+            self.run_roots(t.filter.roots.clone(), t.filter.rule.clone());
+        }
+        self.nav.target = t.target;
+        self.org.filter = t.filter;
+        self.load_layout(t.layout);
+        self.desk.restore = Some(t.scroll);
+    }
+    fn standard_workspace(&mut self, preset: Workspace) {
+        let mut layout = preset.layout();
+        layout.captions = self.desk.captions.clone();
+        layout.edge = self.nav.edge;
+        self.load_layout(layout);
+    }
+    fn standard_workspaces(&mut self, ui: &mut Ui) {
+        for (i, preset) in Workspace::ORDER.into_iter().enumerate() {
+            let hint = if self.desk.keys.bridge() && i < 6 {
+                format!("Ctrl+F{}", i + 1)
+            } else {
+                String::new()
+            };
+            if command(ui, preset.title(), &hint) {
+                self.standard_workspace(preset);
+            }
+        }
+    }
+    fn workspace(&mut self, i: usize) {
+        if let Some((_, l)) = self.desk.layouts.get(i) {
+            self.desk.current = i;
+            self.load_layout(l.clone());
+        }
+    }
+    pub fn output_background(&mut self, ctx: &egui::Context) {
+        self.desk
+            .export_dialog
+            .background(ctx, &mut self.desk.message);
+        if !self.desk.export_dialog.retained() {
+            self.desk.export_job = None;
+        }
+    }
+    pub fn start_output(&mut self) {
+        if self.desk.export_dialog.retained() {
+            self.desk.export_dialog.foreground();
+            return;
+        }
+
+        if let Some(path) = self.paths.get(self.selected).cloned() {
+            match develop::saved_recipe(&path) {
+                Ok(recipe) => {
+                    let others = self
+                        .selection()
+                        .into_iter()
+                        .filter(|p| p != &path)
+                        .collect();
+                    self.desk.export_job = Some((path, others, recipe));
+                    self.desk
+                        .export_dialog
+                        .open_browser(&self.desk.output_defaults);
+                }
+                Err(e) => self.desk.message = e,
+            }
+        }
+    }
+    pub fn output_ui(&mut self, ctx: &egui::Context) {
+        if self.desk.export_dialog.busy() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        if let Some((path, others, r)) = &self.desk.export_job {
+            self.desk
+                .export_dialog
+                .ui(ctx, path, others, *r, &mut self.desk.message, None);
+            if !self.desk.export_dialog.retained() {
+                self.desk.export_job = None;
+            }
+        }
+    }
+    pub(crate) fn file_info(&mut self) {
+        let files = self
+            .selection()
+            .into_iter()
+            .map(|p| {
+                let m = self.org.mark(&p).cloned().unwrap_or_default();
+                (p, m)
+            })
+            .collect::<Vec<_>>();
+        if !files.is_empty() {
+            self.metadata.open(files, self.org.read_xmp);
+        }
+    }
+    pub(crate) fn show_places(&mut self, ctx: &egui::Context) {
+        self.places.read_xmp = self.org.read_xmp;
+        self.places.open(self.selection(), ctx);
+    }
+    fn stack_display(&mut self, open: bool, all: bool) {
+        let p = self.paths.get(self.selected).map(|p| p.as_path());
+        if self.desk.display_stack(p, open, all) {
+            self.org.dirty = true;
+        } else {
+            self.desk.message = "Choose a photo in a stack.".into();
+        }
+    }
+    fn rotate_in_catalog(&mut self, clockwise: bool) {
+        let files = self.selection();
+        if files.is_empty() {
+            return;
+        }
+        match develop::rotate_selection(&files, clockwise, &self.store.edits) {
+            Ok(()) => {
+                self.update_saved(&files);
+                self.nav.tiles.invalidate(&files);
+                self.ahead.cancel();
+                self.desk.compare = Default::default();
+                self.select(self.selected);
+                self.hist_cache = None;
+                self.desk.message =
+                    format!("Rotated {} locally. Originals unchanged.", files.len());
+            }
+            Err(e) => self.desk.message = e,
+        }
+    }
+    pub fn shortcuts(&mut self, ctx: &egui::Context) {
+        self.poll_cache();
+        self.sync_window(ctx);
+        self.slide_tick(ctx);
+        if self.desk.popup.is_open() || ctx.wants_keyboard_input() {
+            return;
+        }
+        let m = ctx.input(|i| i.modifiers);
+        let key = |k| ctx.input(|i| i.key_pressed(k));
+        if let Some(action) = self.desk.keys.bridge_action(ctx) {
+            use hotkeys::BridgeAction::*;
+            match action {
+                Stack { open, all } => self.stack_display(open, all),
+                Rotate(clockwise) => self.rotate_in_catalog(clockwise),
+                Workspace(i) if !self.fullscreen => {
+                    self.standard_workspace(crate::desk::Workspace::ORDER[i])
+                }
+                Maximize if !self.fullscreen => {
+                    self.desk.maximize_at(ctx.input(|i| i.pointer.hover_pos()))
+                }
+                _ => {}
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(action) = self.desk.keys.tab_action(ctx) {
+            match action {
+                TabAction::New => self.duplicate_tab(),
+                TabAction::Reopen => self.reopen(),
+                TabAction::Close => self.tab(self.desk.tab, true),
+                TabAction::NewWindow => self.new_window(),
+                TabAction::CloseWindow => self.close_window(ctx),
+                TabAction::Thumbnails if !self.fullscreen => self.toggle_only(),
+                _ => {}
+            }
+            return;
+        }
+        if m.command && m.alt && m.shift && key(Key::I) {
+            self.file_info();
+            return;
+        }
+        if m.command && !m.alt && key(Key::L) {
+            if m.shift {
+                self.slide_options();
+            } else {
+                self.start_slides(ctx);
+            }
+            return;
+        }
+        if m.shift && key(Key::F10) {
+            self.desk.popup.keyboard();
+            return;
+        }
+        if key(Key::F1) || (m.command && key(Key::K)) {
+            self.settings = true;
+            if key(Key::F1) || m.alt {
+                self.desk.section = 3;
+                self.desk.search.clear();
+            }
+            return;
+        }
+        if m.alt {
+            return;
+        }
+        let len = self.desk.tabs.len();
+        if m.command && key(Key::S) {
+            self.start_output();
+            return;
+        }
+        if m.command && key(Key::O) {
+            self.pick_folder();
+        } else if m.command && key(Key::F) {
+            self.desk.focus_search = true;
+        } else if key(Key::Tab) {
+            self.desk.maximized = None;
+            self.desk.panel_key = true;
+            if m.command {
+                self.tab(
+                    (self.desk.tab + if m.shift { len - 1 } else { 1 }) % len,
+                    false,
+                )
+            } else {
+                self.desk.hidden = !self.desk.hidden
+            }
+        } else if m.command && key(Key::Backslash) {
+            let n = self.desk.layouts.len();
+            if n > 0 {
+                self.workspace((self.desk.current + if m.shift { n - 1 } else { 1 }) % n)
+            }
+        } else if m.command && key(Key::ArrowUp) {
+            if let Some(p) = self.nav.folder.parent() {
+                self.open(p.to_owned());
+            }
+        } else if m.command && key(Key::A) {
+            self.desk.multi.clear();
+            if !m.shift {
+                self.desk.multi.extend(self.paths.iter().cloned());
+            }
+        } else if m.command && key(Key::G) {
+            self.stack(m.shift)
+        } else if m.command && m.shift && key(Key::R) {
+            self.start_rename();
+        } else if m.command && key(Key::R) {
+            self.raw_editor(ctx);
+        } else if m.command && key(Key::B) {
+            self.nav.focus = true;
+            self.desk.compare = Default::default();
+        } else if key(Key::Plus) || key(Key::Equals) || key(Key::Minus) {
+            let sign = if key(Key::Minus) { -1. } else { 1. };
+            if m.command && !self.nav.focus {
+                self.nav.edge =
+                    (self.nav.edge + sign * if m.shift { 40. } else { 12. }).clamp(130., 300.);
+                self.nav.reveal = true;
+            } else if self.desk.compare.active() {
+                self.desk.compare.zoom(sign)
+            } else {
+                self.nav.focus = true;
+                let z =
+                    self.review.zoom.unwrap_or(if sign > 0. { 0.5 } else { 1. }) * 2f32.powf(sign);
+                self.review.zoom = (z >= 0.25).then_some(z.min(8.));
+            }
+        }
+    }
+    fn close_window(&mut self, ctx: &egui::Context) {
+        if self.desk.export_dialog.busy() || self.org.pending > 0 {
+            self.desk.message =
+                "Finish active exports and pending catalog writes before closing".into();
+            return;
+        }
+        self.remember_tabs();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+    pub fn duplicate_tab(&mut self) {
+        self.tab(self.desk.tabs.len(), false);
+    }
+    pub fn pick_folder(&mut self) {
+        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+            self.open(p)
+        }
+    }
+    fn key_list(&mut self) {
+        self.settings = true;
+        self.desk.section = 3;
+        self.desk.search.clear();
+    }
+    pub fn menu_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("menus")
+            .frame(egui::Frame::NONE.fill(bg()).inner_margin(5.))
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.colored_label(accent(), Text::new("Grainstride").strong().size(16.));
+                    ui.menu_button("File", |ui| {
+                        if command(
+                            ui,
+                            "Reopen Closed Tab",
+                            &self.desk.keys.tab_hint(TabAction::Reopen),
+                        ) {
+                            self.reopen();
+                        }
+                        if command(
+                            ui,
+                            "New Window",
+                            &self.desk.keys.tab_hint(TabAction::NewWindow),
+                        ) {
+                            self.new_window();
+                        }
+                        if command(ui, "New Tab", &self.desk.keys.tab_hint(TabAction::New)) {
+                            self.tab(self.desk.tabs.len(), false);
+                        }
+                        if command(ui, "Open Folder…", "Ctrl+O") {
+                            self.pick_folder();
+                        }
+                        ui.menu_button("Recent Folders", |ui| self.recent_menu(ui));
+                        if command(ui, "Open in Camera Raw…", "Ctrl+R") {
+                            self.raw_editor(ctx);
+                        }
+                        if let Some(app) = crate::photoshop::installed()
+                            && command(ui, "Open originals in Photoshop…", "")
+                            && let Err(e) = crate::photoshop::open(app, self.selection())
+                        {
+                            self.desk.message = e;
+                        }
+                        if ui
+                            .add_enabled(
+                                self.org.pending == 0
+                                    && self.nav.scan.is_none()
+                                    && !self.desk.export_dialog.busy(),
+                                egui::Button::new("Manage Files…"),
+                            )
+                            .clicked()
+                        {
+                            self.files.open(self.selection(), self.nav.folder.clone());
+                            ui.close_menu();
+                        }
+                        if command(ui, "Back Up or Relink Catalog…", "") {
+                            self.relink.open();
+                        }
+                        if command(ui, "Adobe Migration Report…", "") {
+                            self.migration.open(self.selection(), ctx);
+                        }
+                        if command(ui, "File Info · IPTC and XMP…", "Ctrl+Alt+Shift+I") {
+                            self.file_info();
+                        }
+                        if command(ui, "Import from Camera or Card…", "") {
+                            self.ingest.open(false);
+                        }
+                        if command(ui, "Check Duplicates and Previews…", "") {
+                            self.ingest.open(true);
+                        }
+                        if command(ui, "Export…", "Ctrl+S") {
+                            self.start_output();
+                        }
+                        if command(ui, "Close Tab", &self.desk.keys.tab_hint(TabAction::Close)) {
+                            self.tab(self.desk.tab, true);
+                        }
+                        ui.separator();
+                        if command(ui, "Exit", &self.desk.keys.tab_hint(TabAction::CloseWindow)) {
+                            self.close_window(ctx);
+                        }
+                    });
+                    ui.menu_button("Edit", |ui| {
+                        if self.desk.keys.bridge() {
+                            for (title, hint, right) in [
+                                ("Rotate left", "Ctrl+[", false),
+                                ("Rotate right", "Ctrl+]", true),
+                            ] {
+                                if command(ui, title, hint) {
+                                    self.rotate_in_catalog(right);
+                                }
+                            }
+                        }
+                        ui.menu_button("Selection Sets and Pattern", |ui| self.sets_menu(ui));
+                        if command(ui, "Undo catalog edit", "Ctrl+Z") {
+                            self.org.undo();
+                        }
+                        if command(ui, "Select All", "Ctrl+A") {
+                            self.desk.multi.extend(self.paths.iter().cloned());
+                        }
+                        if command(ui, "Deselect Others", "Ctrl+Shift+A") {
+                            self.desk.multi.clear();
+                        }
+                        if command(ui, "Find in Folder", "Ctrl+F") {
+                            self.desk.focus_search = true;
+                        }
+                        ui.separator();
+                        if command(ui, "Keyboard Shortcuts…", "Ctrl+Alt+Shift+K") {
+                            self.key_list();
+                        }
+                        if command(ui, "Preferences", "Ctrl+K") {
+                            self.settings = true;
+                        }
+                    });
+                    ui.menu_button("View", |ui| {
+                        if command(ui, "Slideshow", "Ctrl+L") {
+                            self.start_slides(ctx);
+                        }
+                        if command(ui, "Slideshow Options…", "Ctrl+Shift+L") {
+                            self.slide_options();
+                        }
+                        if ui
+                            .selectable_label(
+                                self.desk.captions.only && !self.desk.details,
+                                format!(
+                                    "Thumbnails Only     {}",
+                                    self.desk.keys.tab_hint(TabAction::Thumbnails)
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.toggle_only();
+                            ui.close_menu();
+                        }
+                        ui.menu_button("Thumbnail captions", |ui| {
+                            self.desk.captions.ui(ui, &self.desk.keys);
+                        });
+                        if command(ui, "As Details", "") {
+                            self.desk.details = true;
+                            self.nav.focus = false;
+                            self.nav.reveal = true;
+                        }
+                        if command(ui, "As Thumbnails", "") {
+                            self.desk.captions.only = false;
+                            self.desk.details = false;
+                            self.nav.focus = false;
+                            self.nav.reveal = true;
+                        }
+                        if command(ui, "Full Screen Preview", "Space") {
+                            self.desk.return_focus = self.nav.focus;
+                            self.fullscreen = true;
+                            self.nav.focus = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                        }
+                        if command(ui, "Review Mode", "Ctrl+B") {
+                            self.nav.focus = true;
+                            self.desk.compare = Default::default();
+                        }
+                        if command(ui, "Compare", "") {
+                            self.toggle_compare(ctx);
+                        }
+                        if command(ui, "Clear Filters", "Ctrl+Alt+A") {
+                            self.org.filter.clear_criteria();
+                            self.org.dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.nav.recursive, "Show Items from Subfolders")
+                            .changed()
+                        {
+                            self.navigate(self.nav.folder.clone());
+                        }
+                        if command(ui, "Refresh", "F5") {
+                            self.tree.refresh();
+                            self.refresh_view();
+                        }
+                    });
+                    ui.menu_button("Stacks", |ui| {
+                        self.scrub_menu(ui);
+                        if command(ui, "Group", "Ctrl+G") {
+                            self.stack(false);
+                            ui.close_menu();
+                        }
+                        if command(ui, "Ungroup", "Ctrl+Shift+G") {
+                            self.stack(true);
+                            ui.close_menu();
+                        }
+                        if ui.button("Promote to Top of Stack").clicked() {
+                            if let Some(p) = self.paths.get(self.selected).cloned() {
+                                self.promote_manual(&p);
+                            }
+                            ui.close_menu();
+                        }
+                        let bridge = self.desk.keys.bridge();
+                        if bridge {
+                            if command(ui, "Open stack", "Ctrl+ArrowRight") {
+                                self.stack_display(true, false);
+                            }
+                            if command(ui, "Close stack", "Ctrl+ArrowLeft") {
+                                self.stack_display(false, false);
+                            }
+                        }
+                        if command(
+                            ui,
+                            "Expand all",
+                            if bridge { "Ctrl+Alt+ArrowRight" } else { "" },
+                        ) {
+                            self.stack_display(true, true);
+                        }
+                        if command(
+                            ui,
+                            "Collapse all",
+                            if bridge { "Ctrl+Alt+ArrowLeft" } else { "" },
+                        ) {
+                            self.stack_display(false, true);
+                        }
+                        if ui
+                            .checkbox(&mut self.desk.pairs, "Pair RAW + JPEG")
+                            .changed()
+                        {
+                            self.org.dirty = true;
+                        }
+                    });
+
+                    ui.menu_button("Label", |ui| {
+                        if command(ui, "Increase Rating", "Ctrl+.") {
+                            self.label_action(14);
+                        }
+                        if command(ui, "Decrease Rating", "Ctrl+,") {
+                            self.label_action(13);
+                        }
+                        ui.separator();
+                        for (i, n) in [
+                            "No Rating",
+                            "1 Star",
+                            "2 Stars",
+                            "3 Stars",
+                            "4 Stars",
+                            "5 Stars",
+                            "Red",
+                            "Yellow",
+                            "Green",
+                            "Blue",
+                            "Purple",
+                            "Reject",
+                        ]
+                        .iter()
+                        .enumerate()
+                        {
+                            if i == 6 {
+                                ui.separator();
+                            }
+                            let key = match i {
+                                10 => "V".into(),
+                                11 => "Alt+Delete".into(),
+                                _ => format!("Ctrl+{i}"),
+                            };
+                            if command(ui, n, &key) {
+                                self.label_action(i);
+                            }
+                        }
+                    });
+                    ui.menu_button("Tools", |ui| {
+                        if command(ui, "Merge HDR or Panorama…", "") {
+                            let paths = self
+                                .paths
+                                .iter()
+                                .filter(|p| self.desk.multi.contains(*p))
+                                .cloned()
+                                .collect();
+                            self.merge.open(paths, ctx);
+                        }
+                        if command(ui, "Map and GPS…", "") {
+                            self.show_places(ctx);
+                        }
+                        ui.menu_button("Folder cache", |ui| self.cache_menu(ui));
+                        ui.menu_button("Develop Settings", |ui| self.recipe_menu(ui));
+                        if command(ui, "Batch Rename…", "Ctrl+Shift+R") {
+                            self.start_rename();
+                        }
+                        if command(ui, "Open in Camera Raw…", "Ctrl+R") {
+                            self.raw_editor(ctx);
+                        }
+                    });
+                    ui.menu_button("Window", |ui| {
+                        ui.checkbox(&mut self.extra.second, "Second Content panel");
+                        ui.checkbox(&mut self.extra.detached, "Separate Preview window");
+                        ui.separator();
+                        ui.menu_button("Workspace", |ui| self.standard_workspaces(ui));
+                        ui.separator();
+                        self.window_menu(ui);
+                    });
+                    ui.menu_button("Help", |ui| {
+                        if command(ui, "Keyboard Shortcuts", "F1") {
+                            self.key_list();
+                        }
+                        ui.label(concat!("Grainstride ", env!("CARGO_PKG_VERSION")));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let search = ui.add(
+                            egui::TextEdit::singleline(&mut self.org.filter.text)
+                                .hint_text("Search current folder")
+                                .desired_width(176.),
+                        );
+                        if std::mem::take(&mut self.desk.focus_search) {
+                            search.request_focus();
+                        }
+                        if search.changed() {
+                            self.org.dirty = true;
+                            ctx.request_repaint();
+                        }
+                        if !self.org.filter.text.is_empty()
+                            && ui.small_button("×").on_hover_text("Clear search").clicked()
+                        {
+                            self.org.filter.text.clear();
+                            self.org.dirty = true;
+                        }
+                    });
+                });
+            });
+    }
+    pub fn toolbar(&mut self, ctx: &egui::Context) {
+        if !self.nav.focus {
+            self.desk.compare = Default::default();
+        }
+        if self.fullscreen {
+            return;
+        }
+        egui::TopBottomPanel::top("desk").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.set_min_height(28.);
+                for i in 0..self.desk.tabs.len() {
+                    let active = i == self.desk.tab;
+                    let p = if active {
+                        &self.nav.folder
+                    } else {
+                        &self.desk.tabs[i].folder
+                    };
+                    let n = if name(p).is_empty() {
+                        p.display().to_string()
+                    } else {
+                        name(p)
+                    };
+                    let res = ui
+                        .add(
+                            egui::Button::new(
+                                Text::new(if n.chars().count() > 20 {
+                                    format!("{}…", n.chars().take(19).collect::<String>())
+                                } else {
+                                    n
+                                })
+                                .strong(),
+                            )
+                            .selected(active)
+                            .frame(active),
+                        )
+                        .on_hover_text(p.display().to_string());
+                    if active {
+                        ui.painter().hline(
+                            res.rect.x_range(),
+                            res.rect.bottom() + 2.,
+                            egui::Stroke::new(2_f32, accent()),
+                        );
+                    }
+                    if self.tab_menu(&res, i, active) {
+                        break;
+                    }
+                    if res.clicked() && !active {
+                        self.tab(i, false);
+                    }
+                }
+                if self.desk.tabs.len() > 1
+                    && ui
+                        .small_button("×")
+                        .on_hover_text(format!(
+                            "Close tab   {}",
+                            self.desk.keys.tab_hint(TabAction::Close)
+                        ))
+                        .clicked()
+                {
+                    self.tab(self.desk.tab, true);
+                }
+                if ui
+                    .button("+")
+                    .on_hover_text(format!(
+                        "New tab   {}",
+                        self.desk.keys.tab_hint(TabAction::New)
+                    ))
+                    .clicked()
+                {
+                    self.tab(self.desk.tabs.len(), false);
+                }
+                ui.separator();
+                for preset in [
+                    Workspace::Essentials,
+                    Workspace::Filmstrip,
+                    Workspace::Metadata,
+                    Workspace::Keywords,
+                ] {
+                    let active = if self.nav.focus {
+                        preset == Workspace::Filmstrip && self.desk.film
+                    } else {
+                        !self.desk.hidden && self.desk.preset == preset
+                    };
+                    if ui.selectable_label(active, preset.title()).clicked() {
+                        self.standard_workspace(preset);
+                    }
+                }
+                if ui
+                    .selectable_label(self.desk.compare.active(), "Compare")
+                    .on_hover_text("Pin A and browse B")
+                    .clicked()
+                {
+                    self.toggle_compare(ctx);
+                }
+                if ui
+                    .selectable_label(self.desk.hidden, "Light Table")
+                    .clicked()
+                {
+                    if self.desk.hidden {
+                        self.desk.hidden = false;
+                    } else {
+                        self.nav.focus = false;
+                        self.desk.hidden = true;
+                    }
+                }
+                ui.menu_button("Workspace", |ui| {
+                    self.standard_workspaces(ui);
+                    ui.separator();
+                    for i in 0..self.desk.layouts.len() {
+                        if ui.button(&self.desk.layouts[i].0).clicked() {
+                            self.workspace(i);
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    ui.label("Save current view as");
+                    ui.text_edit_singleline(&mut self.desk.layout_name);
+                    if ui.button("Save / replace").clicked()
+                        && !self.desk.layout_name.trim().is_empty()
+                    {
+                        let n = self.desk.layout_name.trim().to_owned();
+                        self.desk.layouts.retain(|(k, _)| *k != n);
+                        let l = self.layout();
+                        self.desk.layouts.push((n, l));
+                        self.desk.current = self.desk.layouts.len() - 1;
+                        if let Err(e) = db().and_then(|c| put(&c, "layouts", &self.desk.layouts)) {
+                            self.desk.message = e;
+                        }
+                        ui.close_menu();
+                    }
+                });
+
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        self.paths.get(self.selected).is_some(),
+                        egui::Button::new(Text::new("Camera Raw…").strong().color(accent())),
+                    )
+                    .on_hover_text(format!(
+                        "Open in Camera Raw   {}",
+                        crate::hotkeys::hint(ui.ctx(), false, "Ctrl+R")
+                    ))
+                    .clicked()
+                {
+                    self.raw_editor(ctx);
+                }
+                if !self.desk.multi.is_empty() {
+                    ui.colored_label(accent(), format!("{} selected", self.desk.multi.len()));
+                }
+            });
+            if !self.desk.message.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.colored_label(accent(), &self.desk.message);
+                    if ui.small_button("Dismiss").clicked() {
+                        self.desk.message.clear();
+                    }
+                });
+            }
+        });
+        if self.nav.focus && self.desk.film && !self.desk.hidden {
+            egui::TopBottomPanel::bottom("film").show(ctx, |ui| self.strip(ui));
+        }
+    }
+    fn strip(&mut self, ui: &mut Ui) {
+        let count = (ui.available_width() / 105.) as usize;
+        let start = self
+            .selected
+            .saturating_sub(count / 2)
+            .min(self.paths.len().saturating_sub(count));
+        let mut req = None;
+        ui.horizontal(|ui| {
+            for i in start..(start + count).min(self.paths.len()) {
+                let (r, b) = ui.allocate_exact_size(vec2(96., 78.), egui::Sense::click());
+                let p = &self.paths[i];
+                b.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        true,
+                        i == self.selected || self.desk.multi.contains(p),
+                        name(p),
+                    )
+                });
+                if i == self.selected || self.desk.multi.contains(p) {
+                    ui.painter().rect_filled(r, 3., accent());
+                }
+                if let Some(tile) = self.nav.tiles.get(p) {
+                    if let Ok(t) = tile {
+                        let size = t.size_vec2();
+                        let sz = size * (90. / size.x).min(55. / size.y);
+                        ui.painter().image(
+                            t.id(),
+                            egui::Rect::from_center_size(r.center() - vec2(0., 8.), sz),
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                            C::WHITE,
+                        );
+                    }
+                } else if req.is_none() {
+                    req = Some(p.clone());
+                }
+                let mut caption = name(p);
+                if caption.chars().count() > 15 {
+                    caption = format!(
+                        "{}…{}",
+                        caption.chars().take(8).collect::<String>(),
+                        caption
+                            .chars()
+                            .skip(caption.chars().count() - 5)
+                            .collect::<String>()
+                    );
+                }
+                ui.painter().with_clip_rect(r).text(
+                    r.center_bottom() - vec2(0., 2.),
+                    egui::Align2::CENTER_BOTTOM,
+                    caption,
+                    egui::FontId::proportional(11.),
+                    if i == self.selected {
+                        C::BLACK
+                    } else {
+                        C::WHITE
+                    },
+                );
+                if self.is_edited(p) {
+                    edited_badge(ui.painter(), r);
+                }
+                if b.secondary_clicked() {
+                    self.image_context(i, b.interact_pointer_pos().unwrap_or(r.center()));
+                } else if b.on_hover_text(p.display().to_string()).clicked() {
+                    self.choose(i, ui.input(|s| s.modifiers));
+                }
+            }
+        });
+        if !self.pending
+            && self.busy.is_none()
+            && let Some(p) = req
+        {
+            self.nav.tiles.request(
+                ui.ctx(),
+                p,
+                if self.store.enabled {
+                    self.store.disk.clone()
+                } else {
+                    None
+                },
+            );
+        }
+    }
+}
+
+const KEYS: &[(&str, &str)] = &[
+    ("Ctrl+click / Shift+click", "Toggle / extend selection"),
+    ("Arrows / Shift+arrows", "Navigate / extend selection"),
+    ("Home / End", "First / last photo"),
+    (
+        "Ctrl+A / Ctrl+Shift+A",
+        "Select all / return to active photo",
+    ),
+    ("Ctrl+0 … 5", "Rate selection (0 clears)"),
+    (
+        "Ctrl+' / Ctrl+, / Ctrl+.",
+        "Toggle one star / lower / raise",
+    ),
+    ("Ctrl+6 … 9", "Red, yellow, green, blue"),
+    ("Alt+Delete / X", "Toggle rejection"),
+    ("Ctrl+Z", "Undo last individual catalog edit"),
+    ("Ctrl+Alt+1 … 5", "Filter by minimum stars"),
+    ("Ctrl+Alt+Shift+1 … 5", "Filter by exact stars"),
+    ("Ctrl+Alt+6 … 9", "Filter by label"),
+    ("Ctrl+Alt+A", "Clear filters"),
+    ("Ctrl+G / Ctrl+Shift+G", "Stack / unstack"),
+    ("Alt+click photo", "Select stack members"),
+    ("Ctrl+R", "Open selected image in Camera Raw"),
+    ("Ctrl+S", "Export selected photos"),
+    ("Shift+F10 / right-click", "Image actions"),
+    ("Ctrl+O / Ctrl+F", "Open folder / search this folder"),
+    ("Ctrl+Shift+R", "Batch rename"),
+    ("Ctrl+Tab", "Next tab"),
+    ("Ctrl+Up / F5", "Parent folder / refresh"),
+    ("Ctrl+\\ / Ctrl+Shift+\\", "Next / previous saved workspace"),
+    ("Ctrl+B / Space / Esc", "Review / full screen / exit"),
+    ("Tab", "Toggle panels"),
+    ("Ctrl+L / Ctrl+Shift+L", "Slideshow / options"),
+    ("Space / Esc", "Pause or resume slideshow / exit"),
+    (
+        "Ctrl + or −",
+        "Resize grid thumbnails (Shift for larger steps)",
+    ),
+    ("+ / − / Z", "Zoom in / out / toggle 100%"),
+    ("Ctrl+K / P", "Preferences"),
+    ("Ctrl+Alt+Shift+I", "File Info · IPTC and XMP"),
+    ("Ctrl+Alt+Shift+K / F1", "Shortcut reference"),
+    (
+        "0 … 9 / V / F11",
+        "Quick ratings and labels / purple / full screen",
+    ),
+];
+impl Browser {
+    pub fn dialogs(&mut self, ctx: &egui::Context) {
+        self.rename_dialog(ctx);
+        if !self.settings {
+            self.desk.draft = None;
+            return;
+        }
+        let current = Prefs {
+            import: self.ingest.defaults.clone(),
+            monitor: self.desk.monitor.clone(),
+            keys: self.desk.keys.clone(),
+            startup: self.desk.startup,
+            slides: self.desk.slides.clone(),
+            output_defaults: self.desk.output_defaults.clone(),
+            appearance: self.desk.appearance,
+            camera: self.desk.camera.clone(),
+            layout: self.layout(),
+            pairs: self.desk.pairs,
+            ram: self.budget,
+            ahead: self.ahead.depth,
+            disk: self.desk.maintenance.enabled,
+            disk_gib: self.desk.disk_gib.max(1),
+            xmp: self.org.read_xmp,
+        };
+        let p = self.desk.draft.get_or_insert(current);
+        let mut close = !p.keys.recording() && ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut apply = false;
+        let mut retry = false;
+        let was_cpu = self.cpu;
+        let window = egui::Window::new("Preferences")
+            .open(&mut self.settings)
+            .collapsible(false)
+            .resizable(true)
+            .default_pos(egui::pos2(150., 95.))
+            .min_height(370.)
+            .default_size([695., 440.]);
+        let draw = |ui: &mut Ui| {
+            let height = ui.available_height().max(370.);
+            let row = |ui: &mut Ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(124.);
+                    for (i, s) in [
+                        "Appearance",
+                        "Performance",
+                        "Metadata",
+                        "Shortcuts",
+                        "Camera Raw",
+                        "Thumbnails",
+                        "Export",
+                        "Import",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        if ui.selectable_value(&mut self.desk.section, i, *s).clicked() {
+                            self.desk.search.clear();
+                        }
+                    }
+                });
+                ui.separator();
+                let right = |ui: &mut Ui| {
+                    ui.set_height(height);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.desk.search)
+                            .hint_text("Search preferences or shortcuts")
+                            .desired_width(f32::INFINITY),
+                    );
+                    let q = self.desk.search.trim().to_lowercase();
+                    let show = |i, s: &str| {
+                        if q.is_empty() {
+                            self.desk.section == i
+                        } else {
+                            s.to_lowercase().contains(&q)
+                        }
+                    };
+                    let scroll = egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height((height - 115.).max(220.));
+                    let content = |ui: &mut Ui| {
+                        if show(
+                            7,
+                            "import camera card dcim duplicate destination backup copy folders prefix",
+                        ) {
+                            p.import.ui(ui);
+                        }
+                        if show(
+                            0,
+                            "slideshow loop interval appearance theme light dark system brightness grid details thumbnails review filmstrip panels workspace pair raw jpeg",
+                        ) {
+                            ui.heading("Appearance");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Display ICC");
+                                if ui.button("Choose profile…").clicked()
+                                    && let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("RGB monitor", &["icc", "icm"])
+                                        .pick_file()
+                                {
+                                    p.monitor = Some(path);
+                                }
+                                if ui
+                                    .button(if cfg!(any(windows, target_os = "linux")) {
+                                        "Automatic"
+                                    } else {
+                                        "sRGB"
+                                    })
+                                    .clicked()
+                                {
+                                    p.monitor = None;
+                                }
+                                ui.small(p.monitor.as_deref().map(name).unwrap_or_else(|| {
+                                    if cfg!(windows) {
+                                        "Automatic · sRGB fallback".into()
+                                    } else if cfg!(target_os = "linux") {
+                                        "Automatic · X11 or sRGB fallback".into()
+                                    } else {
+                                        "sRGB".into()
+                                    }
+                                }));
+                            });
+                            p.appearance.ui(ui);
+                            ui.heading("Slideshow");
+                            ui.add(
+                                egui::Slider::new(&mut p.slides.seconds, 1..=60)
+                                    .text("Seconds per photo"),
+                            );
+                            ui.checkbox(&mut p.slides.repeat, "Loop slideshow");
+                            ui.checkbox(&mut p.slides.fill, "Fill screen (crop edges)");
+                            ui.checkbox(&mut p.slides.fade, "Fade in each photo");
+                            ui.label("Caption template   {name} {folder} {index} {count} {stars}");
+                            ui.text_edit_singleline(&mut p.slides.caption);
+                            ui.small("Ctrl+L plays from the active photo in visible order. Space pauses or resumes. Esc exits.");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("On startup");
+                                for (i, label) in ["Samples", "Restore tabs", "Empty browser"]
+                                    .iter()
+                                    .enumerate()
+                                {
+                                    if i > 0 || crate::portable::samples().is_some() {
+                                        ui.selectable_value(&mut p.startup, i as u8, *label);
+                                    }
+                                }
+                            });
+                            ui.checkbox(&mut p.layout.focus, "Open in Review");
+                            ui.checkbox(&mut p.layout.details, "Use Details for folder contents");
+                            ui.checkbox(&mut p.layout.film, "Show filmstrip in Review");
+                            ui.checkbox(&mut p.layout.hidden, "Hide side panels");
+                            ui.checkbox(&mut p.pairs, "Pair RAW + JPEG");
+                            ui.add(
+                                egui::Slider::new(&mut p.layout.edge, 130.0..=300.)
+                                    .text("Thumbnail size"),
+                            );
+                        }
+                        if show(
+                            1,
+                            "performance memory ram cache disk read ahead previews gpu",
+                        ) {
+                            ui.heading("Performance");
+                            ui.small(&self.adapter);
+                            ui.add_enabled_ui(self.engine.is_some(), |ui| {
+                                ui.checkbox(
+                                    &mut self.cpu,
+                                    "CPU preview fallback (immediate, this session)",
+                                );
+                            });
+                            ui.label(format!("Last preview   {:.1} ms", self.latency));
+                            #[cfg(windows)]
+                            if let Some(m) = bench::working_set() {
+                                ui.label(format!(
+                                    "Working set   {m:.0} MB   ·   400 MB soft target"
+                                ));
+                            }
+                            let [ram, disk, source] = self
+                                .store
+                                .counts
+                                .each_ref()
+                                .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+                            ui.small(format!(
+                                "{ram} RAM   ·   {disk} disk   ·   {source} decoded"
+                            ));
+                            ui.small(format!(
+                                "{:.1} MiB in preview cache   ·   {} thumbnails",
+                                self.store.bytes() as f32 / 1048576.,
+                                self.nav.tiles.len()
+                            ));
+                            ui.add(
+                                egui::Slider::new(&mut p.ram, 0..=256)
+                                    .text("Preview RAM limit (MiB)"),
+                            );
+                            ui.add(egui::Slider::new(&mut p.ahead, 0..=6).text("Read ahead"));
+                            ui.checkbox(&mut p.disk, "Save and reuse previews on disk");
+                            if let Some(cache) = &self.store.disk {
+                                if std::env::var_os("GRAINSTRIDE_CACHE_BYTES").is_none() {
+                                    ui.add(
+                                        egui::Slider::new(&mut p.disk_gib, 1..=32)
+                                            .text("Disk cache limit (GiB)"),
+                                    );
+                                } else {
+                                    ui.small("Disk limit set by GRAINSTRIDE_CACHE_BYTES");
+                                }
+                                ui.small(cache.root().display().to_string());
+                            }
+                            if ui.button("Clear preview caches now").clicked() {
+                                self.ahead.cancel();
+                                self.store.clear(true);
+                                self.nav.tiles.clear();
+                                retry = self.busy.is_some() && self.photo.is_none();
+                            }
+                            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+                        }
+                        if show(
+                            5,
+                            "thumbnails captions filename label badge keyword file type rating folder spacing",
+                        ) {
+                            ui.heading("Thumbnails");
+                            p.layout.captions.ui(ui, &p.keys);
+                            ui.add_space(12.);
+                            ui.small(
+                                "Applies to the thumbnail grid. Details always shows filenames.",
+                            );
+                        }
+                        if show(2, "metadata xmp sidecar embedded") {
+                            ui.heading("Metadata");
+                            ui.checkbox(&mut p.xmp, "Read XMP metadata");
+                            ui.small(
+                                "Read sidecars and embedded XMP. Local edits remain available.",
+                            );
+                        }
+                        if show(
+                            4,
+                            "camera raw develop editor gpu acceleration clipping shadow highlight adaptive preview resolution quality slider jpeg heic avif tiff loupe alt option whites blacks shadows highlights clipping optics geometry grid detail sharpening noise reduction lens correction",
+                        ) {
+                            ui.heading("Camera Raw");
+                            ui.small(
+                                "Defaults for newly opened photos, including JPEG, HEIF and TIFF.",
+                            );
+                            ui.add_space(8.);
+                            ui.checkbox(&mut p.camera.gpu, "Use GPU acceleration when available");
+                            ui.small("CPU fallback in Performance overrides this setting for this session.");
+                            ui.checkbox(
+                                &mut p.camera.adaptive,
+                                "Adapt preview quality while dragging sliders",
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Show clipping warnings on open");
+                                ui.checkbox(&mut p.camera.shadows, "Shadows");
+                                ui.checkbox(&mut p.camera.highlights, "Highlights");
+                            });
+                            ui.checkbox(&mut p.camera.alt_preview, "Alt / Option slider previews");
+                            ui.checkbox(&mut p.camera.compact, "Compact editing sliders");
+                            ui.checkbox(
+                                &mut p.camera.filenames,
+                                "Show filenames in the editor filmstrip",
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut p.camera.loupe_size, 160..=512)
+                                    .text("Loupe size (px)"),
+                            );
+                            ui.checkbox(&mut p.camera.show_grid, "Show alignment grid on open");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Expand on open");
+                                ui.checkbox(&mut p.camera.show_detail, "Detail");
+                                ui.checkbox(&mut p.camera.show_optics, "Optics");
+                            });
+                            ui.add_space(8.);
+                            ui.label("Settled preview · long edge");
+                            ui.horizontal_wrapped(|ui| {
+                                for (edge, label) in
+                                    [(1024, "1,024 px"), (1600, "1,600 px"), (2048, "2,048 px")]
+                                {
+                                    ui.selectable_value(&mut p.camera.edge, edge, label);
+                                }
+                            });
+                            ui.small("Smaller previews use less memory. Native zoom and TIFF export keep full detail.");
+                        }
+                        if show(
+                            6,
+                            "export presets jpeg webp png tiff quality resize folder suffix copy",
+                        ) {
+                            ui.heading("Export");
+                            ui.small("Defaults for new exports from the browser and Camera Raw.");
+                            p.output_defaults.ui(ui);
+                        }
+                        if self.desk.section == 3 || !q.is_empty() {
+                            p.keys.ui(ui, &q);
+                            for (action, title) in [
+                                (TabAction::New, "New tab"),
+                                (TabAction::Close, "Close tab"),
+                                (TabAction::Reopen, "Reopen closed tab"),
+                                (TabAction::Thumbnails, "Thumbnails only"),
+                                (TabAction::NewWindow, "New window"),
+                                (TabAction::CloseWindow, "Close window"),
+                            ] {
+                                if q.is_empty()
+                                    || q == "shortcuts"
+                                    || title.to_lowercase().contains(&q)
+                                {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.colored_label(accent(), p.keys.tab_hint(action));
+                                        ui.label(title);
+                                    });
+                                }
+                            }
+                            for &(k, v) in KEYS {
+                                if q.is_empty()
+                                    || q == "shortcuts"
+                                    || format!("{k} {v}").to_lowercase().contains(&q)
+                                {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.colored_label(
+                                            accent(),
+                                            crate::hotkeys::hint(ui.ctx(), false, k),
+                                        );
+                                        ui.label(v);
+                                    });
+                                }
+                            }
+                        }
+                    };
+                    scroll.show(ui, content);
+                    if !self.org.setting_error.is_empty() {
+                        ui.colored_label(C::LIGHT_RED, &self.org.setting_error);
+                    }
+                    ui.separator();
+                    ui.small("Apply saves the current layout and settings immediately.");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.desk.section != 3,
+                                egui::Button::new("Category defaults"),
+                            )
+                            .clicked()
+                        {
+                            let defaults = Prefs::default();
+                            match self.desk.section {
+                                0 => {
+                                    p.slides = defaults.slides;
+                                    p.appearance = defaults.appearance;
+                                    let captions = p.layout.captions.clone();
+                                    p.layout = defaults.layout;
+                                    p.layout.captions = captions;
+                                    p.pairs = false
+                                }
+                                1 => {
+                                    p.ram = defaults.ram;
+                                    p.disk = true;
+                                    p.disk_gib = defaults.disk_gib;
+                                    p.ahead = defaults.ahead
+                                }
+                                4 => p.camera = defaults.camera,
+                                5 => p.layout.captions = defaults.layout.captions,
+                                6 => p.output_defaults = defaults.output_defaults,
+                                _ => p.xmp = true,
+                            }
+                        }
+                        apply = ui.button("Apply").clicked();
+                        if ui.button("OK").clicked() {
+                            apply = true;
+                            close = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                };
+                ui.vertical(right);
+            };
+            ui.horizontal(row);
+        };
+        window.show(ctx, draw);
+        if apply {
+            let prefs = p.clone();
+            match db().and_then(|c| put(&c, "prefs", &prefs)) {
+                Ok(()) => {
+                    self.apply_prefs(prefs);
+                    if !self.org.setting_error.is_empty() {
+                        close = false;
+                    }
+                }
+                Err(e) => {
+                    self.desk.message = e;
+                    close = false;
+                }
+            }
+        }
+        if close {
+            self.settings = false;
+        }
+        if !self.settings {
+            self.desk.draft = None;
+        }
+        if retry {
+            self.select(self.selected);
+        } else if was_cpu != self.cpu {
+            self.refresh(ctx);
+        }
+    }
+}
+
+impl Browser {
+    pub fn check_shortcuts(&mut self) {
+        let ctx = egui::Context::default();
+        let mut send = |key, extra| {
+            let modifiers = Modifiers::CTRL | Modifiers::COMMAND | extra;
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| self.shortcuts(ctx),
+            );
+        };
+        send(Key::T, Modifiers::NONE);
+        send(Key::B, Modifiers::NONE);
+        send(Key::Plus, Modifiers::NONE);
+        send(Key::K, Modifiers::SHIFT | Modifiers::ALT);
+        assert_eq!(self.desk.tabs.len(), 2);
+        assert!(
+            self.nav.focus && self.settings && self.desk.section == 3 && self.review.needs_full()
+        );
+        self.settings = false;
+        self.desk.section = 0;
+        self.review.reset();
+        self.nav.focus = false;
+        let at = self.selected;
+        self.choose((at + 1) % self.paths.len(), Modifiers::SHIFT);
+        assert!(self.desk.multi.len() >= 2);
+        self.choose(at, Modifiers::NONE);
+        assert!(self.desk.multi.is_empty());
+        println!("Shortcut and range selection checks passed");
+    }
+}
+fn command(ui: &mut Ui, title: &str, key: &str) -> bool {
+    if ui
+        .add(egui::Button::new(title).shortcut_text(
+            if matches!(
+                title,
+                "Reopen Closed Tab" | "New Tab" | "Close Tab" | "New Window" | "Exit"
+            ) {
+                key.to_owned()
+            } else {
+                crate::hotkeys::hint(ui.ctx(), false, key)
+            },
+        ))
+        .clicked()
+    {
+        ui.close_menu();
+        true
+    } else {
+        false
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+enum Workspace {
+    #[default]
+    Essentials,
+    Filmstrip,
+    Preview,
+    Metadata,
+    Keywords,
+    Collections,
+    Inspection,
+    LightTable,
+}
+impl Workspace {
+    const ORDER: [Self; 8] = [
+        Self::Essentials,
+        Self::Filmstrip,
+        Self::Preview,
+        Self::Metadata,
+        Self::Keywords,
+        Self::Collections,
+        Self::Inspection,
+        Self::LightTable,
+    ];
+    fn title(self) -> &'static str {
+        match self {
+            Self::Essentials => "Essentials",
+            Self::Filmstrip => "Filmstrip",
+            Self::Preview => "Preview",
+            Self::Metadata => "Metadata",
+            Self::Keywords => "Keywords",
+            Self::Collections => "Collections",
+            Self::Inspection => "Inspection",
+            Self::LightTable => "Light Table",
+        }
+    }
+    fn layout(self) -> Layout {
+        use dock::Panel::*;
+        let mut l = Layout {
+            preset: self,
+            ..Default::default()
+        };
+        match self {
+            Self::Essentials => {}
+            Self::Filmstrip => {
+                l.focus = true;
+                l.film = true;
+            }
+            Self::Preview => {
+                l.focus = true;
+                l.dock.show(Histogram);
+            }
+            Self::Metadata => {
+                l.details = true;
+                l.dock.hide(Preview);
+                l.dock.hide(Loupe);
+                l.dock.show(Metadata);
+            }
+            Self::Keywords => {
+                l.details = true;
+                l.dock.show(Favorites);
+                l.dock.hide(Preview);
+                l.dock.hide(Loupe);
+                l.dock.show(Keywords);
+            }
+            Self::Collections => {
+                l.dock.show(Collections);
+                l.dock.show(Keywords);
+            }
+            Self::Inspection => {
+                l.dock.show(Loupe);
+                l.dock.show(Histogram);
+            }
+            Self::LightTable => l.hidden = true,
+        }
+        l
+    }
+}
+
+impl Browser {
+    pub fn remember_tabs(&self) {
+        if self.nav.folder.as_os_str().is_empty() {
+            return;
+        }
+        if std::env::var_os("GRAINSTRIDE_CHILD").is_some() {
+            return;
+        }
+        let mut tabs = self.desk.tabs.clone();
+        tabs[self.desk.tab] = Tab {
+            scroll: self.desk.grid_scroll(),
+            folder: self.nav.folder.clone(),
+            target: self.paths.get(self.selected).cloned(),
+            recursive: self.nav.recursive,
+            filter: self.org.filter.clone(),
+            layout: self.layout(),
+        };
+        if let Ok(c) = db() {
+            let _ = put(&c, "recent087", &self.desk.recent);
+            let _ = put(&c, "tabs08", &(self.desk.tab, tabs));
+        }
+    }
+    pub fn try_restore_tabs(&mut self) -> bool {
+        if self.desk.startup != 1 {
+            return self.desk.startup == 2;
+        }
+        let Ok((i, tabs)) = db().and_then(|c| get::<(usize, Vec<Tab>)>(&c, "tabs08")) else {
+            return false;
+        };
+        let Some(t) = tabs.get(i).cloned() else {
+            return false;
+        };
+        self.desk.tabs = tabs;
+        self.desk.tab = i;
+        self.nav.recursive = t.recursive;
+        if t.filter.roots.is_empty() {
+            self.navigate(t.folder);
+        } else {
+            self.run_roots(t.filter.roots.clone(), t.filter.rule.clone());
+        }
+        self.nav.target = t.target;
+        self.org.filter = t.filter;
+        self.load_layout(t.layout);
+        self.desk.restore = Some(t.scroll);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn scroll_restores_after_delayed_facets_and_user_navigation_wins() {
+        let mut d = Desk {
+            restore: Some(321.5),
+            ..Default::default()
+        };
+        assert_eq!(d.restore_grid(false, false, false), None);
+        assert_eq!(d.restore_grid(true, false, false), Some(321.5));
+        d.scroll = 95.;
+        assert_eq!(d.grid_scroll(), 321.5);
+        assert_eq!(d.restore_grid(true, true, false), Some(321.5));
+        assert_eq!(d.restore_grid(true, true, false), None);
+        d.restore = Some(88.);
+        assert_eq!(d.restore_grid(true, false, true), None);
+        assert_eq!(d.restore_grid(true, true, false), None);
+    }
+    #[test]
+    fn bridge_stack_and_panel_actions_leave_layout_intact() {
+        let mut d = Desk {
+            pairs: true,
+            ..Default::default()
+        };
+        let mut paths: Vec<_> = ["a.ARW", "a.jpg", "b.ARW", "b.jpg"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        d.regroup(&mut paths);
+        assert_eq!(paths.len(), 2);
+        for _ in 0..2 {
+            assert!(d.display_stack(Some(Path::new("a.ARW")), true, false));
+            assert_eq!(d.expanded.len(), 2);
+        }
+        assert!(d.display_stack(None, true, true));
+        assert_eq!(d.expanded.len(), 4);
+        assert!(d.display_stack(Some(Path::new("b.jpg")), false, false));
+        assert_eq!(d.expanded.len(), 2);
+        assert!(d.display_stack(None, false, true));
+        assert!(d.expanded.is_empty());
+        let rect = egui::Rect::from_min_max(egui::pos2(10., 10.), egui::pos2(110., 110.));
+        d.panel_rects[2] = Some(rect);
+        d.maximize_at(Some(rect.center()));
+        assert_eq!(d.maximized, Some(Maximized::Group(2)));
+        d.maximize_at(None);
+        assert_eq!(d.maximized, None);
+        assert_eq!(d.panel_rects[2], Some(rect));
+        d.maximize_at(Some(egui::pos2(300., 300.)));
+        assert_eq!(d.maximized, Some(Maximized::Content));
+    }
+    #[test]
+    fn pair_scope_and_stack_cover() {
+        let mut d = Desk {
+            pairs: true,
+            ..Default::default()
+        };
+        let mut paths: Vec<_> = [
+            "a.ARW", "a.jpg", "b.jpg", "x/b.NEF", "c.NEF", "c.dng", "c.jpg",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        paths.sort();
+        let all = paths.clone();
+        d.regroup(&mut paths);
+        assert_eq!(paths.len(), 6);
+        assert!(paths.contains(&"a.ARW".into()));
+        d.toggle_group(Path::new("a.ARW"));
+        paths = all.clone();
+        d.regroup(&mut paths);
+        assert_eq!(paths, all);
+        d.expanded.clear();
+        d.manual.push(vec!["b.jpg".into(), "a.ARW".into()]);
+        d.regroup(&mut paths);
+        assert!(paths.contains(&"b.jpg".into()));
+        assert!(!paths.contains(&"a.ARW".into()));
+        assert!(paths.contains(&"a.jpg".into()));
+    }
+    #[test]
+    fn preference_round_trip_and_defaults() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute("CREATE TABLE browser04(k TEXT PRIMARY KEY,v TEXT)", [])
+            .unwrap();
+        let defaults: Prefs = get(&c, "prefs").unwrap();
+        assert!(defaults.xmp);
+        assert_eq!(defaults.ram, 64);
+        let mut p = Prefs {
+            ram: 32,
+            pairs: true,
+            ..Default::default()
+        };
+        p.appearance = theme::Appearance {
+            mode: theme::Mode::Light,
+            brightness: -37,
+        };
+        p.layout.film = true;
+        p.layout.details = true;
+        p.camera.gpu = false;
+        p.camera.clipping = true;
+        p.camera.adaptive = false;
+        p.camera.edge = 1024;
+        p.camera.show_grid = true;
+        p.camera.show_optics = true;
+        p.camera.show_detail = true;
+        p.layout.captions.extra = Caption::Keywords;
+        put(&c, "prefs", &p).unwrap();
+        let restored: Prefs = get(&c, "prefs").unwrap();
+        assert!(restored.layout.film && restored.layout.details && restored.pairs);
+        assert_eq!(restored.appearance, p.appearance);
+        assert_eq!(restored.ram, 32);
+        assert!(restored.camera.clipping && !restored.camera.gpu && !restored.camera.adaptive);
+        assert_eq!(restored.camera.edge, 1024);
+        assert!(
+            restored.camera.show_grid && restored.camera.show_optics && restored.camera.show_detail
+        );
+        assert!(restored.layout.captions.extra == Caption::Keywords);
+        let old: Prefs = serde_json::from_str(r#"{"ram":48}"#).unwrap();
+        assert!(old.camera.gpu && old.camera.adaptive && !old.camera.clipping);
+        assert_eq!(old.camera.edge, 1600);
+        put(&c, "prefs", &defaults).unwrap();
+        assert_eq!(get::<Prefs>(&c, "prefs").unwrap().ram, 64);
+    }
+}

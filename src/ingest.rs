@@ -1,0 +1,1642 @@
+//! Mounted-media import. Copy and cleanup are separate actions. No delete
+//! preference survives closing the dialog or starting another transfer.
+mod camera;
+mod sheet;
+mod shoot;
+mod storage;
+mod tether;
+#[cfg(windows)]
+mod wpd;
+use crate::{decode, egui, library, speed};
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+type Id = (u64, u64, u64, u64);
+type Result<T> = std::result::Result<T, String>;
+fn err(e: impl ToString) -> String {
+    e.to_string()
+}
+fn identity(path: &Path) -> Result<Id> {
+    crate::metadata::safe_id(path)
+}
+fn check(path: &Path, id: Id) -> Result<()> {
+    if identity(path)? != id {
+        return Err(format!("File changed • {}", path.display()));
+    }
+    Ok(())
+}
+#[derive(Clone)]
+struct Entry {
+    capture: shoot::Capture,
+    src: PathBuf,
+    id: Id,
+    selected: bool,
+    day: Option<u64>,
+    existing: Option<&'static str>,
+}
+#[derive(Clone)]
+struct Receipt {
+    entry: Entry,
+    copies: Vec<(PathBuf, Id)>,
+}
+#[derive(Default, Clone)]
+struct Settings {
+    match_models: bool,
+    by_model: std::collections::BTreeMap<String, shoot::Definition>,
+    template: shoot::Template,
+    root: PathBuf,
+    destination: PathBuf,
+    backup: PathBuf,
+    prefix: String,
+    by_date: bool,
+    all: bool,
+}
+#[derive(Default, Clone)]
+struct Work {
+    live: Arc<std::sync::Mutex<tether::Live>>,
+    stop: speed::Cancel,
+    count: Arc<AtomicUsize>,
+    total: Arc<AtomicUsize>,
+    current: Arc<std::sync::Mutex<String>>,
+}
+impl Work {
+    fn active(&self) -> Result<()> {
+        if speed::cancelled(&self.stop) {
+            Err("Stopped".into())
+        } else {
+            Ok(())
+        }
+    }
+    fn progress(&self, path: &Path) {
+        *self.current.lock().unwrap() = crate::name(path);
+    }
+    fn tick(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+#[cfg(windows)]
+fn modified_day(_: &fs::DirEntry, id: Id) -> Option<u64> {
+    // FILETIME is in 100 ns units from 1601.
+    Some((id.3 / 10_000_000).checked_sub(11_644_473_600)? / 86400)
+}
+#[cfg(not(windows))]
+fn modified_day(item: &fs::DirEntry, _: Id) -> Option<u64> {
+    Some(
+        item.metadata()
+            .ok()?
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs()
+            / 86400,
+    )
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Defaults {
+    discover: bool,
+    auto_scan: bool,
+    by_date: bool,
+    destination: PathBuf,
+    backup: PathBuf,
+    prefix: String,
+}
+impl Default for Defaults {
+    fn default() -> Self {
+        Self {
+            discover: true,
+            auto_scan: true,
+            by_date: false,
+            destination: PathBuf::new(),
+            backup: PathBuf::new(),
+            prefix: String::new(),
+        }
+    }
+}
+impl Defaults {
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Camera and card import");
+        ui.checkbox(
+            &mut self.discover,
+            "Look for mounted cards when opening Import",
+        );
+        ui.checkbox(&mut self.auto_scan, "Scan after choosing a source");
+        ui.checkbox(&mut self.by_date, "Group by file modification date (UTC)");
+        folder(ui, "Destination…", &mut self.destination);
+        folder(ui, "Second copy…", &mut self.backup);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Filename prefix");
+            ui.text_edit_singleline(&mut self.prefix);
+        });
+        if ui.button("Clear folders and prefix").clicked() {
+            self.destination.clear();
+            self.backup.clear();
+            self.prefix.clear();
+        }
+        ui.small("These defaults apply to new imports. Originals always stay on the card unless you explicitly confirm cleanup after verification.");
+    }
+}
+
+fn discover() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+        let mask = unsafe { GetLogicalDrives() };
+        (0u8..26)
+            .filter(|i| mask & (1u32 << i) != 0)
+            .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i) as char)))
+            .filter(|root| card(root))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cards = Vec::new();
+        for base in ["/Volumes", "/run/media", "/media"] {
+            for root in fs::read_dir(base)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|d| d.path())
+            {
+                if root.join("DCIM").is_dir() {
+                    cards.push(root);
+                } else if base != "/Volumes" {
+                    cards.extend(
+                        fs::read_dir(root)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .map(|d| d.path())
+                            .filter(|p| p.join("DCIM").is_dir()),
+                    );
+                }
+            }
+        }
+        cards
+    }
+}
+fn size(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1e9)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1e6)
+    } else {
+        format!("{:.1} KB", bytes as f64 / 1e3)
+    }
+}
+
+fn scan(settings: &Settings, work: &Work) -> Result<Vec<Entry>> {
+    let mut files = vec![];
+    let mut dirs = vec![settings.root.clone()];
+    while let Some(dir) = dirs.pop() {
+        work.active()?;
+        if dir.ancestors().any(library::is_link) {
+            return Err("Select a regular folder without links.".into());
+        }
+        for item in fs::read_dir(&dir).map_err(err)? {
+            work.active()?;
+            let item = item.map_err(err)?;
+            let path = item.path();
+            let ty = item.file_type().map_err(err)?;
+            if ty.is_dir()
+                && dir == settings.root
+                && dir.parent().is_none()
+                && ["System Volume Information", "$RECYCLE.BIN"]
+                    .iter()
+                    .any(|n| item.file_name().to_string_lossy().eq_ignore_ascii_case(n))
+            {
+                continue;
+            }
+            if library::is_link(&path) {
+                return Err(format!("Cannot include links • {}", path.display()));
+            }
+            if ty.is_dir() {
+                dirs.push(path)
+            } else if ty.is_file()
+                && (settings.all || decode::supported(&path) || decode::extension(&path) == "xmp")
+            {
+                let id = identity(&path)?;
+                files.push(Entry {
+                    src: path,
+                    id,
+                    selected: true,
+                    day: modified_day(&item, id),
+                    existing: None,
+                    capture: Default::default(),
+                });
+                work.tick();
+            }
+        }
+    }
+    files.sort_unstable_by(|a, b| a.src.cmp(&b.src));
+    pair_sidecar_dates(&mut files);
+    Ok(files)
+}
+// A later sidecar edit should not separate it from the capture on import.
+fn pair_sidecar_dates(files: &mut [Entry]) {
+    if !files.iter().any(|e| decode::extension(&e.src) == "xmp") {
+        return;
+    }
+    let mut dates = HashMap::new();
+    for e in files.iter().filter(|e| decode::supported(&e.src)) {
+        let Some(day) = e.day else { continue };
+        let key = e.src.with_extension("");
+        if decode::raw(&e.src) {
+            dates.insert(key, (day, e.capture.clone()));
+        } else {
+            dates.entry(key).or_insert((day, e.capture.clone()));
+        }
+        dates.insert(e.src.clone(), (day, e.capture.clone()));
+    }
+    for e in files
+        .iter_mut()
+        .filter(|e| decode::extension(&e.src) == "xmp")
+    {
+        if let Some((day, capture)) = dates.get(&e.src.with_extension("")) {
+            e.day = Some(*day);
+            e.capture = capture.clone();
+        }
+    }
+}
+fn equal(a: &Path, b: &Path, work: &Work) -> Result<bool> {
+    equal_streams(
+        File::open(a).map_err(err)?,
+        File::open(b).map_err(err)?,
+        work,
+    )
+}
+fn equal_streams(mut a: impl Read, mut b: impl Read, work: &Work) -> Result<bool> {
+    let mut buf = vec![0; 128 * 1024];
+    let mut other = vec![0; buf.len()];
+    loop {
+        work.active()?;
+        let n = a.read(&mut buf).map_err(err)?;
+        if n == 0 {
+            return Ok(b.read(&mut other).map_err(err)? == 0);
+        }
+        if let Err(e) = b.read_exact(&mut other[..n]) {
+            return if e.kind() == io::ErrorKind::UnexpectedEof {
+                Ok(false)
+            } else {
+                Err(err(e))
+            };
+        }
+        if buf[..n] != other[..n] {
+            return Ok(false);
+        }
+    }
+}
+// Never overwrite. Only completed and independently re-read files earn receipts.
+fn copy_one(e: &Entry, out: &Path, work: &Work) -> Result<Id> {
+    copy_parts(e, out, work, None)
+}
+// Check Stop between bounded chunks even for large video files. A cancelled
+// write leaves the exact bytes already copied available for a later review.
+fn copy_stream(mut input: impl Read, out: &mut File, work: &Work) -> Result<u64> {
+    const CHUNK: u64 = 4 * 1024 * 1024;
+    let mut total = 0;
+    loop {
+        work.active()?;
+        let n = io::copy(&mut input.by_ref().take(CHUNK), out).map_err(err)?;
+        total += n;
+        if n < CHUNK {
+            return Ok(total);
+        }
+    }
+}
+fn copy_parts(e: &Entry, out: &Path, work: &Work, partial: Option<(&Path, Id)>) -> Result<Id> {
+    use std::io::Seek;
+    work.active()?;
+    check(&e.src, e.id)?;
+    let parent = out.parent().ok_or("Missing destination")?;
+    for p in parent.ancestors() {
+        if p.try_exists().map_err(err)? && library::is_link(p) {
+            return Err("Destination contains a link".into());
+        }
+    }
+    fs::create_dir_all(parent).map_err(err)?;
+    if parent.ancestors().any(library::is_link) {
+        return Err("Destination changed during folder creation".into());
+    }
+    check(&e.src, e.id)?;
+    let mut from = File::open(&e.src).map_err(err)?;
+    let previous = if let Some((path, id)) = partial {
+        check(path, id)?;
+        if id.2 >= e.id.2 {
+            return Err("Invalid partial length".into());
+        }
+        from.seek(io::SeekFrom::Start(id.2)).map_err(err)?;
+        Some(File::open(path).map_err(err)?.take(id.2))
+    } else {
+        None
+    };
+    let mut to = File::create_new(out).map_err(|why| format!("{} • {why}", out.display()))?;
+    let mut written = 0;
+    if let Some(prefix) = previous {
+        written = copy_stream(prefix, &mut to, work)?;
+    }
+    written += copy_stream(from, &mut to, work)?;
+    if written != e.id.2 {
+        return Err("Source size changed during transfer".into());
+    }
+    to.sync_all().map_err(err)?;
+    drop(to);
+    let id = identity(out)?;
+    if !equal(&e.src, out, work)? {
+        return Err("Verification failed".into());
+    }
+    check(&e.src, e.id)?;
+    check(out, id)?;
+    if let Some((path, stamp)) = partial {
+        check(path, stamp)?;
+    }
+    Ok(id)
+}
+fn targets(s: &Settings) -> Result<Vec<PathBuf>> {
+    if s.prefix
+        .chars()
+        .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return Err("Use a plain filename prefix.".into());
+    }
+    for dir in [&s.root, &s.destination, &s.backup] {
+        if !dir.as_os_str().is_empty()
+            && (!dir.is_absolute() || !dir.is_dir() || dir.ancestors().any(library::is_link))
+        {
+            return Err("Use existing, absolute folders without links or junctions.".into());
+        }
+    }
+    let mut roots = vec![s.root.canonicalize().map_err(err)?];
+    for dir in [&s.destination, &s.backup] {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let path = dir.canonicalize().map_err(err)?;
+        if roots
+            .iter()
+            .any(|r| r.starts_with(&path) || path.starts_with(r))
+        {
+            return Err(
+                "Choose separate, non-overlapping source, destination and backup folders.".into(),
+            );
+        }
+        roots.push(path);
+    }
+    if s.destination.as_os_str().is_empty() {
+        return Err("Choose a destination.".into());
+    }
+    Ok(roots.into_iter().skip(1).collect())
+}
+fn relative(s: &Settings, e: &Entry) -> Result<PathBuf> {
+    let rel = shoot::relative_name(s, e)?;
+    if rel
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err("Invalid source or destination path".into());
+    }
+    Ok(rel)
+}
+fn date(mut days: u64) -> String {
+    let mut year = 1970;
+    loop {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let len = if leap { 366 } else { 365 };
+        if days >= len {
+            days -= len;
+            year += 1;
+            continue;
+        }
+        for (m, n) in [31, len - 337, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+            .into_iter()
+            .enumerate()
+        {
+            if days < n {
+                return format!("{year:04}-{:02}-{:02}", m + 1, days + 1);
+            }
+            days -= n;
+        }
+    }
+}
+#[derive(Default)]
+struct Report {
+    repair: Option<Box<storage::Review>>,
+    receipts: Vec<Receipt>,
+    lines: Vec<String>,
+    checked: usize,
+    eligible: bool,
+}
+// A partial backup is also a collision. Never award cleanup receipts for
+// existing files, even if they compare byte for byte with the source.
+fn collision(e: &Entry, rel: &Path, dirs: &[PathBuf], work: &Work) -> Result<Option<&'static str>> {
+    let mut existing = 0;
+    for dir in dirs {
+        let out = dir.join(rel);
+        if out.try_exists().map_err(err)? {
+            if out.ancestors().any(library::is_link)
+                || !out.is_file()
+                || out.metadata().map_err(err)?.len() != e.id.2
+                || !equal(&e.src, &out, work)?
+            {
+                return Ok(Some("Name conflict"));
+            }
+            existing += 1;
+        }
+    }
+    Ok(if existing == 0 {
+        None
+    } else if existing == dirs.len() {
+        Some("Already present • identical")
+    } else {
+        Some("Incomplete backup pair")
+    })
+}
+fn select_new(s: &Settings, mut files: Vec<Entry>, work: &Work) -> Result<Vec<Entry>> {
+    let dirs = targets(s)?;
+    work.total.store(files.len(), Ordering::Relaxed);
+    for e in &mut files {
+        work.active()?;
+        work.progress(&e.src);
+        e.existing = collision(e, &relative(s, e)?, &dirs, work)?;
+        e.selected = e.existing.is_none();
+        work.tick();
+    }
+    Ok(files)
+}
+fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Report> {
+    let dirs = targets(settings)?;
+    storage::capacity(&dirs, settings, &files, work)?;
+
+    let mut report = Report::default();
+    work.total.store(files.len(), Ordering::Relaxed);
+    for e in files {
+        if report.checked == 0 {
+            work.active()?;
+        } else if work.active().is_err() {
+            break;
+        }
+        work.progress(&e.src);
+        let copies = (|| -> Result<_> {
+            let rel = relative(settings, &e)?;
+            let mut copies = vec![];
+            if let Some(reason) = collision(&e, &rel, &dirs, work)? {
+                return Err(format!("{reason} • skipped"));
+            }
+            for dir in &dirs {
+                let out = dir.join(&rel);
+                let id = copy_one(&e, &out, work)?;
+                copies.push((out, id));
+            }
+            check(&e.src, e.id)?;
+            for (file, id) in &copies {
+                check(file, *id)?;
+            }
+            Ok(copies)
+        })();
+        match copies {
+            Ok(copies) => {
+                if let Some(packet) = settings.options(&e).1.packet() {
+                    for (out, _) in &copies {
+                        if let Err(why) = shoot::metadata(&e.src, out, &packet) {
+                            report.lines.push(format!("{} • {why}", out.display()));
+                        }
+                    }
+                }
+                report.receipts.push(Receipt { entry: e, copies })
+            }
+            Err(msg) => report.lines.push(format!("{} • {msg}", e.src.display())),
+        }
+        report.checked += 1;
+        work.tick();
+    }
+    if work.active().is_err() {
+        report.lines.insert(
+            0,
+            "Stopped • originals retained. Use Review all copies to check incomplete transfers."
+                .into(),
+        );
+    } else {
+        report.eligible = !report.receipts.is_empty() && card(&settings.root);
+    }
+    Ok(report)
+}
+#[cfg(windows)]
+fn card(root: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    // DRIVE_REMOVABLE. Never allow a system, network or fixed volume.
+    if !root.is_absolute() || root.parent().is_some() {
+        return false;
+    }
+    let wide = root
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    (unsafe { GetDriveTypeW(wide.as_ptr()) == 2 })
+        && root.join("DCIM").is_dir()
+        && !library::is_link(&root.join("DCIM"))
+}
+#[cfg(not(windows))]
+fn card(_: &Path) -> bool {
+    false
+}
+fn verify(receipt: &Receipt, work: &Work) -> Result<()> {
+    let e = &receipt.entry;
+    check(&e.src, e.id)?;
+    if receipt.copies.is_empty() {
+        return Err("Missing verification".into());
+    }
+    for (out, id) in &receipt.copies {
+        if id.0 == e.id.0 {
+            return Err("Destination is on the source volume".into());
+        }
+        check(out, *id)?;
+        if !equal(&e.src, out, work)? {
+            return Err("Copy differs from source".into());
+        }
+        check(out, *id)?;
+    }
+    check(&e.src, e.id)
+}
+fn complete(files: &[Entry], receipts: &[Receipt]) -> bool {
+    files.len() == receipts.len()
+        && !files.is_empty()
+        && files
+            .iter()
+            .zip(receipts)
+            .all(|(a, b)| a.src == b.entry.src && a.id == b.entry.id)
+}
+fn cleanup(settings: &Settings, receipts: Vec<Receipt>, all: bool, work: &Work) -> Result<Report> {
+    if !card(&settings.root) || receipts.is_empty() {
+        return Err("An eligible removable card is required.".into());
+    }
+    if all
+        && (!settings.all
+            || !complete(
+                &scan(
+                    settings,
+                    &Work {
+                        stop: work.stop.clone(),
+                        ..Default::default()
+                    },
+                )?,
+                &receipts,
+            ))
+    {
+        return Err("Card contents changed. No files removed.".into());
+    }
+    let dirs = targets(settings)?;
+    let mut seen = std::collections::HashSet::new();
+    for r in &receipts {
+        let rel = relative(settings, &r.entry)?;
+        if !seen.insert(&r.entry.src)
+            || r.copies.len() != dirs.len()
+            || !r
+                .copies
+                .iter()
+                .zip(&dirs)
+                .all(|((path, _), dir)| *path == dir.join(&rel))
+        {
+            return Err("Inconsistent transfer receipts. Nothing removed.".into());
+        }
+        if !r.entry.src.starts_with(&settings.root) {
+            return Err("Source mismatch".into());
+        }
+        verify(r, work)?;
+    }
+    let mut removed = 0;
+    for r in &receipts {
+        let result = (|| -> Result<()> {
+            work.active()?;
+            // The first pass may have taken minutes. Recheck bytes again just before removal.
+            if !card(&settings.root) {
+                return Err("Card disconnected".into());
+            }
+            verify(r, work)?;
+            work.active()?;
+            fs::remove_file(&r.entry.src).map_err(err)
+        })();
+        if let Err(e) = result {
+            return Err(format!("Stopped after {removed} removals • {e}"));
+        }
+        removed += 1;
+        work.tick();
+    }
+    Ok(Report {
+        checked: removed,
+        lines: vec![format!(
+            "{removed} verified originals removed. Folders and system directories retained."
+        )],
+        ..Default::default()
+    })
+}
+// Bucket common sizes before exact streaming comparison. This avoids
+// repeatedly opening every equal-sized RAW when a camera uses fixed blocks.
+fn sample(path: &Path, len: u64) -> Result<u64> {
+    use std::{
+        hash::{DefaultHasher, Hasher},
+        io::{Seek, SeekFrom},
+    };
+    let mut f = File::open(path).map_err(err)?;
+    let mut h = DefaultHasher::new();
+    let mut buf = [0; 4096];
+    for start in [0, len / 2, len.saturating_sub(buf.len() as u64)] {
+        f.seek(SeekFrom::Start(start)).map_err(err)?;
+        let n = (len - start).min(buf.len() as u64) as usize;
+        f.read_exact(&mut buf[..n]).map_err(err)?;
+        h.write(&buf[..n]);
+    }
+    Ok(h.finish())
+}
+fn review(files: Vec<Entry>, work: &Work) -> Result<Report> {
+    let mut report = Report::default();
+    let mut by_size: HashMap<(u64, u64), Vec<PathBuf>> = HashMap::new();
+    let mut counts = HashMap::<u64, usize>::new();
+    for file in &files {
+        *counts.entry(file.id.2).or_default() += 1;
+    }
+    for file in files {
+        work.active()?;
+        let path = file.src;
+        if !decode::supported(&path) {
+            continue;
+        }
+        if let Err(why) = decode::browse(&path, 224, &work.stop, &mut None) {
+            work.active()?;
+            report
+                .lines
+                .push(format!("Preview unavailable • {} • {why}", path.display()));
+        }
+        report.checked += 1;
+        work.tick();
+        if counts[&file.id.2] == 1 {
+            continue;
+        }
+        let bucket = match sample(&path, file.id.2) {
+            Ok(v) => v,
+            Err(e) => {
+                report
+                    .lines
+                    .push(format!("Could not compare {} • {e}", path.display()));
+                continue;
+            }
+        };
+        let candidates = by_size.entry((file.id.2, bucket)).or_default();
+        let mut duplicate = false;
+        for previous in candidates.iter() {
+            match equal(&path, previous, work) {
+                Ok(true) => {
+                    report.lines.push(format!(
+                        "Identical • {}  =  {}",
+                        previous.display(),
+                        path.display()
+                    ));
+                    duplicate = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(why) => {
+                    work.active()?;
+                    report
+                        .lines
+                        .push(format!("Could not compare {} • {why}", path.display()));
+                    break;
+                }
+            }
+        }
+        if !duplicate {
+            candidates.push(path);
+        }
+    }
+    Ok(report)
+}
+enum Outcome {
+    #[cfg(windows)]
+    Devices(Vec<wpd::Device>),
+    #[cfg(windows)]
+    DeviceFiles(wpd::Device, Vec<wpd::Object>, usize),
+    Dates(Vec<Entry>),
+    Preview(egui::ColorImage),
+    Camera(PathBuf, Vec<Entry>),
+    Files(Vec<Entry>),
+    Report(Report),
+}
+type Job = thread::JoinHandle<Result<Outcome>>;
+#[derive(Default)]
+pub struct Dialog {
+    #[cfg(windows)]
+    native: wpd::Native,
+    presets: shoot::Presets,
+    sheet: sheet::Sheet,
+    camera: camera::Camera,
+    tether_preview: Option<crate::colour::Preview>,
+    display: crate::colour::Stamp,
+    tethering: bool,
+    pub defaults: Defaults,
+    discovery: Option<thread::JoinHandle<Vec<PathBuf>>>,
+    cards: Vec<PathBuf>,
+    visible: bool,
+    review: bool,
+    settings: Settings,
+    files: Vec<Entry>,
+    thumbs: library::Thumbs,
+    work: Work,
+    job: Option<Job>,
+    status: String,
+    report: Option<Report>,
+    clean: u8,
+    confirmation: String,
+}
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        speed::stop(&self.work.stop)
+    }
+}
+impl Dialog {
+    pub(crate) fn test_sheet(&mut self, paths: Vec<PathBuf>) {
+        self.defaults.discover = false;
+        self.open(false);
+        self.settings.root = paths[0].parent().unwrap().to_path_buf();
+        let files = paths
+            .into_iter()
+            .map(|src| Entry {
+                id: identity(&src).expect("sample identity"),
+                src,
+                capture: Default::default(),
+                selected: true,
+                day: None,
+                existing: None,
+            })
+            .collect();
+        self.run("Reading capture data", move |w| shoot::enrich(files, &w));
+    }
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+    pub fn open(&mut self, review: bool) {
+        if self.job.is_none() {
+            self.reset();
+            if !review {
+                self.presets.load();
+                self.settings.destination = self.defaults.destination.clone();
+                self.settings.backup = self.defaults.backup.clone();
+                self.settings.prefix = self.defaults.prefix.clone();
+                self.settings.by_date = self.defaults.by_date;
+                if self.defaults.discover {
+                    self.discovery = Some(thread::spawn(discover));
+                }
+            }
+            self.visible = true;
+            self.review = review;
+        }
+    }
+    fn reset(&mut self) {
+        let defaults = std::mem::take(&mut self.defaults);
+        *self = Self::default();
+        self.defaults = defaults;
+    }
+    fn run(&mut self, title: &str, job: impl FnOnce(Work) -> Result<Outcome> + Send + 'static) {
+        self.tethering = false;
+        self.tether_preview = None;
+        self.status = title.to_string();
+        self.report = None;
+        self.clean = 0;
+        self.confirmation.clear();
+        self.work = Work::default();
+        let work = self.work.clone();
+        self.job = Some(thread::spawn(move || job(work)));
+    }
+    pub fn ui(&mut self, ctx: &egui::Context) {
+        if !self.visible {
+            return;
+        }
+        if self.display.changed() {
+            self.thumbs.clear();
+        }
+        if self.discovery.as_ref().is_some_and(|job| job.is_finished()) {
+            self.cards = self.discovery.take().unwrap().join().unwrap_or_default();
+        } else if self.discovery.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(180));
+        }
+        if self.job.as_ref().is_some_and(|job| job.is_finished()) {
+            self.tether_preview = None;
+            self.tethering = false;
+            match self
+                .job
+                .take()
+                .unwrap()
+                .join()
+                .unwrap_or_else(|_| Err("Worker stopped".into()))
+            {
+                Ok(Outcome::Dates(files)) => {
+                    self.settings.template.capture = true;
+                    self.presets.dates(&files, &mut self.settings);
+                    self.sheet.enabled = true;
+                    self.sheet.sort(&files, &self.settings);
+                    self.status = "Using capture dates with file date fallback".into();
+                    self.files = files;
+                }
+                Ok(Outcome::Preview(image)) => {
+                    self.sheet.preview(ctx, image);
+                    self.status.clear();
+                }
+                #[cfg(windows)]
+                Ok(Outcome::Devices(list)) => {
+                    self.status = format!(
+                        "{} portable devices • unlock and allow photo access if missing",
+                        list.len()
+                    );
+                    self.native = wpd::Native {
+                        devices: list,
+                        ..Default::default()
+                    };
+                }
+                #[cfg(windows)]
+                Ok(Outcome::DeviceFiles(device, items, omitted)) => {
+                    self.status = format!(
+                        "{} supported items • {omitted} other or unavailable objects",
+                        items.len()
+                    );
+                    self.native.selected = Some(device);
+                    self.native.items = items;
+                    self.native.omitted = omitted;
+                }
+                Ok(Outcome::Camera(root, files)) => {
+                    #[cfg(windows)]
+                    {
+                        self.native = Default::default();
+                    }
+                    self.settings.root = root;
+                    self.settings.all = false;
+                    self.thumbs.clear();
+                    self.sheet.enabled = true;
+                    self.sheet.sort(&files, &self.settings);
+                    self.presets.loaded = false;
+                    self.status = format!("{} staged files • originals kept", files.len());
+                    self.files = files;
+                }
+                Ok(Outcome::Files(files)) => {
+                    self.sheet.sort(&files, &self.settings);
+                    let skipped = files.iter().filter(|e| e.existing.is_some()).count();
+                    self.status = if skipped > 0 {
+                        format!("{skipped} existing paths excluded")
+                    } else {
+                        format!("{} files found", files.len())
+                    };
+                    self.files = files
+                }
+                Ok(Outcome::Report(report)) => {
+                    self.status = if self.review {
+                        format!(
+                            "{} previews checked • {} findings",
+                            report.checked,
+                            report.lines.len()
+                        )
+                    } else if report.repair.is_some() {
+                        format!("{} checked • no files written", report.checked)
+                    } else if report.receipts.is_empty() {
+                        format!("{} files processed", report.checked)
+                    } else {
+                        format!(
+                            "{} verified • {} notices",
+                            report.receipts.len(),
+                            report.lines.len()
+                        )
+                    };
+                    self.report = Some(report);
+                }
+                Err(e) => {
+                    self.status = if self.status == "Copying and verifying" {
+                        format!(
+                            "{e} • Completed copies remain. Check interrupted copies before retrying."
+                        )
+                    } else {
+                        e
+                    }
+                }
+            }
+        }
+        if self.job.is_some() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose)
+            }
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        let modal = egui::Modal::new("grainstride_ingest".into()).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 60.).clamp(240., 790.));
+            ui.set_max_height((ctx.screen_rect().height() - 56.).clamp(240., 840.));
+            ui.heading(if self.review {
+                "Check duplicates and previews"
+            } else {
+                "Get photos from camera or card"
+            });
+            if self.job.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!(
+                        "{} • {}",
+                        self.status,
+                        self.work.count.load(Ordering::Relaxed)
+                    ));
+                    if ui.button("Stop").clicked() {
+                        speed::stop(&self.work.stop)
+                    }
+                });
+                if self.tethering {
+                    ui.small("Use the camera shutter. Wait until your last frame appears before stopping. Inspect any interrupted download in the staging folder.");
+                    let (label,pixels)={
+                        let mut live=self.work.live.lock().unwrap();
+                        (live.label.clone(),live.frame.take())
+                    };
+                    if let Some(frame)=pixels{
+                        self.tether_preview=Some(crate::colour::Preview::new(ctx,"tether_preview",frame));
+                    } else if label.starts_with("Preview unavailable"){
+                        self.tether_preview=None;
+                    }
+                    ui.label(label);
+                    if let Some(preview)=&mut self.tether_preview{
+                        let image=preview.get();
+                        let area=egui::vec2(ui.available_width(),(ctx.screen_rect().height()-245.).clamp(120.,570.));
+                        ui.add(egui::Image::new(image).fit_to_exact_size(area).maintain_aspect_ratio(true));
+                    }
+                }
+                let total = self.work.total.load(Ordering::Relaxed);
+                if total > 0 {
+                    let done = self.work.count.load(Ordering::Relaxed);
+                    ui.add(
+                        egui::ProgressBar::new(done as f32 / total as f32)
+                            .text(format!("{done} of {total} files")),
+                    );
+                    ui.add(egui::Label::new(self.work.current.lock().unwrap().clone()).truncate());
+                }
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("import_options")
+                .max_height((ctx.screen_rect().height() - 170.).max(180.))
+                .show(ui, |ui| {
+                    if self.report.is_some() {
+                        self.results(ui)
+                    } else {
+                        self.configure(ui)
+                    }
+                });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Close").clicked() {
+                    self.visible = false
+                }
+                if self.report.is_some() && ui.button("Back").clicked() {
+                    let preview=self.report.as_ref().is_some_and(|r|r.repair.is_some());
+                    self.report = None;
+                    self.clean = 0;
+                    self.confirmation.clear();
+                    if !preview {self.files.clear();}
+                    self.thumbs.clear();
+                    self.status.clear()
+                }
+                ui.label(&self.status);
+            });
+        });
+        if self.job.is_none() && (modal.should_close() || !self.visible) {
+            self.reset()
+        }
+    }
+    fn configure(&mut self, ui: &mut egui::Ui) {
+        let mut reset = false;
+        let mut replan = false;
+        if self.review {
+            ui.small("Read-only scan including subfolders. A failed preview may indicate unsupported encoding or corruption.");
+        } else {
+            ui.small("Copy and verify • Originals stay on your card. Existing paths are never overwritten.");
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("1   Source");
+                for card in &self.cards {
+                    if ui
+                        .selectable_label(self.settings.root == *card, card.display().to_string())
+                        .clicked()
+                    {
+                        self.settings.root = card.clone();
+                        reset = true;
+                    }
+                }
+                if self.discovery.is_some() {
+                    ui.spinner();
+                    ui.small("Looking for cards…");
+                } else if ui.button("Find cards").clicked() {
+                    self.discovery = Some(thread::spawn(discover));
+                }
+            });
+        }
+        #[cfg(windows)]
+        if !self.review && self.wpd_ui(ui) {
+            return;
+        }
+        if !self.review && self.camera_ui(ui) {
+            return;
+        }
+        reset |= folder(ui, "Browse…", &mut self.settings.root);
+        if !self.review {
+            reset |= ui
+                .checkbox(&mut self.settings.all, "Include videos and all other files")
+                .changed();
+            ui.small("Photos and XMP sidecars are included by default. Keep matching files selected together.");
+            ui.separator();
+            ui.strong("2   Save to");
+            replan |= folder(ui, "Destination…", &mut self.settings.destination);
+            replan |= folder(ui, "Second copy…", &mut self.settings.backup);
+            if !self.settings.backup.as_os_str().is_empty()
+                && ui.button("Remove second destination").clicked()
+            {
+                self.settings.backup.clear();
+                replan = true;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Filename prefix");
+                replan |= ui.add(egui::TextEdit::singleline(&mut self.settings.prefix).desired_width(140.)).changed();
+                replan |= ui.checkbox(&mut self.settings.by_date,"Date folders")
+                .on_hover_text("Matching XMP sidecars use the photo’s date. RAW takes priority over a same-name JPEG.").changed();
+            });
+            replan |= self.presets.ui(ui, &mut self.settings, &mut self.status);
+            ui.small("Subfolders preserved. Date folders use file dates until shoot data is read.");
+        }
+        if replan {
+            self.sheet.sort(&self.files, &self.settings);
+            for file in &mut self.files {
+                file.existing = None;
+            }
+        }
+        if reset {
+            self.presets.loaded = false;
+            self.files.clear();
+            self.thumbs.clear();
+            self.status.clear()
+        }
+        if ui
+            .add_enabled(
+                !self.settings.root.as_os_str().is_empty(),
+                egui::Button::new(if self.review {
+                    "Check folder"
+                } else if self.files.is_empty() {
+                    "Scan source"
+                } else {
+                    "Rescan"
+                }),
+            )
+            .clicked()
+            || (reset
+                && !self.review
+                && self.defaults.auto_scan
+                && !self.settings.root.as_os_str().is_empty())
+        {
+            self.files.clear();
+            self.thumbs.clear();
+            let s = self.settings.clone();
+            self.presets.loaded = false;
+            let audit = self.review;
+            self.run(
+                if audit {
+                    "Checking files"
+                } else {
+                    "Scanning source"
+                },
+                move |work| {
+                    let files = scan(&s, &work)?;
+                    work.count.store(0, Ordering::Relaxed);
+                    if audit {
+                        review(files, &work).map(Outcome::Report)
+                    } else {
+                        Ok(Outcome::Files(files))
+                    }
+                },
+            );
+            return;
+        }
+        if self.files.is_empty() {
+            return;
+        }
+        ui.separator();
+        ui.strong("3   Choose files");
+        if let Some(summary) = self.presets.summary(&self.settings) {
+            ui.add(egui::Label::new(&summary).truncate())
+                .on_hover_text(&summary);
+        }
+        let mut preflight = false;
+        let mut repair = None;
+        let mut read = false;
+        ui.horizontal_wrapped(|ui|{
+            ui.selectable_value(&mut self.sheet.enabled,false,"List");
+            ui.selectable_value(&mut self.sheet.enabled,true,"Contact sheet");
+            read=ui.button("Read shoot dates").on_hover_text("Load EXIF dates and camera models. Group the contact sheet by capture time and gaps between shoots.").clicked();
+            if !self.settings.destination.as_os_str().is_empty(){
+                if ui.button("Review all copies…").on_hover_text("Compare every listed file, including unchecked rows, before deciding whether to repair.").clicked(){
+                    repair=Some(false);
+                }
+                if ui.add_enabled(self.files.iter().any(|e|e.selected),egui::Button::new("Review selected copies…")).clicked(){
+                    repair=Some(true);
+                }
+            }
+        });
+        if read {
+            let files = self.files.clone();
+            self.run("Reading capture data", move |w| shoot::enrich(files, &w));
+            return;
+        }
+        let needs_dates = !self.presets.loaded
+            && (self.settings.match_models
+                || self.settings.template.capture
+                || self.settings.prefix.contains("{camera}"));
+        if needs_dates {
+            ui.small("Read shoot dates before using this template.");
+        }
+        if let Some(selected_only) = repair
+            && !needs_dates
+        {
+            let files = self
+                .files
+                .iter()
+                .filter(|e| !selected_only || e.selected)
+                .cloned()
+                .collect();
+            let settings = self.settings.clone();
+            self.run("Reviewing copies", move |w| {
+                storage::review(&settings, files, &w)
+            });
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (text, state) in [("Select all", true), ("Select none", false)] {
+                if ui.button(text).clicked() {
+                    for e in &mut self.files {
+                        e.selected = state
+                    }
+                }
+            }
+            if ui.button("Invert").clicked() {
+                for e in &mut self.files {e.selected = !e.selected}
+            }
+            preflight=ui.add_enabled(!self.settings.destination.as_os_str().is_empty(),egui::Button::new("Select only new files"))
+                .on_hover_text("Check all destination paths and compare matching files. Replaces your selection.").clicked();
+        });
+        if preflight && !needs_dates {
+            let files = self.files.clone();
+            let s = self.settings.clone();
+            self.run("Checking destinations", move |work| {
+                select_new(&s, files, &work).map(Outcome::Files)
+            });
+            return;
+        }
+        self.thumbs.poll(ui.ctx());
+        if self.sheet.enabled {
+            self.contact(ui);
+            if self.job.is_some() {
+                return;
+            }
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("import_files")
+                .max_height(280.)
+                .show_rows(ui, 46., self.files.len(), |ui, range| {
+                    for i in range {
+                        let e = &mut self.files[i];
+                        ui.horizontal(|ui| {
+                            ui.set_height(46.);
+                            ui.checkbox(&mut e.selected, "");
+                            if decode::supported(&e.src) {
+                                if let Some(Ok(tile)) = self.thumbs.get(&e.src) {
+                                    ui.add(
+                                        egui::Image::new(tile)
+                                            .fit_to_exact_size(egui::vec2(54., 42.))
+                                            .maintain_aspect_ratio(true),
+                                    );
+                                } else {
+                                    self.thumbs.request(ui.ctx(), e.src.clone(), None);
+                                    ui.add_space(54.);
+                                }
+                            }
+                            let rel = e.src.strip_prefix(&self.settings.root).unwrap_or(&e.src);
+                            ui.small(size(e.id.2));
+                            if let Some(reason) = e.existing {
+                                ui.small(reason);
+                            }
+                            ui.add(egui::Label::new(rel.to_string_lossy()).truncate())
+                                .on_hover_text(e.src.display().to_string());
+                        });
+                    }
+                });
+        }
+        let (n, bytes) = self
+            .files
+            .iter()
+            .filter(|e| e.selected)
+            .fold((0usize, 0u64), |(n, b), e| {
+                (n + 1, b.saturating_add(e.id.2))
+            });
+        let copies = if self.settings.backup.as_os_str().is_empty() {
+            "One copy"
+        } else {
+            "Two copies"
+        };
+        ui.separator();
+        ui.strong(format!(
+            "{n} of {} selected  •  {} per destination  •  {copies}",
+            self.files.len(),
+            size(bytes)
+        ));
+        if !self.settings.destination.as_os_str().is_empty()
+            && let Some(file) = self.files.iter().find(|e| e.selected)
+        {
+            match relative(&self.settings, file) {
+                Ok(rel) => {
+                    let example = self.settings.destination.join(rel);
+                    let text = format!("First target   {}", example.display());
+                    ui.add(egui::Label::new(text.clone()).truncate())
+                        .on_hover_text(text);
+                }
+                Err(e) => {
+                    ui.colored_label(ui.visuals().warn_fg_color, e);
+                }
+            }
+        }
+        if ui
+            .add_enabled(
+                !needs_dates && n > 0 && !self.settings.destination.as_os_str().is_empty(),
+                egui::Button::new(format!("Copy and verify {n} files")),
+            )
+            .clicked()
+        {
+            let files = self.files.iter().filter(|e| e.selected).cloned().collect();
+            let s = self.settings.clone();
+            self.thumbs.clear();
+            self.run("Copying and verifying", move |w| {
+                transfer(&s, files, &w).map(Outcome::Report)
+            })
+        }
+    }
+    fn results(&mut self, ui: &mut egui::Ui) {
+        let r = self.report.as_ref().unwrap();
+        ui.label(format!("Source • {}", self.settings.root.display()));
+        if !self.review {
+            ui.label(format!(
+                "Destination • {}",
+                self.settings.destination.display()
+            ));
+            if !self.settings.backup.as_os_str().is_empty() {
+                ui.label(format!("Second copy • {}", self.settings.backup.display()));
+            }
+        }
+        if !r.lines.is_empty() {
+            egui::ScrollArea::vertical()
+                .id_salt("report")
+                .max_height(150.)
+                .show_rows(ui, 22., r.lines.len(), |ui, range| {
+                    for i in range {
+                        ui.add(egui::Label::new(&r.lines[i]).truncate())
+                            .on_hover_text(&r.lines[i]);
+                    }
+                });
+        }
+        if self.review {
+            if ui.button("Retry folder scan").clicked() {
+                let s = self.settings.clone();
+                self.run("Checking files", move |work| {
+                    let files = scan(&s, &work)?;
+                    work.count.store(0, Ordering::Relaxed);
+                    review(files, &work).map(Outcome::Report)
+                })
+            }
+            return;
+        }
+        if let Some(review) = &r.repair {
+            ui.strong(format!(
+                "{} proposed writes • {} total",
+                review.writes,
+                size(review.total)
+            ));
+            ui.small("Repairs keep originals and partial files. Back returns to your selection. Recovered files are separate and never authorize card cleanup.");
+            if ui
+                .add_enabled(
+                    review.writes > 0,
+                    egui::Button::new("Confirm reviewed repairs"),
+                )
+                .clicked()
+            {
+                let plan = self.report.take().unwrap().repair.unwrap();
+                let settings = self.settings.clone();
+                self.run("Repairing reviewed copies", move |w| {
+                    plan.confirm(&settings, &w)
+                });
+            }
+            return;
+        }
+        let n = r.receipts.len();
+        if n == 0 {
+            return;
+        }
+        ui.label("Originals retained. Close to finish.");
+        if !r.eligible
+            || r.receipts
+                .iter()
+                .any(|r| r.copies.iter().any(|(_, id)| id.0 == r.entry.id.0))
+        {
+            ui.small("Optional cleanup requires the root of a Windows removable drive with DCIM and verified copies outside that drive.");
+            return;
+        }
+        ui.collapsing("Optional card cleanup…",|ui|{
+   ui.radio_value(&mut self.clean,0,"Keep originals");
+   ui.radio_value(&mut self.clean,1,format!("Remove only {n} successfully copied files"));
+   ui.add_enabled_ui(self.settings.all&&complete(&self.files,&r.receipts),|ui|{ui.radio_value(&mut self.clean,2,"Clear card files after complete import");});
+   ui.small("Clear requires All files, all selected and verified. System folders and empty directories remain. No formatting.");
+  });
+        if self.clean == 0 {
+            self.confirmation.clear();
+            return;
+        }
+        let phrase = format!("{} {n}", if self.clean == 2 { "CLEAR" } else { "REMOVE" });
+        ui.colored_label(ui.visuals().warn_fg_color,format!("Permanently remove {n} files from {} without the Recycle Bin. Do not disconnect or change the card. Type {phrase} to confirm.",self.settings.root.display()));
+        egui::ScrollArea::vertical()
+            .id_salt("to_remove")
+            .max_height(100.)
+            .show_rows(ui, 21., n, |ui, range| {
+                for i in range {
+                    ui.add(
+                        egui::Label::new(r.receipts[i].entry.src.display().to_string()).truncate(),
+                    );
+                }
+            });
+        ui.text_edit_singleline(&mut self.confirmation);
+        if ui
+            .add_enabled(
+                self.confirmation == phrase,
+                egui::Button::new(format!(
+                    "Recheck copies and permanently remove {n} originals"
+                )),
+            )
+            .clicked()
+        {
+            let s = self.settings.clone();
+            let receipts = r.receipts.clone();
+            let all = self.clean == 2;
+            self.files.clear();
+            self.run("Rechecking and removing", move |work| {
+                cleanup(&s, receipts, all, &work).map(Outcome::Report)
+            });
+        }
+    }
+}
+fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if ui.button(label).clicked()
+            && let Some(p) = rfd::FileDialog::new().pick_folder()
+        {
+            *path = p;
+            changed = true
+        }
+        let text = if path.as_os_str().is_empty() {
+            if label.starts_with("Second") {
+                "Optional".to_owned()
+            } else {
+                "Choose a folder".to_owned()
+            }
+        } else {
+            path.display().to_string()
+        };
+        ui.add(egui::Label::new(text).truncate())
+            .on_hover_text(path.display().to_string());
+    });
+    changed
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn import_keeps_sidecars_with_raw() {
+        let file = |name: &str, day: u64| Entry {
+            src: name.into(),
+            id: (0, 0, 0, 0),
+            selected: true,
+            day: Some(day),
+            existing: None,
+            capture: Default::default(),
+        };
+        let mut files = [
+            file("a.NEF", 1),
+            file("a.jpg", 2),
+            file("a.xmp", 3),
+            file("a.NEF.xmp", 4),
+            file("other/a.xmp", 5),
+        ];
+        pair_sidecar_dates(&mut files);
+        assert_eq!(files.map(|e| e.day.unwrap()), [1, 2, 1, 1, 5]);
+    }
+    #[test]
+    fn interrupted_large_copy_retains_only_a_matching_prefix() {
+        struct Interrupt(Work);
+        impl Read for Interrupt {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                speed::stop(&self.0.stop);
+                buf.fill(42);
+                Ok(buf.len())
+            }
+        }
+        let file = std::env::temp_dir().join(format!(
+            "grainstride-interrupted-copy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let work = Work::default();
+        let mut out = File::create_new(&file).unwrap();
+        assert!(
+            copy_stream(
+                Interrupt(work.clone()).take(8 * 1024 * 1024),
+                &mut out,
+                &work
+            )
+            .is_err()
+        );
+        drop(out);
+        let prefix = fs::read(&file).unwrap();
+        assert_eq!(prefix.len(), 4 * 1024 * 1024);
+        assert!(prefix.iter().all(|v| *v == 42));
+        fs::remove_file(file).unwrap();
+    }
+    #[test]
+    fn import_is_copy_only_and_collisions_are_never_removable() {
+        let dir = std::env::temp_dir().join(format!(
+            "grainstride-ingest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let s = Settings {
+            root: dir.join("card"),
+            destination: dir.join("dest"),
+            backup: dir.join("backup"),
+            prefix: "test-".into(),
+            ..Default::default()
+        };
+        for p in [&s.root, &s.destination, &s.backup] {
+            fs::create_dir(p).unwrap();
+        }
+        let src = s.root.join("photo.jpg");
+        fs::write(&src, b"jpeg placeholder").unwrap();
+        let w = Work::default();
+        let entries = scan(&s, &w).unwrap();
+        let mut escaped = entries[0].clone();
+        escaped.src = s.root.join("..").join("escape.jpg");
+        assert!(relative(&s, &escaped).is_err());
+        let mut stale = entries[0].clone();
+        stale.id.2 += 1;
+        let skipped = transfer(&s, vec![stale], &Work::default()).unwrap();
+        assert!(skipped.receipts.is_empty());
+        assert!(!s.destination.join("test-photo.jpg").exists());
+        #[cfg(unix)]
+        {
+            let link = dir.join("shortcut");
+            std::os::unix::fs::symlink(&s.destination, &link).unwrap();
+            assert!(
+                targets(&Settings {
+                    destination: link.clone(),
+                    ..s.clone()
+                })
+                .is_err()
+            );
+            fs::remove_file(link).unwrap();
+        }
+        let report = transfer(&s, entries.clone(), &w).unwrap();
+        assert!(complete(&entries, &report.receipts));
+        assert!(!complete(&entries, &[]));
+        assert!(verify(&report.receipts[0], &w).is_err()); // same disk
+        assert!(cleanup(&s, report.receipts, false, &w).is_err()); // not a card
+        let photo = s.destination.join("test-photo.jpg");
+        let backup = s.backup.join("test-photo.jpg");
+        fs::remove_file(&backup).unwrap();
+        let partial = select_new(&s, entries.clone(), &Work::default()).unwrap();
+        assert_eq!(partial[0].existing, Some("Incomplete backup pair"));
+        assert!(!partial[0].selected);
+        let preview_repair = || {
+            let Outcome::Report(preview) =
+                storage::review(&s, entries.clone(), &Work::default()).unwrap()
+            else {
+                panic!()
+            };
+            preview.repair.unwrap()
+        };
+        let planned = preview_repair();
+        assert_eq!(planned.writes, 1);
+        assert!(!backup.exists());
+        let Outcome::Report(repaired) = planned.confirm(&s, &Work::default()).unwrap() else {
+            panic!("Expected repair report")
+        };
+        assert!(repaired.lines[0].starts_with("1 missing"));
+        assert!(repaired.receipts.is_empty() && !repaired.eligible);
+        assert!(equal(&src, &photo, &w).unwrap() && equal(&src, &backup, &w).unwrap());
+        fs::write(&backup, b"jpeg").unwrap();
+        let Outcome::Report(resumed) = preview_repair().confirm(&s, &Work::default()).unwrap()
+        else {
+            panic!("Expected recovery report")
+        };
+        assert!(resumed.receipts.is_empty() && !resumed.eligible);
+        let recovery = s
+            .backup
+            .join("Grainstride Recovered")
+            .join("test-photo.jpg");
+        assert_eq!(fs::read(&backup).unwrap(), b"jpeg");
+        assert!(equal(&src, &recovery, &w).unwrap());
+        assert_eq!(preview_repair().writes, 0);
+        fs::write(&recovery, b"jpeg place").unwrap();
+        let retry = s
+            .backup
+            .join("Grainstride Recovered (2)")
+            .join("test-photo.jpg");
+        let paused = preview_repair();
+        assert_eq!(paused.writes, 1);
+        fs::write(&recovery, b"jpeg plac").unwrap();
+        paused.confirm(&s, &Work::default()).unwrap();
+        assert!(!retry.exists());
+        preview_repair().confirm(&s, &Work::default()).unwrap();
+        assert!(equal(&src, &retry, &w).unwrap());
+        assert_eq!(fs::read(&recovery).unwrap(), b"jpeg plac");
+        assert_eq!(preview_repair().writes, 0);
+        fs::remove_file(&retry).unwrap();
+        fs::remove_dir(retry.parent().unwrap()).unwrap();
+        fs::write(&backup, b"junk").unwrap();
+        assert_eq!(preview_repair().writes, 0);
+        assert_eq!(fs::read(&backup).unwrap(), b"junk");
+        fs::remove_file(&recovery).unwrap();
+        fs::remove_dir(recovery.parent().unwrap()).unwrap();
+        fs::copy(&src, &backup).unwrap();
+        let chosen = select_new(&s, entries.clone(), &Work::default()).unwrap();
+        assert!(!chosen[0].selected && chosen[0].existing.unwrap().contains("identical"));
+        let report = transfer(&s, entries.clone(), &w).unwrap();
+        assert!(report.receipts.is_empty() && report.lines[0].contains("identical"));
+        fs::write(&photo, b"not the same").unwrap();
+        assert!(!equal(&src, &photo, &w).unwrap());
+        let chosen = select_new(&s, entries.clone(), &Work::default()).unwrap();
+        assert_eq!(chosen[0].existing, Some("Name conflict"));
+        assert!(!chosen[0].selected);
+        let report = transfer(&s, entries.clone(), &w).unwrap();
+        assert!(report.receipts.is_empty() && report.lines[0].contains("conflict"));
+        assert_eq!(fs::read(&photo).unwrap(), b"not the same");
+        assert_eq!(fs::read(&src).unwrap(), b"jpeg placeholder");
+        let dup = s.root.join("duplicate.jpg");
+        fs::copy(&src, &dup).unwrap();
+        let findings = review(scan(&s, &w).unwrap(), &w).unwrap();
+        assert!(findings.lines.iter().any(|line| line.contains("Identical")));
+        assert!(
+            findings
+                .lines
+                .iter()
+                .any(|line| line.contains("Preview unavailable"))
+        );
+        assert!(
+            targets(&Settings {
+                destination: s.root.clone(),
+                ..s.clone()
+            })
+            .is_err()
+        );
+        speed::stop(&w.stop);
+        assert!(transfer(&s, entries, &w).is_err());
+        for p in [src, dup, photo, backup] {
+            fs::remove_file(p).unwrap()
+        }
+        for p in [s.root, s.destination, s.backup, dir] {
+            fs::remove_dir(p).unwrap()
+        }
+    }
+    #[test]
+    fn date_folder_boundaries() {
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(11016), "2000-02-29");
+        assert_eq!(date(11017), "2000-03-01");
+        let mut dialog = Dialog::default();
+        dialog.defaults.prefix.push_str("shoot-");
+        dialog.defaults.discover = false;
+        dialog.open(false);
+        dialog.clean = 2;
+        dialog.reset();
+        assert_eq!(dialog.clean, 0);
+        assert_eq!(dialog.defaults.prefix, "shoot-");
+    }
+}

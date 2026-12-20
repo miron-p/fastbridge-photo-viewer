@@ -1,0 +1,1108 @@
+use super::*;
+use catalog::{Event, Mark, Rows, Task, key};
+use egui::{Key, Ui};
+use std::collections::{HashSet, VecDeque};
+const LABELS: [(&str, C); 5] = [
+    ("Red", C::from_rgb(240, 105, 99)),
+    ("Yellow", C::from_rgb(240, 190, 70)),
+    ("Green", C::from_rgb(104, 201, 142)),
+    ("Blue", C::from_rgb(108, 169, 244)),
+    ("Purple", C::from_rgb(190, 141, 238)),
+];
+pub fn label_text(label: &str, color: C) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::proportional(13.);
+    job.append("●  ", 0., egui::TextFormat::simple(font.clone(), color));
+    job.append(label, 0., egui::TextFormat::simple(font, fg()));
+    job
+}
+fn color(label: &str) -> C {
+    LABELS
+        .iter()
+        .find(|(s, _)| label.eq_ignore_ascii_case(s))
+        .map_or(fg(), |v| v.1)
+}
+#[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Filter {
+    #[serde(default)]
+    pub rule: Option<workspace::rules::Rule>,
+    #[serde(default)]
+    pub roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub facets: Vec<(usize, String)>,
+    pub text: String,
+    rating: u8,
+    exact: bool,
+    label: String,
+    rejected: u8,
+    pub(crate) keyword: String,
+    pub(crate) collection: String,
+    kind: u8,
+}
+impl Filter {
+    pub(crate) fn clear_criteria(&mut self) {
+        let roots = std::mem::take(&mut self.roots);
+        *self = Self {
+            roots,
+            ..Default::default()
+        };
+    }
+
+    pub(crate) fn matches(&self, p: &Path, m: &Mark) -> bool {
+        if self.rule.as_ref().is_some_and(|r| !r.matches(p, m)) {
+            return false;
+        }
+        if self.rating > 0
+            && (m.stars < self.rating - 1
+                || (self.exact || self.rating == 1) && m.stars != self.rating - 1)
+        {
+            return false;
+        }
+        if self.rejected == 1 && m.reject || self.rejected == 2 && !m.reject {
+            return false;
+        }
+        if !self.label.is_empty()
+            && !(if self.label == "(none)" {
+                m.label.is_empty()
+            } else {
+                m.label.eq_ignore_ascii_case(&self.label)
+            })
+        {
+            return false;
+        }
+        if self.kind == 1 && !decode::raw(p) || self.kind == 2 && decode::raw(p) {
+            return false;
+        }
+        if !self.collection.is_empty()
+            && !m
+                .collections
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(&self.collection))
+        {
+            return false;
+        }
+        if !self.keyword.is_empty()
+            && !m
+                .keywords
+                .iter()
+                .any(|k| k.to_lowercase().contains(&self.keyword))
+        {
+            return false;
+        }
+        self.text.is_empty()
+            || name(p).to_lowercase().contains(&self.text)
+            || m.keywords
+                .iter()
+                .chain(&m.collections)
+                .any(|k| k.to_lowercase().contains(&self.text))
+    }
+}
+type Change = (PathBuf, Option<Mark>);
+pub struct Organizer {
+    pub read_xmp: bool,
+    pub setting_error: String,
+    db: catalog::Catalog,
+    db_path: Option<PathBuf>,
+    local: Rows,
+    external: Rows,
+    pub sidecars: Vec<PathBuf>,
+    pub stamps: index::Stamps,
+    import: Option<xmp::Job>,
+    report: String,
+    pub all: Option<Vec<PathBuf>>,
+    pub filter: Filter,
+    pub dirty: bool,
+    generation: u64,
+    pub(crate) tag_revision: u64,
+    pub ready: bool,
+    pub pending: usize,
+    pub error: String,
+    keyword: String,
+    collection: String,
+    undo: VecDeque<Change>,
+    previous: Option<PathBuf>,
+}
+impl Organizer {
+    pub fn new(ctx: egui::Context) -> Self {
+        Self::at(ctx, catalog::location())
+    }
+    fn at(ctx: egui::Context, db_path: Option<PathBuf>) -> Self {
+        Self {
+            db: catalog::Catalog::start(ctx, db_path.clone()),
+            read_xmp: db_path
+                .as_ref()
+                .is_none_or(|p| !p.with_file_name("xmp.disabled").is_file()),
+            db_path,
+            setting_error: String::new(),
+            local: Rows::new(),
+            external: Rows::new(),
+            sidecars: vec![],
+            stamps: Default::default(),
+            import: None,
+            report: String::new(),
+            all: None,
+            filter: Default::default(),
+            dirty: false,
+            generation: 0,
+            tag_revision: 0,
+            ready: false,
+            pending: 0,
+            error: String::new(),
+            keyword: String::new(),
+            collection: String::new(),
+            undo: VecDeque::new(),
+            previous: None,
+        }
+    }
+    pub fn reset(&mut self) {
+        self.generation += 1;
+        self.tag_revision += 1;
+        self.local.clear();
+        self.external.clear();
+        self.sidecars.clear();
+        self.stamps.clear();
+        self.import = None;
+        self.report.clear();
+        self.ready = false;
+        self.all = None;
+        self.filter = Default::default();
+        self.undo.clear();
+        self.previous = None;
+        self.dirty = false;
+        self.selection_changed();
+    }
+    pub fn selection_changed(&mut self) {
+        self.keyword.clear();
+        self.collection.clear();
+    }
+    pub fn start(
+        &mut self,
+        paths: &[PathBuf],
+        ctx: egui::Context,
+        index: Option<PathBuf>,
+        force: bool,
+    ) {
+        self.load(paths);
+        if !self.read_xmp {
+            self.stamps.clear();
+            return;
+        }
+        if !paths.is_empty() {
+            self.import = Some(xmp::start(
+                ctx,
+                paths,
+                &self.sidecars,
+                index,
+                std::mem::take(&mut self.stamps),
+                force,
+            ));
+        }
+    }
+    pub fn toggle_xmp(&mut self, ctx: &egui::Context, visible: &[PathBuf], scanning: bool) {
+        self.setting_error = match self.db_path.as_ref() {
+            Some(db) => catalog::set_xmp(db, self.read_xmp)
+                .err()
+                .map(|e| format!("Could not save setting · {e}"))
+                .unwrap_or_default(),
+            None => "No settings directory".into(),
+        };
+        self.import = None;
+        self.external.clear();
+        self.tag_revision += 1;
+        for local in self.local.values_mut() {
+            local.inherit(&Mark::default());
+        }
+        self.report.clear();
+        self.dirty = true;
+        if self.read_xmp && !scanning {
+            let paths = self.all.as_deref().unwrap_or(visible);
+            if !paths.is_empty() {
+                self.import = Some(xmp::start(
+                    ctx.clone(),
+                    paths,
+                    &self.sidecars,
+                    None,
+                    Default::default(),
+                    true,
+                ));
+            }
+        }
+        ctx.request_repaint();
+    }
+    pub(crate) fn reload_visible(&mut self, visible: &[PathBuf]) {
+        let all = self.all.take();
+        self.load(all.as_deref().unwrap_or(visible));
+        self.all = all;
+    }
+    pub fn load(&mut self, paths: &[PathBuf]) {
+        let dirs = paths
+            .iter()
+            .filter_map(|p| p.parent())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(Path::to_owned)
+            .collect();
+        self.ready = false;
+        if self.db.tx.send(Task::Load(self.generation, dirs)).is_err() {
+            self.error = "Catalog offline".into();
+        }
+    }
+    pub(crate) fn mark(&self, path: &Path) -> Option<&Mark> {
+        self.local
+            .get(key(path))
+            .or_else(|| self.external.get(key(path)))
+    }
+    pub(crate) fn restoring_catalog(&self) -> bool {
+        !self.ready && self.error.is_empty()
+            || self.import.is_some() && self.filter != Filter::default()
+    }
+    pub(crate) fn editable(&self) -> bool {
+        self.ready
+    }
+    pub(crate) fn save(&mut self, p: &Path, mark: Option<Mark>, remember: bool) {
+        if !self.editable() {
+            return;
+        }
+        let mut mark = mark;
+        if let Some(m) = &mut mark {
+            if remember {
+                m.edited(self.mark(p).unwrap_or(&Mark::default()));
+            }
+            m.inherit(self.external.get(key(p)).unwrap_or(&Mark::default()));
+        }
+        if self
+            .db
+            .tx
+            .send(Task::Save(p.to_owned(), mark.clone()))
+            .is_err()
+        {
+            self.error = "Catalog offline · edit not saved".into();
+            self.ready = false;
+            return;
+        }
+        self.pending += 1;
+        self.tag_revision += 1;
+        let old = if let Some(m) = mark {
+            self.local.insert(key(p).to_vec(), m)
+        } else {
+            self.local.remove(key(p))
+        };
+        if remember {
+            self.undo.push_back((p.to_owned(), old));
+            if self.undo.len() > 100 {
+                self.undo.pop_front();
+            }
+        }
+        if self.all.is_some() || self.filter != Filter::default() {
+            self.dirty = true;
+        }
+    }
+    // The second pane can target a folder outside the primary catalog view.
+    // Use its real prior row for undo and only persist the explicitly edited mask.
+    pub(crate) fn save_from_pane(&mut self, p: &Path, previous: Option<Mark>, next: Mark) {
+        let pending = self.pending;
+        self.save(p, Some(next), false);
+        if self.pending > pending {
+            self.undo.push_back((p.to_owned(), previous));
+            if self.undo.len() > 100 {
+                self.undo.pop_front();
+            }
+        }
+    }
+    pub fn undo(&mut self) {
+        if self.editable()
+            && let Some((p, m)) = self.undo.pop_back()
+        {
+            self.save(&p, m, false);
+        }
+    }
+    pub fn count(&self, n: usize) -> String {
+        if let Some(all) = &self.all {
+            format!("{n} / {} photos", all.len())
+        } else {
+            format!("{n} photos")
+        }
+    }
+    pub fn status(&self, ui: &mut Ui) {
+        if !self.error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &self.error);
+        } else if self.pending > 0 {
+            ui.small("Saving…");
+        } else if !self.ready {
+            ui.small("Loading catalog…");
+        } else if self.import.is_some() {
+            ui.small("Reading XMP…");
+        }
+    }
+    pub fn badge(&self, p: &Path, painter: &egui::Painter, r: egui::Rect) {
+        let Some(m) = self.mark(p) else {
+            return;
+        };
+        if m == &Mark::default() {
+            return;
+        }
+        let bg = bg();
+        let origin = r.left_top() + egui::vec2(4., 4.);
+        let mut text = if m.reject {
+            "X  ".to_owned()
+        } else {
+            String::new()
+        };
+        text.push_str(&"★".repeat(m.stars as usize));
+        if !m.keywords.is_empty() {
+            text.push_str("  #");
+        }
+        if !m.collections.is_empty() {
+            text.push_str("  +");
+        }
+        let g = painter.layout_no_wrap(
+            text,
+            egui::FontId::proportional(12.),
+            if m.reject {
+                egui::Color32::from_rgb(229, 77, 68)
+            } else {
+                accent()
+            },
+        );
+        let pad = if m.label.is_empty() { 5. } else { 20. };
+        painter.rect_filled(
+            egui::Rect::from_min_size(origin, egui::vec2(pad + g.size().x + 5., 20.)),
+            3.,
+            bg,
+        );
+        if !m.label.is_empty() {
+            painter.circle_filled(origin + egui::vec2(10., 10.), 5., color(&m.label));
+        }
+        painter.galley(origin + egui::vec2(pad, 2.), g, accent());
+    }
+}
+impl Browser {
+    pub fn update_catalog(&mut self, ctx: &egui::Context) {
+        let o = &mut self.org;
+        while let Ok(event) = o.db.rx.try_recv() {
+            match event {
+                Event::Loaded(id, res) if id == o.generation => match res {
+                    Ok(mut rows) => {
+                        for (k, m) in &mut rows {
+                            m.inherit(o.external.get(k).unwrap_or(&Mark::default()));
+                        }
+                        o.tag_revision += 1;
+                        o.local = rows;
+                        o.ready = true;
+                        o.dirty = true;
+                    }
+                    Err(e) => o.error = format!("Catalog unavailable · {e}"),
+                },
+                Event::Loaded(..) => {}
+                Event::Saved(res) => {
+                    o.pending = o.pending.saturating_sub(1);
+                    if let Err(e) = res {
+                        o.error = format!("Edit not saved · {e}");
+                        o.undo.clear();
+                        if self.nav.scan.is_none() {
+                            let paths = o.all.take();
+                            o.load(paths.as_deref().unwrap_or(&self.paths));
+                            o.all = paths;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rx) = &o.import {
+            match rx.rx.try_recv() {
+                Ok(report) => {
+                    o.report = format!("XMP · {} read · {} skipped", report.read, report.skipped);
+                    for (k, m) in report.rows {
+                        if let Some(local) = o.local.get_mut(&k) {
+                            local.inherit(&m);
+                        }
+                        o.external.insert(k, m);
+                    }
+                    if report.done {
+                        o.tag_revision += 1;
+                        if self.bench.is_some() {
+                            println!(
+                                "XMP,{},{},{},{}",
+                                report.read, report.skipped, report.hits, report.ms
+                            );
+                        }
+                        o.import = None;
+                    } else {
+                        ctx.request_repaint();
+                    }
+                    if o.filter != Filter::default() {
+                        o.dirty = true;
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    o.import = None;
+                    o.report = "XMP read failed".into();
+                }
+                _ => {}
+            }
+        }
+        if !o.dirty || self.nav.scan.is_some() {
+            return;
+        }
+        o.dirty = false;
+        let order = self.desk.captions.order;
+        let grouped = self.desk.grouped() || order.active();
+        if !grouped && o.filter == Filter::default() && o.all.is_none() {
+            return;
+        }
+        let had_selection = !self.paths.is_empty();
+        let mut selected = self
+            .paths
+            .get(self.selected)
+            .cloned()
+            .or_else(|| o.previous.take());
+        let original = selected.clone();
+        if !grouped && o.filter == Filter::default() {
+            self.paths = o.all.take().unwrap();
+        } else {
+            let mut f = o.filter.clone();
+            f.text = f.text.trim().to_lowercase();
+            f.keyword = f.keyword.trim().to_lowercase();
+            if o.all.is_none() {
+                o.all = Some(std::mem::take(&mut self.paths));
+            }
+            let empty = Mark::default();
+            self.paths = o
+                .all
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|p| {
+                    f.matches(p, o.mark(p).unwrap_or(&empty)) && self.nav.facts.accept(p, &f.facets)
+                })
+                .cloned()
+                .collect();
+        }
+        if let Some(path) = self.desk.scrub.take() {
+            selected = Some(path);
+        }
+        self.desk.regroup(&mut self.paths);
+        order.sort(&mut self.paths, o, &self.nav.facts);
+        if let Some(p) = &selected
+            && let Some(group) = self.desk.groups.get(p)
+            && !self.desk.expanded.contains(p)
+        {
+            selected = Some(group[0].clone());
+        }
+        if !self.desk.multi.is_empty() {
+            let visible: std::collections::HashSet<_> = self.paths.iter().collect();
+            self.desk.multi.retain(|p| visible.contains(p));
+        }
+        self.desk.anchor = None;
+        self.ahead.cancel();
+        self.nav.reveal = true;
+        let index = selected.as_ref().map_or(0, |p| {
+            if order.active() {
+                self.paths
+                    .iter()
+                    .position(|q| q == p)
+                    .unwrap_or(self.selected)
+            } else {
+                self.paths.binary_search(p).unwrap_or_else(|i| i)
+            }
+            .min(self.paths.len().saturating_sub(1))
+        });
+        if selected.is_some()
+            && self.paths.get(index) == selected.as_ref()
+            && had_selection
+            && selected == original
+        {
+            self.selected = index;
+        } else {
+            self.org.selection_changed();
+            self.select(index);
+        }
+        if self.paths.is_empty() {
+            self.org.previous = selected;
+            self.info = "No matches · clear filters".into();
+        }
+        ctx.request_repaint();
+    }
+
+    pub fn measure_filters(&mut self, ctx: &egui::Context) -> bool {
+        if self.org.import.is_some() || !self.org.ready && self.org.error.is_empty() {
+            return false;
+        }
+        let n = self.paths.len();
+        for (label, f) in [
+            (
+                "stars",
+                Filter {
+                    rating: 4,
+                    ..Default::default()
+                },
+            ),
+            (
+                "raw",
+                Filter {
+                    kind: 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "search",
+                Filter {
+                    text: ".nef".to_owned(),
+                    ..Default::default()
+                },
+            ),
+            ("reset", Filter::default()),
+        ] {
+            let start = Instant::now();
+            self.org.filter = f;
+            self.org.dirty = true;
+            self.update_catalog(ctx);
+            bench::sample(label, start.elapsed().as_secs_f64() * 1000.);
+            println!("MATCH,{label},{}", self.paths.len());
+        }
+        assert_eq!(self.paths.len(), n);
+        true
+    }
+    pub fn clear_filter(&mut self, ui: &mut Ui) {
+        if self.org.filter != Filter::default() && ui.button("Clear filters").clicked() {
+            self.org.filter.clear_criteria();
+            self.org.dirty = true;
+            ui.ctx().request_repaint();
+        }
+    }
+    pub fn organize_keys(&mut self, ctx: &egui::Context) {
+        let o = &mut self.org;
+        if !o.editable()
+            || self.desk.popup.is_open()
+            || self.editor.is_some()
+            || ctx.wants_keyboard_input()
+        {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
+            o.undo();
+            return;
+        }
+        let mods = ctx.input(|i| i.modifiers);
+        let digit = ctx.input(|i| {
+            [
+                Key::Num0,
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+                Key::Num9,
+                Key::V,
+                Key::X,
+                Key::Quote,
+                Key::Comma,
+                Key::Period,
+            ]
+            .iter()
+            .position(|k| i.key_pressed(*k))
+        });
+        if mods.command && mods.alt {
+            match digit {
+                Some(n @ 1..=5) => {
+                    o.filter.rating = n as u8 + 1;
+                    o.filter.exact = mods.shift;
+                }
+                Some(n @ 6..=9) => o.filter.label = LABELS[n - 6].0.into(),
+                _ if ctx.input(|i| i.key_pressed(Key::A)) => o.filter.clear_criteria(),
+                _ => return,
+            }
+            o.dirty = true;
+            ctx.request_repaint();
+            return;
+        }
+        let action = if mods.alt && !mods.command && ctx.input(|i| i.key_pressed(Key::Delete)) {
+            11
+        } else if let Some(n) = digit
+            && !mods.alt
+            && ((!mods.shift && n <= 9) || (n <= 11 && mods.is_none()) || (n >= 12 && mods.command))
+        {
+            n
+        } else {
+            return;
+        };
+        self.label_action(action);
+        ctx.request_repaint();
+    }
+    pub fn label_action(&mut self, action: usize) {
+        let o = &mut self.org;
+        let Some(active) = self.paths.get(self.selected) else {
+            return;
+        };
+        let mut edit = |p: &Path| {
+            let mut m = o.mark(p).cloned().unwrap_or_default();
+            match action {
+                0..=5 => {
+                    m.stars = action as u8;
+                    m.mask |= 1;
+                }
+                6..=10 => toggle_label(&mut m, LABELS[action - 6].0),
+                11 => m.reject = !m.reject,
+                _ => {
+                    m.stars = match action {
+                        12 => u8::from(m.stars == 0),
+                        13 => m.stars.saturating_sub(1),
+                        _ => (m.stars + 1).min(5),
+                    };
+                    m.mask |= 1;
+                }
+            }
+            o.save(p, Some(m), true);
+        };
+
+        if self.desk.multi.is_empty() {
+            edit(active)
+        } else {
+            for p in &self.desk.multi {
+                edit(p)
+            }
+        }
+    }
+    pub fn filters(&mut self, ui: &mut Ui) {
+        self.facets_ui(ui);
+        let o = &mut self.org;
+        let prev = o.filter.clone();
+        let count = o.count(self.paths.len());
+        ui.horizontal(|ui| {
+            ui.small(count);
+            if ui.small_button("Clear").clicked() {
+                o.filter.clear_criteria();
+            }
+        });
+        ui.add_enabled_ui(o.ready, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.;
+            let f = &mut o.filter;
+
+            ui.small("Star rating");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.;
+                for i in 0..=6 {
+                    let label = if i == 0 {
+                        "All".into()
+                    } else {
+                        (i - 1).to_string()
+                    };
+                    if ui
+                        .selectable_label(f.rating == i, label)
+                        .on_hover_text(if i == 1 { "Unrated" } else { "Star rating" })
+                        .clicked()
+                    {
+                        f.rating = i;
+                        if ui.input(|s| s.modifiers.shift) {
+                            f.exact = false;
+                        }
+                    }
+                }
+            });
+            ui.checkbox(&mut f.exact, "Exact stars")
+                .on_hover_text("Off means this many stars or more. 0 always means unrated.");
+            choose(
+                ui,
+                "reject",
+                &mut f.rejected,
+                &["All flags", "Hide rejected", "Rejected only"],
+            );
+            choose(
+                ui,
+                "kind",
+                &mut f.kind,
+                &["All file types", "RAW only", "Non-RAW only"],
+            );
+            egui::ComboBox::from_id_salt("labels")
+                .width(ui.available_width())
+                .selected_text(if f.label.is_empty() {
+                    "All labels"
+                } else {
+                    &f.label
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut f.label, String::new(), "All labels");
+                    ui.selectable_value(&mut f.label, "(none)".into(), "No label");
+                    for (name, c) in LABELS {
+                        ui.selectable_value(&mut f.label, name.into(), label_text(name, c));
+                    }
+                    let custom = o
+                        .external
+                        .values()
+                        .map(|m| &m.label)
+                        .filter(|s| {
+                            !s.is_empty() && !LABELS.iter().any(|(l, _)| l.eq_ignore_ascii_case(s))
+                        })
+                        .collect::<std::collections::BTreeSet<_>>();
+                    for label in custom {
+                        ui.selectable_value(&mut f.label, label.clone(), label);
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut f.keyword)
+                    .hint_text("Keyword contains")
+                    .desired_width(f32::INFINITY),
+            );
+            egui::ComboBox::from_id_salt("collections")
+                .width(ui.available_width())
+                .selected_text(if f.collection.is_empty() {
+                    "All collections"
+                } else {
+                    &f.collection
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut f.collection, String::new(), "All collections");
+                    let names = o
+                        .local
+                        .values()
+                        .flat_map(|m| &m.collections)
+                        .collect::<std::collections::BTreeSet<_>>();
+                    for name in names {
+                        ui.selectable_value(&mut f.collection, name.clone(), name);
+                    }
+                });
+            if !o.read_xmp {
+                ui.small("XMP off · Settings (P)");
+            } else if !o.report.is_empty() {
+                ui.small(&o.report);
+            }
+        });
+        if prev != o.filter {
+            o.dirty = true;
+            ui.ctx().request_repaint();
+        }
+        ui.separator();
+    }
+
+    pub fn organize_editor(&mut self, ui: &mut Ui) {
+        let Some(p) = self.paths.get(self.selected) else {
+            return;
+        };
+        let o = &mut self.org;
+        let old = o.mark(p).cloned().unwrap_or_default();
+        let mut m = old.clone();
+        ui.separator();
+        ui.add_enabled_ui(o.editable(), |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(4., 5.);
+            ui.horizontal_wrapped(|ui| {
+                for i in 1..=5 {
+                    let on = i <= m.stars;
+                    if ui
+                        .add(
+                            egui::Button::new(Text::new("★").size(19.).color(if on {
+                                accent()
+                            } else {
+                                panel().lerp_to_gamma(muted(), 0.68)
+                            }))
+                            .frame(false),
+                        )
+                        .on_hover_text(format!("{i} stars · click again to clear"))
+                        .clicked()
+                    {
+                        m.stars = if m.stars == i { 0 } else { i };
+                    }
+                }
+                if ui
+                    .selectable_label(
+                        m.reject,
+                        Text::new("Reject").color(if m.reject {
+                            ui.visuals().error_fg_color
+                        } else {
+                            fg()
+                        }),
+                    )
+                    .on_hover_text("X · Toggle reject, keep the file")
+                    .clicked()
+                {
+                    m.reject = !m.reject;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (i, (s, c)) in LABELS.iter().enumerate() {
+                    let mut b = egui::Button::new("")
+                        .fill(*c)
+                        .min_size(egui::vec2(21., 17.));
+                    if m.label.eq_ignore_ascii_case(s) {
+                        b = b.stroke(egui::Stroke::new(2.0_f32, fg()));
+                    }
+                    if ui
+                        .add(b)
+                        .on_hover_text(format!("{} · {}", s, ["6", "7", "8", "9", "V"][i]))
+                        .clicked()
+                    {
+                        toggle_label(&mut m, s);
+                    }
+                }
+                if m.label.is_empty() {
+                    ui.small("No label");
+                } else if ui.small_button(format!("{} ×", m.label)).clicked() {
+                    m.label.clear();
+                }
+            });
+            tags(ui, "Keywords", &mut o.keyword, &mut m.keywords);
+            ui.collapsing("Collections", |ui| {
+                tags(ui, "Collection", &mut o.collection, &mut m.collections)
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!o.undo.is_empty(), egui::Button::new("Undo").small())
+                    .on_hover_text("Ctrl+Z · undo last organizing edit")
+                    .clicked()
+                {
+                    o.undo();
+                }
+                if o.local.contains_key(key(p)) {
+                    if ui
+                        .small_button("Reset local")
+                        .on_hover_text("Remove local edits and restore source metadata")
+                        .clicked()
+                    {
+                        o.save(p, None, true);
+                    }
+                } else if o.external.contains_key(key(p)) {
+                    ui.small("XMP");
+                }
+            });
+        });
+        if old != m {
+            for other in self.desk.multi.iter().filter(|x| *x != p) {
+                let mut item = o.mark(other).cloned().unwrap_or_default();
+                if old.stars != m.stars {
+                    item.stars = m.stars;
+                }
+                if old.label != m.label {
+                    item.label.clone_from(&m.label);
+                }
+                if old.reject != m.reject {
+                    item.reject = m.reject;
+                }
+                for (list, before, after) in [
+                    (&mut item.keywords, &old.keywords, &m.keywords),
+                    (&mut item.collections, &old.collections, &m.collections),
+                ] {
+                    list.retain(|v| !before.contains(v) || after.contains(v));
+                    for tag in after {
+                        if !before.contains(tag) && !list.contains(tag) {
+                            list.push(tag.clone());
+                        }
+                    }
+                }
+                o.save(other, Some(item), true);
+            }
+            o.save(p, Some(m), true);
+        }
+    }
+    pub fn summary_mark(&self, ui: &mut Ui) {
+        if let Some(p) = self.paths.get(self.selected)
+            && let Some(m) = self.org.mark(p)
+        {
+            ui.colored_label(accent(), "★".repeat(m.stars as usize));
+            if !m.label.is_empty() {
+                ui.label(label_text(&m.label, color(&m.label)));
+            }
+            if m.reject {
+                ui.colored_label(ui.visuals().error_fg_color, "REJECT");
+            }
+        }
+    }
+}
+fn tags(ui: &mut Ui, title: &str, draft: &mut String, list: &mut Vec<String>) {
+    ui.horizontal(|ui| {
+        let edit = ui
+            .add(
+                egui::TextEdit::singleline(draft)
+                    .hint_text(title)
+                    .desired_width((ui.available_width() - 45.).max(60.))
+                    .char_limit(500),
+            )
+            .on_hover_text("Separate entries with commas, then press Enter or Add");
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if ui.small_button("Add").clicked() || enter {
+            catalog::add(list, draft);
+            draft.clear();
+            if enter {
+                edit.request_focus();
+            }
+        }
+    });
+    if !list.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            list.retain(|v| {
+                !ui.small_button(format!("{v} ×"))
+                    .on_hover_text("Remove")
+                    .clicked()
+            });
+        });
+    }
+}
+fn choose(ui: &mut Ui, id: &str, index: &mut u8, choices: &[&str]) {
+    egui::ComboBox::from_id_salt(id)
+        .width(ui.available_width())
+        .selected_text(choices[*index as usize])
+        .show_ui(ui, |ui| {
+            for (i, s) in choices.iter().enumerate() {
+                ui.selectable_value(index, i as u8, *s);
+            }
+        });
+}
+fn toggle_label(m: &mut Mark, s: &str) {
+    m.label = if m.label.eq_ignore_ascii_case(s) {
+        String::new()
+    } else {
+        s.into()
+    };
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn toggle_preserves_local_overrides_after_restart() {
+        let root = std::env::temp_dir().join(format!(
+            "gs-toggle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = root.join("local.db");
+        let p = root.join("photo.dng");
+        let side = p.with_extension("xmp");
+        let ctx = egui::Context::default();
+        let paths = std::slice::from_ref(&p);
+        let launch = || Organizer::at(ctx.clone(), Some(db.clone()));
+        {
+            let mut o = launch();
+            assert!(o.read_xmp);
+            o.ready = true;
+            o.external.insert(
+                key(&p).to_vec(),
+                Mark {
+                    stars: 3,
+                    label: "Red".into(),
+                    ..Default::default()
+                },
+            );
+            let mut changed = o.mark(&p).unwrap().clone();
+            changed.stars = 5;
+            o.save(&p, Some(changed), true);
+            o.read_xmp = false;
+            o.toggle_xmp(&ctx, paths, false);
+            assert_eq!(o.mark(&p).unwrap().stars, 5);
+            assert!(o.mark(&p).unwrap().label.is_empty());
+        }
+        std::fs::write(
+            &side,
+            r#"<m xmlns:a="http://ns.adobe.com/xap/1.0/" a:Rating="2" a:Label="Blue"/>"#,
+        )
+        .unwrap();
+        {
+            let mut o = launch();
+            assert!(!o.read_xmp);
+            o.sidecars.push(side.clone());
+            o.start(paths, ctx.clone(), None, false);
+            assert!(o.import.is_none());
+            let Event::Loaded(_, Ok(rows)) =
+                o.db.rx
+                    .recv_timeout(std::time::Duration::from_secs(3))
+                    .unwrap()
+            else {
+                panic!()
+            };
+            o.local = rows;
+            o.ready = true;
+            assert_eq!(o.mark(&p).unwrap().stars, 5);
+            assert!(o.mark(&p).unwrap().label.is_empty());
+            o.read_xmp = true;
+            o.toggle_xmp(&ctx, paths, false);
+            let report = o
+                .import
+                .as_ref()
+                .unwrap()
+                .rx
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap();
+            o.external = report.rows;
+            let m = o.local.get_mut(key(&p)).unwrap();
+            m.inherit(&o.external[key(&p)]);
+            assert_eq!(m.stars, 5);
+            assert_eq!(m.label, "Blue");
+            o.save(&p, None, true);
+            assert_eq!(o.mark(&p).unwrap().stars, 2);
+            o.undo();
+            assert_eq!(o.mark(&p).unwrap().stars, 5);
+        }
+        assert!(launch().read_xmp);
+        for file in [side, db] {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn combination_and_unrated() {
+        let p = Path::new("Track.NEF");
+        let mut m = Mark {
+            stars: 4,
+            label: "Green".into(),
+            keywords: vec!["Été".into()],
+            collections: vec!["Portfolio".into()],
+            ..Default::default()
+        };
+        let mut f = Filter {
+            rating: 4,
+            keyword: "été".into(),
+            label: "green".into(),
+            text: "track".into(),
+            kind: 1,
+            collection: "portfolio".into(),
+            rejected: 1,
+            ..Default::default()
+        };
+        assert!(f.matches(p, &m));
+        f.exact = true;
+        assert!(!f.matches(p, &m));
+        f.rating = 5;
+        assert!(f.matches(p, &m));
+        m.reject = true;
+        assert!(!f.matches(p, &m));
+        f.rejected = 2;
+        assert!(f.matches(p, &m));
+        f.exact = false;
+        f.rating = 1;
+        assert!(!f.matches(p, &m));
+        m.stars = 0;
+        assert!(f.matches(p, &m));
+        f.kind = 2;
+        assert!(!f.matches(p, &m));
+    }
+    #[test]
+    fn local_fields_win_when_xmp_arrives_late() {
+        let mut m = Mark {
+            stars: 2,
+            ..Default::default()
+        };
+        m.edited(&Mark::default());
+        let mut x = Mark {
+            stars: 5,
+            label: "Red".into(),
+            reject: true,
+            keywords: vec!["Sea".into()],
+            ..Default::default()
+        };
+        m.inherit(&x);
+        assert_eq!(m.stars, 2);
+        assert!(m.reject);
+        assert_eq!(m.label, "Red");
+        assert_eq!(m.keywords, ["Sea"]);
+        let old = m.clone();
+        m.keywords.clear();
+        m.edited(&old);
+        x.label = "Blue".into();
+        m.inherit(&x);
+        assert!(m.keywords.is_empty());
+        assert_eq!(m.label, "Blue");
+    }
+}

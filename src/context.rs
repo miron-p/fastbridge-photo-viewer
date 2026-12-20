@@ -1,0 +1,276 @@
+use super::*;
+use egui::{
+    Button, Pos2, Rect, Sense, Ui,
+    menu::{MenuRoot, MenuRootManager},
+    vec2,
+};
+
+#[derive(Default)]
+pub struct ImageMenu {
+    menu: MenuRootManager,
+    target: Option<PathBuf>,
+    opening: Option<Pos2>,
+    keyboard: bool,
+    anchor: Option<Pos2>,
+}
+impl ImageMenu {
+    pub fn is_open(&self) -> bool {
+        self.menu.is_some()
+    }
+    pub fn keyboard(&mut self) {
+        self.keyboard = true;
+    }
+    pub fn anchor(&mut self, p: Pos2) {
+        self.anchor = Some(p);
+    }
+}
+
+fn action(ui: &mut Ui, enabled: bool, title: &str, shortcut: &str) -> bool {
+    if ui
+        .add_enabled(
+            enabled,
+            Button::new(title).shortcut_text(crate::hotkeys::hint(ui.ctx(), false, shortcut)),
+        )
+        .clicked()
+    {
+        ui.close_menu();
+        true
+    } else {
+        false
+    }
+}
+pub(crate) fn reveal(file: &Path) -> std::io::Result<()> {
+    use std::process::Command;
+    #[cfg(windows)]
+    let mut cmd = Command::new(
+        PathBuf::from(std::env::var_os("SystemRoot").ok_or(std::io::ErrorKind::NotFound)?)
+            .join("explorer.exe"),
+    );
+    #[cfg(windows)]
+    cmd.arg("/select,").arg(file);
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("open");
+    #[cfg(target_os = "macos")]
+    cmd.arg("-R").arg(file);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut cmd = Command::new("xdg-open");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    cmd.arg(file.parent().unwrap_or(file));
+    cmd.spawn().map(|_| ())
+}
+
+impl Browser {
+    pub fn image_context(&mut self, i: usize, at: Pos2) {
+        if self.settings || self.desk.rename.open || i >= self.paths.len() {
+            return;
+        }
+        self.nav.target = None;
+        // Selecting an existing member keeps the selection for group actions.
+        if self.desk.multi.contains(&self.paths[i]) {
+            if i != self.selected {
+                self.select(i);
+            }
+        } else {
+            self.choose(i, egui::Modifiers::NONE);
+        }
+        self.nav.reveal = false;
+        self.desk.popup.opening = Some(at);
+    }
+    pub fn render_context(&mut self, ui: &mut Ui) {
+        let mut popup = std::mem::take(&mut self.desk.popup);
+        let anchor = popup.anchor.take();
+        if self.settings || self.desk.rename.open || self.paths.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut popup.keyboard) {
+            popup.opening = Some(anchor.unwrap_or_else(|| ui.max_rect().center()));
+        }
+        if popup.opening.is_none() && !popup.is_open() {
+            return;
+        }
+        let hit = ui.interact(
+            Rect::from_min_size(ui.max_rect().min, egui::Vec2::ZERO),
+            egui::Id::new("image-actions"),
+            Sense::hover(),
+        );
+        if let Some(at) = popup.opening.take() {
+            popup.target = self.paths.get(self.selected).cloned();
+            *popup.menu = Some(MenuRoot::new(at, hit.id));
+        } else if popup.target.as_ref() != self.paths.get(self.selected) {
+            return;
+        } else {
+            MenuRoot::context_click_interaction(&hit, &mut popup.menu);
+        }
+        popup.menu.show(&hit, |ui| self.image_actions(ui));
+        if popup.is_open() {
+            self.desk.popup = popup;
+        }
+    }
+    fn image_actions(&mut self, ui: &mut Ui) {
+        let path = self.paths[self.selected].clone();
+        let n = self.desk.multi.len().max(1);
+        ui.set_min_width(218.);
+        ui.set_max_width(320.);
+        ui.spacing_mut().item_spacing = vec2(4., 2.);
+        ui.spacing_mut().button_padding = vec2(8., 4.);
+        let title = if n > 1 {
+            format!("{n} selected   ·   {}", name(&path))
+        } else {
+            name(&path)
+        };
+        ui.add(egui::Label::new(Text::new(title).small().color(accent())).truncate());
+        ui.separator();
+        if action(ui, true, "Open in Camera Raw…", "Ctrl+R") {
+            self.raw_editor(ui.ctx());
+        }
+        if let Some(app) = crate::photoshop::installed()
+            && action(ui, true, "Open originals in Photoshop…", "")
+            && let Err(e) = crate::photoshop::open(app, self.selection())
+        {
+            self.desk.message = e;
+        }
+        if action(ui, true, "Export…", "Ctrl+S") {
+            self.start_output();
+        }
+        if action(ui, true, "Review Mode", "Ctrl+B") {
+            self.desk.compare = Default::default();
+            self.nav.focus = true;
+        }
+        if action(ui, !self.fullscreen, "Full Screen Preview", "Space") {
+            self.desk.return_focus = self.nav.focus;
+            self.fullscreen = true;
+            self.nav.focus = true;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+        }
+        if action(ui, self.paths.len() > 1, "Compare", "") {
+            self.toggle_compare(ui.ctx());
+        }
+        ui.separator();
+        ui.menu_button("Develop Settings", |ui| self.recipe_menu(ui));
+        ui.add_enabled_ui(self.org.ready, |ui| {
+            ui.menu_button("Rating", |ui| {
+                for i in 0..=5 {
+                    let title = if i == 0 {
+                        "No Rating".into()
+                    } else {
+                        "★".repeat(i)
+                    };
+                    if action(ui, true, &title, &format!("Ctrl+{i}")) {
+                        self.label_action(i);
+                    }
+                }
+                ui.separator();
+                if action(ui, true, "Toggle Reject", "Alt+Delete") {
+                    self.label_action(11);
+                }
+            });
+            ui.menu_button("Label", |ui| {
+                for (i, (text, key, rgb)) in [
+                    ("Red", "Ctrl+6", [240, 105, 99]),
+                    ("Yellow", "Ctrl+7", [240, 190, 70]),
+                    ("Green", "Ctrl+8", [104, 201, 142]),
+                    ("Blue", "Ctrl+9", [108, 169, 244]),
+                    ("Purple", "V", [190, 141, 238]),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if ui
+                        .add(
+                            Button::new(organize::label_text(
+                                text,
+                                C::from_rgb(rgb[0], rgb[1], rgb[2]),
+                            ))
+                            .shortcut_text(crate::hotkeys::hint(
+                                ui.ctx(),
+                                false,
+                                key,
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.label_action(i + 6);
+                        ui.close_menu();
+                    }
+                }
+            });
+        });
+        ui.menu_button("Stacks", |ui| {
+            if action(
+                ui,
+                self.desk.manual.iter().any(|g| g.contains(&path)),
+                "Promote to Top of Stack",
+                "",
+            ) {
+                self.promote_manual(&path);
+            }
+            if action(ui, n > 1, "Group as Stack", "Ctrl+G") {
+                self.stack(false);
+            }
+            if action(
+                ui,
+                self.desk.groups.contains_key(&path),
+                "Expand / Collapse",
+                "",
+            ) {
+                self.desk.toggle_group(&path);
+                self.org.dirty = true;
+            }
+            if action(
+                ui,
+                self.desk.manual.iter().any(|g| g.contains(&path)),
+                "Ungroup from Stack",
+                "Ctrl+Shift+G",
+            ) {
+                self.stack(true);
+            }
+        });
+        ui.separator();
+        if action(ui, true, "File Info…", "Ctrl+Alt+Shift+I") {
+            self.file_info();
+        }
+        ui.menu_button("Metadata and location", |ui| {
+            if action(ui, true, "Map and GPS…", "") {
+                self.show_places(ui.ctx());
+            }
+            if action(ui, true, "Adobe Migration Report…", "") {
+                self.migration.open(self.selection(), ui.ctx());
+            }
+        });
+        ui.menu_button("Folder cache", |ui| self.cache_menu(ui));
+        if action(
+            ui,
+            self.org.pending == 0 && self.nav.scan.is_none() && !self.desk.export_dialog.busy(),
+            "Manage Files…",
+            "",
+        ) {
+            self.files.open(self.selection(), self.nav.folder.clone());
+        }
+        if action(ui, true, "Batch Rename…", "Ctrl+Shift+R") {
+            self.start_rename();
+        }
+        if action(ui, true, if n > 1 { "Copy Paths" } else { "Copy Path" }, "") {
+            ui.ctx().copy_text(
+                self.selection()
+                    .iter()
+                    .map(|p| p.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+        if action(
+            ui,
+            true,
+            if cfg!(windows) {
+                "Reveal in Explorer"
+            } else {
+                "Show in Folder"
+            },
+            "",
+        ) && let Err(e) = reveal(&path)
+        {
+            self.desk.message = e.to_string();
+        }
+    }
+}

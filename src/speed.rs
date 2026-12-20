@@ -1,0 +1,661 @@
+use crate::{
+    Photo, decode,
+    disk::{Cache, Key},
+    egui, render,
+};
+use image::RgbaImage;
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Instant,
+};
+
+pub const DEFAULT_MIB: usize = 64;
+
+// Only use on dedicated workers which never become foreground decoders.
+// Windows background mode lowers I/O priority in addition to scheduling priority.
+pub fn background_io() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+        };
+        // The pseudo-handle always refers to this worker and needs no close.
+        // Failure leaves normal scheduling in place.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        }
+    }
+}
+
+// Keep fast cache hits serial. Two consecutive slow reads permit overlap,
+// and two fast reads withdraw it. One outlier shouldn't shift the policy.
+fn next_overlap(previous: u64, source: usize, millis: u128) -> u64 {
+    match (source, millis) {
+        (2, _) => 3,
+        (1, 16..) => (previous + 1).min(3),
+        (1, ..=9) => previous.saturating_sub(1),
+        _ => previous,
+    }
+}
+pub type Cancel = Arc<AtomicBool>;
+pub fn stop(token: &Cancel) {
+    token.store(true, Ordering::Relaxed)
+}
+pub fn cancelled(token: &Cancel) -> bool {
+    token.load(Ordering::Relaxed)
+}
+#[derive(Default)]
+struct Hot {
+    entries: VecDeque<(Key, Photo)>,
+    bytes: usize,
+    limit: usize,
+}
+impl Hot {
+    fn get(&mut self, key: &Key) -> Option<Photo> {
+        let i = self.entries.iter().position(|(k, _)| k == key)?;
+        let hit = self.entries.remove(i)?;
+        let p = hit.1.clone();
+        self.entries.push_front(hit);
+        Some(p)
+    }
+    fn put(&mut self, k: Key, mut p: Photo) {
+        if p.img.len() > self.limit {
+            return;
+        }
+        p.thumb = None;
+        if self.get(&k).is_some() {
+            return;
+        }
+        self.bytes += p.img.len();
+        self.entries.push_front((k, p));
+        self.trim()
+    }
+    fn trim(&mut self) {
+        while self.bytes > self.limit || self.entries.len() > 64 {
+            if let Some((_, p)) = self.entries.pop_back() {
+                self.bytes -= p.img.len()
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+struct Write {
+    key: Key,
+    img: Arc<RgbaImage>,
+    meta: String,
+    dimensions: String,
+    epoch: u64,
+}
+// Absorb short bursts without retaining multiple full-size Review images.
+// The old single waiting slot already allowed one 2560×2560 RGBA buffer.
+const WAITING_BYTES: usize = 2560 * 2560 * 4;
+
+fn reserve_write(queued: &AtomicUsize, bytes: usize) -> bool {
+    queued
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_add(bytes).filter(|sum| *sum <= WAITING_BYTES)
+        })
+        .is_ok()
+}
+#[derive(Clone)]
+pub struct Store {
+    pub edits: crate::develop::Edits,
+    pub disk: Option<Cache>,
+    pub enabled: bool,
+    pub edge: u32,
+    memory: Arc<Mutex<Hot>>,
+    writer: mpsc::SyncSender<Write>,
+    queued: Arc<AtomicUsize>,
+    epoch: Arc<AtomicU64>,
+    pub counts: Arc<[AtomicU64; 3]>,
+    overlap: Arc<AtomicU64>,
+}
+impl Store {
+    pub fn new() -> Self {
+        let disk = Cache::new();
+        let (writer, rx) = mpsc::sync_channel::<Write>(8);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let epoch = Arc::new(AtomicU64::new(0));
+        if let Some(cache) = disk.clone() {
+            let guard = epoch.clone();
+            let waiting = queued.clone();
+            std::thread::spawn(move || {
+                background_io();
+                for w in rx {
+                    waiting.fetch_sub(w.img.len(), Ordering::Relaxed);
+                    if w.epoch == guard.load(Ordering::Acquire) {
+                        cache.write(&w.key, false, &w.img, &w.meta, &w.dimensions);
+                        let thumb_key = w.key.at(2560);
+                        if w.epoch == guard.load(Ordering::Acquire)
+                            && cache.read_payload(&thumb_key, true).is_none()
+                        {
+                            cache.write(&thumb_key, true, &crate::small_preview(&w.img), "", "");
+                        }
+                    }
+                }
+            });
+        }
+        Self {
+            disk,
+            edits: Default::default(),
+            edge: 1024,
+            enabled: std::env::var_os("GRAINSTRIDE_NO_DISK").is_none(),
+            writer,
+            queued,
+            epoch,
+            memory: Arc::new(Mutex::new(Hot {
+                limit: DEFAULT_MIB << 20,
+                ..Default::default()
+            })),
+            counts: Default::default(),
+            overlap: Default::default(),
+        }
+    }
+    fn enqueue(&self, job: Write) {
+        let bytes = job.img.len();
+        if reserve_write(&self.queued, bytes) && self.writer.try_send(job).is_err() {
+            self.queued.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        self.memory.lock().unwrap().bytes
+    }
+    pub fn resize(&self, mib: usize) {
+        let mut m = self.memory.lock().unwrap();
+        m.limit = mib << 20;
+        m.trim();
+    }
+    pub fn clear(&self, all: bool) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let mut m = self.memory.lock().unwrap();
+        m.entries.clear();
+        m.bytes = 0;
+        drop(m);
+        if all && let Some(cache) = self.disk.clone() {
+            std::thread::spawn(move || cache.clear());
+        }
+    }
+    pub fn prime_edit(&self, path: &Path, recipe: crate::develop::Recipe, photo: Photo) {
+        if self.edits.get(path) != Some(recipe) {
+            return;
+        }
+        let Some(key) = Cache::key(path).map(|k| k.at(self.edge).edited(Some(recipe))) else {
+            return;
+        };
+        if self.enabled && self.disk.as_ref().is_some_and(|cache| cache.allows(&key)) {
+            self.enqueue(Write {
+                key: key.clone(),
+                img: photo.img.clone(),
+                meta: photo.metadata.clone(),
+                dimensions: format!("ADJUSTED|{}", photo.dims),
+                epoch: self.epoch.load(Ordering::Acquire),
+            });
+        }
+        self.memory.lock().unwrap().put(key, photo);
+    }
+    pub fn read(
+        &self,
+        path: &Path,
+        develop: bool,
+        tile: bool,
+        token: &Cancel,
+    ) -> Result<Photo, String> {
+        let start = Instant::now();
+        if develop && decode::raw(path) && self.edits.get(path).is_none() {
+            return render(path, true, false, token);
+        }
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let edit = self.edits.get(path);
+        let Some(key) = Cache::key(path).map(|k| k.at(self.edge).edited(edit)) else {
+            return crate::render_at(path, false, tile, token, self.edge);
+        };
+        let cached = self.memory.lock().unwrap().get(&key);
+        let (mut photo, source) = if let Some(p) = cached {
+            (p, 0)
+        } else if self.enabled
+            && let Some(cache) = &self.disk
+            && let Some((img, metadata, dims)) = cache.read_payload(&key, false)
+        {
+            let Some((kind, dims)) = dims.split_once('|') else {
+                return crate::render_at(path, false, tile, token, self.edge);
+            };
+            (
+                Photo {
+                    img: Arc::new(img),
+                    metadata,
+                    dims: dims.into(),
+                    detail: kind.into(),
+                    thumb: None,
+                },
+                1,
+            )
+        } else {
+            let photo = if let Some(r) = edit {
+                crate::develop::edited_photo(path, r, self.edge, tile, token)?
+            } else {
+                crate::render_at(path, false, tile, token, self.edge)?
+            };
+            (photo, 2)
+        };
+        if cancelled(token) || epoch != self.epoch.load(Ordering::Acquire) {
+            return Err("Superseded".into());
+        }
+        if source != 0 {
+            if Cache::key(path)
+                .map(|k| k.at(self.edge).edited(edit))
+                .as_ref()
+                != Some(&key)
+            {
+                return Err("File changed during decode. Refresh to reload.".into());
+            }
+            if source == 2
+                && self.enabled
+                && self.disk.as_ref().is_some_and(|cache| cache.allows(&key))
+            {
+                self.enqueue(Write {
+                    key: key.clone(),
+                    img: photo.img.clone(),
+                    meta: photo.metadata.clone(),
+                    dimensions: format!(
+                        "{}|{}",
+                        photo.detail.split("   /").next().unwrap_or("PREVIEW"),
+                        photo.dims
+                    ),
+                    epoch,
+                });
+            }
+            let mut m = self.memory.lock().unwrap();
+            if self.epoch.load(Ordering::Acquire) == epoch {
+                m.put(key, photo.clone());
+            }
+        }
+        self.counts[source].fetch_add(1, Ordering::Relaxed);
+        if source != 0 {
+            let millis = start.elapsed().as_millis();
+            let _ = self
+                .overlap
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                    Some(next_overlap(last, source, millis))
+                });
+        }
+        if source != 2 {
+            let kind = photo.detail.split("   /").next().unwrap_or("PREVIEW");
+            photo.detail = format!(
+                "{}   /   {}   /   {:.1} ms",
+                kind,
+                if source == 0 { "RAM" } else { "DISK" },
+                start.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        Ok(photo)
+    }
+}
+type PreviewJob = (PathBuf, Cancel, mpsc::Receiver<crate::Reply>);
+pub struct Ahead {
+    pub depth: usize,
+    pub reverse: bool,
+    attempted: Vec<PathBuf>,
+    jobs: Vec<PreviewJob>,
+}
+impl Default for Ahead {
+    fn default() -> Self {
+        Self {
+            depth: 2,
+            reverse: false,
+            attempted: vec![],
+            jobs: vec![],
+        }
+    }
+}
+impl Ahead {
+    // A canceled prior selection may still be inside a blocking file read.
+    // When the desired image is already in flight, swap its worker slot with
+    // the canceled one instead of waiting for unrelated I/O. The retired
+    // receiver continues counting toward the limit until its worker exits.
+    pub fn promote(
+        &mut self,
+        path: &Path,
+        generation: u64,
+        busy: &mut Option<(u64, mpsc::Receiver<crate::Reply>)>,
+    ) -> Option<Cancel> {
+        if busy.as_ref().is_some_and(|(id, _)| *id == generation) {
+            return None;
+        }
+        let (token, rx) = self.take(path)?;
+        if let Some((_, old)) = busy.replace((generation, rx)) {
+            self.jobs
+                .push((PathBuf::new(), Arc::new(AtomicBool::new(true)), old));
+        }
+        Some(token)
+    }
+    pub fn selected(&mut self, old: usize, index: usize, paths: &[PathBuf], develop: bool) {
+        let previous_direction = self.reverse;
+        if old != index {
+            self.reverse = if old.abs_diff(index) > 1 && old.abs_diff(index) + 1 == paths.len() {
+                old == 0
+            } else {
+                index < old
+            };
+        }
+        self.attempted.clear();
+        for (p, c, _) in &self.jobs {
+            if develop
+                || (paths.get(index) != Some(p)
+                    && (self.reverse != previous_direction
+                        || !nearby(index, paths.len(), self.reverse, self.depth)
+                            .any(|i| paths.get(i) == Some(p))))
+            {
+                stop(c);
+            } else if !cancelled(c) {
+                self.attempted.push(p.clone());
+            }
+        }
+    }
+    pub fn poll(&mut self, keep_ready: bool) {
+        // During rapid stepping retain ready replies for direct promotion. This
+        // avoids spawning another worker to re-read the same hot entry.
+        self.jobs.retain(|(_, c, rx)| {
+            (keep_ready && self.depth <= 2 && !cancelled(c))
+                || matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty))
+        });
+    }
+    // Transfer the in-flight worker to the foreground so the next
+    // prefetch can start before this decode finishes.
+    pub fn take(&mut self, path: &Path) -> Option<(Cancel, mpsc::Receiver<crate::Reply>)> {
+        let i = self
+            .jobs
+            .iter()
+            .position(|(p, c, _)| p == path && !cancelled(c))?;
+        let (_, c, rx) = self.jobs.swap_remove(i);
+        Some((c, rx))
+    }
+    pub fn waiting(&self, path: &Path) -> bool {
+        self.jobs.iter().any(|(p, c, _)| p == path && !cancelled(c))
+    }
+    pub fn cancel(&mut self) {
+        for (_, c, _) in &self.jobs {
+            stop(c);
+        }
+    }
+    pub fn warm(
+        &mut self,
+        ctx: &egui::Context,
+        store: &Store,
+        paths: &[PathBuf],
+        index: usize,
+        pressure: bool,
+    ) {
+        if self.jobs.len() >= 2 || paths.len() < 2 || self.depth == 0 {
+            return;
+        }
+        // Keep a single directional lookahead in Review even under pressure.
+        // Two 2560px landscape previews would evict each other from 20 MiB.
+        let depth = if pressure {
+            self.depth.min(1)
+        } else {
+            self.depth
+        };
+        let Some(path) = nearby(index, paths.len(), self.reverse, depth)
+            .map(|i| &paths[i])
+            .find(|p| !self.attempted.contains(p))
+            .cloned()
+        else {
+            return;
+        };
+        // Only overlap a second lookahead on Windows' scaled JPEG/RAW path,
+        // with working-set headroom. Keep large and edited previews serial.
+        if !self.jobs.is_empty() {
+            #[cfg(not(windows))]
+            return;
+            #[cfg(windows)]
+            // Overlap originals or slow proxy reads only. Leave room for
+            // presentation, the foreground decode and a full RAW fallback.
+            if store.overlap.load(Ordering::Relaxed) < 2
+                || pressure
+                || self.jobs.iter().any(|(_, c, _)| cancelled(c))
+                || store.edge > 1024
+                || !(decode::raw(&path)
+                    || matches!(decode::extension(&path).as_str(), "jpg" | "jpeg"))
+                || store.edits.contains(&path)
+                || crate::bench::working_set().is_none_or(|mb| mb >= 280.)
+            {
+                return;
+            }
+        }
+        self.attempted.push(path.clone());
+        let ctx = ctx.clone();
+        let store = store.clone();
+        let (tx, rx) = mpsc::channel();
+        let token = Cancel::default();
+        self.jobs.push((path.clone(), token.clone(), rx));
+        std::thread::spawn(move || {
+            if !cancelled(&token) {
+                let _ = tx.send(store.read(&path, false, true, &token));
+            }
+
+            ctx.request_repaint();
+        });
+    }
+}
+fn nearby(index: usize, n: usize, reverse: bool, depth: usize) -> impl Iterator<Item = usize> {
+    (1..=depth.min(n.saturating_sub(1))).map(move |d| {
+        if reverse {
+            (index + n - d) % n
+        } else {
+            (index + d) % n
+        }
+    })
+}
+type InspectionJob = (u64, Cancel, mpsc::Receiver<Result<RgbaImage, String>>);
+#[derive(Default)]
+pub struct Inspection {
+    pub edits: crate::develop::Edits,
+    pub img: Option<RgbaImage>,
+    pub error: Option<String>,
+    job: Option<InspectionJob>,
+}
+
+impl Inspection {
+    pub fn release(&mut self) {
+        self.img = None;
+        self.error = None;
+        if let Some((_, cancel, rx)) = &self.job {
+            stop(cancel);
+            if !matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                self.job = None;
+            }
+        }
+    }
+    pub fn update(&mut self, ctx: &egui::Context, path: &Path, generation: u64) {
+        if let Some((id, c, rx)) = &self.job {
+            let result = rx.try_recv();
+            if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
+                ctx.request_repaint();
+            }
+            match result {
+                Ok(result) => {
+                    if *id == generation && !cancelled(c) {
+                        match result {
+                            Ok(img) => self.img = Some(img),
+                            Err(e) => self.error = Some(e),
+                        }
+                    }
+                    self.job = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.job = None;
+                    self.error = Some("Inspector stopped".into())
+                }
+                Err(_) => return,
+            }
+        }
+        if self.img.is_some() || self.error.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let path = path.to_owned();
+        let ctx = ctx.clone();
+        let token = Cancel::default();
+        self.job = Some((generation, token.clone(), rx));
+        let edits = self.edits.clone();
+        std::thread::spawn(move || {
+            let img = if let Some(r) = edits.get(&path) {
+                crate::develop::edited_pixels(&path, r, u32::MAX, &token)
+            } else {
+                decode::controlled(&path, false, &token).and_then(|(i, _)| {
+                    if cancelled(&token) {
+                        Err("Cancelled".into())
+                    } else {
+                        Ok(i.into_rgba8())
+                    }
+                })
+            };
+            let _ = tx.send(img);
+            ctx.request_repaint();
+        });
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn write_queue_allows_bursts_without_pinning_large_previews() {
+        let queued = AtomicUsize::new(0);
+        for _ in 0..4 {
+            assert!(reserve_write(&queued, 4 << 20));
+        }
+        assert!(!reserve_write(&queued, 16 << 20));
+        assert_eq!(queued.load(Ordering::Relaxed), 16 << 20);
+        queued.fetch_sub(16 << 20, Ordering::Relaxed);
+        assert!(reserve_write(&queued, WAITING_BYTES));
+        assert!(!reserve_write(&queued, 1));
+    }
+    #[test]
+    fn hot_lru_counts_pixels_and_evicts_the_oldest() {
+        let keys =
+            ["Cargo.toml", "Cargo.lock", "src/main.rs"].map(|p| Cache::key(Path::new(p)).unwrap());
+        let mut hot = Hot {
+            limit: 32,
+            ..Default::default()
+        };
+        let p = Photo {
+            img: Arc::new(RgbaImage::new(2, 2)),
+            metadata: String::new(),
+            detail: String::new(),
+            dims: String::new(),
+            thumb: None,
+        };
+        hot.put(keys[0].clone(), p.clone());
+        hot.put(keys[1].clone(), p.clone());
+        assert!(Arc::ptr_eq(&hot.get(&keys[0]).unwrap().img, &p.img));
+        hot.put(keys[2].clone(), p);
+        assert!(hot.get(&keys[1]).is_none());
+        assert_eq!(hot.bytes, 32);
+        hot.limit = 0;
+        hot.trim();
+        assert_eq!(hot.bytes, 0);
+        assert!(hot.entries.is_empty());
+    }
+    #[test]
+    fn reversal_cancels_speculation_and_discards_late_detail() {
+        let paths = ["a", "b", "c"].map(PathBuf::from);
+        let token = Cancel::default();
+        let (_tx, rx) = mpsc::channel();
+        let mut ahead = Ahead {
+            jobs: vec![(paths[1].clone(), token.clone(), rx)],
+            ..Default::default()
+        };
+        ahead.selected(0, 1, &paths, false);
+        assert!(ahead.waiting(&paths[1]));
+        ahead.selected(1, 0, &paths, false);
+        assert!(ahead.reverse && cancelled(&token) && !ahead.waiting(&paths[1]));
+        assert!(matches!(decode::controlled(&paths[0],true,&token),Err(e) if e=="Superseded"));
+        let (tx, rx) = mpsc::channel();
+        let mut detail = Inspection {
+            job: Some((1, token, rx)),
+            ..Default::default()
+        };
+        tx.send(Ok(RgbaImage::new(10, 10))).unwrap();
+        detail.release();
+        assert!(detail.job.is_none() && detail.img.is_none());
+    }
+    #[test]
+    fn promote_prefetch_keeps_the_worker_and_cancel_token() {
+        let token = Cancel::default();
+        let (tx, rx) = mpsc::channel();
+        let path = PathBuf::from("a.nef");
+        let mut ahead = Ahead {
+            jobs: vec![(path.clone(), token.clone(), rx)],
+            ..Default::default()
+        };
+        tx.send(Err("late".into())).unwrap();
+        ahead.poll(true);
+        assert!(ahead.take(Path::new("other")).is_none());
+        let (c, reply) = ahead.take(&path).unwrap();
+        assert!(ahead.jobs.is_empty() && Arc::ptr_eq(&token, &c));
+        assert!(matches!(reply.recv(),Ok(Err(e)) if e=="late"));
+    }
+    #[test]
+    fn two_in_flight_jobs_can_be_promoted_in_order_or_cancelled() {
+        let paths = ["a", "b", "c", "d"].map(PathBuf::from);
+        let mut ahead = Ahead::default();
+        let mut senders = Vec::new();
+        for path in &paths[1..3] {
+            let (tx, rx) = mpsc::channel();
+            senders.push(tx);
+            ahead.jobs.push((path.clone(), Cancel::default(), rx));
+        }
+        ahead.selected(0, 1, &paths, false);
+        assert!(ahead.take(&paths[1]).is_some());
+        assert!(ahead.waiting(&paths[2]));
+        ahead.selected(1, 0, &paths, false);
+        assert!(!ahead.waiting(&paths[2]));
+        drop(senders);
+        ahead.poll(false);
+        assert!(ahead.jobs.is_empty());
+    }
+    #[test]
+    fn direction_and_wrap() {
+        assert_eq!(nearby(3, 5, false, 2).collect::<Vec<_>>(), [4, 0]);
+        assert_eq!(nearby(0, 5, true, 3).collect::<Vec<_>>(), [4, 3, 2]);
+        assert_eq!(nearby(0, 1, true, 2).count(), 0);
+    }
+    #[test]
+    fn slow_cached_reads_overlap_until_recovered() {
+        let one = next_overlap(0, 1, 80);
+        assert!(one < 2);
+        assert!(next_overlap(one, 1, 32) >= 2);
+        assert_eq!(next_overlap(one, 1, 3), 0);
+        let original = next_overlap(0, 2, 4);
+        assert_eq!(next_overlap(original, 0, 1), original);
+        assert!(next_overlap(next_overlap(original, 1, 7), 1, 6) < 2);
+    }
+    #[test]
+    fn blocked_old_selection_does_not_delay_prefetched_reply() {
+        let (old_tx, old) = mpsc::channel();
+        let mut busy = Some((1, old));
+        let (tx, rx) = mpsc::channel();
+        let mut ahead = Ahead::default();
+        let path = Path::new("next.jpg");
+        ahead.jobs.push((path.to_owned(), Cancel::default(), rx));
+        tx.send(Err("finished".into())).unwrap();
+        assert!(ahead.promote(path, 1, &mut busy).is_none());
+        assert!(ahead.promote(path, 2, &mut busy).is_some());
+        let (generation, current) = busy.unwrap();
+        assert_eq!(generation, 2);
+        assert!(matches!(current.try_recv(),Ok(Err(e)) if e=="finished"));
+        ahead.poll(true);
+        assert_eq!(ahead.jobs.len(), 1);
+        drop(old_tx);
+        ahead.poll(true);
+        assert!(ahead.jobs.is_empty());
+    }
+}

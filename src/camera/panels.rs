@@ -1,0 +1,593 @@
+use super::*;
+
+// Basic indices also drive the selective recipe merge. Advanced section IDs
+// are retained for existing keyboard tools and the editor smoke tests.
+#[derive(Clone, Copy, PartialEq)]
+enum Group {
+    Basic(usize),
+    Advanced(usize),
+}
+use Group::{Advanced, Basic};
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Layout {
+    panels: [usize; 12],
+    tools: [usize; 12],
+    hidden: [bool; 12],
+    removed: [bool; 12],
+}
+impl Default for Layout {
+    fn default() -> Self {
+        let all = std::array::from_fn(|i| i);
+        Self {
+            panels: all,
+            tools: all,
+            hidden: [false; 12],
+            removed: [false; 12],
+        }
+    }
+}
+impl Layout {
+    fn valid(&self) -> bool {
+        [self.panels, self.tools].into_iter().all(|mut a| {
+            a.sort_unstable();
+            a == std::array::from_fn(|i| i)
+        })
+    }
+}
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Layouts {
+    current: Layout,
+    saved: std::collections::BTreeMap<String, Layout>,
+    name: String,
+    #[serde(skip)]
+    loaded: bool,
+    #[serde(skip)]
+    msg: String,
+}
+impl Layouts {
+    const KEY: &'static str = "develop_panels1";
+    pub(super) fn load(&mut self) {
+        if self.loaded {
+            return;
+        }
+        if let Ok(v) = desk::db().and_then(|db| desk::get::<Self>(&db, Self::KEY))
+            && v.current.valid()
+            && v.saved.values().all(Layout::valid)
+        {
+            *self = v;
+        }
+        self.loaded = true;
+    }
+    pub(super) fn visible_tools(&self) -> Vec<usize> {
+        self.current
+            .tools
+            .into_iter()
+            .filter(|&i| !self.current.removed[i])
+            .collect()
+    }
+    fn menu(&mut self, ui: &mut Ui) {
+        let mut persist = false;
+        ui.menu_button("Editor workspaces", |ui| {
+            let mut del = None;
+            for (name, l) in &self.saved {
+                ui.horizontal(|ui| {
+                    if ui.button(name).clicked() {
+                        self.name = name.clone();
+                        self.current = l.clone();
+                        persist = true;
+                    }
+                    if ui.small_button("×").clicked() {
+                        del = Some(name.clone());
+                    }
+                });
+            }
+            if let Some(key) = del {
+                self.saved.remove(&key);
+                persist = true;
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.name)
+                    .char_limit(48)
+                    .hint_text("Workspace name"),
+            );
+            if !self.name.trim().is_empty()
+                && (self.saved.len() < 32 || self.saved.contains_key(&self.name))
+                && ui.button("Save / replace layout").clicked()
+            {
+                self.saved.insert(self.name.clone(), self.current.clone());
+                persist = true;
+            }
+            if ui.button("Restore default layout").clicked() {
+                self.current = Default::default();
+                persist = true;
+            }
+            for tools in [false, true] {
+                ui.menu_button(if tools { "Tool strip" } else { "Edit panels" }, |ui| {
+                    let (order, off, labels) = if tools {
+                        (
+                            &mut self.current.tools,
+                            &mut self.current.removed,
+                            [
+                                "Edit",
+                                "Crop",
+                                "Straighten",
+                                "Repair",
+                                "Masking",
+                                "History",
+                                "Presets",
+                                "Sync",
+                                "Loupe",
+                                "White balance",
+                                "Grid",
+                                "Compare",
+                            ],
+                        )
+                    } else {
+                        (
+                            &mut self.current.panels,
+                            &mut self.current.hidden,
+                            GROUPS.map(|(_, n)| n),
+                        )
+                    };
+                    for (pos, id) in (*order).into_iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            let mut on = !off[id];
+                            if ui.checkbox(&mut on, labels[id]).changed() {
+                                off[id] = !on;
+                                persist = true;
+                            }
+                            if pos > 0 && ui.small_button("Up").clicked() {
+                                order.swap(pos, pos - 1);
+                                persist = true;
+                            }
+                            if pos < 11 && ui.small_button("Down").clicked() {
+                                order.swap(pos, pos + 1);
+                                persist = true;
+                            }
+                        });
+                    }
+                });
+            }
+            if !self.msg.is_empty() {
+                ui.small(&self.msg);
+            }
+        });
+        if persist {
+            self.msg = desk::db()
+                .and_then(|db| desk::put(&db, Self::KEY, self))
+                .err()
+                .unwrap_or_default();
+        }
+    }
+}
+#[test]
+fn bad_orders_rejected() {
+    let mut l = Layouts::default();
+    l.current.tools.swap(0, 5);
+    l.current.removed[0] = true;
+    assert_eq!(l.visible_tools()[0], 5);
+    assert!(l.current.valid());
+    l.current.panels[1] = 100;
+    assert!(!l.current.valid());
+}
+const GROUPS: [(Group, &str); 12] = [
+    (Basic(0), "Light"),
+    (Basic(1), "Color"),
+    (Advanced(3), "Effects"),
+    (Advanced(0), "Curve"),
+    (Advanced(1), "Color Mixer"),
+    (Advanced(2), "Color Grading"),
+    (Advanced(7), "Split Toning"),
+    (Basic(4), "Detail"),
+    (Basic(3), "Optics"),
+    (Basic(2), "Geometry"),
+    (Advanced(4), "Masking"),
+    (Advanced(5), "Repair"),
+];
+
+impl State {
+    fn current_group(&self) -> Option<Group> {
+        match self.tab {
+            0 => self.basic.map(Basic),
+            3 => Some(Advanced(match self.advanced_ui.section() {
+                6 => 5,
+                i => i,
+            })),
+            _ => None,
+        }
+    }
+
+    fn show_group(&mut self, group: Option<Group>) {
+        self.advanced_ui.stop();
+        match group {
+            Some(Advanced(i)) => {
+                self.tab = 3;
+                self.advanced_ui.open(i);
+            }
+            other => {
+                self.tab = 0;
+                self.basic = if let Some(Basic(i)) = other {
+                    Some(i)
+                } else {
+                    None
+                };
+            }
+        }
+        self.jump = true;
+    }
+
+    fn panel_menu(&mut self, ui: &mut Ui) {
+        self.layout.menu(ui);
+        ui.checkbox(&mut self.compact, "Compact sliders")
+            .on_hover_text("Short windows use compact sliders automatically");
+        if ui.button("Collapse all").clicked() {
+            self.show_group(None);
+            ui.close_menu();
+        }
+        ui.separator();
+        for (group, name) in GROUPS {
+            if ui
+                .selectable_label(self.current_group() == Some(group), name)
+                .clicked()
+            {
+                self.show_group(Some(group));
+                ui.close_menu();
+            }
+        }
+    }
+}
+
+impl develop::Editor {
+    fn white_balance(&mut self, ui: &mut Ui, raw: bool) {
+        let matrix = self
+            .state
+            .charts
+            .white(&self.file)
+            .filter(|_| self.state.kelvin.is_none());
+        let table = self.state.camera_table(&self.file);
+        let reference = self
+            .state
+            .kelvin
+            .or(self.state.as_shot.as_ref().map(|v| v.kelvin));
+        let preset = |label, kelvin, legacy, tint| {
+            let values = if let Some(matrix) = matrix {
+                matrix.profile.adjustment(kelvin, tint)
+            } else if let Some(table) = table {
+                table.adjustment(kelvin)
+            } else {
+                Some((
+                    reference.map_or(legacy, |base| super::calibrate::relative(base, kelvin)),
+                    tint,
+                ))
+            };
+            (label, values)
+        };
+        let options = [
+            ("As Shot", Some((0., 0.))),
+            preset("Daylight", 5500., 4., 1.),
+            preset("Cloudy", 6500., 12., 2.),
+            preset("Shade", 7500., 22., 3.),
+            preset("Tungsten", 2850., -30., 1.),
+            table.and_then(|t| t.fluorescent).map_or_else(
+                || preset("Fluorescent", 4000., -12., 16.),
+                |pair| ("Fluorescent", Some(pair)),
+            ),
+        ];
+        ui.horizontal_wrapped(|ui| {
+            ui.label("White balance").on_hover_text(if raw {
+                "Relative to camera white balance"
+            } else {
+                "Relative to source white balance"
+            });
+            let r = &mut self.recipe;
+            let name = options
+                .iter()
+                .find(|(_, value)| *value == Some((r.temperature, r.tint)))
+                .map_or("Custom", |p| p.0);
+            egui::ComboBox::from_id_salt("camera_wb")
+                .width(94.)
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    for (label, value) in options {
+                        let Some((t,g))=value else{
+                            ui.add_enabled(false,egui::Button::new(label)).on_disabled_hover_text("Outside camera gain range. Use manual calibration for the relative scale.");
+                            continue;
+                        };
+                        if ui.selectable_label(name == label, label).clicked() {
+                            r.temperature = t;
+                            r.tint = g;
+                        }
+                    }
+                });
+            if ui
+                .selectable_label(self.state.picker, "Pick")
+                .on_hover_text("White balance picker   W")
+                .clicked()
+            {
+                self.toggle_picker();
+            }
+        });
+        self.calibrate(ui);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.state.sampler, "Sampler")
+                .on_hover_text("Place up to nine color pins")
+                .clicked()
+            {
+                self.state.toggle_sampler();
+            }
+            if !self.roll.pins.is_empty() && ui.small_button("Clear pins").clicked() {
+                self.roll.pins.clear();
+                self.save_pins();
+            }
+        });
+        if self.state.sampler {
+            self.pin_panel(ui);
+        }
+    }
+
+    fn group_list(&mut self, ui: &mut Ui, raw: bool) {
+        // Defer switching until after layout so opening a section above the
+        // old one cannot move a second button beneath the pointer mid-frame.
+        if raw {
+            ui.horizontal(|ui|{
+                ui.label("Profile");
+                egui::ComboBox::from_id_salt("camera_profile")
+                    .selected_text(if self.recipe.camera_colour {"Camera Color"} else {"Standard"})
+                    .show_ui(ui, |ui|{
+                        ui.selectable_value(&mut self.recipe.camera_colour,false,"Standard");
+                        ui.selectable_value(&mut self.recipe.camera_colour,true,"Camera Color").on_hover_text("Reload RAW with camera calibration and a photographic contrast curve. Use Camera defaults to remember this for your model.");
+                    });
+            });
+        }
+        let mut switch = None;
+        for index in self.state.layout.current.panels {
+            let (group, label) = GROUPS[index];
+            let open = self.state.current_group() == Some(group);
+            if self.state.layout.current.hidden[index] && !open {
+                continue;
+            }
+            let modified = match group {
+                Basic(i) => reset_group(self.recipe, i) != self.recipe,
+                Advanced(i) => crate::advanced::modified(&self.recipe.advanced, i),
+            };
+            ui.separator();
+            let short = self.state.compact || ui.ctx().screen_rect().height() < 810.;
+            let (r, header) = ui.allocate_exact_size(
+                vec2(ui.available_width(), if short { 18. } else { 23. }),
+                Sense::click(),
+            );
+            header.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::WidgetType::SelectableLabel,
+                    header.enabled(),
+                    open,
+                    label,
+                )
+            });
+            let c = if modified {
+                crate::accent()
+            } else {
+                crate::fg()
+            };
+            let origin = r.left_center() + vec2(9., 0.);
+            let offsets = if open {
+                [vec2(-4., -2.), vec2(0., 2.), vec2(4., -2.)]
+            } else {
+                [vec2(-2., -4.), vec2(2., 0.), vec2(-2., 4.)]
+            };
+            ui.painter().add(egui::Shape::line(
+                offsets.map(|v| origin + v).to_vec(),
+                (1.6, c),
+            ));
+            ui.painter().text(
+                r.left_center() + vec2(22., 0.),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(14.),
+                c,
+            );
+            if modified {
+                ui.painter()
+                    .circle_filled(r.right_center() - vec2(8., 0.), 3., c);
+            }
+            if header.hovered() {
+                ui.painter().hline(
+                    header.rect.x_range(),
+                    header.rect.bottom(),
+                    (1., crate::accent()),
+                );
+            }
+            if header.clicked() {
+                switch = Some((!open).then_some(group));
+            }
+            header.context_menu(|ui| self.state.panel_menu(ui));
+            if open {
+                if std::mem::take(&mut self.state.jump) {
+                    header.scroll_to_me(Some(Align::Min));
+                }
+                ui.push_id(label, |ui| match group {
+                    Basic(i) => {
+                        if i == 0 && raw {
+                            ui.checkbox(&mut self.recipe.recover, "Recover RAW highlights")
+                                .on_hover_text("Reload the RAW file to blend partially clipped channels. Fully clipped detail cannot be restored.");
+                        }
+                        if i == 1 {
+                            self.white_balance(ui, raw);
+                        }
+                        adjustments(ui, &mut self.recipe, i, &mut self.state);
+                    }
+                    Advanced(_) => crate::advanced::ui(
+                        ui,
+                        &mut self.recipe,
+                        &mut self.state.advanced_ui,
+                        &self.hist,
+                    ),
+                });
+            }
+        }
+        if let Some(next) = switch {
+            self.state.show_group(next);
+            ui.ctx().request_repaint();
+        }
+        ui.separator();
+        self.state.profiles.ui(ui, &self.file, &mut self.recipe);
+        if ui.button("Reset all adjustments").clicked() {
+            self.recipe = Recipe::default();
+            self.state.fit();
+            self.before = false;
+        }
+    }
+
+    pub(super) fn edit_panel(&mut self, ui: &mut Ui, ready: bool, raw: bool, automatic: &mut bool) {
+        if !self.state.initialized {
+            self.state.initialized = true;
+            self.state.basic = Some(if self.show_detail {
+                4
+            } else if self.show_optics {
+                3
+            } else {
+                0
+            });
+            self.state.jump = self.state.tab == 3 || self.show_detail || self.show_optics;
+        }
+        if self.state.tab == 2 && self.sync_count == 0 {
+            self.state.tab = 0;
+        }
+        ui.spacing_mut().item_spacing = vec2(5., 3.);
+        self.clipping_buttons(ui);
+        ui.horizontal(|ui| {
+            ui.small(decode::extension(&self.file).to_uppercase());
+            if !self.dimensions.contains(&0) {
+                ui.small(format!("{} × {}", self.dimensions[0], self.dimensions[1]));
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled(
+                    self.gpu_available && !self.exporting,
+                    egui::Checkbox::new(&mut self.gpu, "GPU"),
+                )
+                .on_hover_text(if self.gpu_available {
+                    "Use GPU preview"
+                } else {
+                    "GPU unavailable or disabled in Preferences"
+                });
+            });
+        });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding.x = 4.;
+            if ui
+                .selectable_label(
+                    matches!(self.state.tab, 0 | 3),
+                    Text::new("Edit").strong().size(15.),
+                )
+                .clicked()
+            {
+                self.state.show_group(Some(Basic(0)));
+            }
+            ui.menu_button("Panels", |ui| self.state.panel_menu(ui));
+            if !self.recipe.soft_tone
+                && ui
+                    .small_button("Legacy")
+                    .on_hover_text("Switch to the new tone response. Undo to restore this version.")
+                    .clicked()
+            {
+                self.recipe.soft_tone = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new("B&W").selected(self.recipe.saturation == -100.),
+                    )
+                    .on_hover_text("Toggle full desaturation")
+                    .clicked()
+                {
+                    let sat = &mut self.recipe.saturation;
+                    if *sat == -100. {
+                        *sat = self.state.color_restore.take().unwrap_or_default();
+                    } else {
+                        self.state.color_restore = Some(*sat);
+                        *sat = -100.;
+                    }
+                }
+                if ui
+                    .add_enabled(ready, egui::Button::new("Auto"))
+                    .on_hover_text("Estimate tonal adjustments from image statistics")
+                    .clicked()
+                {
+                    *automatic = true;
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding.x = 4.;
+            ui.add_enabled_ui(ready, |ui| self.recipe_menu(ui));
+            ui.selectable_value(&mut self.state.tab, 1, "Versions");
+            if self.state.proof.ui(ui) {
+                self.invalidate_display();
+            }
+            if self.sync_count > 0 {
+                ui.selectable_value(&mut self.state.tab, 2, "Sync");
+            }
+            if self.state.loupe {
+                egui::ComboBox::from_id_salt("camera_loupe")
+                    .width(58.)
+                    .selected_text(format!("{}%", 100u32 << self.state.power))
+                    .show_ui(ui, |ui| {
+                        for n in 0..=2 {
+                            ui.selectable_value(
+                                &mut self.state.power,
+                                n,
+                                format!("{}%", 100u32 << n),
+                            );
+                        }
+                    });
+            }
+        });
+        if self.state.picker || self.state.ruler.active {
+            let opts = self
+                .state
+                .precision
+                .get_or_insert_with(crate::precision::Options::load);
+            ui.horizontal_wrapped(|ui| {
+                opts.menu(ui, &mut self.status);
+                if self.state.picker {
+                    ui.small(format!(
+                        "{}×{} neutral sample · Esc exits",
+                        opts.sample, opts.sample
+                    ));
+                } else {
+                    ui.small(if opts.fine {
+                        "Drag endpoints · Enter applies"
+                    } else {
+                        "Hold either point to magnify"
+                    });
+                }
+            });
+        }
+        if self.sync_count > 0 && self.sync.contains(&true) {
+            ui.colored_label(
+                crate::accent(),
+                format!("Sync on Done   ·   {} other photos", self.sync_count),
+            );
+        }
+        egui::ScrollArea::vertical()
+            .id_salt((
+                "camera_tab",
+                if self.state.tab == 3 {
+                    0
+                } else {
+                    self.state.tab
+                },
+            ))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_enabled_ui(ready, |ui| match self.state.tab {
+                    1 => self.history_panel(ui),
+                    2 => self.sync_panel(ui),
+                    _ => self.group_list(ui, raw),
+                });
+            });
+    }
+}

@@ -1,0 +1,1294 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+mod adjust;
+mod advanced;
+mod auto;
+mod camera;
+mod catalog;
+mod colour;
+mod compare;
+mod context;
+mod crop;
+mod desk;
+mod detail;
+mod develop;
+mod disk;
+mod dock;
+mod endurance;
+mod files;
+mod hotkeys;
+mod index;
+mod ingest;
+mod map;
+mod merge;
+mod metadata;
+mod optics;
+mod order;
+mod organize;
+mod output;
+mod packed;
+mod photoshop;
+mod places;
+mod portable;
+mod precision;
+mod presets;
+mod profiles;
+mod relink;
+mod rename;
+mod review;
+mod roll;
+mod ruler;
+#[cfg(windows)]
+mod scaled;
+#[cfg(target_os = "linux")]
+#[path = "scaled_linux.rs"]
+mod scaled;
+mod speed;
+mod tree;
+mod workspace;
+mod xmp;
+use std::sync::Arc;
+mod bench;
+mod browser_ui;
+mod decode;
+#[cfg(test)]
+mod format_tests;
+mod gpu;
+mod library;
+mod lossy_dng;
+use eframe::egui::{self, Color32 as C, RichText as Text};
+use image::RgbaImage;
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Instant,
+};
+
+mod extra;
+mod theme;
+use theme::{accent, bg, fg, muted, panel, raised};
+fn name(p: &Path) -> String {
+    p.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+#[derive(Clone)]
+struct Photo {
+    img: Arc<RgbaImage>,
+    detail: String,
+    metadata: String,
+    dims: String,
+    thumb: Option<egui::ColorImage>,
+}
+fn small_preview(img: &RgbaImage) -> RgbaImage {
+    let scale = (224. / img.width() as f32)
+        .min(168. / img.height() as f32)
+        .min(1.);
+    image::imageops::thumbnail(
+        img,
+        (img.width() as f32 * scale).round().max(1.) as u32,
+        (img.height() as f32 * scale).round().max(1.) as u32,
+    )
+}
+fn render(
+    path: &Path,
+    develop: bool,
+    need_tile: bool,
+    token: &speed::Cancel,
+) -> Result<Photo, String> {
+    render_at(path, develop, need_tile, token, 2560)
+}
+fn render_at(
+    path: &Path,
+    develop: bool,
+    need_tile: bool,
+    token: &speed::Cancel,
+    edge: u32,
+) -> Result<Photo, String> {
+    let start = Instant::now();
+    let mut size = None;
+    let ((full, meta), kind) = if !decode::raw(path) {
+        (decode::browse(path, edge, token, &mut size)?, "IMAGE")
+    } else if develop {
+        (decode::controlled(path, false, token)?, "RAW")
+    } else {
+        match decode::browse(path, edge, token, &mut size) {
+            Ok(i) => (i, "EMBEDDED"),
+            Err(_) => (decode::controlled(path, false, token)?, "RAW FALLBACK"),
+        }
+    };
+    if speed::cancelled(token) {
+        return Err("Superseded".into());
+    }
+    let (w, h) = size.unwrap_or((full.width(), full.height()));
+    let img = if full.width().max(full.height()) > edge {
+        full.thumbnail(edge, edge)
+    } else {
+        full
+    }
+    .into_rgba8();
+    let thumb = need_tile.then(|| library::tile(&small_preview(&img)));
+    let mb = path.metadata().map_or(0, |m| m.len()) as f64 / 1e6;
+    Ok(Photo {
+        metadata: meta,
+        thumb,
+        dims: format!("{w} × {h}   ·   {mb:.1} MB"),
+        detail: format!(
+            "{kind}   /   {w} × {h}   /   {} ms",
+            start.elapsed().as_millis()
+        ),
+        img: Arc::new(img),
+    })
+}
+
+type Reply = Result<Photo, String>;
+struct Browser {
+    dock: dock::Dock,
+    tree: tree::Tree,
+    extra: workspace::Extras,
+    files: files::Dialog,
+    relink: relink::Dialog,
+    metadata: metadata::Dialog,
+    migration: develop::migration::Dialog,
+    places: places::Dialog,
+    merge: merge::Dialog,
+    ingest: ingest::Dialog,
+    editor: Option<develop::Editor>,
+    copied: Option<develop::Recipe>,
+    hist_cache: Option<(u64, f32, develop::Histogram)>,
+    desk: desk::Desk,
+    org: organize::Organizer,
+    paths: Vec<PathBuf>,
+    nav: browser_ui::Navigation,
+    store: speed::Store,
+    ahead: speed::Ahead,
+    cancel: speed::Cancel,
+    review: review::Review,
+    inspect: speed::Inspection,
+    fullscreen: bool,
+    settings: bool,
+    budget: usize,
+    pressure: bool,
+    latency: f64,
+    selected: usize,
+    develop: bool,
+    generation: u64,
+    busy: Option<(u64, mpsc::Receiver<Reply>)>,
+    pending: bool,
+    photo: Option<Photo>,
+    engine: Option<gpu::Engine>,
+    frame: Option<gpu::Frame>,
+    spare: Option<gpu::Frame>,
+    cpu: bool,
+    texture: Option<egui::TextureHandle>,
+    ev: f32,
+    info: String,
+    adapter: String,
+    smoke: bool,
+    shown: u32,
+    review_frames: u32,
+    bench: Option<bench::Run>,
+}
+impl Browser {
+    fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf, smoke: bool, cpu: bool) -> Self {
+        theme::apply(&cc.egui_ctx, Default::default());
+        let rs = cc.wgpu_render_state.clone().unwrap();
+        let a = rs.adapter.get_info();
+        let adapter = format!("{}  ·  {:?}", a.name, a.backend);
+        println!("{adapter}");
+        let mut engine = None;
+        if !cpu
+            && rs.device.limits().max_storage_buffers_per_shader_stage > 0
+            && rs.device.limits().max_storage_textures_per_shader_stage > 0
+        {
+            let e = gpu::Engine::new(rs);
+            match e.verify() {
+                Ok(n) if n <= 1 => {
+                    println!("GPU verified, max channel error {n}/255");
+                    engine = Some(e)
+                }
+                other => eprintln!("GPU comparison failed {other:?}"),
+            }
+        }
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let mut app = Self {
+            dock: Default::default(),
+            tree: Default::default(),
+            extra: Default::default(),
+            files: Default::default(),
+            relink: Default::default(),
+            metadata: Default::default(),
+            migration: Default::default(),
+            places: Default::default(),
+            merge: Default::default(),
+            ingest: Default::default(),
+            editor: None,
+            copied: None,
+            hist_cache: None,
+            desk: Default::default(),
+            org: organize::Organizer::new(cc.egui_ctx.clone()),
+            paths: vec![],
+            store: speed::Store::new(),
+            ahead: Default::default(),
+            cancel: Default::default(),
+            review: Default::default(),
+            inspect: Default::default(),
+            fullscreen: false,
+            settings: false,
+            budget: speed::DEFAULT_MIB,
+            pressure: false,
+            latency: 0.,
+            nav: browser_ui::Navigation::new(cc.egui_ctx.clone()),
+            selected: 0,
+            develop: false,
+            generation: 0,
+            busy: None,
+            pending: false,
+            photo: None,
+            cpu: engine.is_none(),
+            engine,
+            frame: None,
+            spare: None,
+            texture: None,
+            ev: 0.,
+            info: String::new(),
+            adapter,
+            smoke,
+            shown: 0,
+            review_frames: 0,
+            bench: std::env::var_os("GRAINSTRIDE_BENCH").map(|_| bench::Run {
+                endurance: endurance::Endurance::from_env(),
+                scan: Some(Instant::now()),
+                selections: std::env::var("GRAINSTRIDE_VISITS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_default(),
+                ..Default::default()
+            }),
+        };
+        app.init_desk();
+        app.refresh_edits();
+        if (std::env::args_os().len() != 1 || !app.try_restore_tabs())
+            && !dir.as_os_str().is_empty()
+        {
+            app.open(dir);
+        }
+        app
+    }
+    fn select(&mut self, idx: usize) {
+        if idx != self.selected {
+            self.org.selection_changed();
+        }
+        self.generation += 1;
+        speed::stop(&self.cancel);
+        self.cancel = Default::default();
+        self.review.reset();
+        self.inspect.release();
+        if self.nav.last_selection.elapsed() >= std::time::Duration::from_millis(300) {
+            self.ahead.poll(false);
+        }
+        self.ahead
+            .selected(self.selected, idx, &self.paths, self.develop);
+        self.nav.last_selection = Instant::now();
+        self.selected = idx;
+        self.nav.reveal = true;
+        self.ev = 0.;
+        self.photo = None;
+        self.texture = None;
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|e| compact_dx12(&e.rs.adapter))
+            && !self.paths.is_empty()
+            && !self.cpu
+        {
+            if self.frame.is_some() {
+                self.spare = self.frame.take();
+            }
+        } else {
+            self.frame = None;
+            self.spare = None;
+        }
+        self.pending = !self.paths.is_empty();
+        self.info = if self.pending {
+            "Loading…"
+        } else {
+            "Drop a photo or folder here"
+        }
+        .into();
+    }
+    fn view_size(&mut self, ctx: &egui::Context) {
+        let edge = if self.nav.focus || self.develop || ctx.pixels_per_point() > 2.0 {
+            2560
+        } else {
+            1024
+        };
+        if edge == self.store.edge {
+            return;
+        }
+        self.store.edge = edge;
+        self.ahead.cancel();
+        if edge == 2560 && !self.develop && !self.paths.is_empty() {
+            // Keep showing the same photo and preserve EV during the upgrade.
+            self.generation += 1;
+            speed::stop(&self.cancel);
+            self.cancel = Default::default();
+            self.pending = true;
+            self.nav.last_selection = Instant::now();
+            ctx.request_repaint();
+        }
+    }
+    fn refresh(&mut self, ctx: &egui::Context) {
+        let Some(photo) = &self.photo else { return };
+        if let Some(engine) = &self.engine
+            && !self.cpu
+            && colour::gpu_exposure_compatible(self.ev)
+        {
+            self.texture = None;
+            let f = self.frame.get_or_insert_with(|| {
+                let adjusted = colour::mapped(&photo.img);
+                let pixels = adjusted.as_ref().unwrap_or(&photo.img);
+                if let Some(mut f) = self.spare.take()
+                    && f.fits_preview(&photo.img, self.store.edge)
+                {
+                    f.replace(pixels);
+                    return f;
+                }
+                engine.upload(pixels)
+            });
+            engine.adjust(f, self.ev);
+        } else {
+            self.frame = None;
+            self.spare = None;
+            let img = gpu::cpu(&photo.img, self.ev);
+            let img = colour::mapped(&img).unwrap_or(img);
+            self.texture = Some(ctx.load_texture(
+                "CPU preview",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [img.width() as usize, img.height() as usize],
+                    &img,
+                ),
+                Default::default(),
+            ));
+        }
+    }
+    fn measure(&mut self, ctx: &egui::Context) {
+        let Some(mut run) = self.bench.take() else {
+            return;
+        };
+        if let Some(test) = &mut run.endurance {
+            self.endurance_step(test, ctx);
+            self.bench = Some(run);
+            return;
+        }
+        if run.selections > 0 {
+            let n = self.paths.len();
+            let count = run.selections.min(n);
+            if run.step == count {
+                if self.measure_filters(ctx) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.bench = Some(run);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                return;
+            }
+            run.frames += 1;
+            if run.frames == 2 {
+                bench::sample(
+                    if self.photo.is_some() {
+                        "visit"
+                    } else {
+                        "failed"
+                    },
+                    run.started.unwrap().elapsed().as_secs_f64() * 1000.,
+                );
+                run.step += 1;
+                if run.step.is_multiple_of(32) || run.step == count {
+                    let [ram, disk, rendered] = self
+                        .store
+                        .counts
+                        .each_ref()
+                        .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+                    println!("CACHE,{},{ram},{disk},{rendered}", run.step);
+                }
+                if run.step == count {
+                    run.report_ready();
+                    if std::env::var_os("GRAINSTRIDE_FILTER_BENCH").is_some() {
+                        self.bench = Some(run);
+                        ctx.request_repaint();
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    return;
+                }
+                // Spread sequential blocks across the entire sorted folder.
+                let block = 32.min(count);
+                let i = run.step / block;
+                let offset = i * block + i * (n - count) / count.div_ceil(block);
+                self.select((offset + run.step % block).min(n - 1));
+                run.started = Some(Instant::now());
+                run.frames = 0;
+            }
+            self.bench = Some(run);
+            ctx.request_repaint();
+            return;
+        }
+        assert!(self.photo.is_some(), "{}", self.info);
+
+        let label = if self.develop { "raw" } else { "preview" };
+        let n = self.paths.len();
+        run.frames += 1;
+        if run.frames == 2 {
+            bench::sample(label, run.started.unwrap().elapsed().as_secs_f64() * 1000.);
+        }
+        if (3..=8).contains(&run.frames) {
+            if run.frames == 3 {
+                run.slider = Some(Instant::now())
+            }
+            self.ev = (run.frames as f32 - 5.) * 0.25;
+            self.refresh(ctx);
+        }
+        if run.frames == 9 {
+            bench::sample(
+                "slider",
+                run.slider.unwrap().elapsed().as_secs_f64() * 1000. / 6.,
+            );
+        }
+        if run.frames == 11 {
+            run.step += 1;
+            let laps = std::env::var("GRAINSTRIDE_LAPS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2)
+                .clamp(2, 100);
+            if run.step == (laps + 1) * n
+                || (run.step == laps * n && std::env::var_os("GRAINSTRIDE_PREVIEWS_ONLY").is_some())
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            self.develop = run.step >= laps * n;
+            self.select(
+                if !self.develop && run.step / n >= 2 && (run.step / n).is_multiple_of(2) {
+                    (n - 2.min(n) + n - run.step % n) % n
+                } else {
+                    run.step % n
+                },
+            );
+            run.frames = 0;
+            run.started = Some(Instant::now());
+        }
+        self.bench = Some(run);
+        ctx.request_repaint();
+    }
+    fn work(&mut self, ctx: &egui::Context) {
+        if !self.pending || self.develop || !self.ahead.waiting(&self.paths[self.selected]) {
+            self.ahead
+                .poll(self.nav.last_selection.elapsed() < std::time::Duration::from_millis(300));
+        }
+        // A prefetched photo can already be waiting. Drain it on the selection frame.
+        if self.pending
+            && !self.develop
+            && let Some(token) =
+                self.ahead
+                    .promote(&self.paths[self.selected], self.generation, &mut self.busy)
+        {
+            self.pending = false;
+            self.cancel = token;
+        }
+        if let Some((generation, rx)) = &self.busy {
+            match rx.try_recv() {
+                Ok(res) => {
+                    let id = *generation;
+                    self.busy = None;
+                    if id != self.generation && self.smoke {
+                        println!("Discarded stale decode {id}");
+                    }
+                    if id == self.generation {
+                        match res {
+                            Ok(mut photo) => {
+                                if let Some(run) = &mut self.bench
+                                    && run.selections > 0
+                                    && let Some(start) = run.started
+                                {
+                                    run.ready_ms.push(start.elapsed().as_secs_f64() * 1000.);
+                                }
+                                if let Some(tile) = photo.thumb.take() {
+                                    self.nav.tiles.put(
+                                        ctx,
+                                        self.paths[self.selected].clone(),
+                                        Ok(tile),
+                                    );
+                                }
+                                self.info = photo.detail.clone();
+                                self.latency =
+                                    self.nav.last_selection.elapsed().as_secs_f64() * 1000.;
+                                if self.bench.as_ref().is_none_or(|b| b.selections == 0) {
+                                    println!("{} {}", name(&self.paths[self.selected]), self.info);
+                                }
+                                if self.frame.is_some() {
+                                    self.spare = self.frame.take();
+                                }
+                                self.hist_cache = None;
+                                self.photo = Some(photo);
+                                self.refresh(ctx);
+                            }
+                            Err(e) => {
+                                self.nav.tiles.put(
+                                    ctx,
+                                    self.paths[self.selected].clone(),
+                                    Err(e.clone()),
+                                );
+                                self.info = e;
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if *generation == self.generation {
+                        self.info = "Decode worker stopped".into();
+                    }
+                    self.busy = None;
+                }
+                Err(_) => {}
+            }
+        }
+        if self.busy.is_none() && self.pending {
+            self.pending = false;
+            if !self.develop
+                && let Some((token, rx)) = self.ahead.take(&self.paths[self.selected])
+            {
+                self.cancel = token;
+                self.busy = Some((self.generation, rx));
+                ctx.request_repaint();
+                return;
+            }
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.busy = Some((self.generation, rx));
+            let (file, dev, ctx) = (self.paths[self.selected].clone(), self.develop, ctx.clone());
+            let need_tile =
+                (!dev || !decode::raw(&file)) && !matches!(self.nav.tiles.get(&file), Some(Ok(_)));
+            let store = self.store.clone();
+            let token = self.cancel.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(store.read(&file, dev, need_tile, &token));
+                ctx.request_repaint();
+            });
+        }
+    }
+}
+impl eframe::App for Browser {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if colour::follow_monitor(ctx, frame) {
+            self.nav.tiles.clear();
+            self.review.clear_tiles();
+            self.frame = None;
+            self.spare = None;
+            self.refresh(ctx);
+            if let Some(editor) = self.editor.as_mut() {
+                editor.invalidate_display();
+            }
+        }
+        self.output_background(ctx);
+        if self.smoke
+            && self.shown >= 7
+            && (self.merge.visible
+                || self.migration.visible
+                || self.places.visible
+                || self.ingest.visible()
+                || self.metadata.visible())
+        {
+            self.review_frames += 1;
+            if self.review_frames >= 15 {
+                if let Some(img) = ctx.input(|i| {
+                    i.events.iter().find_map(|e| {
+                        if let egui::Event::Screenshot { image, .. } = e {
+                            Some(image.clone())
+                        } else {
+                            None
+                        }
+                    })
+                }) {
+                    let pixels: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+                    image::save_buffer(
+                        "target/dialog.png",
+                        &pixels,
+                        img.width() as u32,
+                        img.height() as u32,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap();
+                    println!("Dialog rendered {} × {}", img.width(), img.height());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(70));
+        }
+        self.custom_key(ctx);
+        theme::apply(ctx, self.desk.appearance_preview(self.settings));
+        if !self.smoke && self.bench.is_none() && ctx.input(|i| i.viewport().close_requested()) {
+            self.remember_tabs();
+        }
+        // Keep the configured cache as an upper bound. Only trim idle previews
+        // under sustained pressure and resume speculative reads after recovery.
+        #[cfg(any(windows, target_os = "linux"))]
+        if self.editor.is_none()
+            && !self.develop
+            && let Some(mb) = bench::working_set()
+        {
+            let pressure = preview_pressure(self.pressure, mb);
+            if pressure && !self.pressure && !self.nav.focus {
+                self.ahead.cancel();
+            }
+            if pressure != self.pressure {
+                self.pressure = pressure;
+                self.store.resize(self.preview_budget());
+            }
+        }
+        // On DX12, rapid full-screen or comparison redraws can accumulate large outstanding
+        // presentation resources. Drain before rendering another full frame.
+        if (self.pressure || self.fullscreen || self.desk.compare.active() || self.editor.is_some())
+            && let Some(rs) = frame.wgpu_render_state()
+            && compact_dx12(&rs.adapter)
+        {
+            let _ = rs.device.poll(wgpu::Maintain::Wait);
+        }
+        if self.editor.is_some() {
+            self.edit_film(ctx);
+        }
+        if let Some(editor) = &mut self.editor {
+            let save_test = self.smoke
+                && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("save")
+                && std::env::var_os("GRAINSTRIDE_DATA_HOME").is_some();
+            let done = editor.tick(ctx)
+                || self
+                    .bench
+                    .as_mut()
+                    .and_then(|b| b.endurance.as_mut())
+                    .is_some_and(|test| test.editor_tick(editor, ctx));
+            if save_test && editor.detail.is_some() {
+                editor.save().unwrap();
+            }
+            if done || editor.saved && !editor.finishing {
+                let saved = editor.saved;
+                let target = editor.file.clone();
+                let changed = editor.changed_paths();
+                let editor_edge = editor.dimensions.into_iter().max().unwrap_or(1);
+                let handoff = Instant::now();
+                let prime = editor.browser_preview(self.store.edge);
+                self.editor = None;
+                if saved {
+                    self.update_saved(&changed);
+                    self.nav.tiles.invalidate(&changed);
+                    self.ahead.cancel();
+                    self.desk.compare = Default::default();
+                    self.select(if self.paths.get(self.selected) == Some(&target) {
+                        self.selected
+                    } else {
+                        self.paths
+                            .iter()
+                            .position(|p| p == &target)
+                            .unwrap_or(self.selected)
+                    });
+                    self.hist_cache = None;
+                    if let Some((path, recipe, photo)) = prime
+                        && self.store.edits.get(&path) == Some(recipe)
+                    {
+                        self.nav.tiles.put(
+                            ctx,
+                            path.clone(),
+                            Ok(library::tile(&small_preview(&photo.img))),
+                        );
+                        if self.paths.get(self.selected) == Some(&path) {
+                            self.pending = false;
+                            self.info = format!("{} · {} · Adjusted", name(&path), photo.dims);
+                            self.photo = Some(photo.clone());
+                            self.refresh(ctx);
+                        }
+                        if photo.img.width().max(photo.img.height())
+                            >= self.store.edge.min(editor_edge)
+                        {
+                            self.store.prime_edit(&path, recipe, photo);
+                        }
+                        if self.smoke {
+                            println!(
+                                "Done preview handoff {:.2} ms",
+                                handoff.elapsed().as_secs_f64() * 1000.
+                            );
+                        }
+                        if save_test {
+                            assert!(self.photo.is_some() && !self.pending);
+                            let cached = self
+                                .store
+                                .read(&path, false, false, &Default::default())
+                                .unwrap();
+                            assert!(cached.detail.contains("RAM"));
+                            println!("Saved edit visible in browser: {}", cached.detail);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            } else if self.smoke && std::env::var_os("GRAINSTRIDE_RAW_TEST").is_some() {
+                if editor.texture.is_some() {
+                    let test = std::env::var("GRAINSTRIDE_RAW_TEST").unwrap_or_default();
+                    if self.review_frames == 0 {
+                        editor.state.jump = matches!(
+                            test.as_str(),
+                            "mask" | "advanced" | "mixer" | "grading" | "split-toning"
+                        );
+                        match test.as_str() {
+                            "export" => editor.output.open(&editor.defaults),
+                            "mask" => {
+                                editor.state.tab = 3;
+                                editor.state.advanced_ui.open(4);
+                            }
+                            "advanced" => editor.state.tab = 3,
+                            "mixer" => {
+                                editor.state.tab = 3;
+                                editor.state.advanced_ui.open(1);
+                            }
+                            "split-toning" => {
+                                editor.state.tab = 3;
+                                editor.state.advanced_ui.open(7);
+                            }
+                            "grading" => {
+                                editor.state.tab = 3;
+                                editor.state.advanced_ui.open(2);
+                            }
+                            "auto" => {
+                                editor.auto_tone();
+                                editor.straighten(auto::Axis::Both);
+                                println!(
+                                    "Auto exposure {} angle {}",
+                                    editor.recipe.exposure, editor.recipe.angle
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    let native = save_test
+                        || std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("native");
+                    if native && self.review_frames == 0 {
+                        editor.recipe.exposure = 0.45;
+                        if save_test {
+                            editor.clipping = [true; 2];
+                        }
+                        if std::env::var_os("GRAINSTRIDE_TEST_DETAIL").is_some() {
+                            let r = &mut editor.recipe;
+                            r.distortion = 18.;
+                            r.vignette = 23.;
+                            r.horizontal = 7.;
+                            r.vertical = 4.;
+                            r.ca_red = 8.;
+                            r.ca_blue = -6.;
+                            r.sharpening = 63.;
+                            r.luminance = 35.;
+                            r.chroma = 50.;
+                            r.masking = 18.;
+                        }
+                        editor.state.toggle_native();
+                    }
+                    self.review_frames += 1;
+                    let tools = std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("tools");
+                    if self.review_frames > 8 && ((!native && !tools) || editor.detail.is_some()) {
+                        if let Some(img) = ctx.input(|i| {
+                            i.events.iter().find_map(|e| {
+                                if let egui::Event::Screenshot { image, .. } = e {
+                                    Some(image.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        }) {
+                            let pixels: Vec<_> =
+                                img.pixels.iter().flat_map(|p| p.to_array()).collect();
+                            image::save_buffer(
+                                "target/editor.png",
+                                &pixels,
+                                img.width() as u32,
+                                img.height() as u32,
+                                image::ColorType::Rgba8,
+                            )
+                            .unwrap();
+                            bench::sample("editor", 0.);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                                Default::default(),
+                            ));
+                        }
+                    }
+                }
+                assert!(
+                    self.nav.last_selection.elapsed().as_secs() < 60,
+                    "{}",
+                    editor.status
+                );
+                ctx.request_repaint_after(std::time::Duration::from_millis(20));
+            }
+            return;
+        }
+        if self.files.visible() {
+            self.controls(ctx);
+            self.panels(ctx);
+            if self.files.ui(ctx) {
+                self.refresh_edits();
+                self.navigate(self.nav.folder.clone());
+            }
+            return;
+        }
+        if self.relink.visible() {
+            self.controls(ctx);
+            self.panels(ctx);
+            self.relink.ui(ctx);
+            return;
+        }
+        if self.merge.visible {
+            self.controls(ctx);
+            self.panels(ctx);
+            self.merge.ui(ctx);
+            return;
+        }
+        if self.places.visible {
+            self.controls(ctx);
+            self.panels(ctx);
+            self.places.ui(ctx);
+            if !self.places.visible
+                && let Some(paths) = self.places.take_selection()
+            {
+                let selected: std::collections::BTreeSet<_> = paths.into_iter().collect();
+                if let Some(i) = self.paths.iter().position(|p| selected.contains(p)) {
+                    self.choose(i, egui::Modifiers::NONE);
+                    self.desk.multi = selected;
+                    self.nav.reveal = true;
+                }
+            }
+            return;
+        }
+        if self.migration.visible {
+            self.controls(ctx);
+            self.panels(ctx);
+            if self.migration.ui(ctx) {
+                self.edits_changed();
+            }
+            return;
+        }
+        if self.metadata.visible() {
+            self.controls(ctx);
+            self.panels(ctx);
+            self.metadata.ui(ctx);
+            return;
+        }
+        if self.ingest.visible() {
+            self.controls(ctx);
+            self.panels(ctx);
+            self.ingest.ui(ctx);
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        if self.desk.export_dialog.visible() {
+            self.controls(ctx);
+            self.panels(ctx);
+            self.output_ui(ctx);
+            if !self.desk.export_dialog.visible() {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        self.receive_pages();
+        self.update_facts(ctx);
+        self.update_catalog(ctx);
+        if !self.settings && !self.desk.rename.open {
+            self.shortcuts(ctx);
+            if !self.settings && !self.desk.rename.open {
+                self.organize_keys(ctx);
+            }
+        }
+        if self.editor.is_some() {
+            ctx.request_repaint();
+            return;
+        }
+        self.nav.tiles.poll(ctx);
+        self.controls(ctx);
+        self.view_size(ctx);
+        let n = self.paths.len();
+        if self.nav.scan.is_some() && (self.bench.is_some() || self.smoke) {
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(run) = &mut self.bench
+            && run.started.is_none()
+        {
+            assert!(!self.paths.is_empty(), "No benchmark files");
+            if let Some(scan) = run.scan.take()
+                && run.selections > 0
+            {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                self.paths.hash(&mut h);
+                println!("FILES,{n},{:x}", h.finish());
+                bench::sample("scan", scan.elapsed().as_secs_f64() * 1000.);
+            }
+            run.frames += 1;
+            if run.frames < 5 {
+                ctx.request_repaint();
+                return;
+            }
+            bench::sample("empty", 0.);
+            run.started = Some(Instant::now());
+            run.frames = 0;
+        }
+        self.work(ctx);
+        // Force a selection change in flight for the automated window test.
+        if self.smoke && self.shown == 0 && self.nav.switched < 3 && n > 1 {
+            self.nav.switched += 1;
+            self.select(self.nav.switched % 2);
+            assert!(self.photo.is_none() && self.frame.is_none() && self.texture.is_none());
+            ctx.request_repaint();
+        }
+        self.panels(ctx);
+        if std::mem::take(&mut self.desk.panel_key) {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id)
+                }
+            });
+        }
+        self.view_size(ctx);
+        if !self.fullscreen && !self.nav.focus {
+            self.review.reset();
+        }
+        if (self.review.needs_full() || self.desk.compare.native()) && self.photo.is_some() {
+            self.ahead.cancel();
+            self.inspect.edits = self.store.edits.clone();
+            self.inspect
+                .update(ctx, &self.paths[self.selected], self.generation);
+        } else {
+            self.inspect.release();
+            self.review.clear_tiles();
+        }
+        if (self.photo.is_some() || self.busy.is_some())
+            && self.budget > 0
+            && (!self.pressure || self.nav.focus)
+            && n > 1
+            && !self.develop
+            && !self.desk.compare.native()
+            && !self.review.needs_full()
+            && !self.pending
+            && self.nav.scan.is_none()
+        {
+            self.ahead
+                .warm(ctx, &self.store, &self.paths, self.selected, self.pressure);
+        }
+        if self.bench.is_some() && self.busy.is_none() && !self.pending {
+            self.measure(ctx);
+        }
+        if self.smoke && self.busy.is_none() && !self.pending {
+            if self.photo.is_none() {
+                panic!("Smoke test failed: {}", self.info)
+            }
+            self.shown += 1;
+            if self.shown > 10000 {
+                panic!("Thumbnail timeout");
+            }
+            if self.shown == 2 {
+                self.ev = 0.75;
+                self.refresh(ctx);
+            }
+            if self.shown == 3 {
+                self.nav.focus = true;
+                self.view_size(ctx);
+            }
+            if self.shown == 4 {
+                assert_eq!(self.store.edge, 2560);
+                assert_eq!(self.ev, 0.75);
+                self.nav.focus = false;
+                self.develop = true;
+                self.select(self.selected);
+            }
+            if self.shown >= 7 && self.nav.tiles.len() >= n.min(5) && !self.nav.tiles.busy() {
+                if let Ok(mode) = std::env::var("GRAINSTRIDE_DIALOG_TEST") {
+                    let paths = self.paths.iter().take(5).cloned().collect::<Vec<_>>();
+                    match mode.as_str() {
+                        "merge" => self.merge.open(paths, ctx),
+                        "places" => self.places.open(paths, ctx),
+                        "migration" => self.migration.open(paths, ctx),
+                        "import" => self.ingest.open(false),
+                        "shoot" => self.ingest.test_sheet(paths),
+                        "metadata" => self.metadata.open(
+                            paths.into_iter().map(|p| (p, Default::default())).collect(),
+                            true,
+                        ),
+                        _ => panic!("Unknown dialog"),
+                    }
+                    ctx.request_repaint();
+                    return;
+                }
+                if std::env::var_os("GRAINSTRIDE_RAW_TEST").is_some() {
+                    self.develop = false;
+                    self.view_size(ctx);
+                    self.raw_editor(ctx);
+                    assert!(self.editor.is_some());
+                    ctx.request_repaint();
+                    return;
+                }
+                if let Ok(mode) = std::env::var("GRAINSTRIDE_DESK_TEST")
+                    && !self.desk_smoke(ctx, &mode)
+                {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    return;
+                }
+                if std::env::var_os("GRAINSTRIDE_REVIEW_TEST").is_some() {
+                    if !self.fullscreen {
+                        self.nav.focus = true;
+                        self.fullscreen = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                        self.review.toggle_zoom();
+                    }
+                    assert!(self.inspect.error.is_none(), "{:?}", self.inspect.error);
+                    self.review_frames += 1;
+
+                    if self.review.tile_count() == 0 || self.review_frames < 130 {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        return;
+                    }
+                    println!(
+                        "Native review {:?} tiles {}",
+                        self.inspect.img.as_ref().unwrap().dimensions(),
+                        self.review.tile_count()
+                    );
+                }
+                if self.fullscreen {
+                    bench::sample("fullscreen", 0.);
+                }
+                if std::env::var_os("GRAINSTRIDE_CAPTURE").is_some() {
+                    if let Some(img) = ctx.input(|i| {
+                        i.events.iter().find_map(|e| {
+                            if let egui::Event::Screenshot { image, .. } = e {
+                                Some(image.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    }) {
+                        let pixels: Vec<u8> =
+                            img.pixels.iter().flat_map(|p| p.to_array()).collect();
+                        image::save_buffer(
+                            "target/browser.png",
+                            &pixels,
+                            img.width() as u32,
+                            img.height() as u32,
+                            image::ColorType::Rgba8,
+                        )
+                        .unwrap();
+                    } else {
+                        ctx.send_viewport_cmd(
+                            egui::ViewportCommand::Screenshot(Default::default()),
+                        );
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+                println!(
+                    "{} thumbnails, metadata {}",
+                    self.nav.tiles.len(),
+                    self.photo.as_ref().unwrap().metadata
+                );
+                println!("Rendered preview and RAW. CPU processing: {}", self.cpu);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+fn baseline() -> bool {
+    std::env::var_os("GRAINSTRIDE_BENCH").is_some()
+        && std::env::var_os("GRAINSTRIDE_BASELINE").is_some()
+}
+fn compact_dx12(adapter: &wgpu::Adapter) -> bool {
+    adapter.get_info().backend == wgpu::Backend::Dx12 && !baseline()
+}
+#[cfg(any(windows, target_os = "linux"))]
+fn preview_pressure(previous: bool, working_mb: f64) -> bool {
+    working_mb > 320. || (previous && working_mb >= 270.)
+}
+impl Browser {
+    fn preview_budget(&self) -> usize {
+        if self.pressure {
+            self.budget.min(20)
+        } else {
+            self.budget
+        }
+    }
+}
+#[cfg(windows)]
+fn adapter_rank(kind: wgpu::DeviceType, backend: wgpu::Backend) -> (u8, bool) {
+    use wgpu::DeviceType::*;
+    // Keep hardware and discrete-GPU preference. For the same device class,
+    // use the path with compact heaps and reusable upload buffers.
+    let rank = match kind {
+        DiscreteGpu => 0,
+        IntegratedGpu => 1,
+        VirtualGpu => 2,
+        Other => 3,
+        Cpu => 4,
+    };
+    (rank, backend != wgpu::Backend::Dx12)
+}
+fn main() -> eframe::Result {
+    #[cfg(windows)]
+    if std::env::var_os("GRAINSTRIDE_BENCH").is_none() && std::env::args_os().len() == 1 {
+        std::panic::set_hook(Box::new(|err| {
+            if let Some(path) =
+                catalog::location().and_then(|p| p.parent().map(|p| p.join("last-crash.log")))
+            {
+                let _ = std::fs::write(path, err.to_string());
+            }
+        }));
+    }
+    let args = std::env::args_os().skip(1);
+    let (mut smoke, mut cpu, mut probe) = (false, false, false);
+    let mut dir = portable::samples().map(PathBuf::from).unwrap_or_default();
+    for arg in args {
+        if arg == "--empty" {
+            dir.clear();
+        } else if arg == "--smoke" {
+            smoke = true
+        } else if arg == "--cpu" {
+            cpu = true
+        } else if arg == "--probe" {
+            probe = true
+        } else {
+            dir = PathBuf::from(arg);
+        }
+    }
+    if probe {
+        let files = decode::files(&dir).expect("Could not read sample directory");
+        assert!(!files.is_empty(), "No test images");
+        let mut failures = 0;
+        for p in files {
+            for preview in [true, false] {
+                match render(&p, !preview, false, &Default::default()) {
+                    Ok(i) => {
+                        if preview && i.detail.contains("FALLBACK") {
+                            failures += 1;
+                        }
+                        println!("{} {} {}", name(&p), i.detail, i.metadata)
+                    }
+                    Err(e) => {
+                        eprintln!("{} {e}", name(&p));
+                        failures += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(failures, 0);
+        return Ok(());
+    }
+    let mut options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(
+                if smoke && std::env::var_os("GRAINSTRIDE_SMALL_TEST").is_some() {
+                    [960., 600.]
+                } else {
+                    [1440., 870.]
+                },
+            )
+            .with_min_inner_size([960., 600.]),
+        ..Default::default()
+    };
+    if cfg!(windows) && std::env::var_os("GRAINSTRIDE_VSYNC").is_none() {
+        options.wgpu_options.present_mode = wgpu::PresentMode::AutoNoVsync;
+        options.wgpu_options.desired_maximum_frame_latency = Some(1);
+    }
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        #[cfg(windows)]
+        if std::env::var_os("WGPU_BACKEND").is_none()
+            && std::env::var_os("WGPU_POWER_PREF").is_none()
+        {
+            setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+                adapters
+                    .iter()
+                    .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                    .min_by_key(|a| {
+                        let i = a.get_info();
+                        adapter_rank(i.device_type, i.backend)
+                    })
+                    .cloned()
+                    .ok_or_else(|| "No graphics adapter supports this window".to_owned())
+            }));
+        }
+        let default_descriptor = setup.device_descriptor.clone();
+        setup.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let mut desc = default_descriptor(adapter);
+            if compact_dx12(adapter) {
+                desc.memory_hints = wgpu::MemoryHints::Manual {
+                    suballocated_device_memory_block_size: (8 << 20)..(16 << 20),
+                };
+                // DX12 uses this limit for a shader-visible descriptor heap. The
+                // viewer binds a handful of resources, not a million-entry scene.
+                desc.required_limits.max_non_sampler_bindings = 4096;
+            }
+            desc
+        });
+    }
+    eframe::run_native(
+        "Grainstride",
+        options,
+        Box::new(move |cc| Ok(Box::new(Browser::new(cc, dir, smoke, cpu)))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn memory_pressure_uses_hysteresis_and_adapter_keeps_hardware_priority() {
+        use wgpu::{
+            Backend::{Dx12, Vulkan},
+            DeviceType::{Cpu, DiscreteGpu, IntegratedGpu},
+        };
+        assert!(adapter_rank(IntegratedGpu, Dx12) < adapter_rank(IntegratedGpu, Vulkan));
+        assert!(adapter_rank(DiscreteGpu, Vulkan) < adapter_rank(IntegratedGpu, Dx12));
+        assert!(adapter_rank(IntegratedGpu, Vulkan) < adapter_rank(Cpu, Dx12));
+        assert!(!preview_pressure(false, 310.));
+        assert!(preview_pressure(false, 321.));
+        assert!(preview_pressure(true, 310.));
+        assert!(!preview_pressure(true, 269.));
+    }
+    #[test]
+    fn exposure_identity_and_clipping() {
+        let img = RgbaImage::from_fn(256, 1, |x, _| image::Rgba([x as u8; 4]));
+        let neutral = gpu::cpu(&img, 0.);
+        let bright = gpu::cpu(&img, 1.);
+        let dark = gpu::cpu(&img, -1.);
+        for x in 0..256 {
+            assert_eq!(neutral[(x, 0)][0], x as u8);
+            assert!(dark[(x, 0)][0] <= x as u8 && bright[(x, 0)][0] >= x as u8);
+        }
+        assert_eq!(bright[(255, 0)][0], 255);
+        assert_eq!(bright[(0, 0)][0], 0);
+    }
+    #[test]
+    fn recognizes_camera_extensions() {
+        for p in ["a.ArW", "a.NeF", "a.ORF", "a.CR2", "a.cr3", "a.DNG"] {
+            assert!(decode::raw(Path::new(p)))
+        }
+        assert!(!decode::raw(Path::new("x.dng.xmp")));
+    }
+    #[test]
+    fn truncated_raw_is_an_error() {
+        let file =
+            std::env::temp_dir().join(format!("grainstride-{}-truncated.dng", std::process::id()));
+        std::fs::File::create_new(&file).unwrap();
+        std::fs::write(&file, b"II*\0invalid").unwrap();
+        let failed = decode::load(&file, false).is_err();
+        std::fs::remove_file(file).unwrap();
+        assert!(failed);
+    }
+}

@@ -1,0 +1,1075 @@
+use super::*;
+use egui::{Align2, FontId, Key, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
+use library::{Page, Thumbs};
+pub struct Navigation {
+    pub facts: order::Facts,
+    pub fact_cancel: speed::Cancel,
+    pub ctx: egui::Context,
+    pub recursive: bool,
+    bypass_index: bool,
+    pub scan: Option<mpsc::Receiver<Page>>,
+    pub folder: PathBuf,
+    address: String,
+    pub target: Option<PathBuf>,
+    pub children: Vec<PathBuf>,
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+    skipped: usize,
+    pub tiles: Thumbs,
+    pub reveal: bool,
+    pub switched: usize,
+    pub last_selection: Instant,
+    pub focus: bool,
+    columns: usize,
+    pub edge: f32,
+    pub edit_path: bool,
+}
+impl Navigation {
+    pub fn new(ctx: egui::Context) -> Self {
+        Self {
+            facts: Default::default(),
+            fact_cancel: Default::default(),
+            ctx,
+            bypass_index: false,
+            recursive: std::env::var_os("GRAINSTRIDE_RECURSIVE").is_some(),
+            scan: None,
+            folder: PathBuf::new(),
+            address: String::new(),
+            target: None,
+            children: vec![],
+            back: vec![],
+            forward: vec![],
+            skipped: 0,
+            tiles: Thumbs::default(),
+            focus: false,
+            reveal: false,
+            switched: 0,
+            last_selection: Instant::now(),
+            columns: 1,
+            edge: 155.,
+            edit_path: false,
+        }
+    }
+}
+fn display_name(p: &Path) -> String {
+    if p.file_name().is_none() {
+        p.display().to_string()
+    } else {
+        name(p)
+    }
+}
+impl Browser {
+    pub fn open(&mut self, path: PathBuf) {
+        if !self.nav.folder.as_os_str().is_empty() && path != self.nav.folder {
+            self.nav.back.push(self.nav.folder.clone());
+            self.nav.forward.clear();
+        }
+        self.navigate(path);
+    }
+    pub(crate) fn refresh_view(&mut self) {
+        let filter = self.org.filter.clone();
+        let scroll = self.desk.grid_scroll();
+        let selected = self.paths.get(self.selected).cloned();
+        if filter.roots.is_empty() {
+            self.navigate(self.nav.folder.clone());
+        } else {
+            self.run_roots(filter.roots.clone(), filter.rule.clone());
+        }
+        self.nav.target = selected;
+        self.org.filter = filter;
+        self.desk.restore = Some(scroll);
+    }
+    pub fn navigate(&mut self, path: PathBuf) {
+        self.desk.restore = None;
+        self.desk.scroll = 0.;
+        self.desk.clear_folder();
+        self.org.reset();
+        let n = &mut self.nav;
+        speed::stop(&n.fact_cancel);
+        n.fact_cancel = Default::default();
+        n.facts = Default::default();
+        n.bypass_index = false;
+        n.folder = std::path::absolute(&path).unwrap_or(path);
+        n.address = n.folder.display().to_string();
+        n.edit_path = false;
+        n.tiles.clear();
+        self.ahead.cancel();
+        n.children.clear();
+        n.target = None;
+        n.skipped = 0;
+        n.scan = Some(library::scan(n.folder.clone(), n.ctx.clone(), n.recursive));
+        self.paths.clear();
+        self.select(0);
+        self.info = "Scanning folder…".into();
+    }
+    pub fn receive_pages(&mut self) {
+        for _ in 0..4 {
+            let Some(rx) = &self.nav.scan else { break };
+            let page = match rx.try_recv() {
+                Ok(p) => p,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(_) => {
+                    self.nav.scan = None;
+                    self.info = "Folder scan interrupted".into();
+                    break;
+                }
+            };
+            if let Some(target) = page.target {
+                self.nav.folder = target.parent().unwrap().to_owned();
+                self.nav.address = self.nav.folder.display().to_string();
+                self.nav.target = Some(target);
+            }
+            let first = self.paths.is_empty();
+            self.paths.extend(page.files);
+            self.org.sidecars.extend(page.sidecars);
+            self.org.stamps.extend(page.stamps);
+            self.nav.children.extend(page.folders);
+            self.nav.skipped += page.skipped;
+            if page.done {
+                if page.message.is_none() {
+                    self.desk.remember_folder(&self.nav.folder);
+                }
+                self.nav.scan = None;
+                let targeted = self.nav.target.is_some();
+                let selected = self.nav.target.take().or_else(|| {
+                    if first {
+                        None
+                    } else {
+                        self.paths.get(self.selected).cloned()
+                    }
+                });
+                self.paths.sort();
+                self.org.dirty = true;
+                self.desk.multi.clear();
+                self.org.start(
+                    &self.paths,
+                    self.nav.ctx.clone(),
+                    if self.store.enabled
+                        && (self.desk.maintenance.excluded.is_empty()
+                            || (!self.nav.recursive
+                                && !self
+                                    .desk
+                                    .maintenance
+                                    .excluded
+                                    .iter()
+                                    .any(|p| self.nav.folder.starts_with(p))))
+                    {
+                        self.store
+                            .disk
+                            .as_ref()
+                            .map(|d| d.root().join("xmp-v2.sqlite3"))
+                    } else {
+                        None
+                    },
+                    self.nav.bypass_index,
+                );
+                self.nav.children.sort();
+                let index = selected
+                    .and_then(|p| self.paths.binary_search(&p).ok())
+                    .unwrap_or_default();
+                if first || targeted {
+                    self.select(index)
+                } else {
+                    self.selected = index;
+                    self.nav.reveal = true;
+                }
+                if self.paths.is_empty() {
+                    self.info = page
+                        .message
+                        .unwrap_or_else(|| "No supported photos in this folder".into());
+                }
+                break;
+            } else if first && !self.paths.is_empty() && self.nav.target.is_none() {
+                self.select(0);
+            }
+            self.nav.ctx.request_repaint();
+        }
+    }
+    fn history(&mut self, back: bool) {
+        let n = &mut self.nav;
+        if let Some(p) = if back { n.back.pop() } else { n.forward.pop() } {
+            if back {
+                n.forward.push(n.folder.clone());
+            } else {
+                n.back.push(n.folder.clone());
+            }
+            self.navigate(p);
+        }
+    }
+    pub fn controls(&mut self, ctx: &egui::Context) {
+        if self.desk.rename.open {
+            return;
+        }
+        if !self.settings
+            && !self.places.visible
+            && !self.merge.visible
+            && !self.migration.visible
+            && !self.files.visible()
+            && !self.relink.visible()
+            && !self.metadata.visible()
+            && !self.ingest.visible()
+            && !self.desk.export_dialog.visible()
+            && let Some(p) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
+        {
+            self.open(p);
+        }
+        let n = self.paths.len();
+        if !self.settings
+            && !self.places.visible
+            && !self.merge.visible
+            && !self.migration.visible
+            && !self.files.visible()
+            && !self.relink.visible()
+            && !self.metadata.visible()
+            && !self.ingest.visible()
+            && !self.desk.export_dialog.visible()
+            && !self.desk.popup.is_open()
+            && !ctx.wants_keyboard_input()
+            && !ctx.input(|i| i.modifiers.command || i.modifiers.alt)
+        {
+            if ctx.input(|i| i.key_pressed(Key::F11)) {
+                if !self.fullscreen {
+                    self.desk.return_focus = self.nav.focus;
+                }
+                self.fullscreen = !self.fullscreen;
+                self.nav.focus = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            } else if ctx.input(|i| i.key_pressed(Key::Z)) {
+                self.nav.focus = true;
+                if self.desk.compare.active() {
+                    self.desk
+                        .compare
+                        .zoom(if self.desk.compare.native() { -1. } else { 1. })
+                } else {
+                    self.review.toggle_zoom();
+                }
+            } else if ctx.input(|i| i.key_pressed(Key::P)) {
+                self.settings = !self.settings;
+            } else if self.fullscreen
+                && ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Space))
+            {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                self.nav.focus = self.desk.return_focus;
+                self.nav.reveal = true;
+            } else if ctx.input(|i| i.key_pressed(Key::F5)) {
+                self.tree.refresh();
+                self.refresh_view();
+                self.nav.bypass_index = ctx.input(|i| i.modifiers.shift);
+            } else if ctx.input(|i| i.key_pressed(Key::Space)) {
+                self.desk.return_focus = self.nav.focus;
+                self.fullscreen = true;
+                self.nav.focus = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                self.nav.reveal = true;
+            } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.nav.focus = false;
+                self.nav.reveal = true;
+            } else if n > 0 {
+                let stride = if self.nav.focus { 1 } else { self.nav.columns };
+                let index = ctx.input(|i| {
+                    if i.key_pressed(Key::ArrowRight) {
+                        Some((self.selected + 1) % n)
+                    } else if i.key_pressed(Key::ArrowLeft) {
+                        Some((self.selected + n - 1) % n)
+                    } else if i.key_pressed(Key::ArrowDown) {
+                        Some((self.selected + stride).min(n - 1))
+                    } else if i.key_pressed(Key::ArrowUp) {
+                        Some(self.selected.saturating_sub(stride))
+                    } else if i.key_pressed(Key::Home) {
+                        Some(0)
+                    } else if i.key_pressed(Key::End) {
+                        Some(n - 1)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(i) = index {
+                    self.nav.target = None;
+                    self.choose(i, ctx.input(|i| i.modifiers));
+                }
+            }
+        }
+        if self.fullscreen {
+            return;
+        }
+        self.menu_bar(ctx);
+        egui::TopBottomPanel::top("brand")
+            .frame(egui::Frame::NONE.fill(raised()).inner_margin(6.))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.nav.back.is_empty(), egui::Button::new(" < "))
+                        .on_hover_text("Back")
+                        .clicked()
+                    {
+                        self.history(true)
+                    }
+                    if ui
+                        .add_enabled(!self.nav.forward.is_empty(), egui::Button::new(" > "))
+                        .on_hover_text("Forward")
+                        .clicked()
+                    {
+                        self.history(false)
+                    }
+                    if ui.button(" Up ").on_hover_text("Parent folder").clicked()
+                        && let Some(p) = self.nav.folder.parent()
+                    {
+                        self.open(p.to_path_buf())
+                    }
+                    ui.allocate_ui(vec2((ui.available_width() - 288.).max(50.), 24.), |ui| {
+                        if self.nav.edit_path {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.nav.address)
+                                    .desired_width(ui.available_width()),
+                            );
+                            r.request_focus();
+                            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                self.open(PathBuf::from(&self.nav.address));
+                            } else if ui.input(|i| i.key_pressed(Key::Escape))
+                                || r.clicked_elsewhere()
+                            {
+                                self.nav.edit_path = false;
+                            }
+                        } else {
+                            let mut crumbs = self
+                                .nav
+                                .folder
+                                .ancestors()
+                                .take(6)
+                                .map(Path::to_owned)
+                                .collect::<Vec<_>>();
+                            crumbs.reverse();
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            let width =
+                                (ui.available_width() / crumbs.len().max(1) as f32 - 20.).max(18.);
+                            for (i, p) in crumbs.into_iter().enumerate() {
+                                if i != 0 {
+                                    ui.label(Text::new("/").color(muted()));
+                                }
+                                let r = ui
+                                    .add_sized(
+                                        [
+                                            width.min(
+                                                display_name(&p).chars().count() as f32 * 8. + 12.,
+                                            ),
+                                            24.,
+                                        ],
+                                        egui::Label::new(display_name(&p))
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                    )
+                                    .on_hover_text(p.display().to_string());
+                                if r.clicked() {
+                                    self.open(p)
+                                }
+                            }
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(Text::new(" Open folder… ").color(bg()).strong())
+                                    .fill(accent()),
+                            )
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new().pick_folder()
+                        {
+                            self.open(path)
+                        }
+                        if ui
+                            .button("Path")
+                            .on_hover_text("Type or paste a folder path")
+                            .clicked()
+                        {
+                            self.nav.edit_path = true;
+                            self.nav.address = self.nav.folder.display().to_string();
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_value(&mut self.nav.focus, true, "Review")
+                            .clicked()
+                        {
+                            self.desk.compare = Default::default();
+                            self.nav.reveal = true;
+                        }
+                        if ui
+                            .selectable_value(&mut self.nav.focus, false, "Grid")
+                            .clicked()
+                        {
+                            self.nav.reveal = true;
+                        }
+                    });
+                });
+            });
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.set_height(26.);
+                ui.small(self.org.count(self.paths.len()));
+                if let Some(p) = self.paths.get(self.selected)
+                    && self.is_edited(p)
+                {
+                    ui.colored_label(accent(), "Adjusted");
+                }
+                self.org.status(ui);
+                if self.nav.scan.is_some() || self.nav.tiles.busy() || self.busy.is_some() {
+                    ui.small(if self.nav.scan.is_some() {
+                        "Scanning…"
+                    } else if self.busy.is_some() {
+                        "Decoding…"
+                    } else {
+                        "Thumbnails…"
+                    });
+                }
+                if self.nav.skipped > 0 {
+                    ui.small(format!("{} unreadable", self.nav.skipped));
+                }
+                ui.separator();
+                ui.small(&self.info);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Preferences").clicked() {
+                        self.settings = !self.settings;
+                    }
+                    ui.separator();
+                    if ui
+                        .add(egui::Slider::new(&mut self.nav.edge, 130.0..=300.).show_value(false))
+                        .on_hover_text("Thumbnail size")
+                        .changed()
+                    {
+                        self.nav.reveal = true;
+                    }
+                    ui.small("Thumbnails");
+                });
+            });
+        });
+    }
+    pub fn preview(&mut self, ui: &mut Ui, h: f32) -> egui::Response {
+        let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
+        ui.painter().rect_filled(r, 4., bg());
+        if let Some(p) = &self.photo {
+            let floating = ui.ctx().viewport_id() != egui::ViewportId::ROOT;
+            let id = if floating {
+                self.extra
+                    .panel_preview
+                    .get(ui.ctx(), &p.img, self.generation, self.ev)
+                    .id()
+            } else {
+                self.frame
+                    .as_ref()
+                    .map(|f| f.id)
+                    .or_else(|| self.texture.as_ref().map(|t| t.id()))
+                    .unwrap()
+            };
+            let size = vec2(p.img.width() as f32, p.img.height() as f32);
+            let scale = (r.width() / size.x).min(r.height() / size.y).min(1.);
+            ui.painter().image(
+                id,
+                Rect::from_center_size(r.center(), size * scale),
+                Rect::from_min_max(
+                    egui::Pos2::ZERO,
+                    if floating {
+                        egui::pos2(1., 1.)
+                    } else {
+                        self.frame
+                            .as_ref()
+                            .map_or(egui::pos2(1., 1.), gpu::Frame::uv)
+                    },
+                ),
+                C::WHITE,
+            );
+        } else if (self.pending || self.busy.is_some())
+            && let Some(path) = self.paths.get(self.selected)
+            && let Some(Ok(tile)) = self.nav.tiles.get(path)
+        {
+            let size = tile.size_vec2();
+            let scale = (r.width() / size.x).min(r.height() / size.y);
+            ui.painter().image(
+                tile.id(),
+                Rect::from_center_size(r.center(), size * scale),
+                Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                C::WHITE,
+            );
+            let g = ui.painter().layout_no_wrap(
+                "Thumbnail · loading…".into(),
+                FontId::proportional(13.),
+                fg(),
+            );
+            let at = r.left_top() + vec2(6., 6.);
+            ui.painter()
+                .rect_filled(Rect::from_min_size(at, g.size()).expand(2.), 2., bg());
+            ui.painter().galley(at, g, fg());
+        } else {
+            ui.painter().with_clip_rect(r).text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                &self.info,
+                FontId::proportional(13.),
+                muted(),
+            );
+        }
+        if response.secondary_clicked() {
+            self.image_context(
+                self.selected,
+                response.interact_pointer_pos().unwrap_or(r.center()),
+            );
+        }
+        response
+    }
+    pub fn panels(&mut self, ctx: &egui::Context) {
+        self.dialogs(ctx);
+        if self.desk.rename.open {
+            return;
+        }
+        self.toolbar(ctx);
+        self.desk.panel_rects.fill(None);
+        if self.fullscreen || !self.desk.keys.bridge() {
+            self.desk.maximized = None;
+        }
+        if self.desk.maximized.is_none() {
+            self.dock_panels(ctx);
+        }
+        if !self.fullscreen && !self.desk.hidden && self.desk.maximized.is_none() {
+            self.extra_windows(ctx);
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(bg()).inner_margin(8.))
+            .show(ctx, |ui| {
+                if self.desk.maximized.is_some()
+                    && ui.small_button("Restore panel layout").clicked()
+                {
+                    self.desk.maximized = None;
+                }
+                if let Some(crate::desk::Maximized::Group(slot)) = self.desk.maximized {
+                    let rect = ui.available_rect_before_wrap();
+                    self.dock_group(ui, slot, rect);
+                } else if self.desk.compare.active() {
+                    self.comparison(ui);
+                } else if self.nav.focus {
+                    self.inspect_panel(ui);
+                } else {
+                    self.grid(ui);
+                }
+                self.render_context(ui);
+            });
+    }
+}
+impl Browser {
+    fn grid(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let heading = ui.label(Text::new("Content").size(14.).strong().color(fg()));
+            ui.painter().hline(
+                heading.rect.x_range(),
+                heading.rect.bottom() + 2.,
+                (2., accent()),
+            );
+            if !self.paths.is_empty() {
+                ui.small(format!("{} / {}", self.selected + 1, self.paths.len()));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.order_menu(ui);
+                for (value, label) in [(true, "Details"), (false, "Thumbnails")] {
+                    if ui
+                        .selectable_value(&mut self.desk.details, value, label)
+                        .changed()
+                    {
+                        self.nav.reveal = true;
+                    }
+                }
+            });
+        });
+        if self.paths.is_empty() {
+            ui.centered_and_justified(|ui| {
+                ui.label(&self.info);
+                self.clear_filter(ui);
+            });
+            return;
+        }
+        use crate::desk::Caption;
+        let mut captions = self.desk.captions.clone();
+        if captions.only && !self.desk.details {
+            captions.filename = false;
+            captions.badges = false;
+            captions.extra = Caption::None;
+        }
+        let caption_height = 7.
+            + 18.
+                * (u8::from(captions.filename) + u8::from(captions.extra != Caption::None)) as f32;
+        let details = self.desk.details;
+        let gap = if details { 2. } else { 7. };
+        let available = (ui.available_width() - 12.).max(96.);
+        let columns = ((available + gap) / (self.nav.edge + gap)).floor().max(1.) as usize;
+        let columns = columns
+            .min(104 / ((ui.available_height() / 132.).ceil() as usize + 2))
+            .max(1);
+        let columns = if details { 1 } else { columns };
+        let w = ((available + gap) / columns as f32 - gap).floor();
+        let h = if details {
+            (self.nav.edge * 0.36).clamp(54., 104.)
+        } else {
+            w * 0.72 + 15. + caption_height
+        };
+        self.nav.columns = columns;
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt("photos")
+            .auto_shrink([false, false]);
+        // The first grid can be smaller while XMP, EXIF or manual sort data
+        // is pending. Reapply the original (unclamped) offset until settled.
+        let interacted = self.desk.restore.is_some()
+            && ui.input(|i| {
+                (i.pointer
+                    .hover_pos()
+                    .is_some_and(|p| ui.max_rect().contains(p))
+                    && (i.pointer.any_pressed() || i.raw_scroll_delta.y != 0.))
+                    || [
+                        Key::ArrowRight,
+                        Key::ArrowLeft,
+                        Key::ArrowUp,
+                        Key::ArrowDown,
+                        Key::Home,
+                        Key::End,
+                    ]
+                    .iter()
+                    .any(|k| i.key_pressed(*k))
+            });
+        let settled = !self.org.restoring_catalog() && !self.nav.facts.loading() && !self.org.dirty;
+        if let Some(y) = self
+            .desk
+            .restore_grid(self.nav.scan.is_none(), settled, interacted)
+        {
+            self.nav.reveal = false;
+            scroll = scroll.vertical_scroll_offset(y);
+        } else if self.nav.reveal {
+            self.nav.reveal = false;
+            let y = (self.selected / columns) as f32 * (h + gap);
+            scroll = scroll
+                .vertical_scroll_offset((y - ((ui.available_height() - h) * 0.5).max(0.)).max(0.));
+        }
+        let mut secondary = None;
+        let mut clicked = None;
+        let mut request = None;
+
+        ui.spacing_mut().item_spacing = vec2(gap, gap);
+        let manual = captions.order.manual();
+        let mut drop_at = None;
+        let painted = scroll.show_rows(ui, h, self.paths.len().div_ceil(columns), |ui, range| {
+            for row in range {
+                ui.horizontal(|ui| {
+                    for i in row * columns..((row + 1) * columns).min(self.paths.len()) {
+                        let path = &self.paths[i];
+                        let selected = i == self.selected || self.desk.multi.contains(path);
+                        let (r, response) = ui.allocate_exact_size(
+                            vec2(w, h),
+                            if manual {
+                                Sense::click_and_drag()
+                            } else {
+                                Sense::click()
+                            },
+                        );
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::SelectableLabel,
+                                true,
+                                selected,
+                                name(path),
+                            )
+                        });
+                        if i == self.selected && ui.is_rect_visible(r) {
+                            self.desk.popup.anchor(r.center());
+                        }
+                        if response.secondary_clicked() {
+                            secondary =
+                                Some((i, response.interact_pointer_pos().unwrap_or(r.center())));
+                        }
+                        if manual {
+                            if response.drag_started() {
+                                self.desk.tools.drag = Some(path.clone());
+                            }
+                            if self.desk.tools.drag.is_some() && response.contains_pointer() {
+                                ui.painter().vline(
+                                    r.left(),
+                                    r.y_range(),
+                                    Stroke::new(3_f32, accent()),
+                                );
+                                if ui.input(|s| s.pointer.any_released()) {
+                                    drop_at = Some(i);
+                                }
+                            }
+                        }
+                        if response.clicked() || response.double_clicked() {
+                            clicked = Some((i, response.double_clicked()));
+                        }
+                        let painter = ui.painter();
+                        let tile_fill = if selected {
+                            panel().lerp_to_gamma(accent(), 0.21)
+                        } else if response.hovered() {
+                            raised()
+                        } else {
+                            panel()
+                        };
+                        painter.rect_filled(r, 2., tile_fill);
+                        if selected {
+                            painter.rect_stroke(
+                                r,
+                                2.,
+                                Stroke::new(
+                                    if i == self.selected { 2_f32 } else { 1_f32 },
+                                    accent(),
+                                ),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let pic = if details {
+                            Rect::from_min_size(r.min + vec2(4., 4.), vec2(84., h - 8.))
+                        } else {
+                            Rect::from_min_max(
+                                r.min + vec2(8., 8.),
+                                r.max - vec2(8., 9. + caption_height),
+                            )
+                        };
+
+                        match self.nav.tiles.get(path) {
+                            Some(Ok(tex)) => {
+                                let s = tex.size_vec2();
+                                let factor = (pic.width() / s.x).min(pic.height() / s.y);
+                                painter.image(
+                                    tex.id(),
+                                    Rect::from_center_size(pic.center(), s * factor),
+                                    Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                                    C::WHITE,
+                                );
+                            }
+                            Some(Err(e)) => {
+                                painter.text(
+                                    pic.center(),
+                                    Align2::CENTER_CENTER,
+                                    "Unavailable",
+                                    FontId::proportional(13.),
+                                    muted(),
+                                );
+                                response.clone().on_hover_text(e);
+                            }
+                            None => {
+                                painter.text(
+                                    pic.center(),
+                                    Align2::CENTER_CENTER,
+                                    decode::extension(path).to_ascii_uppercase(),
+                                    FontId::monospace(13.),
+                                    muted(),
+                                );
+                                if request.is_none() {
+                                    request = Some(path.clone());
+                                }
+                            }
+                        }
+                        let badge_area = if details && w > 340. {
+                            Rect::from_min_size(r.right_center() - vec2(150., 11.), vec2(140., 24.))
+                        } else {
+                            pic
+                        };
+                        if details || captions.badges {
+                            self.org.badge(path, painter, badge_area);
+                        }
+                        if (details || captions.badges) && self.is_edited(path) {
+                            edited_badge(painter, pic);
+                        }
+                        if let Some(group) = self.desk.groups.get(path) {
+                            let badge = Rect::from_min_size(
+                                r.left_bottom()
+                                    + vec2(8., if details { -30. } else { -35. - caption_height }),
+                                vec2(54., 24.),
+                            );
+                            painter.rect_filled(badge, 4., bg());
+                            painter.text(
+                                badge.center(),
+                                Align2::CENTER_CENTER,
+                                format!(
+                                    "{} {}",
+                                    if self.desk.expanded.contains(path) {
+                                        "−"
+                                    } else {
+                                        "+"
+                                    },
+                                    group.len()
+                                ),
+                                FontId::proportional(14.),
+                                accent(),
+                            );
+                            if response.clicked()
+                                && response
+                                    .interact_pointer_pos()
+                                    .is_some_and(|p| badge.contains(p))
+                            {
+                                clicked = None;
+                                self.desk.toggle_group(path);
+                                self.org.dirty = true;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        if details {
+                            let text_width = (w - if w > 340. { 248. } else { 106. }).max(20.);
+                            let pos = r.left_center() + vec2(96., -19.);
+                            let columns = self.nav.facts.columns(
+                                path,
+                                &captions.columns,
+                                self.org.mark(path),
+                            );
+                            let cell = text_width / columns.len().max(1) as f32;
+                            let draw = |text: String,
+                                        width: f32,
+                                        offset: egui::Vec2,
+                                        size: f32,
+                                        color: C| {
+                                let line = egui::WidgetText::from(text).into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Truncate),
+                                    width,
+                                    FontId::proportional(size),
+                                );
+                                painter.galley(pos + offset, line, color);
+                            };
+                            draw(name(path), text_width, vec2(0., 0.), 14., fg());
+                            for (i, text) in columns.into_iter().enumerate() {
+                                draw(
+                                    text,
+                                    (cell - 4.).max(1.),
+                                    vec2(i as f32 * cell, 21.),
+                                    12.,
+                                    muted(),
+                                );
+                            }
+                        } else {
+                            let mut top = r.bottom() - caption_height;
+                            let mut line = |text: String, size: f32, color: C| {
+                                let label = egui::WidgetText::from(text).into_galley(
+                                    ui,
+                                    Some(egui::TextWrapMode::Truncate),
+                                    w - 14.,
+                                    FontId::proportional(size),
+                                );
+                                painter.galley(
+                                    egui::pos2(r.center().x - label.size().x / 2., top),
+                                    label,
+                                    color,
+                                );
+                                top += 18.;
+                            };
+                            if captions.filename {
+                                line(name(path), 13., if selected { accent() } else { fg() });
+                            }
+                            if captions.extra != Caption::None {
+                                let text = match captions.extra {
+                                    Caption::Format => decode::extension(path).to_ascii_uppercase(),
+                                    Caption::Folder => path.parent().map(name).unwrap_or_default(),
+                                    Caption::Keywords => self
+                                        .org
+                                        .mark(path)
+                                        .map(|m| m.keywords.join(", "))
+                                        .unwrap_or_default(),
+                                    Caption::Label => self
+                                        .org
+                                        .mark(path)
+                                        .map(|m| m.label.clone())
+                                        .unwrap_or_default(),
+                                    Caption::Camera => self.nav.facts.caption(path),
+                                    Caption::None => String::new(),
+                                };
+                                line(text, 12., muted());
+                            }
+                        }
+                        response.on_hover_text(path.display().to_string());
+                    }
+                });
+            }
+        });
+        self.desk.scroll = painted.state.offset.y;
+        if manual
+            && ui.input(|s| s.pointer.any_released())
+            && let Some(src) = self.desk.tools.drag.take()
+            && let Some(dst) = drop_at
+        {
+            self.manual_move(src, dst);
+        }
+        if let Some((i, at)) = secondary {
+            self.image_context(i, at);
+        } else if let Some((i, focus)) = clicked {
+            self.nav.target = None;
+            {
+                self.choose(i, ui.input(|s| s.modifiers));
+                self.nav.reveal = false;
+            }
+            if focus && ui.input(|s| s.modifiers.command) {
+                self.raw_editor(ui.ctx());
+            } else if focus {
+                self.nav.focus = true;
+            }
+            ui.ctx().request_repaint();
+        } else if self.busy.is_none()
+            && !self.pending
+            && let Some(path) = request
+        {
+            // Give fast arrow-key navigation priority over speculative work.
+            let delay = std::time::Duration::from_millis(210)
+                .saturating_sub(self.nav.last_selection.elapsed());
+            if delay.is_zero() {
+                self.nav.tiles.request(
+                    ui.ctx(),
+                    path,
+                    if self.store.enabled
+                        && (self.desk.maintenance.excluded.is_empty()
+                            || (!self.nav.recursive
+                                && !self
+                                    .desk
+                                    .maintenance
+                                    .excluded
+                                    .iter()
+                                    .any(|p| self.nav.folder.starts_with(p))))
+                    {
+                        self.store.disk.clone()
+                    } else {
+                        None
+                    },
+                );
+            } else {
+                ui.ctx().request_repaint_after(delay);
+            }
+        }
+    }
+}
+
+impl Browser {
+    fn inspect_panel(&mut self, ui: &mut Ui) {
+        if self.fullscreen {
+            ui.horizontal(|ui| {
+                if ui.button("Exit full screen").clicked() {
+                    self.fullscreen = false;
+                    self.nav.focus = self.desk.return_focus;
+                    self.nav.reveal = true;
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+                self.slide_button(ui);
+                if let Some(p) = self.paths.get(self.selected) {
+                    ui.strong(name(p));
+                }
+                self.summary_mark(ui);
+                self.org.status(ui);
+                ui.small(&self.info);
+            });
+        }
+        if self.paths.is_empty() {
+            self.clear_filter(ui);
+        }
+        if self.inspect.img.is_some() {
+            ui.small(
+                if self
+                    .paths
+                    .get(self.selected)
+                    .is_some_and(|p| decode::raw(p))
+                {
+                    "Native RAW detail   ·   Fit uses the selected preview"
+                } else {
+                    "Native image detail"
+                },
+            );
+        }
+        if let Some(error) = &self.inspect.error {
+            ui.colored_label(accent(), format!("Native detail unavailable · {error}"));
+        }
+        if let Some(p) = &self.photo {
+            let id = self
+                .frame
+                .as_ref()
+                .map(|f| f.id)
+                .or_else(|| self.texture.as_ref().map(|t| t.id()))
+                .unwrap();
+            let uv = self
+                .frame
+                .as_ref()
+                .map_or(egui::pos2(1., 1.), gpu::Frame::uv);
+            let canvas = ui.available_rect_before_wrap();
+            if self.slide_image(ui, id, uv, [p.img.width(), p.img.height()]) {
+                return;
+            }
+            self.review.ui(
+                ui,
+                id,
+                uv,
+                [p.img.width(), p.img.height()],
+                self.inspect.img.as_ref(),
+                self.inspect.error.is_some(),
+                self.ev,
+            );
+            if ui.rect_contains_pointer(canvas) && ui.input(|s| s.pointer.secondary_clicked()) {
+                self.image_context(
+                    self.selected,
+                    ui.input(|s| s.pointer.interact_pos())
+                        .unwrap_or(canvas.center()),
+                );
+            }
+        } else {
+            self.preview(ui, ui.available_height());
+        }
+    }
+}
+pub fn edited_badge(painter: &egui::Painter, r: Rect) {
+    let badge = Rect::from_min_size(r.right_top() + vec2(-24., 3.), vec2(21., 19.));
+    painter.rect_filled(badge, 2., bg());
+    for (row, x) in [5., 10., 7.].into_iter().enumerate() {
+        let a = badge.min + vec2(4., 4.5 + 5. * row as f32);
+        painter.line_segment([a, a + vec2(13., 0.)], (1_f32, accent()));
+        painter.circle_filled(a + vec2(x, 0.), 1.8, accent());
+    }
+}
+
+impl Browser {
+    /// Exercise normal widget interaction on a private egui surface without moving the system cursor.
+    pub fn context_smoke(&mut self) {
+        use egui::{Context, Event, PointerButton, RawInput};
+        let test = Context::default();
+        let start = self.selected;
+        assert!(
+            self.paths.len() > 1 && start < 2,
+            "Use the public sample set"
+        );
+        self.desk.details = false;
+        self.desk.multi = self.paths.iter().take(2).cloned().collect();
+        let pos = egui::pos2(70., 90.);
+        for press in [None, Some(true), Some(false)] {
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 620.))),
+                ..Default::default()
+            };
+            input.events.push(Event::PointerMoved(pos));
+            if let Some(pressed) = press {
+                input.events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = test.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    self.grid(ui);
+                    self.render_context(ui);
+                });
+            });
+        }
+        assert_eq!(
+            self.selected, 0,
+            "Secondary click must select the clicked tile"
+        );
+        assert_eq!(
+            self.desk.multi.len(),
+            2,
+            "Selected set must survive context actions"
+        );
+        assert!(
+            self.desk.popup.is_open(),
+            "Secondary click did not open the menu"
+        );
+        self.desk.popup = Default::default();
+        self.image_context(start, egui::pos2(360., 220.));
+        println!("Secondary click and selection checks passed");
+    }
+}

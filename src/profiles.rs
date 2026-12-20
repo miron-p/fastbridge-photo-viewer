@@ -1,0 +1,506 @@
+//! Camera-specific starting points and local Lensfun calibration lookup.
+//! Project Lensfun calibration into the manual correction controls.
+use crate::{desk, develop::Recipe, egui};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::{Cursor, Read},
+    path::Path,
+};
+const KEY: &str = "camera_defaults09";
+const LENS_KEY: &str = "lensfun_auto1";
+mod lensfun;
+#[derive(Default)]
+struct Camera {
+    model: String,
+    lens: String,
+    maker: String,
+    crop: f32,
+    serial: String,
+    iso: u32,
+    focal: f32,
+    aperture: f32,
+}
+fn camera(file: &Path) -> Option<Camera> {
+    let exif = camera_exif(file);
+    if exif
+        .as_ref()
+        .is_some_and(|c| !c.lens.is_empty() && !c.model.is_empty() && c.focal > 0.)
+    {
+        return exif;
+    }
+    let Some(header) = crate::decode::lens_header(file) else {
+        return exif;
+    };
+    let mut c = exif.unwrap_or_default();
+    if c.model.is_empty() {
+        c.model = header.model;
+    }
+    if c.lens.is_empty() {
+        c.lens = header.lens;
+    }
+    if c.maker.is_empty() {
+        c.maker = header.maker;
+    }
+    if c.serial.is_empty() {
+        c.serial = header.serial;
+    }
+    if c.iso == 0 {
+        c.iso = header.iso;
+    }
+    if c.focal <= 0. {
+        c.focal = header.focal;
+    }
+    if c.aperture <= 0. {
+        c.aperture = header.aperture;
+    }
+    if c.crop <= 0. && (0.25..=10.).contains(&header.crop) {
+        c.crop = header.crop;
+    }
+    Some(c)
+}
+fn camera_exif(file: &Path) -> Option<Camera> {
+    let mut data = Vec::new();
+    File::open(file)
+        .ok()?
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut data)
+        .ok()?;
+    let info = exif::Reader::new()
+        .read_from_container(&mut Cursor::new(data))
+        .ok()?;
+    use exif::{In, Tag};
+    let get = |t| info.get_field(t, In::PRIMARY);
+    let text = |t| {
+        get(t)
+            .map(|f| {
+                if let exif::Value::Ascii(parts) = &f.value {
+                    return parts
+                        .iter()
+                        .filter_map(|s| std::str::from_utf8(s).ok())
+                        .map(str::trim)
+                        .find(|s| !s.is_empty())
+                        .unwrap_or_default()
+                        .chars()
+                        .take(160)
+                        .collect();
+                }
+                f.display_value()
+                    .to_string()
+                    .trim_matches('"')
+                    .trim()
+                    .chars()
+                    .take(160)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let focal = if let Some(exif::Value::Rational(r)) = get(Tag::FocalLength).map(|f| &f.value) {
+        r.first().map_or(0., |v| v.to_f64() as f32)
+    } else {
+        0.
+    };
+    Some(Camera {
+        model: text(Tag::Model),
+        lens: text(Tag::LensModel),
+        maker: text(Tag::LensMake),
+        crop: get(Tag::FocalLengthIn35mmFilm)
+            .and_then(|v| v.value.get_uint(0))
+            .map(|v| v as f32 / focal)
+            .filter(|v| (0.25..=10.).contains(v))
+            .unwrap_or_default(),
+        serial: text(Tag::BodySerialNumber),
+        iso: get(Tag::PhotographicSensitivity)
+            .and_then(|f| f.value.get_uint(0))
+            .unwrap_or_default(),
+        focal,
+        aperture: if let Some(exif::Value::Rational(r)) = get(Tag::FNumber).map(|f| &f.value) {
+            r.first().map_or(0., |v| v.to_f64() as f32)
+        } else {
+            0.
+        },
+    })
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Rule {
+    model: String,
+    serial: String,
+    low: u32,
+    high: u32,
+    recipe: Recipe,
+}
+impl Rule {
+    fn matches(&self, c: &Camera) -> bool {
+        !c.model.is_empty()
+            && self.model.eq_ignore_ascii_case(&c.model)
+            && (self.serial.is_empty() || self.serial == c.serial)
+            && (self.low..=self.high).contains(&c.iso)
+    }
+    fn summary(&self) -> String {
+        format!(
+            "{} · {} · ISO {}–{}",
+            self.model,
+            if self.serial.is_empty() {
+                "any body"
+            } else {
+                "specific body"
+            },
+            self.low,
+            self.high
+        )
+    }
+}
+pub fn initial(db: &rusqlite::Connection, file: &Path) -> Option<Recipe> {
+    let rules = desk::get::<Vec<Rule>>(db, KEY).ok()?;
+    let path = desk::get::<Option<std::path::PathBuf>>(db, LENS_KEY)
+        .ok()
+        .flatten();
+    if rules.is_empty() && path.is_none() {
+        return None;
+    }
+    let cam = camera(file)?;
+    let mut recipe = rules
+        .iter()
+        .rev()
+        .find(|r| r.matches(&cam))
+        .and_then(|rule| rule.recipe.validate().ok())
+        .unwrap_or_default();
+    if let Some(path) = path
+        && let Ok(index) = lensfun::cached(&path, false)
+        && let Some(hit) = index.matched(&cam)
+    {
+        let controls = desk::get::<lensfun::Options>(db, lensfun::PREFS).unwrap_or_default();
+        hit.apply(&cam, &mut recipe, controls);
+    }
+    Some(recipe)
+}
+#[derive(Debug)]
+struct Profile {
+    model: String,
+    identity: std::sync::Arc<lensfun::Identity>,
+    projection: String,
+    focal: f32,
+    value: f32,
+    tca: Option<[f32; 2]>,
+    shading: std::sync::Arc<Vec<(f32, f32, f32)>>,
+}
+impl Profile {
+    fn apply(&self, c: &Camera, r: &mut Recipe, controls: lensfun::Options) {
+        if controls.distortion {
+            r.distortion = self.value;
+        }
+        if controls.chromatic
+            && let Some([red, blue]) = self.tca
+        {
+            r.ca_red = red;
+            r.ca_blue = blue;
+        }
+        let score = |(f, a, _): &(f32, f32, f32)| {
+            ((f / self.focal).log2()).abs() * 3.
+                + if c.aperture > 0. {
+                    (a / c.aperture).log2().abs()
+                } else {
+                    0.
+                }
+        };
+        if controls.vignette
+            && let Some((_, _, gain)) = self
+                .shading
+                .iter()
+                .min_by(|a, b| score(a).total_cmp(&score(b)))
+        {
+            r.vignette = *gain;
+        }
+    }
+}
+fn profiles(xml: &str, index: &mut lensfun::Index) -> Result<Vec<Profile>, String> {
+    // Some releases declare the schema. Never read a DTD or expand entities.
+    let xml = xml.replace(
+        r#"<!DOCTYPE lensdatabase SYSTEM "lensfun-database.dtd">"#,
+        "",
+    );
+    let doc = roxmltree::Document::parse_with_options(
+        &xml,
+        roxmltree::ParsingOptions {
+            nodes_limit: 120000,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    if !doc.root_element().has_tag_name("lensdatabase") {
+        return Err("Not a Lensfun database".into());
+    }
+    let mut list = Vec::new();
+    for lens in doc
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name("lens"))
+    {
+        let Some(name) = lens
+            .children()
+            .find(|n| n.has_tag_name("model") && n.attribute("lang").is_none())
+            .and_then(|n| n.text())
+        else {
+            continue;
+        };
+        if name.len() > 240 || name.trim().is_empty() {
+            continue;
+        }
+        if lens
+            .children()
+            .any(|n| n.has_tag_name("type") && n.text() != Some("rectilinear"))
+        {
+            continue;
+        }
+        let identity = std::sync::Arc::new(lensfun::Identity::read(lens, name));
+        let mut tca = Vec::new();
+        let mut shading = Vec::new();
+        for node in lens
+            .descendants()
+            .filter(|n| n.has_tag_name("tca") || n.has_tag_name("vignetting"))
+        {
+            let num = |key: &str| {
+                node.attribute(key)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+            };
+            let Some(f) = num("focal").filter(|v| *v > 0.) else {
+                continue;
+            };
+            match node.attribute("model") {
+                Some("linear") if node.has_tag_name("tca") => {
+                    if let Some((r, b)) = num("kr").zip(num("kb")) {
+                        tca.push((f, [r, b].map(|v| ((v - 1.) / 0.00003).clamp(-100., 100.))));
+                    }
+                }
+                Some("poly3") if node.has_tag_name("tca") => {
+                    if let Some((r, b)) = num("vr").zip(num("vb")) {
+                        let scale = [
+                            r + num("cr").unwrap_or(0.) + num("br").unwrap_or(0.),
+                            b + num("cb").unwrap_or(0.) + num("bb").unwrap_or(0.),
+                        ];
+                        tca.push((f, scale.map(|v| ((v - 1.) / 0.00003).clamp(-100., 100.))));
+                    }
+                }
+                Some("pa") if node.has_tag_name("vignetting") => {
+                    if let (Some(a), Some(x), Some(y), Some(z)) =
+                        (num("aperture"), num("k1"), num("k2"), num("k3"))
+                    {
+                        let edge = 1. + x + y + z;
+                        if a > 0. && (0.05..=2.).contains(&edge) {
+                            shading.push((f, a, (-50. * edge.log2()).clamp(-100., 100.)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        tca.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let shading = std::sync::Arc::new(shading);
+        for node in lens.descendants().filter(|n| n.has_tag_name("distortion")) {
+            let num = |key: &str| {
+                node.attribute(key)
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+            };
+            let Some(focal) = num("focal").filter(|v| *v > 0.) else {
+                continue;
+            };
+            // Relative edge versus centre scale, normalized at unit radius.
+            let k = match node.attribute("model") {
+                Some("poly3") => num("k1"),
+                Some("poly5") => num("k1").zip(num("k2")).map(|(a, b)| a + b),
+                Some("ptlens") => num("a")
+                    .zip(num("b"))
+                    .zip(num("c"))
+                    .map(|((a, b), c)| a + b + c),
+                _ => None,
+            };
+            let Some(k) = k.filter(|v| v.abs() < 0.5) else {
+                continue;
+            };
+            let mid = tca.partition_point(|(f, _)| *f < focal);
+            let ca = tca[mid.saturating_sub(1)..(mid + 1).min(tca.len())]
+                .iter()
+                .min_by(|a, b| (a.0 - focal).abs().total_cmp(&(b.0 - focal).abs()))
+                .map(|t| t.1);
+            list.push(Profile {
+                model: name.trim().to_owned(),
+                identity: identity.clone(),
+                projection: node.attribute("model").unwrap_or_default().into(),
+                tca: ca,
+                shading: shading.clone(),
+                focal,
+                value: (-500. * k
+                    / if node.attribute("model") == Some("poly5") {
+                        1.
+                    } else {
+                        1. - k
+                    })
+                .clamp(-100., 100.),
+            });
+            if list.len() > 8192 {
+                return Err("More than 8,192 calibrations in one XML".into());
+            }
+        }
+    }
+    index.bodies(&doc);
+    Ok(list)
+}
+fn load(path: &Path, index: &mut lensfun::Index) -> Result<Vec<Profile>, String> {
+    let mut xml = String::new();
+    File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(4_194_305)
+        .read_to_string(&mut xml)
+        .map_err(|e| e.to_string())?;
+    if xml.len() > 4_194_304 {
+        return Err("Select a Lensfun XML file up to 4 MiB.".into());
+    }
+    profiles(&xml, index)
+}
+#[derive(Default)]
+pub struct Panel {
+    camera: Option<Camera>,
+    rules: Vec<Rule>,
+    specific: bool,
+    low: u32,
+    high: u32,
+    notice: String,
+    lenses: lensfun::Browser,
+}
+impl Panel {
+    pub fn ui(&mut self, ui: &mut egui::Ui, file: &Path, r: &mut Recipe) {
+        ui.collapsing("Camera defaults and lens profiles", |ui| {
+            self.contents(ui, file, r)
+        });
+    }
+    fn contents(&mut self, ui: &mut egui::Ui, file: &Path, r: &mut Recipe) {
+        if self.camera.is_none() {
+            self.camera = Some(camera(file).unwrap_or_default());
+            self.high = 204800;
+            match desk::db().and_then(|db| desk::get(&db, KEY)) {
+                Ok(list) => self.rules = list,
+                Err(e) => {
+                    self.notice = e;
+                    self.camera = None;
+                    ui.label(&self.notice);
+                    return;
+                }
+            }
+        }
+        let c = self.camera.as_ref().unwrap();
+        if c.model.is_empty() {
+            ui.small(
+                "No camera model found in the EXIF header. Manual profile selection is available.",
+            );
+        } else {
+            ui.strong(&c.model);
+            ui.small(format!("{}    {:.1} mm    ISO {}", c.lens, c.focal, c.iso));
+            ui.small("Start new edits with current Light, Color and Detail. Last matching rule wins. No saved edit is overwritten.");
+            ui.add_enabled_ui(!c.serial.is_empty(), |ui| {
+                ui.checkbox(&mut self.specific, "Match this body serial only");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("ISO");
+                ui.add(egui::DragValue::new(&mut self.low).range(0..=4_000_000));
+                ui.label("to");
+                ui.add(egui::DragValue::new(&mut self.high).range(0..=4_000_000));
+            });
+            let mut next = None;
+            if ui
+                .add_enabled(
+                    self.low <= self.high && self.rules.len() < 64,
+                    egui::Button::new("Save camera default"),
+                )
+                .clicked()
+            {
+                let mut list = self.rules.clone();
+                list.push(Rule {
+                    model: c.model.clone(),
+                    serial: if self.specific {
+                        c.serial.clone()
+                    } else {
+                        String::new()
+                    },
+                    low: self.low,
+                    high: self.high,
+                    recipe: Recipe::default().merge(*r, [true, true, false, false, true, false]),
+                });
+                next = Some(list);
+            }
+            for (i, rule) in self.rules.iter().enumerate().rev() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(rule.summary());
+                    if ui
+                        .add_enabled(rule.matches(c), egui::Button::new("Preview"))
+                        .clicked()
+                        && let Ok(value) = rule.recipe.validate()
+                    {
+                        *r = r.merge(value, [true, true, false, false, true, false]);
+                    }
+                    if ui.button("Delete rule").clicked() {
+                        let mut list = self.rules.clone();
+                        list.remove(i);
+                        next = Some(list);
+                    }
+                });
+            }
+            if let Some(list) = next {
+                match desk::db().and_then(|db| desk::put(&db, KEY, &list)) {
+                    Ok(()) => {
+                        self.rules = list;
+                        self.notice = "Camera defaults updated.".into();
+                    }
+                    Err(e) => self.notice = e,
+                }
+            }
+        }
+        ui.separator();
+        self.lenses.ui(ui, c, r);
+        if !self.notice.is_empty() {
+            ui.label(&self.notice);
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn combined_lensfun() {
+        let list=profiles(r#"<lensdatabase><lens><model>My lens</model><calibration><distortion model="poly5" focal="40" k1="-0.02" k2="0.01"/><tca model="linear" focal="40" kr="1.001" kb="0.999"/><vignetting model="pa" focal="40" aperture="2" k1="-0.5" k2="0" k3="0"/></calibration></lens></lensdatabase>"#, &mut lensfun::Index::default()).unwrap();
+        let c = Camera {
+            lens: "MY LENS".into(),
+            focal: 41.,
+            aperture: 2.,
+            ..Default::default()
+        };
+        let mut r = Recipe::default();
+        list[0].apply(&c, &mut r, Default::default());
+        assert!(r.ca_red > 30. && r.ca_blue < -30. && r.vignette == 50. && r.distortion == 5.);
+    }
+    #[test]
+    fn profiles_and_camera_rules() {
+        let list=profiles(r#"<lensdatabase><lens><model>Example</model><calibration><distortion model="poly3" focal="40" k1="-0.02"/></calibration></lens></lensdatabase>"#, &mut lensfun::Index::default()).unwrap();
+        assert!((list[0].value - 9.804).abs() < 0.01);
+        let r = Rule {
+            model: "Mine".into(),
+            serial: "AB".into(),
+            low: 400,
+            high: 800,
+            recipe: Recipe::default(),
+        };
+        let mut c = Camera {
+            model: "MINE".into(),
+            serial: "AB".into(),
+            iso: 600,
+            ..Default::default()
+        };
+        assert!(r.matches(&c));
+        c.iso = 1600;
+        assert!(!r.matches(&c));
+        c.iso = 600;
+        c.serial.clear();
+        assert!(!r.matches(&c));
+    }
+}

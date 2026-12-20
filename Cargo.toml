@@ -1,0 +1,36 @@
+[package]
+name = "grainstride"
+version = "1.0.1"
+edition = "2024"
+publish = false
+
+[dependencies]
+ab_glyph = "0.2.33"
+moxcms = "0.8.2"
+pollster = '0.4'
+serde = {version = "1", features = ["derive"]}
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+roxmltree = "0.21"
+rfd = "0.15"
+tiff = { version = "0.11", default-features = false }
+kamadak-exif = "0.6"
+eframe = { version = "0.31.1", default-features = false, features = ["accesskit","default_fonts", "wgpu", "x11", "wayland"] }
+wgpu = "24"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff","webp"] }
+heic-decoder = { version = "0.1.1", default-features = false }
+avif-decode = { version = "3.0.0", default-features = false }
+
+[profile.dev]
+debug = 0
+incremental = false
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13.2", features = ["randr"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6.2"
+windows = { version = "0.58", features = ["Win32_Devices_PortableDevices","Win32_UI_Shell_PropertiesSystem","Win32_Graphics_Imaging","Win32_System_Com","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_Foundation"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem","Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[build-dependencies]
+cc = "1"

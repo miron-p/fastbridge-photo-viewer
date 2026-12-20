@@ -1,0 +1,420 @@
+//! Editor-only commands and vector glyphs. No texture allocation or file reads.
+use super::*;
+use crate::develop::Editor;
+
+fn icon(ui: &mut Ui, index: usize, title: &str, active: bool, enabled: bool, size: f32) -> bool {
+    let resp = ui.add_enabled(
+        enabled,
+        egui::Button::new("").min_size(vec2(32., size)).frame(false),
+    );
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, active, title)
+    });
+    let r = resp.rect;
+    let p = ui.painter();
+    let c = if !enabled {
+        muted().gamma_multiply(0.42)
+    } else if active {
+        accent()
+    } else {
+        fg()
+    };
+    if active || resp.hovered() {
+        p.rect_filled(
+            r,
+            4.,
+            if active {
+                accent().gamma_multiply(0.15)
+            } else {
+                raised()
+            },
+        );
+    }
+    let at = |x: f32, y: f32| r.center() + vec2(x, y);
+    let line = |x, y, a, b| {
+        p.line_segment([at(x, y), at(a, b)], (1.45, c));
+    };
+    let circle = |x, y, r| {
+        p.circle_stroke(at(x, y), r, (1.4, c));
+    };
+    let square = |x, y, w, h| {
+        p.rect_stroke(
+            Rect::from_center_size(at(x, y), vec2(w, h)),
+            1.,
+            (1.35, c),
+            egui::StrokeKind::Middle,
+        );
+    };
+    match index {
+        0 => {
+            circle(4., -4., 3.);
+            line(2., -2., -5., 5.);
+            line(0., -5., 5., 0.);
+            line(-5., 5., -7., 7.);
+            line(-4., 2., -1., 5.);
+        }
+        1 => {
+            line(-9., 4., 8., -4.);
+            line(-7., 8., 10., 0.);
+            for i in 0..5 {
+                let x = -9. + 4. * i as f32;
+                let y = 4. - 2. * i as f32;
+                line(x, y, x + 1., y + 2.);
+            }
+        }
+        2 => {
+            line(-5., -9., -5., 5.);
+            line(-5., 5., 9., 5.);
+            line(-9., -5., 5., -5.);
+            line(5., -5., 5., 9.);
+            line(-3., 3., 8., -8.);
+        }
+        3 => {
+            circle(-2., -2., 6.);
+            line(2., 2., 8., 8.);
+            line(-5., -2., 1., -2.);
+            line(-2., -5., -2., 1.);
+        }
+        4 => {
+            square(0., 0., 17., 13.);
+            line(0., -9., 0., 9.);
+            p.rect_filled(Rect::from_min_max(at(1., -5.), at(7., 5.)), 0., c);
+        }
+        5 => {
+            square(0., 0., 16., 16.);
+            for i in [-2.7, 2.7] {
+                line(i, -8., i, 8.);
+                line(-8., i, 8., i);
+            }
+        }
+        9 => {
+            for (x, y) in [(-3., -6.), (4., 0.), (-1., 6.)] {
+                line(-8., y, x - 2., y);
+                circle(x, y, 2.);
+                line(x + 2., y, 8., y);
+            }
+        }
+        10 => {
+            for i in 0..16 {
+                let a = i as f32 * std::f32::consts::TAU / 16.;
+                p.circle_filled(at(8. * a.cos(), 8. * a.sin()), 1., c);
+            }
+            circle(0., 0., 4.);
+        }
+        11 => {
+            line(-8., 2., 2., -8.);
+            line(2., -8., 8., -2.);
+            line(8., -2., 0., 6.);
+            line(-8., 2., -4., 6.);
+            line(-4., 6., 8., 6.);
+            line(-4., -2., 2., 4.);
+        }
+        12 => {
+            square(-2., -2., 12., 12.);
+            line(-4., 8., 8., 8.);
+            line(8., 8., 8., -4.);
+        }
+        13 => {
+            line(-8., -4., 8., -4.);
+            line(4., -8., 8., -4.);
+            line(4., 0., 8., -4.);
+            line(-8., 4., 8., 4.);
+            line(-8., 4., -4., 0.);
+            line(-8., 4., -4., 8.);
+        }
+        14 => {
+            circle(-3., 2., 5.5);
+            circle(3., -2., 5.5);
+        }
+        _ => {}
+    }
+    resp.on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), title))
+        .clicked()
+}
+
+impl Editor {
+    pub(crate) fn zoom_controls(&mut self, ui: &mut Ui) {
+        if ui
+            .selectable_label(!self.state.native && self.state.zoom <= 1., "Fit")
+            .on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), "Ctrl+0"))
+            .clicked()
+        {
+            self.state.fit();
+        }
+        if ui
+            .selectable_label(self.state.native, "100%")
+            .on_hover_text(crate::hotkeys::tool_hint(
+                ui.ctx(),
+                "Native detail   Ctrl+1 / Z",
+            ))
+            .clicked()
+        {
+            self.state.toggle_native();
+        }
+        if ui.button("−").clicked() {
+            self.state.magnify(0.8, Vec2::ZERO);
+        }
+        if !self.state.native {
+            ui.small(format!("{:.2}×", self.state.zoom.max(1.)))
+                .on_hover_text("Magnification relative to fit");
+        }
+        if ui.button("+").clicked() {
+            self.state.magnify(1.25, Vec2::ZERO);
+        }
+    }
+    pub(crate) fn compare_controls(&mut self, ui: &mut Ui) {
+        ui.separator();
+        if ui
+            .selectable_label(self.before, "Before")
+            .on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), "Toggle original   P"))
+            .clicked()
+        {
+            self.before = !self.before;
+        }
+        if ui
+            .selectable_label(self.clipping.contains(&true), "Clipping")
+            .on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), "Both warnings   J"))
+            .clicked()
+        {
+            self.toggle_clipping();
+        }
+    }
+    pub(crate) fn bars(&mut self, ctx: &egui::Context, i: usize, n: usize) {
+        let ready = self.texture.is_some() && !self.exporting;
+        let frame = egui::Frame::NONE
+            .fill(panel())
+            .inner_margin(egui::Margin::symmetric(10, 4));
+        egui::TopBottomPanel::top("raw_heading")
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(26.);
+                    let width = ui.available_width();
+                    ui.allocate_ui_with_layout(
+                        vec2(150., 25.),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            for redo in [false, true] {
+                                let (label, key, enabled) = if redo {
+                                    ("Redo", "Ctrl+Shift+Z", !self.state.redo.is_empty())
+                                } else {
+                                    ("Undo", "Ctrl+Z", !self.state.undo.is_empty())
+                                };
+                                if ui
+                                    .add_enabled(
+                                        ready && enabled,
+                                        egui::Button::new(label).frame(false),
+                                    )
+                                    .on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), key))
+                                    .clicked()
+                                {
+                                    self.state.step(&mut self.recipe, redo);
+                                    self.before = false;
+                                }
+                            }
+                        },
+                    );
+                    ui.add_space((150. - (width - ui.available_width())).max(0.));
+                    ui.add_sized(
+                        [(width - 315.).max(30.), 25.],
+                        egui::Label::new(
+                            Text::new(format!("{}   ({} of {})", name(&self.file), i + 1, n))
+                                .strong(),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(self.file.display().to_string());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("⛶").on_hover_text("Toggle full screen").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
+                            ));
+                        }
+                        ui.menu_button("⚙", |ui| {
+                            ui.strong("Camera Raw");
+                            ui.checkbox(&mut self.roll.hidden, "Hide filmstrip");
+                            ui.checkbox(&mut self.roll.filenames, "Show filenames");
+                            ui.checkbox(&mut self.show_grid, "Show grid");
+                            ui.checkbox(&mut self.alt_preview, "Alt previews");
+                            ui.add_enabled(
+                                self.gpu_available && ready,
+                                egui::Checkbox::new(&mut self.gpu, "GPU preview"),
+                            );
+                            ui.separator();
+                            ui.small("Session settings");
+                        })
+                        .response
+                        .on_hover_text("Editor settings");
+                        self.roll.export |= ui
+                            .add_enabled(ready, egui::Button::new("Export…").frame(false))
+                            .on_hover_text(crate::hotkeys::tool_hint(
+                                ui.ctx(),
+                                "Save Image   Ctrl+S",
+                            ))
+                            .clicked();
+                    });
+                });
+            });
+        egui::TopBottomPanel::bottom("raw_actions")
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let width = ui.available_width();
+                    ui.add_sized(
+                        [(width * 0.29).min(325.), 28.],
+                        egui::Label::new(Text::new(&self.status).small().color(muted())).truncate(),
+                    )
+                    .on_hover_text(&self.status);
+                    let free = ui.available_width();
+                    if free > 315. {
+                        let center_width = (width - 2. * (width - free)).max(70.);
+                        let workflow = self.defaults.summary();
+                        self.roll.export |= ready
+                            && ui
+                                .add_sized(
+                                    [center_width, 28.],
+                                    egui::Label::new(Text::new(workflow).small().underline())
+                                        .truncate()
+                                        .sense(Sense::click()),
+                                )
+                                .on_hover_text("Open Save Options with export defaults")
+                                .clicked();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let caption = if self.sync_count > 0 && self.sync.contains(&true) {
+                            format!("Done +{}", self.sync_count)
+                        } else {
+                            "Done".to_owned()
+                        };
+                        let button = |s: String, strong: bool| {
+                            egui::Button::new(Text::new(s).color(if strong { bg() } else { fg() }))
+                                .corner_radius(16.)
+                                .min_size(vec2(84., 28.))
+                                .fill(if strong { fg() } else { C::TRANSPARENT })
+                                .stroke((1., muted()))
+                        };
+                        self.roll.done |= ui
+                            .add_enabled(ready, button(caption, true))
+                            .on_hover_text(crate::hotkeys::tool_hint(
+                                ui.ctx(),
+                                "Save all drafts and close   Enter",
+                            ))
+                            .clicked();
+                        self.roll.close |= ui
+                            .add_enabled(!self.exporting, button("Cancel".into(), false))
+                            .on_hover_text("Discard unsaved adjustments   Esc")
+                            .clicked();
+                    });
+                });
+            });
+    }
+
+    pub(super) fn chrome(&mut self, ctx: &egui::Context) {
+        let ready = self.texture.is_some() && !self.exporting && !self.output.visible();
+        egui::SidePanel::right("raw-tools")
+            .resizable(false)
+            .exact_width(40.)
+            .frame(egui::Frame::NONE.fill(panel()).inner_margin(4.))
+            .show(ctx, |ui| {
+                let h = ((ui.available_height() - 44.) / 12.).clamp(23., 34.);
+                ui.spacing_mut().item_spacing.y = 2.;
+                egui::ScrollArea::vertical()
+                    .id_salt("toolstrip")
+                    .show(ui, |ui| {
+                        let tab = self.state.tab;
+                        let group = self.state.advanced_ui.section();
+                        let tools = [
+                            (9, "Edit", tab == 0 || (tab == 3 && !matches!(group, 4..=6))),
+                            (2, "Crop   C", false),
+                            (1, "Straighten   A", self.state.ruler.active),
+                            (11, "Repair · Heal and Clone", tab == 3 && group == 5),
+                            (10, "Masking", tab == 3 && group == 4),
+                            (12, "Snapshots and history", tab == 1),
+                            (14, "Presets", self.roll.presets_open),
+                            (
+                                13,
+                                "Sync · Ctrl-click other filmstrip photos first",
+                                tab == 2,
+                            ),
+                            (3, "Loupe   L", self.state.loupe),
+                            (0, "White balance   W", self.state.picker),
+                            (5, "Grid   G", self.show_grid),
+                            (4, "Compare · Divider or linked pair", false),
+                        ];
+                        for index in self.state.layout.visible_tools() {
+                            let (id, label, active) = tools[index];
+                            if icon(
+                                ui,
+                                id,
+                                label,
+                                active,
+                                ready && (id != 13 || self.sync_count > 0),
+                                h,
+                            ) {
+                                self.roll.command = Some(id);
+                            }
+                        }
+                    });
+            });
+        if let Some(action) = self.roll.command.take()
+            && ready
+        {
+            if action >= 9 && action != 14 {
+                self.state.jump = true;
+                self.state.ruler.clear();
+                self.state.picker = false;
+                self.state.loupe = false;
+                self.state.sampler = false;
+                self.state.advanced_ui.stop();
+            }
+            match action {
+                0 => self.toggle_picker(),
+                1 => {
+                    self.before = false;
+                    self.state.toggle_ruler();
+                }
+                2 | 4 => {
+                    self.state.framing = Some(crate::crop::Workspace::new(
+                        if action == 2 {
+                            crate::crop::Mode::Crop
+                        } else {
+                            crate::crop::Mode::Split
+                        },
+                        self.recipe,
+                    ))
+                }
+                3 => self.toggle_loupe(),
+                5 => self.show_grid = !self.show_grid,
+                6 => self.toggle_clipping(),
+                7 => self.before = !self.before,
+                9 => {
+                    self.state.tab = 0;
+                    self.state.basic = Some(0);
+                }
+                10 | 11 => {
+                    self.before = false;
+                    self.state.tab = 3;
+                    self.state
+                        .advanced_ui
+                        .open(if action == 10 { 4 } else { 5 });
+                }
+                12 => self.state.tab = 1,
+                13 => self.state.tab = 2,
+                14 => self.roll.presets_open = !self.roll.presets_open,
+                _ => {}
+            }
+        }
+        if self.roll.presets_open {
+            let mut open = true;
+            egui::Window::new("Presets")
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .default_pos(egui::pos2(30., 65.))
+                .show(ctx, |ui| {
+                    ui.add_enabled_ui(ready, |ui| self.preset_controls(ui));
+                });
+            self.roll.presets_open = open;
+        }
+    }
+}
