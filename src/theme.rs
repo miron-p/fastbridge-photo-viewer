@@ -15,6 +15,7 @@ pub enum Mode {
 pub struct Appearance {
     pub mode: Mode,
     pub brightness: i16,
+    pub larger_targets: bool,
 }
 impl Appearance {
     fn dark(self, system: Option<egui::Theme>) -> bool {
@@ -44,6 +45,8 @@ impl Appearance {
             }
         });
         ui.small("Preview changes live. Photo brightness stays unchanged.");
+        ui.checkbox(&mut self.larger_targets, "Larger controls for touchscreens");
+        ui.small("Pinch thumbnails to resize. In Review, swipe at Fit or pinch to zoom. Double-tap to switch between Fit and 100%.");
         ui.separator();
     }
 }
@@ -117,6 +120,13 @@ pub fn apply(ctx: &egui::Context, a: Appearance) {
     });
     let mut style = egui::Style::default();
     style.spacing.item_spacing = egui::vec2(7., 6.);
+    if a.larger_targets {
+        style.spacing.interact_size.y = 34.;
+        style.spacing.button_padding.y = 6.;
+        style.spacing.slider_rail_height = 12.;
+        style.spacing.scroll.bar_width = 16.;
+        style.interaction.resize_grab_radius_side = 9.;
+    }
     let mut v = if dark {
         egui::Visuals::dark()
     } else {
@@ -160,6 +170,7 @@ mod tests {
         let a = Appearance {
             mode: Mode::System,
             brightness: 0,
+            larger_targets: false,
         };
         assert!(a.dark(Some(egui::Theme::Dark)));
         assert!(!a.dark(Some(egui::Theme::Light)));

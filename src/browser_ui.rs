@@ -584,6 +584,10 @@ impl Browser {
             });
             return;
         }
+        let touch = crate::touch::gesture(ui, ui.available_rect_before_wrap(), "grid");
+        if let Some(p) = touch.pinch {
+            self.nav.edge = (self.nav.edge * p.factor).clamp(130., 300.);
+        }
         use crate::desk::Caption;
         let mut captions = self.desk.captions.clone();
         if captions.only && !self.desk.details {
@@ -649,7 +653,7 @@ impl Browser {
         let mut request = None;
 
         ui.spacing_mut().item_spacing = vec2(gap, gap);
-        let manual = captions.order.manual();
+        let manual = captions.order.manual() && !touch.multi;
         let mut drop_at = None;
         let painted = scroll.show_rows(ui, h, self.paths.len().div_ceil(columns), |ui, range| {
             for row in range {
@@ -676,7 +680,7 @@ impl Browser {
                         if i == self.selected && ui.is_rect_visible(r) {
                             self.desk.popup.anchor(r.center());
                         }
-                        if response.secondary_clicked() {
+                        if !touch.multi && response.secondary_clicked() {
                             secondary =
                                 Some((i, response.interact_pointer_pos().unwrap_or(r.center())));
                         }
@@ -695,7 +699,7 @@ impl Browser {
                                 }
                             }
                         }
-                        if response.clicked() || response.double_clicked() {
+                        if !touch.multi && (response.clicked() || response.double_clicked()) {
                             clicked = Some((i, response.double_clicked()));
                         }
                         let painter = ui.painter();
@@ -990,7 +994,7 @@ impl Browser {
             if self.slide_image(ui, id, uv, [p.img.width(), p.img.height()]) {
                 return;
             }
-            self.review.ui(
+            let swipe = self.review.ui(
                 ui,
                 id,
                 uv,
@@ -999,6 +1003,14 @@ impl Browser {
                 self.inspect.error.is_some(),
                 self.ev,
             );
+            if swipe != 0 && self.paths.len() > 1 && !self.desk.popup.is_open() {
+                let index = (self.selected as isize + swipe as isize)
+                    .rem_euclid(self.paths.len() as isize) as usize;
+                self.nav.target = None;
+                self.choose(index, Default::default());
+                ui.ctx().request_repaint();
+                return;
+            }
             if ui.rect_contains_pointer(canvas) && ui.input(|s| s.pointer.secondary_clicked()) {
                 self.image_context(
                     self.selected,

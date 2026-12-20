@@ -680,6 +680,14 @@ impl Controls {
         self.split = false;
         self.knot = None;
     }
+    pub fn cancel_drag(&mut self) {
+        self.gradient = None;
+        self.target_start = None;
+        self.spot_origin = None;
+        self.source_drag = None;
+        self.moving_drag = false;
+        self.painting = false;
+    }
     pub fn drawing(&self) -> bool {
         self.drawing
     }

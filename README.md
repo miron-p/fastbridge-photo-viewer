@@ -5,7 +5,13 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
-## Get started
+## 1.2 preview
+
+The [native build workflow](https://github.com/miron-p/fastbridge-photo-viewer/actions/workflows/native.yml) builds Windows and Ubuntu 24.04 on x64 and ARM64. For the [preview releases](https://github.com/miron-p/fastbridge-photo-viewer/releases), select **arm64** on Windows on Arm and **x64** on Intel or AMD. Extract the portable ZIP to a writable folder for an isolated test. Keep portable.flag next to the executable. For Ubuntu use the [DEB guide](linux/README.md).
+
+On touchscreens, pinch the thumbnail grid to resize images. Swipe left or right at Fit in Review, pinch to zoom, drag while enlarged and double-tap to switch between Fit and 100%. The editor and comparison views accept two-finger gestures. Enable **Preferences → Appearance → Larger controls for touchscreens** for bigger controls. Physical pen, touch and GPU behavior still needs checking on individual laptops.
+
+## Get started with 1.1
 
 Download the MSI and run it on Windows x64. The installer is unsigned, so Windows may show an unknown publisher warning. Compare the output of `Get-FileHash .\FastBridge-Photo-Viewer-1.1.0-x64.msi` with the release checksum. The app needs the Microsoft Visual C++ x64 runtime and a compatible graphics driver.
 
@@ -34,7 +40,7 @@ cargo test --locked --release
 cargo run --locked --release -- "D:\Photos"
 ```
 
-Omit `-Samples` to skip the five optional CC0 test photos from raw.pixls.us. The setup script verifies LibRaw and NASM downloads. See [Windows packaging](BUILD.md) for MSI instructions. Linux is experimental. It requires the native LibRaw and JPEG development libraries, NASM, a C/C++ toolchain, pkg-config and a desktop graphics stack. Windows x64 is the release target.
+Omit `-Samples` to skip the five optional CC0 test photos from raw.pixls.us. The setup script verifies LibRaw and NASM downloads. See [Windows packaging](BUILD.md) for MSI instructions. See the [distribution and test plan](DISTRIBUTION.md) for other targets.
 
 ## Licence
 

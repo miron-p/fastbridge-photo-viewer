@@ -1556,7 +1556,7 @@ impl Browser {
                         }
                         if show(
                             0,
-                            "slideshow loop interval appearance theme light dark system brightness grid details thumbnails review filmstrip panels workspace pair raw jpeg",
+                            "touch pen gestures pinch swipe slideshow loop interval appearance theme light dark system brightness grid details thumbnails review filmstrip panels workspace pair raw jpeg",
                         ) {
                             ui.heading("Appearance");
                             ui.horizontal_wrapped(|ui| {
@@ -2148,6 +2148,7 @@ mod tests {
         p.appearance = theme::Appearance {
             mode: theme::Mode::Light,
             brightness: -37,
+            larger_targets: true,
         };
         p.layout.film = true;
         p.layout.details = true;

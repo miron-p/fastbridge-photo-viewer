@@ -23,6 +23,7 @@ FastBridge began as Grainstride. This timeline summarizes the original local mil
 | 0.8.7 | Faster cached browsing, more lighting tests and camera/card import |
 | 1.0–1.0.1 | Migration, recovery, desktop workflows, Windows and experimental Linux testing, cache tuning |
 | 1.1.0 | FastBridge Photo Viewer branding, Windows resources, installer and first public repository |
+| 1.2.0 preview | Native Windows and Ubuntu packages for ARM64 and x64, touch gestures and larger controls |
 
 ## Historical browsing measurements
 

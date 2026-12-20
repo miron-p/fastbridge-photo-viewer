@@ -43,6 +43,7 @@ mod scaled;
 #[path = "scaled_linux.rs"]
 mod scaled;
 mod speed;
+mod touch;
 mod tree;
 mod workspace;
 mod xmp;

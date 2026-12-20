@@ -7,6 +7,8 @@ pub struct Review {
     loupe: bool,
     tiles: std::collections::VecDeque<((u32, u32), egui::TextureHandle)>,
     tile_ev: u32,
+    last_width: f32,
+    pinch_zoom: bool,
 }
 impl Default for Review {
     fn default() -> Self {
@@ -16,6 +18,8 @@ impl Default for Review {
             loupe: false,
             tiles: Default::default(),
             tile_ev: 0,
+            last_width: 0.,
+            pinch_zoom: false,
         }
     }
 }
@@ -24,6 +28,8 @@ impl Review {
         self.zoom = None;
         self.pan = Vec2::ZERO;
         self.loupe = false;
+        self.last_width = 0.;
+        self.pinch_zoom = false;
         self.clear_tiles();
     }
     pub fn tile_count(&self) -> usize {
@@ -33,6 +39,7 @@ impl Review {
         self.tiles.clear();
     }
     pub fn toggle_zoom(&mut self) {
+        self.pinch_zoom = false;
         self.zoom = if self.zoom.is_some() { None } else { Some(1.0) };
         self.pan = Vec2::ZERO;
     }
@@ -49,7 +56,7 @@ impl Review {
         native: Option<&image::RgbaImage>,
         failed: bool,
         ev: f32,
-    ) -> bool {
+    ) -> i8 {
         ui.horizontal(|ui| {
             if ui.selectable_label(self.zoom.is_none(), "Fit").clicked() {
                 self.zoom = None;
@@ -59,6 +66,7 @@ impl Review {
                 .selectable_label(self.zoom == Some(1.0), "100%")
                 .clicked()
             {
+                self.pinch_zoom = false;
                 self.zoom = Some(1.0);
                 self.pan = Vec2::ZERO;
             }
@@ -69,7 +77,7 @@ impl Review {
             if self.needs_full() && native.is_none() && !failed {
                 ui.weak("Loading full resolution…");
             }
-            ui.weak("Scroll to zoom · Drag to pan · Double-click to fit / 100%");
+            ui.weak("Pinch or scroll to zoom · Swipe at Fit · Double-tap for 100%");
         });
         let (rect, response) = ui.allocate_exact_size(
             ui.available_size().max(Vec2::splat(1.0)),
@@ -83,17 +91,54 @@ impl Review {
         let fit = (rect.width() / pixels.x)
             .min(rect.height() / pixels.y)
             .min(1.0);
-        if response.double_clicked() {
-            self.toggle_zoom();
+        let touch = crate::touch::gesture(ui, rect, "review");
+        let swipe = if self.zoom.is_none() && !self.loupe {
+            touch.swipe
+        } else {
+            0
+        };
+        // Preserve the inspected region when the RAW replaces a smaller preview.
+        if self.pinch_zoom
+            && self.last_width > 0.
+            && self.last_width != pixels.x
+            && let Some(z) = &mut self.zoom
+        {
+            *z *= self.last_width / pixels.x;
         }
-        if response.dragged() {
-            self.pan += response.drag_delta();
+        self.last_width = pixels.x;
+        if !touch.multi && response.double_clicked() {
+            self.toggle_zoom();
+            if self.zoom.is_some()
+                && let Some(at) = response.interact_pointer_pos()
+            {
+                self.pan = (at - rect.center()) * (1. - 1. / (fit * ppp));
+            }
         }
         let old_scale = self.zoom.map_or(fit, |z| z / ppp);
-        if response.hovered() {
+        if let Some(p) = touch.pinch {
+            self.pinch_zoom = true;
+            let scale = (old_scale * p.factor).clamp(fit, 32.);
+            if scale <= fit * 1.005 {
+                self.zoom = None;
+                self.pan = Vec2::ZERO;
+            } else {
+                self.pan = p.pan(rect.center(), self.pan, scale / old_scale);
+                self.zoom = Some(scale * ppp);
+            }
+        } else if !touch.multi && response.dragged() && (!touch.single || self.zoom.is_some()) {
+            self.pan += response.drag_delta();
+        }
+        if !touch.multi && response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            let pinch = ui.input(|i| i.zoom_delta());
+            let pinch = ui.input(|i| {
+                if i.multi_touch().is_none() {
+                    i.zoom_delta()
+                } else {
+                    1.
+                }
+            });
             if scroll != 0.0 || pinch != 1.0 {
+                self.pinch_zoom = false;
                 let scale = (old_scale * (scroll * 0.003).exp() * pinch).clamp(0.01, 32.0);
                 let pointer = response.hover_pos().unwrap_or(rect.center());
                 self.pan = pointer
@@ -151,7 +196,7 @@ impl Review {
                 Stroke::new(1.0_f32, Color32::WHITE),
             );
         }
-        self.needs_full()
+        swipe
     }
     #[allow(clippy::too_many_arguments)]
     pub fn paint_tiles(

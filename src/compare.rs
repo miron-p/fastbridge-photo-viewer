@@ -133,7 +133,14 @@ impl Browser {
             ui.available_size().max(vec2(1., 1.)),
             egui::Sense::click_and_drag(),
         );
-        if hit.double_clicked() {
+        let touch = crate::touch::gesture(ui, area, "compare-four");
+        if let Some(p) = touch.pinch {
+            q.zoom = (q.zoom * p.factor).clamp(1., 8.);
+            let bound = (1. - 1. / q.zoom) * 0.5;
+            q.offset = (q.offset + p.delta / (area.size().max(Vec2::splat(1.)) * 0.5 * q.zoom))
+                .clamp(Vec2::splat(-bound), Vec2::splat(bound));
+        }
+        if !touch.multi && hit.double_clicked() {
             if q.zoom == 1. {
                 q.zoom = 2.;
             } else {
@@ -142,7 +149,7 @@ impl Browser {
             }
         }
         let size = area.size() * 0.5;
-        if hit.dragged() && q.zoom > 1. {
+        if !touch.multi && hit.dragged() && q.zoom > 1. {
             let bound = (1. - 1. / q.zoom) * 0.5;
             q.offset = (q.offset + hit.drag_delta() / (size * q.zoom))
                 .clamp(Vec2::splat(-bound), Vec2::splat(bound));
@@ -210,7 +217,8 @@ impl Browser {
                 egui::FontId::proportional(13.),
                 C::WHITE,
             );
-            if (hit.clicked() || hit.secondary_clicked())
+            if !touch.multi
+                && (hit.clicked() || hit.secondary_clicked())
                 && let Some(at) = hit.interact_pointer_pos()
                 && panel.contains(at)
             {
@@ -412,7 +420,20 @@ impl Browser {
             ui.available_size().max(vec2(1., 1.)),
             egui::Sense::click_and_drag(),
         );
-        if response.double_clicked() {
+        let touch = crate::touch::gesture(ui, rect, "compare-two");
+        if let Some(p) = touch.pinch {
+            if c.scale > 0. {
+                let next = c.scale * p.factor;
+                c.scale = if next < 0.98 { 0. } else { next.clamp(1., 8.) };
+                if c.scale == 0. {
+                    c.offset = Vec2::ZERO;
+                }
+            } else if p.factor > 1.01 {
+                c.scale = 1.;
+                ui.ctx().request_repaint();
+            }
+        }
+        if !touch.multi && response.double_clicked() {
             if c.scale == 0. {
                 c.scale = 1.
             } else {
@@ -468,7 +489,13 @@ impl Browser {
             {
                 let size = vec2(img.width() as f32, img.height() as f32)
                     * (c.scale / ui.ctx().pixels_per_point());
-                if response.dragged()
+                if let Some(p) = touch.pinch
+                    && r.contains(p.center)
+                {
+                    c.offset =
+                        (c.offset + p.delta / size).clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
+                } else if !touch.multi
+                    && response.dragged()
                     && response
                         .interact_pointer_pos()
                         .is_some_and(|p| r.contains(p))

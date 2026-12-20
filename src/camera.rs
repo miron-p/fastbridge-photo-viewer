@@ -26,6 +26,7 @@ pub struct State {
     pub(crate) undo: Vec<Recipe>,
     pub(crate) redo: Vec<Recipe>,
     dragging: bool,
+    touch_start: Option<Box<Recipe>>,
     zoom: f32,
     pan: Vec2,
     native: bool,
@@ -150,7 +151,27 @@ impl State {
         if !r.is_positive() {
             return None;
         }
-        let anchor = response.hover_pos().unwrap_or(r.center()) - r.center();
+        let touch = crate::touch::gesture(ui, r, "editor");
+        // A second finger can land one frame after a brush stroke began.
+        if touch.multi {
+            if let Some(start) = self.touch_start.take() {
+                *recipe = *start;
+                self.advanced_ui.cancel_drag();
+            }
+            if self.ruler.active {
+                self.ruler.clear();
+                self.ruler.toggle();
+            }
+        } else if drawing && touch.single && ui.input(|i| i.pointer.primary_pressed()) {
+            self.touch_start = Some(Box::new(*recipe));
+        } else if !touch.single || !drawing {
+            self.touch_start = None;
+        }
+        let anchor = response
+            .interact_pointer_pos()
+            .or_else(|| response.hover_pos())
+            .unwrap_or(r.center())
+            - r.center();
         let ppp = ui.ctx().pixels_per_point();
         let full = if dims.contains(&0) {
             texture.size_vec2()
@@ -158,23 +179,28 @@ impl State {
             vec2(dims[0] as f32, dims[1] as f32)
         };
         let fit = (r.width() / full.x).min(r.height() / full.y);
-        if !pointer_tool && response.double_clicked() {
+        if !touch.multi && !pointer_tool && response.double_clicked() {
             self.toggle_native();
         }
         if self.native {
             let next = 1. / (fit * ppp);
-            if !pointer_tool && response.double_clicked() {
+            if !touch.multi && !pointer_tool && response.double_clicked() {
                 self.pan = anchor + (self.pan - anchor) * (next / self.zoom.max(1.));
             }
             self.zoom = next;
         }
-        if response.hovered() {
+        if let Some(p) = touch.pinch {
+            let old = self.zoom.max(1.);
+            self.zoom = (old * p.factor).clamp(1., 16.);
+            self.pan = p.pan(r.center(), self.pan, self.zoom / old);
+            self.native = false;
+        } else if !touch.multi && response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0. {
                 self.magnify((scroll * 0.004).exp(), anchor);
             }
         }
-        if !pointer_tool && response.dragged() {
+        if !touch.multi && !pointer_tool && response.dragged() {
             self.pan += response.drag_delta();
         }
         if pointer_tool {
@@ -206,10 +232,11 @@ impl State {
         );
         let image_rect = Rect::from_min_size(origin, size);
         self.sample_rect = Some(image_rect);
-        if let Some(pos) = response
-            .interact_pointer_pos()
-            .or_else(|| response.hover_pos())
-            .filter(|p| image_rect.contains(*p) && r.contains(*p))
+        if !touch.multi
+            && let Some(pos) = response
+                .interact_pointer_pos()
+                .or_else(|| response.hover_pos())
+                .filter(|p| image_rect.contains(*p) && r.contains(*p))
         {
             let at = (pos - origin) / size;
             self.hover = Some([at.x, at.y]);
@@ -221,7 +248,7 @@ impl State {
             }
         }
         let tools = |s: &mut Self, recipe: &mut Recipe, ui: &Ui| {
-            if !s.picker && !s.ruler.active {
+            if touch.multi || (!s.picker && !s.ruler.active) {
                 return;
             }
             let Some(src) = original else { return };
@@ -277,7 +304,7 @@ impl State {
         if !self.native || dims.contains(&0) || self.loupe {
             overlay();
             tools(self, recipe, ui);
-            if drawing {
+            if drawing && !touch.multi {
                 crate::advanced::canvas(
                     ui,
                     &response,
@@ -373,7 +400,7 @@ impl State {
             crate::panel(),
         );
         painter.galley(at, label, crate::fg());
-        if drawing {
+        if drawing && !touch.multi {
             crate::advanced::canvas(
                 ui,
                 &response,
