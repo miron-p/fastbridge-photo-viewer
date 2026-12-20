@@ -5,9 +5,14 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
-## FastBridge 1.8.1
+## FastBridge 1.9.0
 
-This is the development version on main. The latest published installer may be older. For a specific commit, check its [native package build](https://github.com/miron-p/fastbridge-photo-viewer/actions/workflows/native.yml) for available artifacts.
+**[Web galleries and client proofs](GALLERIES-1.9.md)** turn selected photos into a standalone website. Import client notes and choices, then deliver individual JPEGs or ZIP archives. Publish the output yourself. Private links and live submissions are a separate proposed milestone.
+
+**[Work across a shoot](WORKFLOW-1.9.md)** with Survey, keyword painting and selective batch paste. Copy editing settings from the browser, editor or a [named virtual copy](VERSIONS-1.9.md). Preview placement for local edits and undo the last transfer. [Detail tools](DETAIL-1.9.md) include ISO interpolation, adjustable preset amount and limited embedded HEIC depth support.
+
+
+This is a development build. The latest published installer may be older. For a specific commit, check its [native package build](https://github.com/miron-p/fastbridge-photo-viewer/actions/workflows/native.yml) for available artifacts.
 
 Find tools by name or effect with **Ctrl+F**, show only **Changed** panels, inspect sharp edges with **Shift+F** and switch between RGB channels. For faster culling, enable **Label → Advance after keyboard rating or reject**. [Workflow guide](EDITING.md#v181)
 
@@ -28,6 +33,19 @@ Version 1.2.2 adds Sigma X3F, Sinar STI, Raspberry Pi RAW, monochrome and select
 The [native build workflow](https://github.com/miron-p/fastbridge-photo-viewer/actions/workflows/native.yml) builds Windows and Ubuntu 24.04 on x64 and ARM64. For the [available packages](https://github.com/miron-p/fastbridge-photo-viewer/releases), select **arm64** on Windows on Arm and **x64** on Intel or AMD. Extract the portable ZIP to a writable folder for an isolated test. Keep portable.flag next to the executable. For Ubuntu use the [DEB guide](linux/README.md).
 
 On touchscreens, pinch the thumbnail grid to resize images. Swipe left or right at Fit in Review, pinch to zoom, drag while enlarged and double-tap to switch between Fit and 100%. The editor and comparison views accept two-finger gestures. Enable **Preferences → Appearance → Larger controls for touchscreens** for bigger controls. Physical pen, touch and GPU behavior still needs checking on individual laptops.
+
+## Browsing measurements for 1.9
+
+Five paired Windows x64 rounds under the [same protocol](PERF-1.3.md#protocol) compared 1.8.1 and 1.9. Each build completed 2,560 selections over 2,048 paths made from five repeated public RAW fixtures. The system file cache was left intact. Results are medians of pass percentiles and maximum sampled working set. [Raw measurements](tools/perf19_windows_x64.csv)
+
+| Version | App cache | Scan | Median visit | p95 visit | Peak MB |
+|---|---|---:|---:|---:|---:|
+| 1.8.1 | Fresh | 83.80 ms | 17.63 ms | 38.11 ms | 288.52 |
+| 1.9.0 | Fresh | 84.74 ms | 17.81 ms | 35.63 ms | 286.10 |
+| 1.8.1 | Reopened | 69.05 ms | 6.66 ms | 10.65 ms | 263.43 |
+| 1.9.0 | Reopened | 73.24 ms | 6.78 ms | 10.65 ms | 267.51 |
+
+Typical selection latency changed by less than 2%. Reopened scans took 4.19 ms longer in this series. Check this separately against a unique archive. The browsing measurement excludes active editing, export, VRAM and gallery generation.
 
 ## Browsing measurements for 1.8
 

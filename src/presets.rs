@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub struct Library {
     items: BTreeMap<String, Recipe>,
+    amount: Option<u8>,
     label: String,
     notice: String,
     unavailable: bool,
@@ -54,6 +55,52 @@ impl Library {
         }
     }
 }
+fn blend(base: &Recipe, target: Recipe, amount: u8) -> Recipe {
+    if amount == 100 {
+        return target;
+    }
+    let mut r = base.clone();
+    let t = amount as f32 / 100.;
+    macro_rules! mix{($($field:ident),*)=>{$(r.$field+=t*(target.$field-r.$field);)*}}
+    mix!(
+        temperature,
+        tint,
+        exposure,
+        contrast,
+        highlights,
+        shadows,
+        whites,
+        blacks,
+        vibrance,
+        saturation,
+        distortion,
+        ca_red,
+        ca_blue,
+        vignette,
+        luminance,
+        chroma,
+        sharpening,
+        radius,
+        detail,
+        masking
+    );
+    r
+}
+#[test]
+fn preset_amount_keeps_baseline() {
+    let base = Recipe {
+        exposure: -1.,
+        ..Default::default()
+    };
+    let target = Recipe {
+        exposure: 1.,
+        process18: false,
+        ..Default::default()
+    };
+    assert_eq!(blend(&base, target.clone(), 0), base);
+    assert_eq!(blend(&base, target.clone(), 50), Recipe::default());
+    assert_eq!(blend(&base, target.clone(), 100), target);
+}
 impl Editor {
     pub fn preset_ui(&mut self, ui: &mut egui::Ui) {
         ui.menu_button("Adjustment presets", |ui| self.preset_controls(ui));
@@ -61,6 +108,16 @@ impl Editor {
     pub(crate) fn preset_controls(&mut self, ui: &mut egui::Ui) {
         ui.set_width(221.);
         ui.small("Apply tone, colour, optics and detail. Keeps geometry and local masks.");
+        let amount = self.presets.amount.get_or_insert(100);
+        ui.add(
+            egui::Slider::new(amount, 0..=100)
+                .text("Amount")
+                .suffix("%"),
+        );
+        let amount = *amount;
+        if amount < 100 {
+            ui.small("Partial strength blends basic numeric controls only. Curves, effects and processing switches stay unchanged.");
+        }
         egui::ScrollArea::vertical()
             .max_height(190.)
             .show(ui, |ui| {
@@ -88,13 +145,17 @@ impl Editor {
                     ("High ISO", noise),
                 ] {
                     if ui.button(title).clicked() {
-                        self.recipe = std::mem::take(&mut self.recipe).merge(
-                            preset,
-                            match title {
-                                "High ISO" => [false, false, false, false, true, false],
-                                "Monochrome" => [true, true, false, false, false, false],
-                                _ => [true, false, false, false, false, false],
-                            },
+                        self.recipe = blend(
+                            &self.recipe,
+                            self.recipe.clone().merge(
+                                preset,
+                                match title {
+                                    "High ISO" => [false, false, false, false, true, false],
+                                    "Monochrome" => [true, true, false, false, false, false],
+                                    _ => [true, false, false, false, false, false],
+                                },
+                            ),
+                            amount,
                         );
                         self.before = false;
                         ui.close_menu();
@@ -105,8 +166,13 @@ impl Editor {
                     if ui.button(name).clicked() {
                         let mut preset = preset.clone();
                         preset.advanced.keep_masks(&self.recipe.advanced);
-                        self.recipe = std::mem::take(&mut self.recipe)
-                            .merge(preset, [true, true, false, true, true, true]);
+                        self.recipe = blend(
+                            &self.recipe,
+                            self.recipe
+                                .clone()
+                                .merge(preset, [true, true, false, true, true, true]),
+                            amount,
+                        );
                         self.before = false;
                         ui.close_menu();
                     }

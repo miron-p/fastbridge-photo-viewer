@@ -196,7 +196,13 @@ impl Workspace {
         };
         Some(if self.swap { 1. / a } else { a })
     }
-    fn preview(&mut self, ctx: &egui::Context, src: &Arc<Linear>, versions: &[Recipe]) {
+    fn preview(
+        &mut self,
+        ctx: &egui::Context,
+        src: &Arc<Linear>,
+        versions: &[Recipe],
+        baseline: Option<&Recipe>,
+    ) {
         if self.display.changed() {
             self.texture = None;
         }
@@ -242,6 +248,7 @@ impl Workspace {
         let comparison = (self.mode == Mode::Split).then(|| {
             self.reference
                 .and_then(|i| versions.get(i).cloned())
+                .or_else(|| baseline.cloned())
                 .unwrap_or_default()
                 .merge(target.clone(), [false, false, true, true, false, false])
         });
@@ -270,6 +277,8 @@ impl Workspace {
         src: &Arc<Linear>,
         versions: &[Recipe],
         recipe: &mut Recipe,
+        baseline: Option<&Recipe>,
+        label: &str,
     ) -> bool {
         let mut apply = ctx.input(|i| i.key_pressed(egui::Key::Enter));
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -351,10 +360,10 @@ impl Workspace {
                         .selected_text(
                             self.reference
                                 .map(|i| format!("Version {}", i + 1))
-                                .unwrap_or("Original".into()),
+                                .unwrap_or_else(|| label.to_owned()),
                         )
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.reference, None, "Original");
+                            ui.selectable_value(&mut self.reference, None, label);
                             for i in 0..versions.len() {
                                 ui.selectable_value(
                                     &mut self.reference,
@@ -380,7 +389,7 @@ impl Workspace {
             });
             ui.add_space(6.);
         });
-        self.preview(ctx, src, versions);
+        self.preview(ctx, src, versions, baseline);
         egui::TopBottomPanel::bottom("framing_actions").show(ctx, |ui| {
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {

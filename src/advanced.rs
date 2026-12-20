@@ -1,6 +1,7 @@
 //! Display-referred adjustments. Brush and gradient positions are stored
 //! in the uncropped sensor frame, shared by fit, native and export paths.
 mod brush;
+mod depth;
 mod groups;
 mod groups_ui;
 mod local;
@@ -29,6 +30,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Advanced {
+    #[serde(skip_serializing_if = "depth::Map::empty")]
+    depth: depth::Map,
     // Nine evenly spaced knots, with offsets in 1/256 units.
     curves: [[i16; 9]; 4],
     mixer: [[i8; 3]; 8],
@@ -97,6 +100,7 @@ enum Kind {
     Linear,
     Radial,
     Brush,
+    Depth,
     Luminance,
     Color,
 }
@@ -171,6 +175,7 @@ impl Advanced {
         self.spots.iter().any(|spot| spot.source.is_some())
     }
     pub fn keep_masks(&mut self, old: &Self) {
+        self.depth = old.depth.clone();
         self.groups = old.groups.clone();
         self.masks = old.masks;
         self.more = old.more.clone();
@@ -213,7 +218,8 @@ pub fn valid(a: &Advanced) -> bool {
                 .chain(a.more.iter())
                 .all(|m| *m == Mask::default()))
         && a.layer_refs().all(|(_, m)| {
-            if !m.portrait.valid()
+            if (m.kind == Kind::Depth && a.depth.empty())
+                || !m.portrait.valid()
                 || !m.local.valid()
                 || !m.select.valid()
                 || m.flow > 100
@@ -407,7 +413,9 @@ impl Mask {
             return 0.;
         }
         let w = match self.kind {
-            Kind::Off | Kind::Foreground | Kind::Sky | Kind::Lasso | Kind::Wand => return 0.,
+            Kind::Depth | Kind::Off | Kind::Foreground | Kind::Sky | Kind::Lasso | Kind::Wand => {
+                return 0.;
+            }
             Kind::Eye | Kind::Portrait => portrait::coverage(self, d, rel, c, soft),
             Kind::Linear => 1. - smooth((rel.dot(d) / d.length_sq() - 0.5) / soft.max(0.001) + 0.5),
             Kind::Radial => {
@@ -576,7 +584,13 @@ pub fn apply_source(
     }
     let fields: Vec<_> = masks
         .iter()
-        .map(|(m, _)| selection::build(m, original, token))
+        .map(|(m, _)| {
+            if m.kind == Kind::Depth {
+                a.depth.field(m)
+            } else {
+                selection::build(m, original, token)
+            }
+        })
         .collect();
     if token.is_some_and(crate::speed::cancelled) {
         return;
@@ -771,6 +785,8 @@ struct MatteKey {
 }
 #[derive(Default)]
 pub struct Controls {
+    pub(crate) pen_pressure: bool,
+    depth_reader: depth::Reader,
     matte: Option<(Box<MatteKey>, egui::TextureHandle)>,
     dust: bool,
     pub(crate) sensitivity: u8,
@@ -787,7 +803,7 @@ pub struct Controls {
     source_drag: Option<usize>,
     moving_drag: bool,
     spot: usize,
-    overlay: usize,
+    pub(crate) overlay: usize,
     component_only: bool,
     mask_hist: bool,
     mask_clip: bool,
@@ -1310,6 +1326,7 @@ pub fn reset(a: &mut Advanced, i: usize) {
             a.effects = [0; 3];
         }
         4 => {
+            a.depth = Default::default();
             a.groups = None;
             a.masks = Default::default();
             a.more = Default::default();
@@ -1329,7 +1346,13 @@ pub fn reset(a: &mut Advanced, i: usize) {
     }
 }
 
-pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogram) {
+pub fn ui(
+    ui: &mut Ui,
+    r: &mut Recipe,
+    s: &mut Controls,
+    hist: &develop::Histogram,
+    file: &std::path::Path,
+) {
     let a = &mut r.advanced;
     match s.section {
         0 => {
@@ -1642,7 +1665,43 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                     }
                 }
             });
-            if matches!(m.kind, Kind::Eye | Kind::Portrait) {
+            if file
+                .extension()
+                .and_then(|v| v.to_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("heic") || v.eq_ignore_ascii_case("heif"))
+                || !a.depth.empty()
+            {
+                let choose = if a.depth.empty() {
+                    if let Some(map) = s.depth_reader.button(ui, file) {
+                        a.depth = map;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    ui.selectable_label(m.kind == Kind::Depth, "Depth range")
+                        .clicked()
+                };
+                if choose {
+                    m.kind = Kind::Depth;
+                    m.locked = true;
+                    m.count = 0;
+                    m.starts.fill(0);
+                    m.points.fill([0; 2]);
+                    m.edge.fill(0);
+                    m.center = 50;
+                    m.select = Default::default();
+                    s.drawing = true;
+                    s.matte = None;
+                }
+            }
+            if m.kind == Kind::Depth {
+                a.depth.preview(ui);
+                ui.small("Relative embedded depth · click a point to sample. Light values are high, not necessarily near.");
+                ui.toggle_value(&mut s.drawing, "Sample on photo");
+                slider(ui, "Map value", &mut m.center, 0..=100, 50);
+                slider(ui, "Range", &mut m.range, 1..=100, 25);
+            } else if matches!(m.kind, Kind::Eye | Kind::Portrait) {
                 portrait::panel(ui, m, s);
             } else if matches!(m.kind, Kind::Foreground | Kind::Sky | Kind::Lasso) {
                 selection::guided::panel(ui, m, s);
@@ -1671,6 +1730,7 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                             m.undo_stroke();
                         }
                     });
+                    ui.checkbox(&mut s.pen_pressure, "Pressure sets initial brush size");
                     picker::tools(ui, m, s);
                     let n = m.strokes();
                     ui.small(format!("{n} / {} strokes", brush::CAPACITY));
@@ -1720,7 +1780,19 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                     )
                 {
                     slider(ui, "Smooth", &mut m.select.smooth, 0..=6, 0);
+                    if !ui.ctx().wants_keyboard_input() {
+                        let step = ui.input(|i| {
+                            if i.modifiers.is_none() {
+                                i.key_pressed(egui::Key::ArrowUp) as i8
+                                    - i.key_pressed(egui::Key::ArrowDown) as i8
+                            } else {
+                                0
+                            }
+                        });
+                        m.select.grow = (m.select.grow + step).clamp(-8, 8);
+                    }
                     slider(ui, "Expand / contract", &mut m.select.grow, -8..=8, 0);
+                    ui.small("↑ Expand   ↓ Contract");
                 }
                 slider(ui, "Feather", &mut m.feather, 0..=100, 50);
                 ui.checkbox(&mut m.invert, "Invert mask");
@@ -1767,6 +1839,9 @@ pub fn ui(ui: &mut Ui, r: &mut Recipe, s: &mut Controls, hist: &develop::Histogr
                     a.replace_layers(a.layers());
                 }
                 *a.mask_mut(s.mask) = draft;
+            }
+            if !a.depth.empty() && !a.layer_refs().any(|(_, v)| v.kind == Kind::Depth) {
+                a.depth = Default::default();
             }
         }
     }
@@ -2224,7 +2299,26 @@ pub fn canvas(
                 }
             } else if m.kind == Kind::Brush {
                 if fresh || (response.clicked() && !s.painting) {
+                    let size = m.radius;
+                    if s.pen_pressure
+                        && let Some(f) = ui.input(|i| {
+                            i.events.iter().rev().find_map(|e| {
+                                if let egui::Event::Touch { force: Some(f), .. } = e {
+                                    Some(*f)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        && f > 0.
+                    {
+                        if m.count > 0 && m.starts[0] == 0 {
+                            m.starts[0] = size as i8;
+                        }
+                        m.radius = (size as f32 * f.clamp(0.1, 1.)).round().max(1.) as u8;
+                    }
                     s.painting = m.begin(pack(sensor(start)), erase);
+                    m.radius = size;
                     if s.painting
                         && s.edge_aware
                         && let Some(src) = original
@@ -2253,6 +2347,8 @@ pub fn canvas(
                     )
                 });
                 drag.update(m, point(p), projection.aspect());
+            } else if m.kind == Kind::Depth && response.clicked() {
+                m.center = r.advanced.depth.sample(point(p));
             } else if !m.spatial()
                 && response.clicked()
                 && let Some(src) = original
@@ -2336,7 +2432,13 @@ pub fn canvas(
     }
     let fields: Vec<_> = group
         .iter()
-        .map(|m| selection::prepare(m, original))
+        .map(|m| {
+            if m.kind == Kind::Depth {
+                r.advanced.depth.field(m)
+            } else {
+                selection::prepare(m, original)
+            }
+        })
         .collect();
     let mut bins = [0u32; 32];
     let (histogram, clip) = (s.mask_hist, s.mask_clip);
@@ -2795,5 +2897,50 @@ mod tests {
             crop_imm(&tile, 12, 12, 38, 69).to_image()
                 == crop_imm(&full, 19, 22, 38, 69).to_image()
         );
+    }
+}
+
+impl Advanced {
+    pub(crate) fn uses_depth(&self) -> bool {
+        !self.depth.empty()
+    }
+    pub(crate) fn transfer(&mut self, src: &Self, p: [bool; 13]) {
+        if p[4] {
+            self.curves = src.curves
+        }
+        if p[5] {
+            self.mixer = src.mixer
+        }
+        if p[6] {
+            self.grade = src.grade;
+            self.global = src.global;
+            self.lightness = src.lightness;
+            self.balance = src.balance;
+            self.blend_offset = src.blend_offset;
+        }
+        if p[7] {
+            self.effects = src.effects;
+            let old = self.finish;
+            self.finish = Finish {
+                hue: old.hue,
+                width: old.width,
+                amount: old.amount,
+                ..src.finish
+            };
+        }
+        if p[10] && !src.uses_depth() {
+            self.groups = src.groups.clone();
+            self.masks = src.masks;
+            self.more = src.more.clone();
+            self.depth = Default::default();
+        }
+        if p[11] {
+            self.spots = src.spots;
+        }
+        if p[12] {
+            self.finish.hue = src.finish.hue;
+            self.finish.width = src.finish.width;
+            self.finish.amount = src.finish.amount;
+        }
     }
 }

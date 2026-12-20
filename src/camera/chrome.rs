@@ -281,8 +281,8 @@ impl Editor {
                                 .clicked();
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let caption = if self.sync_count > 0 && self.sync.contains(&true) {
-                            format!("Done +{}", self.sync_count)
+                        let caption = if self.sync_count > 0 && self.sync.active() {
+                            format!("Done +{}", self.sync.approved())
                         } else {
                             "Done".to_owned()
                         };

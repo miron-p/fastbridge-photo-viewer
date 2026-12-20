@@ -69,6 +69,8 @@ pub struct Filter {
     pub roots: Vec<PathBuf>,
     #[serde(default)]
     pub facets: Vec<(usize, String)>,
+    #[serde(skip)]
+    pub gallery: Option<gallery::Picks>,
     pub text: String,
     rating: u8,
     exact: bool,
@@ -88,6 +90,13 @@ impl Filter {
     }
 
     pub(crate) fn matches(&self, p: &Path, m: &Mark) -> bool {
+        if self
+            .gallery
+            .as_ref()
+            .is_some_and(|picks| !picks.contains_key(p))
+        {
+            return false;
+        }
         if self.rule.as_ref().is_some_and(|r| !r.matches(p, m)) {
             return false;
         }
@@ -158,7 +167,7 @@ pub struct Organizer {
     pub error: String,
     keyword: String,
     collection: String,
-    undo: VecDeque<Change>,
+    undo: VecDeque<Vec<Change>>,
     previous: Option<PathBuf>,
 }
 impl Organizer {
@@ -327,7 +336,7 @@ impl Organizer {
             self.local.remove(key(p))
         };
         if remember {
-            self.undo.push_back((p.to_owned(), old));
+            self.undo.push_back(vec![(p.to_owned(), old)]);
             if self.undo.len() > 100 {
                 self.undo.pop_front();
             }
@@ -342,7 +351,7 @@ impl Organizer {
         let pending = self.pending;
         self.save(p, Some(next), false);
         if self.pending > pending {
-            self.undo.push_back((p.to_owned(), previous));
+            self.undo.push_back(vec![(p.to_owned(), previous)]);
             if self.undo.len() > 100 {
                 self.undo.pop_front();
             }
@@ -350,9 +359,45 @@ impl Organizer {
     }
     pub fn undo(&mut self) {
         if self.editable()
-            && let Some((p, m)) = self.undo.pop_back()
+            && let Some(changes) = self.undo.pop_back()
         {
-            self.save(&p, m, false);
+            for (p, m) in changes {
+                self.save(&p, m, false);
+            }
+        }
+    }
+    pub(crate) fn paint_keywords(&mut self, paths: &[PathBuf], words: &str, remove: bool) {
+        if !self.editable() {
+            return;
+        }
+        let mut brush = Vec::new();
+        catalog::add(&mut brush, words);
+        let mut changes = vec![];
+        for p in paths {
+            let mut next = self.mark(p).cloned().unwrap_or_default();
+            let original = next.keywords.clone();
+            if remove {
+                next.keywords
+                    .retain(|v| !brush.iter().any(|w| v.to_lowercase() == w.to_lowercase()));
+            } else {
+                catalog::add(&mut next.keywords, words);
+            }
+            if original == next.keywords {
+                continue;
+            }
+            next.mask |= 8;
+            let old = self.local.get(key(p)).cloned();
+            self.save(p, Some(next), false);
+            if !self.editable() {
+                break;
+            }
+            changes.push((p.clone(), old));
+        }
+        if !changes.is_empty() {
+            self.undo.push_back(changes);
+            if self.undo.len() > 100 {
+                self.undo.pop_front();
+            }
         }
     }
     pub fn count(&self, n: usize) -> String {
@@ -718,6 +763,12 @@ impl Browser {
         self.facets_ui(ui);
         let o = &mut self.org;
         let prev = o.filter.clone();
+        if let Some(picks) = &o.filter.gallery {
+            ui.strong(format!("Client picks • {}", picks.len()));
+            if let Some(note) = self.paths.get(self.selected).and_then(|p| picks.get(p)) {
+                ui.label(note);
+            }
+        }
         let count = o.count(self.paths.len());
         ui.horizontal(|ui| {
             ui.small(count);
@@ -1006,6 +1057,30 @@ fn toggle_label(m: &mut Mark, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn painted_keywords_undo_as_one_gesture() {
+        let root = std::env::temp_dir().join(format!("fb-keywords-{}", std::process::id()));
+        let mut o = Organizer::at(egui::Context::default(), Some(root.join("catalog.db")));
+        o.ready = true;
+        let paths = [root.join("first.jpg"), root.join("last.jpg")];
+        o.external.insert(
+            key(&paths[0]).to_vec(),
+            Mark {
+                stars: 4,
+                keywords: vec!["Sea".into()],
+                ..Default::default()
+            },
+        );
+        o.paint_keywords(&paths, "Clouds,sea", false);
+        assert_eq!(o.mark(&paths[0]).unwrap().keywords, ["Sea", "Clouds"]);
+        assert_eq!(o.mark(&paths[0]).unwrap().stars, 4);
+        o.paint_keywords(&paths, "SEA", true);
+        assert_eq!(o.mark(&paths[1]).unwrap().keywords, ["Clouds"]);
+        o.undo();
+        o.undo();
+        assert_eq!(o.mark(&paths[0]).unwrap().keywords, ["Sea"]);
+        assert!(o.mark(&paths[1]).is_none());
+    }
     #[test]
     fn toggle_preserves_local_overrides_after_restart() {
         let root = std::env::temp_dir().join(format!(

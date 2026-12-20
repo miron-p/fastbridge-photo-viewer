@@ -21,9 +21,11 @@ use egui::{Align, Key, Layout, Rect, Sense, Ui, Vec2, vec2};
 
 #[derive(Default)]
 pub struct State {
+    quick: quick::Quick,
     pub(crate) proof: crate::colour::proof::Proof,
     layout: panels::Layouts,
     sample_rect: Option<Rect>,
+    canvas_bounds: Option<Rect>,
     pub(crate) undo: Vec<Recipe>,
     pub(crate) redo: Vec<Recipe>,
     dragging: bool,
@@ -65,6 +67,7 @@ pub struct State {
     pub advanced_ui: crate::advanced::Controls,
 }
 
+mod quick;
 impl State {
     pub(crate) fn compare_loupe(&self) -> bool {
         self.loupe && self.split_loupe
@@ -216,7 +219,10 @@ impl State {
                 self.magnify((scroll * 0.004).exp(), anchor);
             }
         }
-        if !touch.multi && !pointer_tool && response.dragged() {
+        let adjusting =
+            self.quick
+                .gesture(ui, &response, recipe, touch.multi || pointer_tool || before);
+        if !touch.multi && !pointer_tool && !adjusting && response.dragged() {
             self.pan += response.drag_delta();
         }
         if pointer_tool {
@@ -248,6 +254,7 @@ impl State {
         );
         let image_rect = Rect::from_min_size(origin, size);
         self.sample_rect = Some(image_rect);
+        self.canvas_bounds = Some(r);
         if !touch.multi
             && let Some(pos) = response
                 .interact_pointer_pos()
@@ -742,6 +749,13 @@ impl develop::Editor {
             ui.small("No saved versions yet.");
         }
         for (i, version) in self.versions.iter().enumerate().rev() {
+            if ui
+                .small_button(format!("Set version {} as Before", i + 1))
+                .clicked()
+            {
+                self.named
+                    .set_before(format!("Version {}", i + 1), version.clone());
+            }
             let title = format!(
                 "Version {}     {:+.2} EV     Contrast {:+.0}",
                 i + 1,
@@ -759,40 +773,33 @@ impl develop::Editor {
     }
 
     fn sync_panel(&mut self, ui: &mut Ui) {
-        ui.add_space(6.);
-        ui.label(format!("{} other selected photos", self.sync_count));
-        ui.small("Done copies the checked groups to the other photos. Unchecked settings stay unchanged.");
-        ui.separator();
-        for (field, title, help) in [
-            (0, "Light", "Exposure, contrast and tonal range"),
-            (1, "Color", "White balance, vibrance and saturation"),
-            (5, "Advanced", "Curves, colour grading, effects and masks"),
-            (4, "Detail", "Sharpening and noise reduction"),
-            (
-                3,
-                "Optics",
-                "Distortion, chromatic aberration and vignetting",
-            ),
-            (
-                2,
-                "Geometry",
-                "Perspective, crop, rotation and straightening",
-            ),
-        ] {
-            ui.checkbox(&mut self.sync[field], title);
-            ui.small(help);
-        }
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Select all").clicked() {
-                self.sync.fill(true);
+        ui.small("Done applies selected settings to the checked photos. Review again after changing the source.");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.sync_from.is_none(), "Current photo")
+                .clicked()
+            {
+                self.sync_from = None;
             }
-            if ui.button("Clear").clicked() {
-                self.sync.fill(false);
+            if ui
+                .add_enabled(
+                    self.copied.is_some(),
+                    egui::Button::new("Use copied settings").selected(self.sync_from.is_some()),
+                )
+                .clicked()
+            {
+                self.sync_from = self.copied.clone().map(Box::new);
             }
         });
+        if self.sync_from.is_some() {
+            ui.small("Using a frozen copy. Click Use copied settings again to refresh.");
+        }
+        self.sync.panel(
+            ui,
+            self.sync_from.as_deref().unwrap_or(&self.recipe),
+            &self.others,
+        );
     }
-
     fn recipe_menu(&mut self, ui: &mut Ui) {
         ui.menu_button("Presets", |ui| {
             self.preset_ui(ui);
@@ -926,7 +933,14 @@ impl develop::Editor {
         {
             self.region = None;
             let previous = self.recipe.clone();
-            if workspace.ui(ctx, src, &self.versions, &mut self.recipe) {
+            if workspace.ui(
+                ctx,
+                src,
+                &self.versions,
+                &mut self.recipe,
+                self.named.baseline.as_deref(),
+                &self.named.label,
+            ) {
                 self.state.framing = None;
                 if previous != self.recipe {
                     self.state.dragging = false;
@@ -954,7 +968,8 @@ impl develop::Editor {
         if !ctx.wants_keyboard_input() && !self.exporting && !modal {
             ctx.input(|i| {
                 if i.key_pressed(Key::Escape) {
-                    if self.state.picker
+                    if self.state.quick.escape(&mut self.recipe) {
+                    } else if self.state.picker
                         || self.state.sampler
                         || self.state.loupe
                         || self.state.ruler.active
@@ -990,6 +1005,8 @@ impl develop::Editor {
                     if i.key_pressed(Key::Num0) {
                         self.state.fit();
                     }
+                } else if i.key_pressed(Key::D) {
+                    self.state.quick.surround = (self.state.quick.surround + 1) % 4;
                 } else if i.modifiers.shift && i.key_pressed(Key::F) {
                     self.state.preview = if matches!(self.state.preview, Diagnostic::Focus(_)) {
                         Diagnostic::Normal
@@ -1090,9 +1107,13 @@ impl develop::Editor {
         } else {
             self.state.preview
         };
+        self.show_reference(ctx);
         egui::CentralPanel::default()
             .frame(frame.fill(crate::bg()).inner_margin(18.))
             .show(ctx, |ui| {
+                if self.before || (self.state.compare_loupe() && self.named.baseline.is_some()) {
+                    ui.label(format!("Before · {}", self.named.label));
+                }
                 if let Some(t) = &self.texture {
                     self.region = self.state.canvas(
                         ui,
@@ -1142,6 +1163,42 @@ impl develop::Editor {
         {
             self.pick_white(sample);
         }
+        if std::mem::take(&mut self.state.quick.copy) {
+            self.copied = Some(self.recipe.clone());
+            self.status = "Editing settings copied".into();
+        }
+        if std::mem::take(&mut self.state.quick.paste) {
+            if self.copied.is_some() {
+                self.single_paste = Some(Box::default());
+            } else {
+                self.status = "Copy settings from a photo or version first.".into();
+            }
+        }
+        if let (Some(plan), Some(src)) = (&mut self.single_paste, &self.copied) {
+            let mut open = true;
+            let mut next = None;
+            egui::Window::new("Paste editing settings")
+                .open(&mut open)
+                .default_width(345.)
+                .vscroll(true)
+                .show(ctx, |ui| {
+                    next = plan.single(ui, src, &self.recipe, &self.file);
+                });
+            if let Some(r) = next {
+                self.recipe = r;
+                self.before = false;
+                open = false;
+            }
+            if !open {
+                self.single_paste = None;
+            }
+        }
+        if ready && let Some(rect) = self.state.sample_rect {
+            self.state.quick.shade(
+                ctx,
+                rect.intersect(self.state.canvas_bounds.unwrap_or(ctx.screen_rect())),
+            );
+        }
         self.sync_chart(&previous);
         if self.recipe != previous {
             self.before = false;
@@ -1152,9 +1209,13 @@ impl develop::Editor {
         }
         if export && ready {
             self.state.ruler.clear();
-            self.output.open(&self.defaults);
+            self.open_version_output();
             done = false;
             close = false;
+        }
+        if self.named.branch.is_some() && (close || (done && ready)) {
+            self.finish_branch(done && ready);
+            return false;
         }
         if done && ready {
             match self.save() {

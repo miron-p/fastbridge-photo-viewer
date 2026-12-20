@@ -33,6 +33,7 @@ FastBridge began as Grainstride. This timeline summarizes the original local mil
 | 1.7.0 | Refine eyes and portrait masks from hand-placed anchors |
 | 1.8.0 | Compare detail at 100%, protect highlight colour and refine repairs |
 | 1.8.1 | Tool search, changed panels, focus peaking, channel previews and optional rating advance |
+| 1.9.0 | Client galleries, selective transfers, named versions, Survey, adaptive detail and embedded depth |
 
 ## Historical browsing measurements
 

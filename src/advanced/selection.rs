@@ -42,6 +42,16 @@ fn neighbors(i: usize, w: usize, n: usize) -> impl Iterator<Item = usize> {
     .filter(move |&j| j < n)
 }
 impl Field {
+    pub(super) fn depth(w: u32, h: u32, data: Vec<u8>) -> Self {
+        Self {
+            origin: Vec2::ZERO,
+            span: Vec2::splat(1.),
+            width: w as usize,
+            height: h as usize,
+            data,
+            guide: Vec::new(),
+        }
+    }
     fn index(&self, p: Vec2) -> usize {
         let uv = ((p - self.origin) / self.span).clamp(Vec2::ZERO, Vec2::splat(1.));
         ((uv.y * self.height as f32) as usize).min(self.height - 1) * self.width

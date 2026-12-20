@@ -1,0 +1,647 @@
+//! Staged, explicitly selected transfers. No thumbnail worker until Preview.
+use super::*;
+use rusqlite::{Connection, params};
+use std::collections::BTreeSet;
+const LABELS: [&str; 13] = [
+    "Light",
+    "Colour",
+    "Optics",
+    "Detail",
+    "Curves",
+    "Mixer",
+    "Grading / split tones",
+    "Effects",
+    "Processing version & calibration",
+    "Crop / geometry",
+    "Masks including gradients",
+    "Healing / cloning",
+    "Defringe",
+];
+#[derive(Default, Clone, PartialEq)]
+struct Fields {
+    pick: [bool; 13],
+    delta: [f32; 3],
+}
+impl Fields {
+    fn active(&self) -> bool {
+        self.pick.contains(&true) || self.delta != [0.; 3]
+    }
+    fn spatial(&self) -> bool {
+        self.pick[9..12].contains(&true)
+    }
+    fn merge(&self, src: &Recipe, dst: &Recipe) -> Recipe {
+        let p = self.pick;
+        let mut r = dst
+            .clone()
+            .merge(src.clone(), [p[0], p[1], p[9], p[2], p[3], false]);
+        let policy = if p[8] { src } else { dst };
+        r.process18 = policy.process18;
+        r.refined_detail = policy.refined_detail;
+        r.soft_tone = policy.soft_tone;
+        r.display_chroma = policy.display_chroma;
+        r.camera_colour = policy.camera_colour;
+        r.calibration = policy.calibration;
+        r.advanced.transfer(&src.advanced, p);
+        r.exposure = (r.exposure + self.delta[0]).clamp(-5., 5.);
+        r.shadows = (r.shadows + self.delta[1]).clamp(-100., 100.);
+        r.temperature = (r.temperature + self.delta[2]).clamp(-100., 100.);
+        r
+    }
+}
+struct Preview {
+    cancel: speed::Cancel,
+    rx: mpsc::Receiver<Result<egui::ColorImage>>,
+    image: Option<colour::Preview>,
+    error: String,
+}
+impl Drop for Preview {
+    fn drop(&mut self) {
+        speed::stop(&self.cancel);
+    }
+}
+impl Preview {
+    fn new(path: PathBuf, r: Recipe, ctx: egui::Context) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let cancel = speed::Cancel::default();
+        let token = cancel.clone();
+        std::thread::spawn(move || {
+            let img = edited_pixels(&path, r, 640, &token).map(|p| {
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [p.width() as usize, p.height() as usize],
+                    p.as_raw(),
+                )
+            });
+            let _ = tx.send(img);
+            ctx.request_repaint();
+        });
+        Self {
+            cancel,
+            rx,
+            image: None,
+            error: String::new(),
+        }
+    }
+    fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        if let Ok(r) = self.rx.try_recv() {
+            match r {
+                Ok(img) => {
+                    self.image = Some(colour::Preview::new(ui.ctx(), "Transfer preview", img))
+                }
+                Err(e) => self.error = e,
+            }
+        }
+        if let Some(t) = &mut self.image {
+            let t = t.get();
+            ui.add(egui::Image::new(&*t).max_size(egui::vec2(ui.available_width(), 380.)));
+            true
+        } else {
+            if self.error.is_empty() {
+                ui.spinner();
+            } else {
+                ui.label(&self.error);
+            }
+            false
+        }
+    }
+}
+struct Row {
+    path: PathBuf,
+    s: Stamp,
+    prior: Option<String>,
+    summary: String,
+}
+struct Review {
+    source: Recipe,
+    files: Vec<PathBuf>,
+    rows: Vec<Row>,
+    skipped: Vec<String>,
+    index: usize,
+    approved: BTreeSet<usize>,
+    preview: Option<Preview>,
+}
+#[derive(Default)]
+pub(crate) struct Plan {
+    one: Option<(Recipe, Recipe, Preview)>,
+    fields: Fields,
+    review: Option<Box<Review>>,
+    error: String,
+}
+fn raw(db: &Connection, k: &[u8]) -> Result<Option<String>> {
+    db.query_row("SELECT v FROM recipes WHERE path=?", [k], |r| r.get(0))
+        .optional()
+        .map_err(err)
+}
+fn previous(row: &Row) -> Result<Recipe> {
+    match &row.prior {
+        Some(s) => serde_json::from_str::<Record>(s)
+            .map(|v| v.recipe)
+            .map_err(err),
+        None => Ok(Recipe::default()),
+    }
+}
+impl Plan {
+    pub(crate) fn approved(&self) -> usize {
+        self.review.as_ref().map_or(0, |r| r.approved.len())
+    }
+    pub(crate) fn approved_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.review
+            .iter()
+            .flat_map(|v| v.approved.iter().map(|&i| v.rows[i].path.clone()))
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.fields.active()
+    }
+    fn stage(&self, db: &Connection, files: &[PathBuf], src: &Recipe) -> Result<Box<Review>> {
+        if self.fields.pick[10] && src.advanced.uses_depth() {
+            return Err("Depth maps belong to one file. Deselect Masks.".into());
+        }
+        let mut rows = vec![];
+        let mut skipped = vec![];
+        let mut bytes = 0;
+        for path in files {
+            let result = (|| -> Result<_> {
+                let s = stamp(path)?;
+                let prior = raw(db, catalog::key(path))?;
+                let before = load(db, path, s)?;
+                if raw(db, catalog::key(path))? != prior {
+                    return Err("Changed during review".into());
+                }
+                let after = self.fields.merge(src, &before).validate()?;
+                if after == before {
+                    return Err("Already matches".into());
+                }
+                let summary = format!(
+                    "EV {:+.2} → {:+.2}   Shadows {:+.0} → {:+.0}   Temp {:+.0} → {:+.0}",
+                    before.exposure,
+                    after.exposure,
+                    before.shadows,
+                    after.shadows,
+                    before.temperature,
+                    after.temperature
+                );
+                Ok(Row {
+                    path: path.clone(),
+                    s,
+                    prior,
+                    summary,
+                })
+            })();
+            match result {
+                Ok(row) => {
+                    bytes += row.prior.as_ref().map_or(0, String::len);
+                    if bytes > 32 * 1024 * 1024 {
+                        return Err("Review exceeds 32 MiB. Select a smaller batch.".into());
+                    }
+                    rows.push(row)
+                }
+                Err(e) => skipped.push(format!("{} · {e}", name(path))),
+            }
+        }
+        let approved = if self.fields.spatial() {
+            BTreeSet::new()
+        } else {
+            (0..rows.len()).collect()
+        };
+        Ok(Box::new(Review {
+            source: src.clone(),
+            files: files.to_vec(),
+            rows,
+            skipped,
+            index: 0,
+            approved,
+            preview: None,
+        }))
+    }
+    fn controls(&mut self, ui: &mut egui::Ui, src: &Recipe) {
+        let old = self.fields.clone();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Changed globals").clicked() {
+                self.fields = Fields::default();
+                for i in (0..8).chain([12]) {
+                    let mut f = Fields::default();
+                    f.pick[i] = true;
+                    self.fields.pick[i] = f.merge(src, &Recipe::default()) != Recipe::default();
+                }
+            }
+            if ui.button("All global").clicked() {
+                self.fields.pick[..8].fill(true);
+                self.fields.pick[9..12].fill(false);
+                self.fields.pick[8] = false;
+                self.fields.pick[12] = true;
+            }
+            if ui.button("Clear").clicked() {
+                *self = Default::default();
+            }
+        });
+        ui.strong("Replace on selected photos");
+        for (i, label) in LABELS.iter().enumerate() {
+            if i == 9 {
+                ui.separator();
+                ui.strong("Placement review required");
+            }
+            if i == 12 {
+                ui.separator();
+            }
+            ui.checkbox(&mut self.fields.pick[i], *label);
+        }
+        ui.strong("Add after replacement");
+        for (i, label) in ["Exposure EV", "Shadows", "Temperature offset"]
+            .iter()
+            .enumerate()
+        {
+            let range = if i == 0 { 5. } else { 100. };
+            ui.add(
+                egui::Slider::new(&mut self.fields.delta[i], -range..=range)
+                    .text(*label)
+                    .step_by(if i == 0 { 0.05 } else { 1. }),
+            );
+        }
+        ui.small("Values stop at the slider limits. Temperature is a relative slider offset, not Kelvin.");
+        if old != self.fields {
+            self.review = None;
+            self.one = None;
+            self.error.clear();
+        }
+    }
+    pub(crate) fn single(
+        &mut self,
+        ui: &mut egui::Ui,
+        source: &Recipe,
+        target: &Recipe,
+        path: &Path,
+    ) -> Option<Recipe> {
+        self.controls(ui, source);
+        if !self.active() {
+            return None;
+        }
+        if self.fields.pick[10] && source.advanced.uses_depth() {
+            ui.label("Deselect masks. Depth is photo-specific.");
+            return None;
+        }
+        let next = self.fields.merge(source, target).validate().ok()?;
+        if self
+            .one
+            .as_ref()
+            .is_some_and(|(s, t, _)| s != source || t != target)
+        {
+            self.one = None
+        }
+        if ui.button("Preview result").clicked() {
+            self.one = Some((
+                source.clone(),
+                target.clone(),
+                Preview::new(path.to_owned(), next.clone(), ui.ctx().clone()),
+            ));
+        }
+        let seen = self.one.as_mut().is_some_and(|(_, _, p)| p.show(ui));
+        if self.fields.spatial() {
+            ui.small("Check placement before applying. Selected groups replace existing ones.");
+        }
+        ui.add_enabled(
+            (!self.fields.spatial() || seen) && next != *target,
+            egui::Button::new("Apply settings"),
+        )
+        .clicked()
+        .then_some(next)
+    }
+    pub(crate) fn panel(&mut self, ui: &mut egui::Ui, src: &Recipe, files: &[PathBuf]) {
+        self.controls(ui, src);
+        if self
+            .review
+            .as_ref()
+            .is_some_and(|r| r.source != *src || r.files != files)
+        {
+            self.review = None;
+            self.error.clear();
+        }
+        if ui
+            .add_enabled(
+                self.active() && !files.is_empty(),
+                egui::Button::new(format!("Review {} targets", files.len())),
+            )
+            .clicked()
+        {
+            match desk::db().and_then(|db| self.stage(&db, files, src)) {
+                Ok(v) => {
+                    self.review = Some(v);
+                    self.error.clear()
+                }
+                Err(e) => self.error = e,
+            }
+        }
+        if !self.error.is_empty() {
+            ui.label(&self.error);
+        }
+        let Some(v) = &mut self.review else { return };
+        ui.label(format!(
+            "{} selected  ·  {} changed  ·  {} skipped",
+            v.approved.len(),
+            v.rows.len(),
+            v.skipped.len()
+        ));
+        if !v.skipped.is_empty() {
+            ui.collapsing("Skipped", |ui| {
+                for s in &v.skipped {
+                    ui.small(s);
+                }
+            });
+        }
+        if v.rows.is_empty() {
+            return;
+        }
+        let old = v.index;
+        ui.collapsing("Target list", |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("transfer-rows")
+                .max_height(155.)
+                .show_rows(ui, 22., v.rows.len(), |ui, range| {
+                    for i in range {
+                        let row = &v.rows[i];
+                        let tag = if v.approved.contains(&i) {
+                            "✓"
+                        } else {
+                            "–"
+                        };
+                        if ui
+                            .selectable_label(v.index == i, format!("{tag}  {}", name(&row.path)))
+                            .on_hover_text(row.path.display().to_string())
+                            .clicked()
+                        {
+                            v.index = i;
+                        }
+                    }
+                });
+        });
+        if !self.fields.spatial() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Include all").clicked() {
+                    v.approved = (0..v.rows.len()).collect();
+                }
+                if ui.button("Include none").clicked() {
+                    v.approved.clear();
+                }
+            });
+        }
+
+        ui.horizontal(|ui| {
+            if ui.button("‹").clicked() {
+                v.index = v.index.saturating_sub(1);
+            }
+            let n = v.rows.len();
+            ui.add(
+                egui::DragValue::new(&mut v.index)
+                    .range(0..=n - 1)
+                    .custom_formatter(move |x, _| format!("{} / {}", x as usize + 1, n)),
+            );
+            if ui.button("›").clicked() {
+                v.index = (v.index + 1).min(n - 1);
+            }
+        });
+        if old != v.index {
+            v.preview = None;
+        }
+        let row = &v.rows[v.index];
+        ui.strong(name(&row.path))
+            .on_hover_text(row.path.display().to_string());
+        ui.small(&row.summary);
+        if ui.button("Preview result").clicked()
+            && let Ok(before) = previous(row)
+        {
+            v.preview = Some(Preview::new(
+                row.path.clone(),
+                self.fields.merge(src, &before),
+                ui.ctx().clone(),
+            ));
+        }
+        let seen = v.preview.as_mut().is_some_and(|p| p.show(ui));
+        let mut checked = v.approved.contains(&v.index);
+        if ui
+            .add_enabled(
+                checked || seen || !self.fields.spatial(),
+                egui::Checkbox::new(&mut checked, "Include this photo"),
+            )
+            .changed()
+        {
+            if checked {
+                v.approved.insert(v.index);
+            } else {
+                v.approved.remove(&v.index);
+            }
+        }
+        if self.fields.spatial() {
+            ui.small("Preview each target, then include it explicitly. Unchecked photos stay unchanged. Selected groups replace existing ones.");
+        }
+    }
+    pub(super) fn apply(&self, db: &Connection, files: &[PathBuf], source: &Recipe) -> Result<()> {
+        if !self.active() {
+            return Ok(());
+        }
+        let v = self
+            .review
+            .as_ref()
+            .filter(|v| v.source == *source && v.files == files && !v.approved.is_empty())
+            .ok_or("Review settings and include at least one target in Sync before saving.")?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS last_transfer(path BLOB PRIMARY KEY, prior TEXT, applied TEXT NOT NULL); DELETE FROM last_transfer;").map_err(err)?;
+        for &i in &v.approved {
+            let row = &v.rows[i];
+            let key = catalog::key(&row.path);
+            if raw(db, key)? != row.prior {
+                return Err(format!(
+                    "{} changed. Save drafts separately and review again.",
+                    name(&row.path)
+                ));
+            }
+            persist(
+                db,
+                &row.path,
+                row.s,
+                self.fields.merge(source, &previous(row)?),
+            )?;
+            db.execute(
+                "INSERT INTO last_transfer VALUES(?,?,?)",
+                params![key, row.prior, raw(db, key)?],
+            )
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+}
+fn restore(db: &Connection) -> Result<usize> {
+    let conflicts:i64=db.query_row("SELECT count(*) FROM last_transfer t LEFT JOIN recipes r ON r.path=t.path WHERE r.v IS NOT t.applied",[],|r|r.get(0)).map_err(|_|"No settings batch to restore")?;
+    if conflicts > 0 {
+        return Err("Later edits found. Nothing was restored.".into());
+    }
+    let count = db
+        .execute(
+            "DELETE FROM recipes WHERE path IN (SELECT path FROM last_transfer)",
+            [],
+        )
+        .map_err(err)?;
+    db.execute_batch("INSERT INTO recipes(path,v) SELECT path,prior FROM last_transfer WHERE prior IS NOT NULL; DELETE FROM last_transfer;").map_err(err)?;
+    Ok(count)
+}
+pub(crate) struct Paste {
+    source: Recipe,
+    files: Vec<PathBuf>,
+    plan: Plan,
+    undo: bool,
+}
+impl Paste {
+    pub(crate) fn new(source: Recipe, files: Vec<PathBuf>) -> Self {
+        Self {
+            source,
+            files,
+            plan: Default::default(),
+            undo: false,
+        }
+    }
+}
+impl Browser {
+    pub(super) fn request_restore(&mut self) {
+        let mut p = Paste::new(Default::default(), vec![]);
+        p.undo = true;
+        self.paste_plan = Some(Box::new(p));
+    }
+    pub(crate) fn paste_ui(&mut self, ctx: &egui::Context) -> bool {
+        let Some(p) = &mut self.paste_plan else {
+            return false;
+        };
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut commit = false;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(660.);
+                ui.heading(if p.undo {
+                    "Restore last batch across all folders?"
+                } else {
+                    "Paste Develop Settings"
+                });
+                if !p.undo {
+                    ui.small(format!(
+                        "{} targets · Choose settings, then review below",
+                        p.files.len()
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            p.undo
+                                || p.plan
+                                    .review
+                                    .as_ref()
+                                    .is_some_and(|r| !r.approved.is_empty()),
+                            egui::Button::new(if p.undo {
+                                "Restore previous settings"
+                            } else {
+                                "Apply reviewed settings"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        commit = true;
+                    }
+                });
+                if p.undo {
+                    ui.label(
+                        "Restores the last settings transfer only. Later edits block restoration.",
+                    );
+                    ui.label(&p.plan.error);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .show(ui, |ui| p.plan.panel(ui, &p.source, &p.files));
+                }
+            });
+        });
+        if commit && !close {
+            let result = (|| -> Result<()> {
+                let mut c = desk::db()?;
+                let tx = c.transaction().map_err(err)?;
+                if p.undo {
+                    restore(&tx)?;
+                } else {
+                    p.plan.apply(&tx, &p.files, &p.source)?;
+                }
+                tx.commit().map_err(err)
+            })();
+            match result {
+                Ok(()) => {
+                    close = true;
+                    self.edits_changed();
+                }
+                Err(e) => p.plan.error = e,
+            }
+        }
+        if close {
+            self.paste_plan = None;
+            ctx.request_repaint();
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selective_multi_paste_preserves_target_and_checks_conflicts() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)")
+            .unwrap();
+        let files = vec![PathBuf::from("Cargo.toml"), PathBuf::from("README.md")];
+        let src = Recipe {
+            exposure: 2.,
+            contrast: 42.,
+            turns: 2,
+            temperature: 35.,
+            ..Default::default()
+        };
+        let dst = Recipe {
+            temperature: -12.,
+            turns: 1,
+            exposure: -0.7,
+            ..Default::default()
+        };
+        persist(&db, &files[0], stamp(&files[0]).unwrap(), dst.clone()).unwrap();
+        let mut plan = Plan::default();
+        plan.fields.pick[3] = true;
+        plan.fields.delta[0] = 0.3;
+        plan.review = Some(plan.stage(&db, &files, &src).unwrap());
+        let tx = db.transaction().unwrap();
+        plan.apply(&tx, &files, &src).unwrap();
+        tx.commit().unwrap();
+        let a = load(&db, &files[0], stamp(&files[0]).unwrap()).unwrap();
+        assert!((a.exposure + 0.4).abs() < 0.0001);
+        assert_eq!((a.temperature, a.turns), (-12., 1));
+        assert_eq!(
+            load(&db, &files[1], stamp(&files[1]).unwrap())
+                .unwrap()
+                .exposure,
+            0.3
+        );
+        let tx = db.transaction().unwrap();
+        assert_eq!(restore(&tx).unwrap(), 2);
+        tx.commit().unwrap();
+        assert_eq!(
+            load(&db, &files[0], stamp(&files[0]).unwrap()).unwrap(),
+            dst
+        );
+        assert!(raw(&db, catalog::key(&files[1])).unwrap().is_none());
+        plan.fields.pick[9] = true;
+        plan.review = Some(plan.stage(&db, &files, &src).unwrap());
+        assert!(plan.apply(&db, &files, &src).is_err());
+        plan.review.as_mut().unwrap().approved.insert(0);
+        let tx = db.transaction().unwrap();
+        plan.apply(&tx, &files, &src).unwrap();
+        tx.commit().unwrap();
+        persist(&db, &files[0], stamp(&files[0]).unwrap(), src.clone()).unwrap();
+        assert!(restore(&db).is_err());
+        assert_eq!(
+            load(&db, &files[0], stamp(&files[0]).unwrap()).unwrap(),
+            src
+        );
+    }
+}

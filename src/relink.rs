@@ -35,12 +35,14 @@ pub(crate) fn move_rows(c: &Connection, from: &Path, to: &Path) -> Result<()> {
         c.execute("UPDATE iptc09 SET path=? WHERE path=?", [new, old])
             .map_err(err)?;
     }
-    let start = format!("snapshot08/{old:?}/");
-    c.execute(
-        "UPDATE browser04 SET k=?1 || substr(k,length(?2)+1) WHERE k>=?2 AND k<?3",
-        params![format!("snapshot08/{new:?}/"), start, format!("{start}~")],
-    )
-    .map_err(err)?;
+    for prefix in ["snapshot08", "proof19/snapshot08"] {
+        let start = format!("{prefix}/{old:?}/");
+        c.execute(
+            "UPDATE browser04 SET k=?1 || substr(k,length(?2)+1) WHERE k>=?2 AND k<?3",
+            params![format!("{prefix}/{new:?}/"), start, format!("{start}~")],
+        )
+        .map_err(err)?;
+    }
     Ok(())
 }
 fn ready(c: &Connection) -> Result<()> {

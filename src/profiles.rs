@@ -123,6 +123,8 @@ fn camera_exif(file: &Path) -> Option<Camera> {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Rule {
+    #[serde(default)]
+    anchor: bool,
     model: String,
     serial: String,
     low: u32,
@@ -139,7 +141,11 @@ impl Rule {
     fn summary(&self) -> String {
         format!(
             "{} · {} · ISO {}–{}",
-            self.model,
+            if self.anchor {
+                format!("Detail anchor • {}", self.model)
+            } else {
+                self.model.clone()
+            },
             if self.serial.is_empty() {
                 "any body"
             } else {
@@ -149,6 +155,75 @@ impl Rule {
             self.high
         )
     }
+}
+fn interpolate(rules: &[Rule], cam: &Camera, out: &mut Recipe) -> Option<(u32, u32)> {
+    if cam.iso == 0 || cam.model.is_empty() {
+        return None;
+    }
+    for serial in [cam.serial.as_str(), ""] {
+        let mut points: Vec<_> = rules
+            .iter()
+            .filter(|r| {
+                r.anchor
+                    && r.low > 0
+                    && r.serial == serial
+                    && r.model.eq_ignore_ascii_case(&cam.model)
+            })
+            .collect();
+        points.sort_by_key(|r| r.low);
+        points.dedup_by_key(|r| r.low);
+        if points.len() < 2 {
+            continue;
+        }
+        let i = points
+            .partition_point(|r| r.low < cam.iso)
+            .clamp(1, points.len() - 1);
+        let (a, b) = (points[i - 1], points[i]);
+        let t = ((cam.iso as f64 / a.low as f64).log2() / (b.low as f64 / a.low as f64).log2())
+            .clamp(0., 1.) as f32;
+        let (x, y) = (
+            a.recipe.clone().validate().ok()?,
+            b.recipe.clone().validate().ok()?,
+        );
+        let mix = |u: f32, v: f32| u + (v - u) * t;
+        out.luminance = mix(x.luminance, y.luminance);
+        out.chroma = mix(x.chroma, y.chroma);
+        out.sharpening = mix(x.sharpening, y.sharpening);
+        out.masking = mix(x.masking, y.masking);
+        return Some((a.low, b.low));
+    }
+    None
+}
+#[test]
+fn smooth_iso_anchors() {
+    let points = [100, 1600].map(|iso| Rule {
+        anchor: true,
+        model: "test".into(),
+        serial: String::new(),
+        low: iso,
+        high: iso,
+        recipe: Recipe {
+            chroma: if iso == 100 { 0. } else { 40. },
+            ..Default::default()
+        },
+    });
+    let mut c = Camera {
+        model: "Test".into(),
+        iso: 400,
+        ..Default::default()
+    };
+    let mut r = Recipe {
+        exposure: 1.,
+        ..Default::default()
+    };
+    assert_eq!(interpolate(&points, &c, &mut r), Some((100, 1600)));
+    assert_eq!(r.chroma, 20.);
+    assert_eq!(r.exposure, 1.);
+    c.iso = 6400;
+    interpolate(&points, &c, &mut r);
+    assert_eq!(r.chroma, 40.);
+    c.iso = 0;
+    assert!(interpolate(&points, &c, &mut r).is_none());
 }
 pub fn initial(db: &rusqlite::Connection, file: &Path) -> Option<Recipe> {
     let rules = desk::get::<Vec<Rule>>(db, KEY).ok()?;
@@ -160,11 +235,12 @@ pub fn initial(db: &rusqlite::Connection, file: &Path) -> Option<Recipe> {
     }
     let cam = camera(file)?;
     let mut recipe = rules
-        .into_iter()
+        .iter()
         .rev()
-        .find(|r| r.matches(&cam))
-        .and_then(|rule| rule.recipe.validate().ok())
+        .find(|r| !r.anchor && r.matches(&cam))
+        .and_then(|rule| rule.recipe.clone().validate().ok())
         .unwrap_or_default();
+    interpolate(&rules, &cam, &mut recipe);
     if let Some(path) = path
         && let Ok(index) = lensfun::cached(&path, false)
         && let Some(hit) = index.matched(&cam)
@@ -417,6 +493,7 @@ impl Panel {
             {
                 let mut list = self.rules.clone();
                 list.push(Rule {
+                    anchor: false,
                     model: c.model.clone(),
                     serial: if self.specific {
                         c.serial.clone()
@@ -430,11 +507,31 @@ impl Panel {
                 });
                 next = Some(list);
             }
+            ui.collapsing("Smooth ISO detail defaults",|ui|{
+ui.small("Save at least two ISO anchors per camera. These override only sharpening, masking and noise reduction on new edits. Body-specific pairs take priority.");
+if c.iso==0 {ui.label("No ISO recorded for this file.");return;}
+let serial=if self.specific {c.serial.clone()}else{String::new()};
+let mut preview=r.clone();
+if let Some((lo,hi))=interpolate(&self.rules,c,&mut preview) {
+ui.label(format!("ISO {} • anchors {} and {}",c.iso,lo,hi));
+if ui.button("Preview interpolated detail").clicked(){*r=preview;}
+}
+if ui.button(format!("Set detail anchor at ISO {}",c.iso)).clicked(){
+let mut list=self.rules.clone();
+list.retain(|rule|!(rule.anchor && rule.low==c.iso && rule.serial==serial && rule.model.eq_ignore_ascii_case(&c.model)));
+if list.len()<64{
+list.push(Rule{anchor:true,model:c.model.clone(),serial,low:c.iso,high:c.iso,recipe:Recipe::default().merge(r.clone(),[false,false,false,false,true,false])});next=Some(list)
+}else{self.notice="Camera rule limit reached".into()}
+}
+});
             for (i, rule) in self.rules.iter().enumerate().rev() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(rule.summary());
                     if ui
-                        .add_enabled(rule.matches(c), egui::Button::new("Preview"))
+                        .add_enabled(
+                            !rule.anchor && rule.matches(c),
+                            egui::Button::new("Preview"),
+                        )
                         .clicked()
                         && let Ok(value) = rule.recipe.clone().validate()
                     {
@@ -488,6 +585,7 @@ mod tests {
         let r = Rule {
             model: "Mine".into(),
             serial: "AB".into(),
+            anchor: false,
             low: 400,
             high: 800,
             recipe: Recipe::default(),

@@ -84,6 +84,9 @@ pub(crate) fn uses_groups(a: &Advanced) -> bool {
     a.groups.is_some()
 }
 pub(crate) fn history_bytes(a: &Advanced, prev: Option<&Advanced>) -> usize {
+    a.depth.bytes(prev.map(|p| &p.depth)) + bank_bytes(a, prev)
+}
+fn bank_bytes(a: &Advanced, prev: Option<&Advanced>) -> usize {
     let Some(Bank(rows)) = &a.groups else {
         return if a.more.0.as_ref().is_some_and(|bank| {
             !prev

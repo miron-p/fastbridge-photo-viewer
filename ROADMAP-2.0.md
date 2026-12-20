@@ -69,6 +69,10 @@ A photographer opens a portrait, draws a loose box around a person, marks a patc
 - Finish accessible shortcuts, touch-sized targets, pressure controls and keyboard-only selection refinement. Add Preferences for overlay colour, brush behaviour, preview resolution, GPU/CPU choice and memory limits. No analysis at startup.
 - Check immediate edited previews after Done, conventional XMP interoperability, missing sidecars, rollback, cancellation and exports. Verify JPEG, TIFF, PNG and WebP with orientation, profiles and metadata intact.
 
+### Separate milestone · Optional gallery hosting
+
+G1–G4 are local web export and manual response workflows. [G5 and G6](GALLERIES-1.9.md) are separate from the desktop 1.9 and 2.0 release gates. Prototype self-hosting first. Evaluate an optional connection to a photographer-owned hosting account with explicit upload review and direct provider billing. No subscription or server is required for ordinary FastBridge use.
+
 ## Resource contract
 
 **Unused** means browsing or editing without calling a new tool and without an active saved mask. In that state, target zero analysis jobs, dedicated threads, analysis buffers, GPU textures and shader compilation for these tools. Loading the tool panel alone should be cheap. A small change in executable size or resident code is possible.

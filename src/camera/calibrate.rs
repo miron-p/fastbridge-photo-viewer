@@ -28,6 +28,89 @@ fn lab(rgb: [u8; 3]) -> [f32; 3] {
     [116. * y - 16., 500. * (x - y), 200. * (y - z)]
 }
 
+// Use the same native 11×11 neighbourhood for both points. Display profiles,
+// proof overlays and diagnostic colours must not affect exposure matching.
+fn patch(img: &Linear, strict: bool) -> Result<f32, &'static str> {
+    let mut y = Vec::with_capacity(121);
+    for p in img.pixels() {
+        if strict && p.0.iter().any(|&v| v >= 65280 || v <= 255) {
+            return Err("Clipped patch. Choose another pin.");
+        }
+        let [r, g, b] = p.0.map(|v| linear(v as f32 / 257.));
+        y.push(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    }
+    y.sort_unstable_by(f32::total_cmp);
+    let n = y.len();
+    if n < 25 {
+        return Err("Choose a larger image");
+    }
+    let mid = y[n / 2];
+    if strict && (!(0.02..=0.88).contains(&mid) || y[n * 9 / 10] - y[n / 10] > mid * 0.25) {
+        return Err("Sample a flatter midtone patch.");
+    }
+    Ok(mid)
+}
+
+fn patch_area(src: &Linear, r: &Recipe, uv: [f32; 2]) -> [u32; 4] {
+    let [w, h] = develop::dimensions(src, r.clone());
+    let axis = |v: f32, n: u32| {
+        ((v * n as f32) as u32)
+            .saturating_sub(5)
+            .min(n.saturating_sub(11))
+    };
+    [axis(uv[0], w), axis(uv[1], h), w.min(11), h.min(11)]
+}
+
+fn match_ev(src: &Linear, r: &Recipe, area: [u32; 4], target: f32) -> Result<f32, &'static str> {
+    let mut trial = r.clone();
+    let mut lo = (r.exposure - 2.).max(-5.);
+    let mut hi = (r.exposure + 2.).min(5.);
+    let mut best = (f32::INFINITY, r.exposure);
+    for _ in 0..10 {
+        trial.exposure = (lo + hi) * 0.5;
+        let sample = patch(&develop::native_tile(src, trial.clone(), area), false)?;
+        let error = (sample / target).log2().abs();
+        if error < best.0 {
+            best = (error, trial.exposure)
+        }
+        if sample < target {
+            lo = trial.exposure
+        } else {
+            hi = trial.exposure
+        }
+        if error < 0.005 {
+            break;
+        }
+    }
+    if best.0 > 0.1 {
+        return Err("No reliable match within two stops.");
+    }
+    trial.exposure = best.1;
+    patch(&develop::native_tile(src, trial, area), true)?;
+    Ok(best.1)
+}
+
+#[test]
+fn patch_match_rejects_bad_samples_and_recovers_tone() {
+    for v in [0, 65535] {
+        assert!(patch(&Linear::from_pixel(11, 11, image::Rgb([v; 3])), true).is_err());
+    }
+    let textured = Linear::from_fn(11, 11, |x, _| {
+        image::Rgb([if x < 5 { 30000 } else { 49000 }; 3])
+    });
+    assert!(patch(&textured, true).is_err());
+    let img = Linear::from_pixel(11, 11, image::Rgb([11200; 3]));
+    let mut r = Recipe {
+        contrast: 25.,
+        exposure: 0.6,
+        ..Default::default()
+    };
+    let area = patch_area(&img, &r, [0.95, 0.]);
+    let goal = patch(&develop::native_tile(&img, r.clone(), area), true).unwrap();
+    r.exposure = 0.;
+    assert!((match_ev(&img, &r, area, goal).unwrap() - 0.6).abs() < 0.03);
+}
+
 fn neutral(src: &Linear) -> Option<(f32, f32)> {
     let mut points = Vec::new();
     for p in src
@@ -163,6 +246,15 @@ impl develop::Editor {
                 values,
             }));
         }
+        if let Some(target) = self.named.target {
+            ui.horizontal_wrapped(|ui| {
+                ui.small(format!("Luminance target · {:.1}%", target * 100.));
+                if ui.small_button("Forget").clicked() {
+                    self.named.target = None;
+                }
+            });
+        }
+        let mut sample = None;
         if let Some(cache) = &self.state.pin_cache {
             for (i, &(before, after)) in cache.values.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -171,6 +263,10 @@ impl develop::Editor {
                         remove = Some(i);
                     }
                     ui.small("Before → After");
+                });
+                ui.horizontal_wrapped(|ui|{
+                    if ui.small_button("Set brightness target").on_hover_text("Use an even 11×11 midtone patch. Step to another frame and place a pin on the same surface.").clicked(){sample=Some((i,None));}
+                    if let Some(target)=self.named.target && ui.small_button("Match exposure").on_hover_text("Change exposure by up to two stops. Check highlights. Undo with Ctrl+Z.").clicked(){sample=Some((i,Some(target)));}
                 });
                 let fmt = |[r, g, b]: [u8; 3]| format!("{r} {g} {b}");
                 let fmtlab = |v| {
@@ -182,6 +278,31 @@ impl develop::Editor {
                     .on_hover_text(
                         "D65 • Before uses the current camera decode with geometry and optics",
                     );
+            }
+        }
+        if let Some((i, target)) = sample {
+            let area = patch_area(src, &self.recipe, self.roll.pins[i]);
+            let current = patch(&develop::native_tile(src, self.recipe.clone(), area), true);
+            match current {
+                Err(e) => self.status = e.into(),
+                Ok(y) => {
+                    if let Some(goal) = target {
+                        match match_ev(src, &self.recipe, area, goal) {
+                            Ok(ev) => {
+                                self.status = format!(
+                                    "Matched {:+.2} EV · check highlight clipping",
+                                    ev - self.recipe.exposure
+                                );
+                                self.recipe.exposure = ev;
+                                self.clipping[1] = true;
+                            }
+                            Err(e) => self.status = e.into(),
+                        }
+                    } else {
+                        self.named.target = Some(y);
+                        self.status = "Brightness target saved for this editing session".into();
+                    }
+                }
             }
         }
         if let Some(i) = remove {

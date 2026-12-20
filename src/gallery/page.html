@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Photographs</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#242628;background:#f8f6f1;font:16px/1.5 system-ui,sans-serif;--accent:#81442e;--bar:#fff}
+body.dark{color:#faf9f7;background:#111417;--bar:#22272a;--accent:#ffc0a5}
+header{margin:auto;max-width:1300px;display:grid;grid-template-columns:3fr 4fr;align-items:center;gap:4vw;padding:4vw}
+header img{width:100%;max-height:70vh;object-fit:contain}
+h1{font:normal clamp(2.1rem,5vw,5rem)/1.07 Georgia,serif;margin:18px 0;letter-spacing:-.03em;overflow-wrap:anywhere}
+small{font-size:.77rem;letter-spacing:.11em;text-transform:uppercase;color:var(--accent)}
+button,a{display:inline-block;background:transparent;color:inherit;font:inherit;border:1px solid #8888;border-radius:22px;padding:8px 15px;cursor:pointer;text-decoration:none}
+button:hover,a:hover,button[aria-pressed=true]{color:var(--bar);background:var(--accent)}
+nav,footer{padding:14px 3vw;background:var(--bar);display:flex;align-items:center;gap:10px;justify-content:center;flex-wrap:wrap}
+nav{position:sticky;top:0;z-index:1}
+main{padding:3vw;display:grid;gap:3vw 1.5vw;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr))}
+figure{margin:0}figure img{display:block;width:100%;height:clamp(200px,24vw,480px);object-fit:contain;cursor:zoom-in;background:#8881}
+.story main{display:block;max-width:1200px;margin:auto}.story figure img{height:auto;max-height:90vh}.story figure{margin-bottom:5vh}
+.sheet main{grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr))}.sheet figure img{height:180px}
+figcaption{display:flex;align-items:center;justify-content:space-between;padding-top:10px;gap:5px}
+dialog{background:#121416;color:#fff;border:0;width:100%;max-width:100%;max-height:100%;height:100%;padding:12px;--accent:#f3bea8;--bar:#222}
+dialog img{width:100%;height:69vh;object-fit:contain}
+dialog article{display:flex;gap:6px;align-items:center;justify-content:center;flex-wrap:wrap}
+input,textarea{font:inherit;padding:10px;max-width:100%}textarea{width:100%;height:7em}
+#out{margin:1em auto;text-align:center;max-width:650px;padding:1em}
+[hidden]{display:none!important}
+@media(max-width:680px){header{display:block}header img{margin-top:20px;max-height:48vh}nav{gap:4px;padding:6px}button,a{padding:8px 11px}dialog img{height:58vh}figure img{height:auto;max-height:70vh}}
+</style>
+<header><div><img hidden id="logo" alt="Logo" style="max-width:180px;max-height:70px"><small id="artist"></small><h1 id="title"></h1><p id="subtitle"></p><a id="email">Contact photographer</a></div><img id="hero" alt="Cover"></header>
+<nav id="bar"></nav><section id="out" hidden><strong>Send your choices to the photographer</strong><p>Download and send the file or copy the text below. Nothing is submitted automatically.</p><textarea id="choices" readonly></textarea><button id="copy">Copy choices</button> <a id="save" download="favourites.json">Save file</a></section>
+<main id="photos"></main><footer id="footer"></footer>
+<dialog id="viewer"><img id="big" alt="Full preview"><article id="buttons"></article></dialog>
+<script>
+'use strict';
+const data=GALLERY_DATA, $=id=>document.getElementById(id), picks=new Map(), key='fbg:'+data.project;
+let only=false,current=0,url,items=[],start=0;
+function element(parent,type,text){const e=document.createElement(type);e.textContent=text;parent.append(e);return e}
+function button(parent,text,fn,selected){let e=element(parent,'button',text);e.onclick=fn;if(selected!==undefined)e.setAttribute('aria-pressed',selected);return e}
+function link(parent,text,path){const a=element(parent,'a',text);a.href=path;a.download=path}
+document.body.className=data.style;if(data.logo){$('logo').src='brand.png';$('logo').hidden=false;}
+document.title=$('title').textContent=data.title;
+$('artist').textContent=data.artist;
+$('email').hidden=!data.email;
+$('email').href='mailto:'+encodeURIComponent(data.email).replace('%40','@');
+$('hero').src=data.hero;
+$('subtitle').textContent=data.photos.length+' photographs · '+(data.proof?'Choose your favourites and send your shortlist. Send before leaving. Use Remember only on your own device.':data.delivery?'Your finished photographs':'Portfolio');
+$('footer').textContent=data.artist;
+let remember=false;
+if(data.proof){
+ const valid=new Set(data.photos.map(p=>p.id));
+ try{const local=localStorage.getItem(key);remember=local!==null;
+ for(const [id,note] of JSON.parse(local||'[]'))if(typeof note==='string'&&valid.has(id))picks.set(id,note)}catch{}
+}
+function save(){try{if(remember)localStorage.setItem(key,JSON.stringify([...picks]));else localStorage.removeItem(key)}catch{if(remember){remember=false;alert('Browser storage unavailable. Send choices before closing.')}}$('out').hidden=true}
+function share(){
+ $('copy').textContent='Copy choices';
+ const content=JSON.stringify({project:data.project,revision:data.revision,picks:Object.fromEntries(picks)});
+ $('out').hidden=false;$('choices').value=content;
+ if(url)URL.revokeObjectURL(url);
+ $('save').href=url=URL.createObjectURL(new Blob([content],{type:'application/json'}));
+ $('out').scrollIntoView({block:'center'});
+}
+$('copy').onclick=async()=>{try{await navigator.clipboard.writeText($('choices').value);$('copy').textContent='Copied'}catch{$('choices').select()}};
+function action(parent,p){
+ if(data.proof)button(parent,picks.has(p.id)?'♥ Chosen':'♡ Choose',()=>{
+ const y=scrollY;
+ if(picks.has(p.id)){if(picks.get(p.id)&&!confirm('Remove this photo and note?'))return;picks.delete(p.id)}
+ else if(data.limit&&picks.size>=data.limit)return alert('Selection limit reached.');
+ else picks.set(p.id,'');
+ save();draw();scrollTo(0,y);
+ if($('viewer').open){if(items.includes(p))openPhoto(items.indexOf(p));else $('viewer').close()}
+ },picks.has(p.id));
+ if(data.individual)link(parent,'Download',p.full)
+}
+function draw(){
+ const nav=$('bar'),main=$('photos');
+ nav.replaceChildren();main.replaceChildren();
+ if(data.proof){
+ element(nav,'span',picks.size+(data.limit?' / '+data.limit:'')+' chosen');
+ button(nav,only?'Show all':'Favourites',()=>{only=!only;draw()},only);
+ button(nav,remember?'Forget on device':'Remember',()=>{remember=!remember;save();draw()},remember);
+ button(nav,'Send list',()=>picks.size?share():alert('Choose a photograph first.'));
+ }
+ for(const z of data.parts)link(nav,z,z);
+ nav.hidden=!nav.childElementCount;
+ items=data.photos.filter(p=>!only||picks.has(p.id));
+ if(!items.length)element(main,'p','No favourites yet. Show all and choose a photograph.');
+ items.forEach((p,i)=>{
+ const f=element(main,'figure',''),img=element(f,'img','');
+ img.loading='lazy';img.src=data.style.includes('story')?p.preview:p.thumb;
+ img.alt='Photograph '+p.id;img.tabIndex=0;img.onclick=()=>openPhoto(i);img.onkeydown=e=>{if(e.key==='Enter')openPhoto(i)};
+ const caption=element(f,'figcaption',p.id);action(caption,p)
+ })
+}
+function openPhoto(i){
+ current=(i+items.length)%items.length;const p=items[current],buttons=$('buttons');
+ $('big').src=p.preview;buttons.replaceChildren();
+ button(buttons,'←',()=>openPhoto(current-1));element(buttons,'span',p.id);button(buttons,'→',()=>openPhoto(current+1));action(buttons,p);
+ if(picks.has(p.id)){
+ const note=element(buttons,'input','');note.placeholder='Retouching note';note.maxLength=500;note.value=picks.get(p.id);
+ note.oninput=()=>{picks.set(p.id,note.value);save()}
+ }
+ button(buttons,'Close',()=>$('viewer').close());
+ if(!$('viewer').open)$('viewer').showModal()
+}
+$('viewer').onkeydown=e=>{if(e.target.tagName==='INPUT')return;if(e.key==='ArrowRight')openPhoto(current+1);if(e.key==='ArrowLeft')openPhoto(current-1)};
+$('big').ontouchstart=e=>start=e.touches[0].clientX;
+$('big').ontouchend=e=>{const d=start-e.changedTouches[0].clientX;if(Math.abs(d)>50)openPhoto(current+Math.sign(d))};
+draw();
+// The file-only preview embeds a second copy at a real mobile viewport width.
+if(typeof location!=='undefined' && location.protocol==='file:' && window.self===window.top){
+ const btn=button($('footer'),'Preview phone width',()=>{
+ const modal=element(document.body,'dialog','');
+ button(modal,'Close preview',()=>{modal.close();modal.remove()});
+ const frame=element(modal,'iframe','');
+ frame.title='Mobile preview';
+ frame.style.cssText='max-width:100%;width:390px;height:85vh;display:block;margin:auto;border:0';
+ frame.src='index.html';modal.showModal()
+ });
+}
+</script></html>

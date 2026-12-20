@@ -3,6 +3,7 @@
 use super::{Advanced, Finish, Mask, Spot};
 #[derive(PartialEq)]
 pub(crate) struct Compact {
+    depth: super::depth::Map,
     curves: [[i16; 9]; 4],
     mixer: [[i8; 3]; 8],
     grade: [[i16; 2]; 3],
@@ -26,6 +27,7 @@ fn sparse<T: Default + PartialEq>(values: impl Iterator<Item = T>) -> Box<[(usiz
 impl From<Advanced> for Compact {
     fn from(a: Advanced) -> Self {
         let Advanced {
+            depth,
             curves,
             mixer,
             grade,
@@ -41,6 +43,7 @@ impl From<Advanced> for Compact {
             spots,
         } = a;
         Self {
+            depth,
             curves,
             mixer,
             grade,
@@ -59,6 +62,7 @@ impl From<Advanced> for Compact {
 impl Compact {
     pub(crate) fn expand(&self) -> Advanced {
         let mut a = Advanced {
+            depth: self.depth.clone(),
             curves: self.curves,
             mixer: self.mixer,
             grade: self.grade,

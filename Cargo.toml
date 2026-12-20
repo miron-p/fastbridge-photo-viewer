@@ -1,6 +1,6 @@
 [package]
 name = "fastbridge"
-version = "1.8.1"
+version = "1.9.0"
 description = "A fast desktop photo viewer, built with Rust."
 license = "MIT"
 repository = "https://github.com/miron-p/fastbridge-photo-viewer"
@@ -24,7 +24,7 @@ kamadak-exif = "0.6"
 eframe = { version = "0.31.1", default-features = false, features = ["accesskit","default_fonts", "wgpu", "x11", "wayland"] }
 wgpu = "24"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff","webp"] }
-heic-decoder = { version = "0.1.1", default-features = false }
+heic-decoder = { version = "0.1.1", default-features = false, features = ["internals"] }
 avif-decode = { version = "3.0.0", default-features = false }
 
 [profile.dev]

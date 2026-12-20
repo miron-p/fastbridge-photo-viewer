@@ -138,7 +138,13 @@ impl<'a> LinearMasks<'a> {
                 let group = overlay_group(&r.advanced, i, false);
                 let fields = group
                     .iter()
-                    .map(|mask| selection::prepare(mask, Some(src)))
+                    .map(|mask| {
+                        if mask.kind == Kind::Depth {
+                            r.advanced.depth.field(mask)
+                        } else {
+                            selection::prepare(mask, Some(src))
+                        }
+                    })
                     .collect();
                 let ev = (m.exposure as f32 / 100.).exp2();
                 let warm = (m.light[3] as f32 / 150.).exp2();

@@ -469,6 +469,7 @@ impl develop::Editor {
                         &mut self.recipe,
                         &mut self.state.advanced_ui,
                         &self.hist,
+                        &self.file,
                     ),
                 });
             }
@@ -575,6 +576,7 @@ impl develop::Editor {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().button_padding.x = 4.;
             ui.add_enabled_ui(ready, |ui| self.recipe_menu(ui));
+            self.state.quick.menu(ui);
             ui.selectable_value(&mut self.state.tab, 1, "Versions");
             if self.state.proof.ui(ui) {
                 self.invalidate_display();
@@ -622,10 +624,14 @@ impl develop::Editor {
                 }
             });
         }
-        if self.sync_count > 0 && self.sync.contains(&true) {
+        if self.sync_count > 0 && self.sync.active() {
             ui.colored_label(
                 crate::accent(),
-                format!("Sync on Done   ·   {} other photos", self.sync_count),
+                format!(
+                    "Sync on Done   ·   {} of {} selected",
+                    self.sync.approved(),
+                    self.sync_count
+                ),
             );
         }
         ui.horizontal_wrapped(|ui| {

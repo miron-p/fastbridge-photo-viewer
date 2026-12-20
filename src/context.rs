@@ -147,6 +147,15 @@ impl Browser {
             self.toggle_compare(ui.ctx());
         }
         ui.separator();
+        if action(ui, self.is_edited(&path), "Copy editing settings", "") {
+            self.copied = self.store.edits.get(&path);
+        }
+        if action(ui, self.copied.is_some(), "Paste editing settings…", "") {
+            self.paste_plan = Some(Box::new(crate::develop::batch::Paste::new(
+                self.copied.clone().unwrap(),
+                self.selection(),
+            )));
+        }
         ui.menu_button("Develop Settings", |ui| self.recipe_menu(ui));
         ui.add_enabled_ui(self.org.ready, |ui| {
             ui.menu_button("Rating", |ui| {

@@ -31,7 +31,7 @@ impl Quad {
         let token = cancel.clone();
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::sync_channel(1);
-        store.edge = 1280;
+        store.edge = if paths.len() > 4 { 512 } else { 1280 };
         std::thread::spawn(move || {
             for (i, p) in paths.into_iter().enumerate() {
                 if speed::cancelled(&token) {
@@ -252,6 +252,7 @@ impl Browser {
 }
 #[derive(Default)]
 pub struct Comparison {
+    survey: Option<Survey>,
     quad: Option<Quad>,
     candidates: Vec<PathBuf>,
     path: Option<PathBuf>,
@@ -638,4 +639,220 @@ impl Browser {
         bench::sample(mode, 0.);
         true
     }
+}
+
+// The survey owns only temporary previews. Excluding a photo never edits it.
+struct Survey {
+    grid: Quad,
+    included: Vec<usize>,
+    removed: Vec<(usize, usize)>,
+    pin: Option<usize>,
+    cursor: usize,
+}
+impl Survey {
+    fn exclude(&mut self) {
+        if self.included.len() > 1 && self.pin != Some(self.included[self.cursor]) {
+            let i = self.included.remove(self.cursor);
+            self.removed.push((self.cursor, i));
+            self.cursor = self.cursor.min(self.included.len() - 1);
+        }
+    }
+    fn restore(&mut self) {
+        if let Some((at, i)) = self.removed.pop() {
+            self.included.insert(at, i);
+            self.cursor = at;
+        }
+    }
+}
+impl Browser {
+    pub fn begin_survey(&mut self, ctx: &egui::Context) {
+        let paths = self.selection();
+        if !(2..=24).contains(&paths.len()) {
+            self.desk.message = "Select 2–24 photographs for Survey".into();
+            return;
+        }
+        let n = paths.len();
+        self.desk.compare = Comparison::default();
+        self.desk.compare.survey = Some(Survey {
+            grid: Quad::new(paths, self.store.clone(), ctx),
+            included: (0..n).collect(),
+            removed: vec![],
+            pin: None,
+            cursor: 0,
+        });
+    }
+    pub fn survey_ui(&mut self, ctx: &egui::Context) -> bool {
+        let Some(s) = self.desk.compare.survey.as_mut() else {
+            return false;
+        };
+        while let Ok((i, result)) = s.grid.rx.try_recv() {
+            let cell = &mut s.grid.cells[i];
+            match result {
+                Ok(img) => cell.texture = Some(colour::Preview::new(ctx, "survey", img)),
+                Err(e) => cell.error = e,
+            }
+        }
+        let mut apply = false;
+        let mut exit = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let count = s.included.len();
+            let cols =
+                ((count as f32 * ui.available_width() / ui.available_height().max(1.) * 0.72)
+                    .sqrt()
+                    .ceil() as usize)
+                    .clamp(1, count);
+            let mut remove = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.heading(format!("Survey   {} / {}", count, s.grid.cells.len()));
+                ui.label("Arrows to move  ·  Delete to hide");
+                remove = ui.button("Hide").clicked();
+                if ui
+                    .add_enabled(!s.removed.is_empty(), egui::Button::new("Restore last"))
+                    .clicked()
+                {
+                    s.restore();
+                }
+                let i = s.included[s.cursor];
+                if ui.selectable_label(s.pin == Some(i), "Pin").clicked() {
+                    s.pin = (s.pin != Some(i)).then_some(i);
+                }
+                apply = ui.button("Select finalists").clicked();
+                exit |= ui.button("Cancel").clicked();
+            });
+            let key = |k| ctx.input(|i| i.key_pressed(k));
+            if key(egui::Key::ArrowRight) {
+                s.cursor = (s.cursor + 1) % s.included.len();
+            }
+            if key(egui::Key::ArrowLeft) {
+                s.cursor = s.cursor.checked_sub(1).unwrap_or(s.included.len() - 1);
+            }
+            if key(egui::Key::ArrowUp) {
+                s.cursor = s.cursor.saturating_sub(cols);
+            }
+            if key(egui::Key::ArrowDown) {
+                s.cursor = (s.cursor + cols).min(s.included.len() - 1);
+            }
+            if key(egui::Key::Backspace) {
+                s.restore();
+            }
+            let area = ui.available_rect_before_wrap();
+            let step = area.size() / vec2(cols as f32, s.included.len().div_ceil(cols) as f32);
+            for (j, &i) in s.included.iter().enumerate() {
+                let cell = &mut s.grid.cells[i];
+                let r = Rect::from_min_size(
+                    area.min + step * vec2((j % cols) as f32, (j / cols) as f32),
+                    step,
+                )
+                .shrink(3.);
+                if r.width() < 12. || r.height() < 12. {
+                    continue;
+                }
+                let p = ui.painter_at(r);
+                let hide = Rect::from_min_size(r.right_top() - vec2(36., 0.), vec2(36., 36.));
+                if ui
+                    .interact(r, ui.id().with(i), egui::Sense::click())
+                    .clicked()
+                {
+                    s.cursor = j;
+                }
+                if let Some(t) = &mut cell.texture {
+                    let t = t.get();
+                    let dim = t.size_vec2();
+                    let extent = dim * (r.width() / dim.x).min(r.height() / dim.y);
+                    p.image(
+                        t.id(),
+                        Rect::from_center_size(r.center(), extent),
+                        Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
+                        C::WHITE,
+                    );
+                } else {
+                    p.text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        if cell.error.is_empty() {
+                            "Loading…"
+                        } else {
+                            "Unavailable"
+                        },
+                        egui::FontId::default(),
+                        muted(),
+                    );
+                }
+                p.rect_filled(
+                    Rect::from_min_size(r.left_bottom() - vec2(0., 22.), vec2(r.width(), 22.)),
+                    0.,
+                    C::from_black_alpha(180),
+                );
+                p.text(
+                    r.left_bottom() + vec2(6., -4.),
+                    egui::Align2::LEFT_BOTTOM,
+                    name(&cell.path),
+                    egui::FontId::default(),
+                    C::WHITE,
+                );
+                if s.cursor == j {
+                    p.rect_stroke(r, 2., (2., accent()), egui::StrokeKind::Inside);
+                }
+                if s.pin == Some(i) {
+                    p.text(
+                        r.right_top(),
+                        egui::Align2::RIGHT_TOP,
+                        "Pinned",
+                        egui::FontId::proportional(14.),
+                        accent(),
+                    );
+                } else if ui
+                    .put(hide, egui::Button::new("−"))
+                    .on_hover_text("Hide from Survey only")
+                    .clicked()
+                {
+                    remove = true;
+                    s.cursor = j;
+                }
+            }
+            if remove || key(egui::Key::Delete) {
+                s.exclude();
+                ctx.request_repaint();
+            }
+        });
+        if exit || apply {
+            let s = self.desk.compare.survey.take().unwrap();
+            if apply && !exit {
+                let chosen: Vec<_> = s
+                    .included
+                    .iter()
+                    .map(|&i| s.grid.cells[i].path.clone())
+                    .filter(|p| self.paths.contains(p))
+                    .collect();
+                if let Some(index) = chosen
+                    .first()
+                    .and_then(|v| self.paths.iter().position(|p| p == v))
+                {
+                    self.select(index);
+                    self.desk.first = chosen.first().cloned();
+                    self.desk.multi = chosen.into_iter().collect();
+                    self.nav.focus = false;
+                }
+            }
+            ctx.request_repaint();
+        }
+        true
+    }
+}
+#[test]
+fn survey_removal_is_reversible() {
+    let mut s = Survey {
+        grid: Quad::new(vec![], speed::Store::new(), &egui::Context::default()),
+        included: vec![0, 1, 2],
+        removed: vec![],
+        pin: Some(0),
+        cursor: 0,
+    };
+    s.exclude();
+    assert!(s.removed.is_empty());
+    s.cursor = 1;
+    s.exclude();
+    assert_eq!(s.included, [0, 2]);
+    s.restore();
+    assert_eq!(s.included, [0, 1, 2]);
 }

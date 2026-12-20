@@ -6,6 +6,9 @@ mod export_sources;
 mod sheet;
 #[path = "watermark.rs"]
 mod watermark;
+pub(crate) fn gallery_mark(text: &str, w: u32, h: u32) -> Result<image::RgbaImage> {
+    watermark::lettering(text, w, h, false)
+}
 #[path = "workflows.rs"]
 mod workflows;
 use crate::develop::{Linear, Recipe};
@@ -1375,6 +1378,32 @@ pub struct Dialog {
     last: Option<PathBuf>,
 }
 impl Dialog {
+    pub(crate) fn open_version(&mut self, prefs: &Defaults, file: &Path, name: &str, print: bool) {
+        self.open(prefs);
+        if print {
+            self.settings = Defaults {
+                format: Format::Tiff,
+                suffix: "-print".into(),
+                ..Default::default()
+            };
+        }
+        let title: String = name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.custom = format!(
+            "{}-{title}",
+            file.file_stem().unwrap_or_default().to_string_lossy()
+        );
+        self.notice = format!("Named version · {name}");
+    }
+
     pub fn visible(&self) -> bool {
         self.visible
     }

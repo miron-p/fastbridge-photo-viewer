@@ -127,6 +127,8 @@ pub struct CameraPrefs {
     pub loupe_size: u32,
     pub split_loupe: bool,
     pub focus_strength: u8,
+    pub pen_pressure: bool,
+    pub mask_overlay: usize,
     pub show_detail: bool,
     pub show_optics: bool,
     pub show_grid: bool,
@@ -146,6 +148,8 @@ impl Default for CameraPrefs {
             loupe_size: 300,
             split_loupe: false,
             focus_strength: 60,
+            pen_pressure: false,
+            mask_overlay: 0,
             show_detail: false,
             show_optics: false,
             show_grid: false,
@@ -234,7 +238,7 @@ pub struct Desk {
     pub popup: context::ImageMenu,
     pub multi: BTreeSet<PathBuf>,
     pub anchor: Option<usize>,
-    first: Option<PathBuf>,
+    pub(crate) first: Option<PathBuf>,
     pub hidden: bool,
     pub return_focus: bool,
     pub panel_key: bool,
@@ -927,6 +931,9 @@ impl Browser {
                         if command(ui, "Check Duplicates and Previews…", "") {
                             self.ingest.open(true);
                         }
+                        if command(ui, "Web Gallery and Client Proofs…", "") {
+                            self.gallery = Some(Box::new(gallery::Dialog::new(self.selection())));
+                        }
                         if command(ui, "Export…", "Ctrl+S") {
                             self.start_output();
                         }
@@ -1013,6 +1020,12 @@ impl Browser {
                         if command(ui, "Review Mode", "Ctrl+B") {
                             self.nav.focus = true;
                             self.desk.compare = Default::default();
+                        }
+                        if command(ui, "Survey selection…", "") {
+                            self.begin_survey(ctx);
+                        }
+                        if command(ui, "Paint keywords…", "") {
+                            self.begin_paint();
                         }
                         if command(ui, "Compare", "") {
                             self.toggle_compare(ctx);
@@ -1710,7 +1723,7 @@ impl Browser {
                         }
                         if show(
                             4,
-                            "camera raw develop editor gpu acceleration clipping shadow highlight adaptive preview resolution quality slider focus peaking sensitivity jpeg heic avif tiff loupe alt option whites blacks shadows highlights clipping optics geometry grid detail sharpening noise reduction lens correction",
+                            "camera raw develop editor gpu acceleration clipping shadow highlight adaptive preview resolution quality slider focus peaking sensitivity pen pressure brush jpeg heic avif tiff loupe alt option whites blacks shadows highlights clipping optics geometry grid detail sharpening noise reduction lens correction",
                         ) {
                             ui.heading("Camera Raw");
                             ui.small(
@@ -1746,6 +1759,14 @@ impl Browser {
                                 egui::Slider::new(&mut p.camera.focus_strength, 0..=100)
                                     .text("Focus peaking sensitivity"),
                             );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Mask overlay");
+                                for (i, label) in ["Red", "Blue", "Off", "Edges"].iter().enumerate()
+                                {
+                                    ui.selectable_value(&mut p.camera.mask_overlay, i, *label);
+                                }
+                            });
+                            ui.checkbox(&mut p.camera.pen_pressure, "Use pen pressure for brushes");
                             ui.checkbox(&mut p.camera.show_grid, "Show alignment grid on open");
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Expand on open");

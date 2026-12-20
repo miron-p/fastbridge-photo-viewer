@@ -22,10 +22,6 @@ pub struct Session {
     pub(crate) draft_history: VecDeque<(PathBuf, usize)>,
     pub pins: Vec<[f32; 2]>,
     pub hidden: bool,
-    pub snapshots: BTreeMap<String, Recipe>,
-    pub title: String,
-    pub loaded: bool,
-    pub(crate) snapshot_error: Option<String>,
 }
 impl Session {
     // Limit only the history of inactive photos. Never evict unsaved edits or pins.
@@ -55,7 +51,11 @@ impl Browser {
         let Some(e) = self.editor.as_mut() else {
             return;
         };
-        if e.output.visible() || e.finishing || e.state.framing.is_some() {
+        if e.named.branch.is_some()
+            || e.output.visible()
+            || e.finishing
+            || e.state.framing.is_some()
+        {
             return;
         }
         let i = if self.paths.get(self.selected) == Some(&e.file) {
@@ -356,6 +356,9 @@ impl Browser {
         new.show_grid = e.show_grid;
         new.alt_preview = e.alt_preview;
         new.clipping = e.clipping;
+        new.copied = e.copied.take();
+        new.named.reference = e.named.reference.take();
+        new.named.target = e.named.target;
         new.state.inherit_panels(&mut e.state);
         self.editor = Some(new);
         ctx.request_repaint();
@@ -364,86 +367,15 @@ impl Browser {
 
 impl Editor {
     pub fn snapshot_controls(&mut self, ui: &mut egui::Ui) {
-        let key = format!("snapshot08/{:?}/{:?}", catalog::key(&self.file), self.stamp);
-        if !self.roll.loaded {
-            self.roll.loaded = true;
-            let snapshots = desk::db()
-                .and_then(|db| desk::get::<BTreeMap<String, Recipe>>(&db, &key))
-                .and_then(|m| {
-                    for r in m.values() {
-                        r.check_ranges()?;
-                    }
-                    Ok(m)
-                });
-            match snapshots {
-                Ok(m) => {
-                    self.roll.snapshots = m;
-                    self.roll.snapshot_error = None;
-                }
-                Err(e) => self.roll.snapshot_error = Some(e),
-            }
-        }
-        ui.strong("Snapshots");
-        if let Some(e) = &self.roll.snapshot_error {
-            ui.label(format!("Cannot read snapshots. Originals retained. {e}"));
-            return;
-        }
-        let mut changed = false;
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.roll.title)
-                    .hint_text("Snapshot name")
-                    .desired_width(140.)
-                    .char_limit(64),
-            );
-            let name = self.roll.title.trim();
-            if ui
-                .add_enabled(
-                    !name.is_empty()
-                        && self.roll.snapshots.len() < 32
-                        && !self.roll.snapshots.contains_key(name),
-                    egui::Button::new("Save now"),
-                )
-                .on_hover_text("Saved independently of Done and Cancel")
-                .clicked()
-            {
-                self.roll
-                    .snapshots
-                    .insert(name.to_owned(), self.recipe.clone());
-                self.roll.title.clear();
-                changed = true;
-            }
-        });
-        let mut remove = None;
-        for (k, v) in &self.roll.snapshots {
-            ui.horizontal(|ui| {
-                if ui.selectable_label(self.recipe == *v, k).clicked()
-                    && let Ok(valid) = v.clone().validate()
-                {
-                    self.recipe = valid;
-                    self.before = false;
-                }
-                if ui
-                    .small_button("×")
-                    .on_hover_text("Remove snapshot")
-                    .clicked()
-                {
-                    remove = Some(k.clone());
-                }
-            });
-        }
-        if let Some(k) = remove {
-            self.roll.snapshots.remove(&k);
-            changed = true;
-        }
-        if changed
-            && let Err(e) = desk::db().and_then(|c| desk::put(&c, &key, &self.roll.snapshots))
-        {
-            self.status = e;
-            self.roll.loaded = false;
-        }
+        self.named_controls(ui);
         ui.collapsing("Edit history", |ui| {
             for (i, r) in self.state.undo.iter().enumerate().rev() {
+                if ui
+                    .small_button(format!("Set step {} as Before", i + 1))
+                    .clicked()
+                {
+                    self.named.set_before(format!("Step {}", i + 1), r.clone());
+                }
                 if ui
                     .button(format!(
                         "Step {}  ·  EV {:+.2}   Angle {:+.2}°",

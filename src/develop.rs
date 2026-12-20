@@ -1,5 +1,7 @@
 //! CPU reference renderer. Pixels remain linear through geometry and tone mapping.
+pub(crate) mod batch;
 mod process;
+pub(crate) mod versions;
 use super::*;
 use image::{ImageBuffer, Rgb};
 use rusqlite::OptionalExtension;
@@ -510,16 +512,24 @@ impl Browser {
                 egui::Button::new("Paste Develop Settings"),
             )
             .clicked();
+        if ui.button("Undo last settings batch").clicked() {
+            self.request_restore();
+            ui.close_menu();
+        }
+        if paste {
+            self.paste_plan = Some(Box::new(batch::Paste::new(
+                self.copied.clone().unwrap(),
+                self.selection(),
+            )));
+            ui.close_menu();
+            return;
+        }
         let reset = ui
             .button("Clear Develop Settings")
             .on_hover_text("Keeps earlier versions in the local catalog")
             .clicked();
-        if paste || reset {
-            let recipe = if paste {
-                self.copied.clone().unwrap_or_default()
-            } else {
-                Recipe::default()
-            };
+        if reset {
+            let recipe = Recipe::default();
             let selection = self.selection();
             let res = (|| -> Result<()> {
                 let mut c = desk::db()?;
@@ -691,7 +701,10 @@ impl Browser {
             &self.desk.camera,
             &self.desk.output_defaults,
         ) {
-            Ok(e) => self.editor = Some(e),
+            Ok(mut e) => {
+                e.copied = self.copied.clone();
+                self.editor = Some(e)
+            }
             Err(e) => self.desk.message = e,
         }
     }
@@ -1121,6 +1134,7 @@ pub(crate) fn export_tagged(
 
 #[derive(Clone, PartialEq)]
 struct Request {
+    baseline: Option<Arc<Recipe>>,
     split: bool,
     recipe: Recipe,
     clip: [bool; 2],
@@ -1175,8 +1189,12 @@ pub struct Editor {
     pub gpu: bool,
     pub gpu_available: bool,
     pub versions: Vec<Recipe>,
+    pub(crate) named: versions::Named,
     pub sync_count: usize,
-    pub sync: [bool; 6],
+    pub(crate) sync: batch::Plan,
+    pub(crate) sync_from: Option<Box<Recipe>>,
+    pub(crate) copied: Option<Recipe>,
+    pub(crate) single_paste: Option<Box<batch::Plan>>,
     pub dimensions: [u32; 2],
     pub region: Option<[u32; 4]>,
     pub detail: Option<([u32; 4], egui::TextureHandle)>,
@@ -1340,7 +1358,11 @@ fn worker(
             Job::Detail(q, area) => {
                 let mut img = native_tile(&src, q.recipe.clone(), area);
                 if q.split {
-                    let base = Recipe::default()
+                    let base = q
+                        .baseline
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_default()
                         .merge(q.recipe.clone(), [false, false, true, true, false, false]);
                     let before = native_tile(&src, base, area);
                     for (x, y, p) in img.enumerate_pixels_mut() {
@@ -1415,6 +1437,8 @@ impl Editor {
                 state.compact = prefs.compact;
                 state.split_loupe = prefs.split_loupe;
                 state.focus_strength = prefs.focus_strength.min(100);
+                state.advanced_ui.pen_pressure = prefs.pen_pressure;
+                state.advanced_ui.overlay = prefs.mask_overlay.min(3);
                 state
             },
             stamp: s,
@@ -1427,9 +1451,13 @@ impl Editor {
             gpu: false,
             gpu_available: false,
             versions: rec.history,
+            named: versions::Named::new(),
             sync_count: others.len(),
             others,
-            sync: [false; 6],
+            sync: Default::default(),
+            sync_from: None,
+            copied: None,
+            single_paste: None,
             dimensions: [0; 2],
             region: None,
             detail: None,
@@ -1481,8 +1509,8 @@ impl Editor {
     pub fn changed_paths(&self) -> Vec<PathBuf> {
         let mut paths = vec![self.file.clone()];
         paths.extend(self.roll.drafts.keys().cloned());
-        if self.sync.contains(&true) {
-            paths.extend(self.others.iter().cloned());
+        if self.sync.active() {
+            paths.extend(self.sync.approved_paths());
         }
         paths
     }
@@ -1498,7 +1526,11 @@ impl Editor {
             }
         }
         persist(&tx, &self.file, self.stamp, self.recipe.clone())?;
-        sync_to(&tx, &self.others, self.recipe.clone(), self.sync)?;
+        self.sync.apply(
+            &tx,
+            &self.others,
+            self.sync_from.as_deref().unwrap_or(&self.recipe),
+        )?;
         tx.commit().map_err(err)?;
         self.saved = true;
         Ok(())
@@ -1577,7 +1609,7 @@ impl Editor {
     }
     fn current(&self) -> Recipe {
         if self.before {
-            Recipe::default()
+            self.named.baseline.as_deref().cloned().unwrap_or_default()
         } else {
             self.recipe.clone()
         }
@@ -1674,6 +1706,7 @@ impl Editor {
                 Ok(Reply::Detail(q, area, img)) => {
                     self.busy = false;
                     if self.region == Some(area)
+                        && q.baseline == self.named.baseline
                         && q.split == (self.state.compare_loupe() && !self.before)
                         && self.current() == q.recipe
                         && self.clipping == q.clip
@@ -1727,21 +1760,30 @@ impl Editor {
                 }
             });
         }
+        let export = self.named.export.as_ref().unwrap_or(&self.recipe);
         self.output.ui(
             ctx,
             &self.file,
-            &self.others,
-            self.recipe.clone(),
+            if self.named.export.is_some() {
+                &[]
+            } else {
+                &self.others
+            },
+            export.clone(),
             &mut self.status,
             self.original.as_ref().filter(|_| {
-                self.sensor_settings == decode::RawSettings::from(&self.recipe)
+                self.sensor_settings == decode::RawSettings::from(export)
                     || !decode::raw(&self.file)
             }),
         );
+        if !self.output.visible() {
+            self.named.export = None;
+        }
         self.exporting = self.output.busy();
         let recipe = self.current();
         let changed = self.last.as_ref().is_none_or(|q| {
             q.recipe != recipe
+                || (q.split && q.baseline != self.named.baseline)
                 || q.clip != self.clipping
                 || q.diagnostic != self.diagnostic
                 || q.split != (self.state.compare_loupe() && !self.before)
@@ -1753,6 +1795,7 @@ impl Editor {
         if !self.busy && !self.exporting && !self.failed && self.ready {
             let held = ctx.input(|i| i.pointer.primary_down());
             let q = Request {
+                baseline: self.named.baseline.clone(),
                 split: self.state.compare_loupe() && !self.before,
                 recipe,
                 clip: self.clipping,
@@ -1794,6 +1837,9 @@ fn read_portable(path: &Path) -> Result<Recipe> {
         return Err("Settings file too large".into());
     }
     let v: Portable = serde_json::from_slice(&data).map_err(err)?;
+    if v.settings.advanced.uses_depth() {
+        return Err("Use a photo-specific named version for depth edits.".into());
+    }
     if !(1..=CURRENT_RECIPE).contains(&v.grainstride) {
         return Err("Unsupported settings version".into());
     }
@@ -1803,6 +1849,9 @@ fn read_portable(path: &Path) -> Result<Recipe> {
     v.settings.validate()
 }
 fn write_portable(path: &Path, r: Recipe) -> Result<()> {
+    if r.advanced.uses_depth() {
+        return Err("Use a photo-specific named version for depth edits.".into());
+    }
     if decode::extension(path) != "json" {
         return Err("Choose a new JSON filename".into());
     }

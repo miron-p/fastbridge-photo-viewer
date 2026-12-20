@@ -97,7 +97,7 @@ for dest in ["ProgramMenuFolder", "DesktopFolder"]:
     add(exe, "Shortcut", Id="Launch"+dest, Directory=dest, Name=NAME, WorkingDirectory="INSTALLDIR",
         Icon="App.ico", Description="A fast desktop photo viewer, built with Rust.")
 for path in ["target/release/libraw.dll","LICENSE","README.md","NOTICES.md","HISTORY.md","RECOVERY.md",
-             "EDITING.md","MASKS-1.3.md","PERF-1.3.md","ROADMAP-2.0.md",
+             "WORKFLOW-1.9.md","GALLERIES-1.9.md","DETAIL-1.9.md","VERSIONS-1.9.md","EDITING.md","MASKS-1.3.md","PERF-1.3.md","ROADMAP-2.0.md",
              "BROWSER-1.0.md","COLOUR-1.0.md","EXPORT-1.0.md","IMPORT-1.0.md","MERGE-1.0.md",
              "METADATA-1.0.md","MIGRATION-1.0.md","PLACES-1.0.md",
              "RAW.md","RAW-PLAN.md","RAW-cameras.html","RAW-cameras.csv","raw-compatibility.csv",
@@ -105,7 +105,7 @@ for path in ["target/release/libraw.dll","LICENSE","README.md","NOTICES.md","HIS
     install(main,path)
 traces = component(add(app, "Directory", Id="PerformanceData", Name="tools"))
 folders["CmpPerformanceData"] = "tools/"
-for trace in ["perf13_windows_x64.csv", "perf13_windows_x64_final.csv", "perf13_windows_x64_release.csv", "perf18_windows_x64.csv", "perf181_windows_x64.csv"]:
+for trace in ["perf13_windows_x64.csv", "perf13_windows_x64_final.csv", "perf13_windows_x64_release.csv", "perf18_windows_x64.csv", "perf181_windows_x64.csv", "perf19_windows_x64.csv"]:
     install(traces, Path("tools") / trace)
 deps = component(legal)
 install(deps,OUT/"Cargo.txt")

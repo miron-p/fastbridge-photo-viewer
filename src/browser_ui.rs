@@ -1,7 +1,14 @@
 use super::*;
 use egui::{Align2, FontId, Key, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 use library::{Page, Thumbs};
+#[derive(Default)]
+struct Paint {
+    words: String,
+    remove: bool,
+    touched: Vec<PathBuf>,
+}
 pub struct Navigation {
+    paint: Option<Box<Paint>>,
     pub facts: order::Facts,
     pub fact_cancel: speed::Cancel,
     pub ctx: egui::Context,
@@ -27,6 +34,7 @@ pub struct Navigation {
 impl Navigation {
     pub fn new(ctx: egui::Context) -> Self {
         Self {
+            paint: None,
             facts: Default::default(),
             fact_cancel: Default::default(),
             ctx,
@@ -80,6 +88,7 @@ impl Browser {
         self.desk.restore = Some(scroll);
     }
     pub fn navigate(&mut self, path: PathBuf) {
+        self.nav.paint = None;
         self.desk.restore = None;
         self.desk.scroll = 0.;
         self.desk.clear_folder();
@@ -554,7 +563,38 @@ impl Browser {
     }
 }
 impl Browser {
+    pub fn begin_paint(&mut self) {
+        self.desk.compare = Default::default();
+        self.nav.focus = false;
+        self.desk.maximized = None;
+        self.nav.paint = Some(Box::default());
+        self.desk.tools.drag = None;
+    }
     fn grid(&mut self, ui: &mut Ui) {
+        if let Some(mode) = &mut self.nav.paint {
+            let mut stop = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Keyword painter");
+                ui.add(
+                    egui::TextEdit::singleline(&mut mode.words)
+                        .hint_text("Keywords, separated by commas")
+                        .desired_width(200.)
+                        .char_limit(512),
+                );
+                ui.selectable_value(&mut mode.remove, false, "Add");
+                ui.selectable_value(&mut mode.remove, true, "Remove");
+                ui.label(format!("{} touched", mode.touched.len()));
+                if ui.button("Undo").clicked() {
+                    self.org.undo();
+                }
+                stop = ui.button("Done").clicked() || ui.input(|i| i.key_pressed(Key::Escape));
+            });
+            if stop {
+                self.nav.paint = None;
+            }
+        }
+        let painting = self.nav.paint.is_some();
+
         ui.horizontal(|ui| {
             let heading = ui.label(Text::new("Content").size(14.).strong().color(fg()));
             ui.painter().hline(
@@ -653,7 +693,10 @@ impl Browser {
         let mut request = None;
 
         ui.spacing_mut().item_spacing = vec2(gap, gap);
-        let manual = captions.order.manual() && !touch.multi;
+        let manual = !painting && captions.order.manual() && !touch.multi;
+        if painting {
+            scroll = scroll.drag_to_scroll(false);
+        }
         let mut drop_at = None;
         let painted = scroll.show_rows(ui, h, self.paths.len().div_ceil(columns), |ui, range| {
             for row in range {
@@ -663,7 +706,7 @@ impl Browser {
                         let selected = i == self.selected || self.desk.multi.contains(path);
                         let (r, response) = ui.allocate_exact_size(
                             vec2(w, h),
-                            if manual {
+                            if manual || painting {
                                 Sense::click_and_drag()
                             } else {
                                 Sense::click()
@@ -699,11 +742,39 @@ impl Browser {
                                 }
                             }
                         }
-                        if !touch.multi && (response.clicked() || response.double_clicked()) {
+                        if !touch.multi
+                            && !painting
+                            && (response.clicked() || response.double_clicked())
+                        {
                             clicked = Some((i, response.double_clicked()));
                         }
                         let painter = ui.painter();
-                        let tile_fill = if selected {
+                        let touched = if let Some(mode) = &mut self.nav.paint {
+                            let (pressed, down, at) = ui.input(|i| {
+                                (
+                                    i.pointer.button_pressed(egui::PointerButton::Primary),
+                                    i.pointer.primary_down(),
+                                    i.pointer.interact_pos(),
+                                )
+                            });
+                            if !touch.multi
+                                && !mode.words.trim().is_empty()
+                                && ((response.clicked_by(egui::PointerButton::Primary))
+                                    || ((pressed || !mode.touched.is_empty())
+                                        && down
+                                        && at.is_some_and(|p| r.contains(p))
+                                        && response.contains_pointer()))
+                                && !mode.touched.contains(path)
+                            {
+                                mode.touched.push(path.clone());
+                            }
+                            mode.touched.contains(path)
+                        } else {
+                            false
+                        };
+                        let tile_fill = if touched {
+                            accent()
+                        } else if selected {
                             panel().lerp_to_gamma(accent(), 0.21)
                         } else if response.hovered() {
                             raised()
@@ -886,6 +957,15 @@ impl Browser {
             }
         });
         self.desk.scroll = painted.state.offset.y;
+        if let Some(mode) = &mut self.nav.paint {
+            if touch.multi || !ui.input(|i| i.focused) {
+                mode.touched.clear();
+            } else if !ui.input(|i| i.pointer.primary_down()) && !mode.touched.is_empty() {
+                self.org
+                    .paint_keywords(&mode.touched, &mode.words, mode.remove);
+                mode.touched.clear();
+            }
+        }
         if manual
             && ui.input(|s| s.pointer.any_released())
             && let Some(src) = self.desk.tools.drag.take()

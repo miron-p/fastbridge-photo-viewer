@@ -15,6 +15,7 @@ mod disk;
 mod dock;
 mod endurance;
 mod files;
+mod gallery;
 mod hotkeys;
 mod index;
 mod ingest;
@@ -152,10 +153,12 @@ struct Browser {
     metadata: metadata::Dialog,
     migration: develop::migration::Dialog,
     places: places::Dialog,
+    gallery: Option<Box<gallery::Dialog>>,
     merge: merge::Dialog,
     ingest: ingest::Dialog,
     editor: Option<develop::Editor>,
     copied: Option<develop::Recipe>,
+    paste_plan: Option<Box<develop::batch::Paste>>,
     hist_cache: Option<(u64, f32, develop::Histogram)>,
     desk: desk::Desk,
     org: organize::Organizer,
@@ -221,10 +224,12 @@ impl Browser {
             metadata: Default::default(),
             migration: Default::default(),
             places: Default::default(),
+            gallery: None,
             merge: Default::default(),
             ingest: Default::default(),
             editor: None,
             copied: None,
+            paste_plan: None,
             hist_cache: None,
             desk: Default::default(),
             org: organize::Organizer::new(cc.egui_ctx.clone()),
@@ -680,6 +685,7 @@ impl eframe::App for Browser {
                 let editor_edge = editor.dimensions.into_iter().max().unwrap_or(1);
                 let handoff = Instant::now();
                 let prime = editor.browser_preview(self.store.edge);
+                self.copied = editor.copied.take();
                 self.editor = None;
                 if saved {
                     self.update_saved(&changed);
@@ -848,6 +854,20 @@ impl eframe::App for Browser {
             self.relink.ui(ctx);
             return;
         }
+        if let Some(mut gallery) = self.gallery.take() {
+            self.controls(ctx);
+            self.panels(ctx);
+            if gallery.ui(ctx) {
+                self.gallery = Some(gallery);
+            } else if let Some(picks) = gallery.filter.take() {
+                self.org.filter.clear_criteria();
+                self.org.filter.gallery = Some(picks);
+                self.org.dirty = true;
+                self.desk.multi.clear();
+                ctx.request_repaint();
+            }
+            return;
+        }
         if self.merge.visible {
             self.controls(ctx);
             self.panels(ctx);
@@ -903,6 +923,9 @@ impl eframe::App for Browser {
         self.receive_pages();
         self.update_facts(ctx);
         self.update_catalog(ctx);
+        if self.survey_ui(ctx) || self.paste_ui(ctx) {
+            return;
+        }
         if !self.settings && !self.desk.rename.open {
             self.shortcuts(ctx);
             if !self.settings && !self.desk.rename.open {

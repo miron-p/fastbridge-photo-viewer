@@ -1,0 +1,679 @@
+//! Named versions are durable snapshots, separate from the undo budget.
+//! Save immediately and never replace the photo's working edit during export.
+use super::*;
+use crate::colour::proof::Paper;
+use std::collections::BTreeMap;
+use std::io::Read;
+const MAX: usize = 32;
+const MAX_FILE: usize = 8 << 20;
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Book {
+    items: BTreeMap<String, Recipe>,
+    papers: BTreeMap<String, Paper>,
+}
+
+// Session-independent mismatch guard. Bounded reads avoid hashing an entire RAW.
+fn source_tag(path: &Path, size: u64) -> Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).map_err(err)?;
+    let mut buf = [0u8; 4096];
+    let span = size.saturating_sub(buf.len() as u64);
+    let len = size.min(buf.len() as u64) as usize;
+    let mut tag = size;
+    for offset in [0, span / 2, span] {
+        f.seek(SeekFrom::Start(offset)).map_err(err)?;
+        f.read_exact(&mut buf[..len]).map_err(err)?;
+        tag = buf[..len]
+            .iter()
+            .fold(tag, |a, b| (a ^ *b as u64).wrapping_mul(0x100000001b3));
+    }
+    Ok(tag)
+}
+
+fn valid_name(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 64
+        && !s.chars().any(char::is_control)
+}
+impl Book {
+    fn key(path: &Path, s: Stamp) -> String {
+        format!("snapshot08/{:?}/{s:?}", catalog::key(path))
+    }
+    fn load(c: &rusqlite::Connection, key: &str) -> Result<Self> {
+        let b = Self {
+            items: desk::get(c, key)?,
+            papers: desk::get(c, &format!("proof19/{key}"))?,
+        };
+        b.validate()?;
+        Ok(b)
+    }
+    fn validate(&self) -> Result<()> {
+        if self.items.len() > MAX || self.papers.keys().any(|k| !self.items.contains_key(k)) {
+            return Err("Invalid version list".into());
+        }
+        for (name, r) in &self.items {
+            if !valid_name(name) {
+                return Err("Invalid version name".into());
+            }
+            r.check_ranges()?;
+        }
+        Ok(())
+    }
+    fn commit(&self, prior: &Book, path: &Path, s: Stamp) -> Result<()> {
+        self.validate()?;
+        if stamp(path)? != s {
+            return Err("Photo changed. Reopen before editing versions.".into());
+        }
+        let key = Self::key(path, s);
+        let mut db = desk::db()?;
+        let tx = db.transaction().map_err(err)?;
+        if &Self::load(&tx, &key)? != prior {
+            return Err("Versions changed in another window. Reopen this photo.".into());
+        }
+        desk::put(&tx, &key, &self.items)?;
+        desk::put(&tx, &format!("proof19/{key}"), &self.papers)?;
+        tx.commit().map_err(err)
+    }
+    // Retain a named backup in the same transaction. No silent eviction even
+    // when the user has filled every slot. A print version keeps its profile.
+    fn replace_with_backup(&mut self, name: &str, recipe: Recipe) -> Result<String> {
+        recipe.check_ranges()?;
+        let original = self.items.get(name).ok_or("Unknown paste target")?;
+        if original == &recipe {
+            return Err("Already matches".into());
+        }
+        let stem: String = name.chars().take(42).collect();
+        let backup = (1..=MAX + 1)
+            .map(|i| format!("{stem} · Before paste {i}"))
+            .find(|key| !self.items.contains_key(key))
+            .ok_or("No free backup name")?;
+        self.transfer(name, &backup, false)?;
+        self.items.insert(name.into(), recipe);
+        Ok(backup)
+    }
+    fn transfer(&mut self, old: &str, new: &str, rename: bool) -> Result<()> {
+        if !valid_name(new) || self.items.contains_key(new) {
+            return Err("Enter an unused name first".into());
+        }
+        let r = self.items.get(old).ok_or("Unknown version")?.clone();
+        if !rename && self.items.len() >= MAX {
+            return Err("Maximum 32 versions".into());
+        }
+        self.items.insert(new.into(), r);
+        if let Some(p) = self.papers.get(old).cloned() {
+            self.papers.insert(new.into(), p);
+        }
+        if rename {
+            self.items.remove(old);
+            self.papers.remove(old);
+        }
+        Ok(())
+    }
+    fn write(&self, file: &Path, size: u64) -> Result<()> {
+        self.validate()?;
+        let bytes = serde_json::to_vec(&(1u8, size, self)).map_err(err)?;
+        if bytes.len() > MAX_FILE {
+            return Err("Version bundle exceeds 8 MiB".into());
+        }
+        let mut out = std::fs::File::create_new(file).map_err(err)?;
+        out.write_all(&bytes)
+            .and_then(|_| out.sync_all())
+            .map_err(err)
+    }
+    fn read(file: &Path, size: u64) -> Result<Self> {
+        let mut bytes = Vec::new();
+        std::fs::File::open(file)
+            .map_err(err)?
+            .take(MAX_FILE as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(err)?;
+        if bytes.len() > MAX_FILE {
+            return Err("Version bundle exceeds 8 MiB".into());
+        }
+        // Bound collection cardinality before expanding sparse recipes.
+        let (schema, n, raw): (u8, u64, serde_json::Value) =
+            serde_json::from_slice(&bytes).map_err(err)?;
+        if schema != 1 || n != size {
+            return Err("Different source image or unsupported bundle".into());
+        }
+        for key in ["items", "papers"] {
+            if !raw[key].as_object().is_some_and(|m| m.len() <= MAX) {
+                return Err("Invalid version bundle".into());
+            }
+        }
+        let b: Book = serde_json::from_value(raw).map_err(err)?;
+        b.validate()?;
+        Ok(b)
+    }
+    fn include(&mut self, b: Book) -> Result<()> {
+        if self.items.len() + b.items.len() > MAX
+            || b.items.keys().any(|k| self.items.contains_key(k))
+        {
+            return Err("Name conflict or too many versions. Nothing imported.".into());
+        }
+        self.items.extend(b.items);
+        self.papers.extend(b.papers);
+        Ok(())
+    }
+}
+
+pub(crate) struct Reference {
+    name: String,
+    image: colour::Preview,
+    path: PathBuf,
+    edit: Recipe,
+    zoom: f32,
+}
+pub(crate) struct Branch {
+    name: String,
+    master: Recipe,
+    proof: colour::proof::Proof,
+    undo: Vec<Recipe>,
+    redo: Vec<Recipe>,
+}
+#[derive(Default)]
+pub(crate) struct Named {
+    book: Option<Book>,
+    paste: Option<Box<(String, Recipe, batch::Plan)>>,
+    error: Option<String>,
+    name: String,
+    pub(crate) branch: Option<Branch>,
+    pub(crate) baseline: Option<Arc<Recipe>>,
+    pub(crate) label: String,
+    pub(crate) reference: Option<Reference>,
+    pub(crate) export: Option<Recipe>,
+    pub(crate) target: Option<f32>,
+}
+impl Named {
+    pub(super) fn new() -> Self {
+        Self {
+            label: "Original".into(),
+            ..Default::default()
+        }
+    }
+    pub(crate) fn set_before(&mut self, title: String, recipe: Recipe) {
+        self.label = title;
+        self.baseline = Some(Arc::new(recipe));
+    }
+}
+enum Action {
+    Save(bool),
+    Rename(String, bool),
+    StartPaste(String),
+    Paste(String, Box<Recipe>),
+    Remove(String),
+    Export(String),
+    Edit(String),
+    Write,
+    Import,
+}
+impl Editor {
+    pub(crate) fn show_reference(&mut self, ctx: &egui::Context) {
+        if let Some(branch) = &self.named.branch {
+            egui::TopBottomPanel::top("editing_variant").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(format!("Editing version “{}”", branch.name));
+                    if ui
+                        .add_enabled(
+                            !self.output.visible() && !self.exporting && self.texture.is_some(),
+                            egui::Button::new("Save version"),
+                        )
+                        .clicked()
+                    {
+                        self.roll.done = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.output.visible() && !self.exporting,
+                            egui::Button::new("Cancel"),
+                        )
+                        .clicked()
+                    {
+                        self.roll.close = true;
+                    }
+                    if ui.button("Export…").clicked() {
+                        self.roll.export = true;
+                    }
+                    ui.label(&self.status);
+                });
+            });
+        }
+        let Some(reference) = &mut self.named.reference else {
+            return;
+        };
+        let mut close = false;
+        egui::SidePanel::left("editor_ref")
+            .default_width(ctx.available_rect().width() * 0.43)
+            .width_range(130.0..=ctx.available_rect().width().max(260.) * 0.65)
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    close = ui.button("Unpin").clicked();
+                    if ui.button("Fit").clicked() {
+                        reference.zoom = 1.;
+                    }
+                    ui.add(egui::Slider::new(&mut reference.zoom, 1.0..=5.).suffix("×"));
+                });
+                ui.small(format!("Frozen · {}", reference.name));
+                let current = if reference.path == self.file {
+                    Some(&self.recipe)
+                } else {
+                    self.roll.drafts.get(&reference.path).map(|d| &d.recipe)
+                };
+                if current.is_some_and(|r| r != &reference.edit) {
+                    ui.small("Edited since pinning");
+                }
+                let texture = reference.image.get();
+                let fit = ui.available_size() / texture.size_vec2();
+                egui::ScrollArea::both().show(ui, |ui| {
+                    ui.image((
+                        texture.id(),
+                        texture.size_vec2() * fit.x.min(fit.y).max(0.01) * reference.zoom,
+                    ));
+                });
+            });
+        if close {
+            self.named.reference = None;
+        }
+    }
+    pub(crate) fn open_version_output(&mut self) {
+        if let Some(branch) = &self.named.branch {
+            let proof = self
+                .named
+                .book
+                .as_ref()
+                .is_some_and(|b| b.papers.contains_key(&branch.name));
+            self.output
+                .open_version(&self.defaults, &self.file, &branch.name, proof);
+            self.named.export = Some(self.recipe.clone());
+        } else {
+            self.output.open(&self.defaults);
+        }
+    }
+
+    pub(crate) fn finish_branch(&mut self, save: bool) {
+        let Some(branch) = self.named.branch.take() else {
+            return;
+        };
+        if save {
+            let prior = self.named.book.as_ref().unwrap();
+            let mut next = prior.clone();
+            next.items.insert(branch.name.clone(), self.recipe.clone());
+            if let Some(old) = next.papers.get(&branch.name) {
+                let Some(paper) = self
+                    .state
+                    .proof
+                    .paper()
+                    .filter(|p| p.fingerprint == old.fingerprint)
+                else {
+                    self.status = "Restore the matching proof profile before saving".into();
+                    self.named.branch = Some(branch);
+                    return;
+                };
+                next.papers.insert(branch.name.clone(), paper);
+            }
+            if let Err(e) = next.commit(prior, &self.file, self.stamp) {
+                self.named.branch = Some(branch);
+                self.status = e;
+                return;
+            }
+            self.named.book = Some(next);
+        }
+        self.recipe = branch.master;
+        self.state.proof = branch.proof;
+        self.invalidate_display();
+        self.state.undo = branch.undo;
+        self.state.redo = branch.redo;
+        self.before = false;
+        self.state.advanced_ui.stop();
+        self.status = if save {
+            "Saved named version"
+        } else {
+            "Discarded version changes"
+        }
+        .into();
+    }
+    fn named_action(&mut self, a: Action) -> Result<()> {
+        let prior = self.named.book.as_ref().unwrap();
+        let name = self.named.name.trim();
+        let mut next = prior.clone();
+        let mut result = String::from("Named versions saved");
+        match a {
+            Action::StartPaste(k) => {
+                if prior.items.len() >= MAX {
+                    return Err("Free one named version slot for the backup before pasting.".into());
+                }
+                let source = self.copied.clone().ok_or("Copy develop settings first")?;
+                self.named.paste = Some(Box::new((k, source, batch::Plan::default())));
+                return Ok(());
+            }
+            Action::Paste(k, r) => {
+                let backup = next.replace_with_backup(&k, *r)?;
+                result = format!("Updated {k}. Previous version saved as {backup}.");
+            }
+            Action::Save(proof) => {
+                if !valid_name(name) || next.items.contains_key(name) {
+                    return Err("Enter a new version name".into());
+                }
+                next.items.insert(name.into(), self.recipe.clone());
+                if proof {
+                    next.papers.insert(
+                        name.into(),
+                        self.state
+                            .proof
+                            .paper()
+                            .ok_or("Choose a printer profile in Proof first")?,
+                    );
+                }
+            }
+            Action::Rename(old, rename) => next.transfer(&old, name, rename)?,
+            Action::Remove(k) => {
+                next.items.remove(&k);
+                next.papers.remove(&k);
+            }
+            Action::Export(k) => {
+                let r = prior.items[&k].clone();
+                self.output.open_version(
+                    &self.defaults,
+                    &self.file,
+                    &k,
+                    prior.papers.contains_key(&k),
+                );
+                self.named.export = Some(r);
+                return Ok(());
+            }
+            Action::Edit(k) => {
+                let proof = self.state.proof.clone();
+                if let Some(p) = prior.papers.get(&k) {
+                    self.state.proof.restore(p)?;
+                }
+                let r = prior.items[&k].clone();
+                self.named.branch = Some(Branch {
+                    name: k,
+                    proof,
+                    master: std::mem::replace(&mut self.recipe, r),
+                    undo: std::mem::take(&mut self.state.undo),
+                    redo: std::mem::take(&mut self.state.redo),
+                });
+                self.before = false;
+                self.state.advanced_ui.stop();
+                self.invalidate_display();
+                return Ok(());
+            }
+            Action::Write => {
+                let path = self.file.with_added_extension("fastbridge.json");
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_directory(self.file.parent().unwrap_or(Path::new(".")))
+                    .set_file_name(path.file_name().unwrap_or_default().to_string_lossy())
+                    .add_filter("Version bundle", &["json"])
+                    .save_file()
+                {
+                    if decode::extension(&file) != "json" {
+                        return Err("Use a new .json filename".into());
+                    }
+                    prior.write(&file, source_tag(&self.file, self.stamp.0)?)?;
+                    self.status = "Portable version bundle saved".into();
+                }
+                return Ok(());
+            }
+            Action::Import => {
+                let Some(file) = rfd::FileDialog::new()
+                    .set_directory(self.file.parent().unwrap_or(Path::new(".")))
+                    .add_filter("Version bundle", &["json"])
+                    .pick_file()
+                else {
+                    return Ok(());
+                };
+                next.include(Book::read(&file, source_tag(&self.file, self.stamp.0)?)?)?;
+            }
+        }
+        next.commit(prior, &self.file, self.stamp)?;
+        self.named.book = Some(next);
+        self.named.name.clear();
+        self.status = result;
+        Ok(())
+    }
+    pub(crate) fn named_controls(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Named versions");
+        if self.named.label.is_empty() {
+            self.named.label = "Original".into()
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Set current as Before").clicked() {
+                self.named
+                    .set_before("Snapshot".into(), self.recipe.clone());
+            }
+            if ui.button("Reset Before").clicked() {
+                self.named.label = "Original".into();
+                self.named.baseline = None;
+            }
+        });
+        ui.small(format!(
+            "Before · {}. Split comparisons use the current framing and decoded source.",
+            self.named.label
+        ));
+        let can_pin = !self.before
+            && self.last.as_ref().is_some_and(|q| {
+                q.recipe == self.recipe
+                    && q.diagnostic == auto::Diagnostic::Normal
+                    && !q.clip.contains(&true)
+                    && q.edge == self.settled
+            });
+        if ui.add_enabled(can_pin, egui::Button::new("Pin current preview as reference"))
+            .on_hover_text("Wait for a clean preview with clipping and diagnostic overlays off. Select another photo on the filmstrip to compare.")
+            .clicked()
+            && let Some(img) = &self.displayed
+        {
+            self.named.reference = Some(Reference {
+                name: self.file.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                image: colour::Preview::new(ui.ctx(), "editor-reference", img.as_ref().clone()),
+                zoom: 1.,
+                path:self.file.clone(),
+                edit:self.recipe.clone(),
+            });
+        }
+        if self.named.branch.is_some() {
+            ui.small("Finish editing this version before opening another.");
+            return;
+        }
+        if self.named.book.is_none() && self.named.error.is_none() {
+            match desk::db().and_then(|db| Book::load(&db, &Book::key(&self.file, self.stamp))) {
+                Ok(book) => self.named.book = Some(book),
+                Err(e) => self.named.error = Some(e),
+            }
+        }
+        let Some(book) = self.named.book.as_ref() else {
+            ui.label(self.named.error.as_deref().unwrap_or_default());
+            return;
+        };
+        if let Some(paste) = self.named.paste.as_deref_mut() {
+            let (name, source, plan) = paste;
+            ui.strong(format!("Paste into version “{name}”"));
+            ui.small("The previous version will remain as a named backup. Your working edit stays unchanged.");
+            if ui.button("Cancel paste").clicked() {
+                self.named.paste = None;
+                return;
+            }
+            if let Some(r) = plan.single(ui, source, &book.items[name.as_str()], &self.file) {
+                let k = name.clone();
+                self.named.paste = None;
+                if let Err(e) = self.named_action(Action::Paste(k, Box::new(r))) {
+                    self.status = e;
+                }
+            }
+            return;
+        }
+        ui.small("Saved immediately. Enter a new name to save, rename or duplicate.");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.named.name)
+                .hint_text("New name")
+                .char_limit(64),
+        );
+        let free =
+            valid_name(self.named.name.trim()) && !book.items.contains_key(self.named.name.trim());
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(free, egui::Button::new("Save now")).clicked() {
+                action = Some(Action::Save(false));
+            }
+            if ui.add_enabled(free && self.state.proof.paper().is_some(), egui::Button::new("Make proof version"))
+                .on_hover_text("Enable a printer profile in Proof. Proof versions export via Print TIFF without baking in the simulation.")
+                .clicked() {
+                action = Some(Action::Save(true));
+            }
+        });
+        for (k, v) in &book.items {
+            ui.push_id(k, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let title = ui
+                        .selectable_label(self.recipe == *v, k)
+                        .on_hover_text("Recall into working edit. Right-click for copy and paste.");
+                    let mut transfer = |ui: &mut egui::Ui| -> bool {
+                        if ui.button("Copy Develop Settings").clicked() {
+                            self.copied = Some(v.clone());
+                            self.status = format!("Copied settings from {k}");
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.copied.is_some(),
+                                egui::Button::new("Paste Develop Settings…"),
+                            )
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            return true;
+                        }
+                        false
+                    };
+                    title.context_menu(|ui| {
+                        if transfer(ui) {
+                            action = Some(Action::StartPaste(k.clone()));
+                        }
+                    });
+                    if title.clicked() {
+                        self.recipe = v.clone();
+                        self.before = false;
+                    }
+                    if ui
+                        .small_button("Edit copy")
+                        .on_hover_text("Edit this named version independently of the working edit")
+                        .clicked()
+                    {
+                        action = Some(Action::Edit(k.clone()))
+                    }
+                    if ui.small_button("Before").clicked() {
+                        self.named.label = k.clone();
+                        self.named.baseline = Some(Arc::new(v.clone()));
+                    }
+                    if ui.small_button("Export…").clicked() {
+                        action = Some(Action::Export(k.clone()))
+                    }
+                    ui.menu_button("More", |ui| {
+                        if transfer(ui) {
+                            action = Some(Action::StartPaste(k.clone()));
+                        }
+                        ui.separator();
+                        for (label, rename) in [("Rename", true), ("Duplicate", false)] {
+                            if ui.add_enabled(free, egui::Button::new(label)).clicked() {
+                                action = Some(Action::Rename(k.clone(), rename));
+                                ui.close_menu();
+                            }
+                        }
+                        ui.menu_button("Remove…", |ui| {
+                            if ui.button("Confirm removal").clicked() {
+                                action = Some(Action::Remove(k.clone()));
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                });
+                if let Some(p) = book.papers.get(k) {
+                    ui.small(format!("Proof · {} · Print TIFF", p.name));
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!book.items.is_empty(), egui::Button::new("Save bundle…"))
+                .clicked()
+            {
+                action = Some(Action::Write)
+            }
+            if ui.button("Import bundle…").clicked() {
+                action = Some(Action::Import)
+            }
+        });
+        ui.small("Move the JSON bundle with the original. Import checks sampled file contents. Choose the correct companion.");
+        if let Some(a) = action
+            && let Err(e) = self.named_action(a)
+        {
+            self.status = e;
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn duplicate_and_rename_preserve_original() {
+        let mut b = Book::default();
+        b.items.insert("A".into(), Recipe::default());
+        b.transfer("A", "B", false).unwrap();
+        b.items.get_mut("B").unwrap().exposure = 1.;
+        assert!(b.transfer("B", "A", true).is_err());
+        b.transfer("B", "C", true).unwrap();
+        assert_eq!(b.items["A"].exposure, 0.);
+        assert_eq!(b.items["C"].exposure, 1.);
+        assert!(!b.items.contains_key("B"));
+    }
+    #[test]
+    fn paste_creates_unique_backup_and_never_evicts() {
+        let mut b = Book::default();
+        let old = Recipe {
+            contrast: -40.,
+            ..Default::default()
+        };
+        b.items.insert("Client".into(), old.clone());
+        let next = Recipe {
+            exposure: 1.,
+            ..old.clone()
+        };
+        let first = b.replace_with_backup("Client", next.clone()).unwrap();
+        assert_eq!(b.items[&first], old);
+        assert!(b.replace_with_backup("Client", next.clone()).is_err());
+        let second = b.replace_with_backup("Client", old.clone()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(b.items[&second], next);
+        assert_eq!(b.items["Client"], old);
+        while b.items.len() < MAX {
+            b.items.insert(b.items.len().to_string(), old.clone());
+        }
+        let full = b.clone();
+        assert!(b.replace_with_backup("Client", next).is_err());
+        assert!(full == b);
+    }
+    #[test]
+    fn bundle_round_trip_and_conflict() {
+        let path = std::env::temp_dir().join(format!(
+            "fb-named-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut b = Book::default();
+        b.items.insert(
+            "Print".into(),
+            Recipe {
+                crop: [0.1, 0., 0., 0.],
+                ..Default::default()
+            },
+        );
+        b.write(&path, 321).unwrap();
+        assert!(b.write(&path, 321).is_err());
+        assert!(Book::read(&path, 322).is_err());
+        let read = Book::read(&path, 321).unwrap();
+        assert!(read == b);
+        assert!(b.include(read).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+}

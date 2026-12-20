@@ -3,7 +3,9 @@ use super::*;
 use crate::egui;
 use moxcms::{RenderingIntent, Transform8BitExecutor, TransformOptions};
 use std::sync::Arc;
+#[derive(Clone)]
 struct Profile {
+    fingerprint: u64,
     send: Arc<Transform8BitExecutor>,
     back: Arc<Transform8BitExecutor>,
     channels: usize,
@@ -49,6 +51,7 @@ impl Profile {
             })
             .unwrap_or([1.; 3]);
         Ok(Self {
+            fingerprint: 0,
             send,
             back,
             channels,
@@ -66,7 +69,11 @@ impl Profile {
         if bytes.len() > 16_777_216 {
             return Err("ICC exceeds 16 MiB.".into());
         }
-        Self::new(&ColorProfile::new_from_slice(&bytes).map_err(err)?, intent)
+        let mut profile = Self::new(&ColorProfile::new_from_slice(&bytes).map_err(err)?, intent)?;
+        profile.fingerprint = bytes.iter().fold(0xcbf29ce484222325u64, |v, b| {
+            (v ^ *b as u64).wrapping_mul(0x100000001b3)
+        });
+        Ok(profile)
     }
     fn render(
         &self,
@@ -107,7 +114,7 @@ impl Profile {
         Ok(target)
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Proof {
     profile: Option<Profile>,
     path: std::path::PathBuf,
@@ -125,7 +132,49 @@ const INTENTS: [(&str, RenderingIntent); 3] = [
     ("Perceptual", RenderingIntent::Perceptual),
     ("Saturation", RenderingIntent::Saturation),
 ];
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+pub(crate) struct Paper {
+    pub name: String,
+    pub(crate) fingerprint: u64,
+    intent: usize,
+    paper: bool,
+    warning: bool,
+}
 impl Proof {
+    pub(crate) fn paper(&self) -> Option<Paper> {
+        if !self.enabled {
+            return None;
+        }
+        Some(Paper {
+            name: self.path.file_name()?.to_string_lossy().into_owned(),
+            fingerprint: self.profile.as_ref()?.fingerprint,
+            intent: self.intent,
+            paper: self.paper,
+            warning: self.warning,
+        })
+    }
+    // Never open a path supplied in a portable file.
+    pub(crate) fn restore(&mut self, p: &Paper) -> Result<()> {
+        let intent = INTENTS
+            .get(p.intent)
+            .ok_or("Unsupported rendering intent")?
+            .1;
+        let profile = Profile::read(&self.path, intent)
+            .map_err(|_| format!("Select {} in Proof first.", p.name))?;
+        if profile.fingerprint != p.fingerprint {
+            return Err(format!(
+                "Printer profile differs. Select the original {}.",
+                p.name
+            ));
+        }
+        self.intent = p.intent;
+        self.enabled = true;
+        self.paper = p.paper;
+        self.warning = p.warning;
+        self.profile = Some(profile);
+        Ok(())
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         let mut dirty = false;
         ui.menu_button(if self.enabled { "Proof •" } else { "Proof" }, |ui| {
