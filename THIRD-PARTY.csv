@@ -304,6 +304,7 @@ windows-sys,0.52.0,MIT OR Apache-2.0,win,https://crates.io/crates/windows-sys/0.
 windows-sys,0.59.0,MIT OR Apache-2.0,win,https://crates.io/crates/windows-sys/0.59.0
 windows-sys,0.61.2,MIT OR Apache-2.0,win,https://crates.io/crates/windows-sys/0.61.2
 windows-targets,0.52.6,MIT OR Apache-2.0,win,https://crates.io/crates/windows-targets/0.52.6
+windows_aarch64_msvc,0.52.6,MIT OR Apache-2.0,win,https://crates.io/crates/windows_aarch64_msvc/0.52.6
 windows_x86_64_msvc,0.52.6,MIT OR Apache-2.0,win,https://crates.io/crates/windows_x86_64_msvc/0.52.6
 winit,0.30.13,Apache-2.0,win+linux,https://crates.io/crates/winit/0.30.13
 winnow,1.0.5,MIT,linux,https://crates.io/crates/winnow/1.0.5

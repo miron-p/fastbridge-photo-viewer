@@ -1,0 +1,5 @@
+#!/bin/sh
+# Bound glibc retention during long browsing sessions. Respect user overrides.
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-1048576}"
+exec "$(dirname "$0")/../lib/fastbridge/fastbridge" "$@"

@@ -1,6 +1,6 @@
 [package]
 name = "fastbridge"
-version = "1.1.0"
+version = "1.2.0"
 description = "A fast desktop photo viewer, built with Rust."
 license = "MIT"
 repository = "https://github.com/miron-p/fastbridge-photo-viewer"

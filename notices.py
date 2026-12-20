@@ -3,6 +3,7 @@ import csv
 import io
 import os
 from pathlib import Path
+import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parent
@@ -24,6 +25,14 @@ def notices(inventory, platform):
     label = "Ubuntu" if platform == "linux" else "Windows"
     lock = tomllib.loads(source("Cargo.lock").decode())
     packages = {(p["name"], p["version"]) for p in lock["package"]}
+    # The inventory spans architectures and optional dependencies. A clean
+    # native runner only has sources for crates actually used by this target.
+    tree = subprocess.check_output(
+        ["cargo", "tree", "--locked", "--offline", "--prefix", "none",
+         "--edges", "normal,build", "--format", "{p}", "--color", "never"],
+        cwd=ROOT, text=True, encoding="utf-8")
+    required = {(parts[0], parts[1].removeprefix("v")) for line in tree.splitlines()
+                if (parts := line.split()) and parts[0] != "fastbridge"}
     sections, names, declarations = {}, [], []
     for row in csv.DictReader(io.StringIO(inventory.decode("utf-8-sig"))):
         if platform not in row["Platform"].split("+"):
@@ -31,6 +40,9 @@ def notices(inventory, platform):
         name, version = row["Crate"], row["Version"]
         if (name, version) not in packages:
             raise ValueError(f"Refresh THIRD-PARTY.csv for {name} {version}")
+        if (name, version) not in required:
+            continue
+        required.remove((name, version))
         key = f"{name}-{version}"
         root = next((r/key for r in registries if (r/key).is_dir()), None)
         if not root:
@@ -50,6 +62,8 @@ def notices(inventory, platform):
                 raise ValueError(f"Linked notice file: {path.name}")
             text = path.read_text(encoding="utf-8-sig")
             sections.setdefault(text, []).append(f"{key}/{path.relative_to(root).as_posix()}")
+    if required:
+        raise ValueError(f"Missing dependency notices in THIRD-PARTY.csv: {sorted(required)}")
     if not sections or not names:
         raise ValueError(f"No {label} dependency notices found")
     lines = [f"{label} dependency declarations and available local notices", *names, "",

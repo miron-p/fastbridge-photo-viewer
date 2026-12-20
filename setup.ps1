@@ -1,4 +1,8 @@
-param([switch]$Samples)
+param(
+    [switch]$Samples,
+    [switch]$Installer,
+    [ValidateSet('x64','arm64')][string]$Arch = $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64' -or $env:PROCESSOR_ARCHITEW6432 -eq 'ARM64') {'arm64'} else {'x64'})
+)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 function Get-FastBridgeAsset($Url, $Path, $Hash) {
@@ -12,17 +16,41 @@ function Get-FastBridgeAsset($Url, $Path, $Hash) {
 try {
     New-Item -ItemType Directory -Force vendor | Out-Null
     Get-FastBridgeAsset 'https://www.libraw.org/data/LibRaw-0.22.3-Win64.zip' 'vendor/libraw.zip' '4E2213A0B10E32199A30B9114A61376CDB40F94DF861262B4A6DCA659701276B'
-    if (!(Test-Path vendor/LibRaw-0.22.3/bin/libraw.dll)) {
-        Expand-Archive -LiteralPath vendor/libraw.zip -DestinationPath vendor
+    if ($Arch -eq 'arm64') {
+        # The pinned upstream archive contains the full source alongside x64 binaries.
+        # Extract source into a separate tree. Never reuse the x64 DLL or import library.
+        $base = 'vendor/arm64/LibRaw-0.22.3'
+        New-Item -ItemType Directory -Force "$base/bin","$base/lib","$base/object" | Out-Null
+        tar.exe -xf vendor/libraw.zip -C vendor/arm64 --exclude '*/bin/*' --exclude '*/lib/*' --exclude '*/object/*'
+        if ($LASTEXITCODE -ne 0) {throw 'LibRaw source extraction failed'}
+        $vswhere = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+        $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+        if (!$vs) {throw 'Install Visual Studio C++ ARM64 build tools with a Windows SDK'}
+        $vsdev = Join-Path $vs 'Common7\Tools\VsDevCmd.bat'
+        $hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {'arm64'} else {'x64'}
+        Push-Location $base
+        try {
+            & $env:ComSpec /d /c ('call "{0}" -no_logo -arch=arm64 -host_arch={1} && nmake /nologo /A /F Makefile.msvc bin\libraw.dll' -f $vsdev,$hostArch)
+            if ($LASTEXITCODE -ne 0) {throw 'ARM64 LibRaw build failed'}
+        } finally { Pop-Location }
+    } else {
+        if (!(Test-Path vendor/LibRaw-0.22.3/bin/libraw.dll)) {
+            Expand-Archive -LiteralPath vendor/libraw.zip -DestinationPath vendor
+        }
+        # AV1 acceleration on x86-64 uses NASM at compile time only.
+        Get-FastBridgeAsset 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip' 'vendor/nasm.zip' '3EE4782247BCB874378D02F7EAB4E294A84D3D15F3F6EE2DE2F47A46AA7226E6'
+        if (!(Test-Path vendor/nasm-2.16.03/nasm.exe)) {
+            Expand-Archive -LiteralPath vendor/nasm.zip -DestinationPath vendor
+        }
+        if (!(Test-Path .cargo/config.toml)) {
+            New-Item -ItemType Directory -Force .cargo | Out-Null
+            Set-Content .cargo/config.toml -Encoding ascii -Value '[env]','NASM = {value = "vendor/nasm-2.16.03/nasm.exe", relative = true}'
+        }
     }
-    # AV1 acceleration on x86-64 uses NASM at compile time only.
-    Get-FastBridgeAsset 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip' 'vendor/nasm.zip' '3EE4782247BCB874378D02F7EAB4E294A84D3D15F3F6EE2DE2F47A46AA7226E6'
-    if (!(Test-Path vendor/nasm-2.16.03/nasm.exe)) {
-        Expand-Archive -LiteralPath vendor/nasm.zip -DestinationPath vendor
-    }
-    if (!(Test-Path .cargo/config.toml)) {
-        New-Item -ItemType Directory -Force .cargo | Out-Null
-        Set-Content .cargo/config.toml -Encoding ascii -Value '[env]','NASM = {value = "vendor/nasm-2.16.03/nasm.exe", relative = true}'
+    if ($Installer) {
+        New-Item -ItemType Directory -Force target | Out-Null
+        Get-FastBridgeAsset 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' 'target/wix.zip' '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31'
+        Expand-Archive -LiteralPath target/wix.zip -DestinationPath target/wix -Force
     }
     if ($Samples) {
         New-Item -ItemType Directory -Force samples | Out-Null

@@ -349,6 +349,13 @@ impl Browser {
                 if installed.is_dir() {
                     return Some(installed);
                 }
+                #[cfg(target_os = "linux")]
+                {
+                    let system = std::path::PathBuf::from("/usr/share/lensfun/version_1");
+                    if system.is_dir() {
+                        return Some(system);
+                    }
+                }
                 let root = exe.parent()?.parent()?.parent()?;
                 let dir = root.join("vendor/lensfun-0.3.4/usr/share/lensfun/version_1");
                 dir.is_dir().then_some(dir)

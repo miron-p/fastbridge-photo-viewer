@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FastBridge Photo Viewer
+GenericName=Photo Viewer
+Comment=Browse, organize and develop photos
+Exec=fastbridge
+Icon=fastbridge
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+Keywords=RAW;Camera;Photos;

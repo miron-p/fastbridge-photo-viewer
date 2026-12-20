@@ -1,0 +1,118 @@
+name: Native packages
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            arch: x64
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1-${{ matrix.target }}
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
+      PY: ${{ contains(matrix.target, 'windows') && 'python' || 'python3' }}
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select native Rust
+        shell: pwsh
+        run: |
+          if ('${{ runner.arch }}' -ne '${{ matrix.arch }}') { throw 'Unexpected runner architecture' }
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $info = rustc -vV
+          $info
+          if ($info -notcontains 'host: ${{ matrix.target }}') { throw 'Wrong Rust host' }
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: cargo-${{ matrix.runner }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Linux libraries and proof fixtures
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libraw-dev libjpeg-dev nasm dpkg-dev python3 desktop-file-utils xvfb xauth mesa-vulkan-drivers libxkbcommon-x11-0 libwayland-client0 libx11-xcb1 libgs-common liblcms2-2
+          mkdir -p target/icc/usr/share/color/icc
+          cp -r /usr/share/color/icc/ghostscript target/icc/usr/share/color/icc/
+          python3 proof-reference.py
+
+      - name: Windows toolchain
+        if: runner.os == 'Windows'
+        run: .\setup.ps1 -Arch ${{ matrix.arch }} -Installer
+
+      - name: Build native release
+        run: cargo build --release --locked
+
+      - name: Verify five public RAW fixtures
+        shell: pwsh
+        run: ${{ env.PY }} .github/fixtures.py
+
+      - name: Run release tests
+        run: cargo test --release --locked
+
+      - name: Run RAW and printer reference tests
+        if: runner.os == 'Linux'
+        run: cargo test --release --locked -- --ignored --test-threads=1
+
+      - name: Run RAW tests (LittleCMS reference runs on Linux)
+        if: runner.os == 'Windows'
+        run: cargo test --release --locked -- --ignored --skip printer_reference --test-threads=1
+
+      - name: Build Windows installer and portable ZIP
+        if: runner.os == 'Windows'
+        run: python installer.py --arch ${{ matrix.arch }}
+
+      - name: Build and exercise Ubuntu package
+        if: runner.os == 'Linux'
+        run: |
+          bash linux/package.sh
+          sudo apt-get install -y ./target/deb/*.deb
+          xvfb-run -a bash linux/smoke.sh /usr/bin/fastbridge
+          sudo apt-get remove -y fastbridge
+
+      - name: Check packages and generate SHA-256 manifest
+        shell: pwsh
+        run: ${{ env.PY }} .github/artifacts.py ${{ matrix.target }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FastBridge-${{ matrix.target }}
+          path: target/verified/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

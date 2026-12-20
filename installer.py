@@ -1,4 +1,8 @@
-"""Build a per-user Windows x64 MSI from an explicit file list. Python 3.11+."""
+"""Build a Windows MSI and portable ZIP from an explicit file list. Python 3.11+."""
+import argparse
+import platform
+import struct
+import zipfile
 from pathlib import Path
 import hashlib
 import subprocess
@@ -7,16 +11,31 @@ import uuid
 import xml.etree.ElementTree as ET
 from notices import notices, source
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--arch", choices=["arm64","x64"],
+                    default="arm64" if platform.machine().lower()=="arm64" else "x64")
+ARCH = parser.parse_args().arch
 NAME = "FastBridge Photo Viewer"
 VERSION = tomllib.loads(source("Cargo.toml").decode())["package"]["version"]
 UPGRADE = uuid.UUID("2f2bfa8d-fc99-4c12-838e-4d54787429f0")
 WIX = Path("target/wix")
 OUT = Path("target/installer")
 OUT.mkdir(parents=True, exist_ok=True)
-OUTFILE = OUT / f"FastBridge-Photo-Viewer-{VERSION}-x64.msi"
+STEM = f"FastBridge-Photo-Viewer-{VERSION}-{ARCH}"
+OUTFILE = OUT / (STEM + ".msi")
+PORTABLE = OUT / (STEM + ".zip")
+for filename in ("fastbridge.exe", "libraw.dll"):
+    data = source("target/release/" + filename)
+    pe, = struct.unpack_from("<I", data, 60)
+    signature, machine = struct.unpack_from("<4sH", data, pe)
+    if signature != b"PE\0\0" or machine != {"x64":0x8664,"arm64":0xaa64}[ARCH]:
+        raise ValueError(f"{filename} is not a Windows {ARCH} image")
+    if filename.endswith(".exe") and (VERSION + "\0").encode("utf-16le") not in data:
+        raise ValueError("Rebuild fastbridge.exe to match Cargo.toml before packaging")
+del data
 if hashlib.sha256(source("target/wix.zip")).hexdigest() != "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31":
     raise ValueError("Expected the WiX 3.14.1 binaries archive")
-raw = Path("vendor/LibRaw-0.22.3")
+raw = Path("vendor/arm64" if ARCH == "arm64" else "vendor") / "LibRaw-0.22.3"
 if (raw/"bin/libraw.dll").read_bytes() != source("target/release/libraw.dll"):
     raise ValueError("LibRaw mismatch")
 (OUT/"Cargo.txt").write_bytes(notices(source("THIRD-PARTY.csv"), "win"))
@@ -30,7 +49,7 @@ def add(parent, tag, **attrs):
 xml = ET.Element("Wix", xmlns="http://schemas.microsoft.com/wix/2006/wi")
 product = add(xml, "Product", Id="*", Name=NAME, Manufacturer="miron-p", Language="1033",
               Version=VERSION, UpgradeCode=str(UPGRADE))
-add(product, "Package", InstallerVersion="500", Compressed="yes", InstallScope="perUser", Platform="x64")
+add(product, "Package", InstallerVersion="500", Compressed="yes", InstallScope="perUser", Platform=ARCH)
 add(product, "MajorUpgrade", DowngradeErrorMessage="A newer version is already installed.")
 add(product, "MediaTemplate", EmbedCab="yes", CompressionLevel="high")
 add(product, "Icon", Id="App.ico", SourceFile="assets/fastbridge.ico")
@@ -47,18 +66,28 @@ app = add(programs, "Directory", Id="INSTALLDIR", Name=NAME)
 legal = add(app, "Directory", Id="Notices", Name="notices")
 feature = add(product, "Feature", Id="Main", Title=NAME, Level="1")
 
+# MSI upgrades remove the previous architecture before writing shared paths.
+# Reject a second installation of the same version under a different product ID.
+upgrade = add(product, "Upgrade", Id=str(UPGRADE))
+add(upgrade, "UpgradeVersion", Minimum=VERSION, Maximum=VERSION, IncludeMinimum="yes",
+    IncludeMaximum="yes", OnlyDetect="yes", Property="SAMEVERSION")
+add(product, "Condition", Message="Remove the existing FastBridge installation before switching architectures or reinstalling this version.").text = "Installed OR NOT SAMEVERSION"
+
 def component(directory):
     key = directory.get("Id")
-    item = add(directory, "Component", Id="Cmp"+key, Guid=str(uuid.uuid5(UPGRADE,key)), Win64="yes")
+    item = add(directory, "Component", Id="Cmp"+key, Guid=str(uuid.uuid5(UPGRADE,key if ARCH=="x64" else ARCH+key)), Win64="yes")
     add(item, "RegistryValue", Root="HKCU", Key=r"Software\FastBridge Photo Viewer",
         Name=key, Value=VERSION, Type="string", KeyPath="yes")
     add(item, "RemoveFolder", Id="Clean"+key, On="uninstall")
     add(feature, "ComponentRef", Id="Cmp"+key)
     return item
 
+payload = {}
+folders = {"CmpINSTALLDIR":"", "CmpNotices":"notices/", "CmpLenses":"lenses/"}
 def install(item, path, name=None):
     source(str(path))
     filename = name or Path(path).name
+    payload[folders[item.get("Id")]+filename] = path
     return add(item, "File", Id="File"+hashlib.sha256(filename.encode()).hexdigest()[:20],
                Source=str(path), Name=filename)
 
@@ -89,10 +118,19 @@ if share.exists():
 
 ET.indent(xml)
 ET.ElementTree(xml).write(OUT/"app.wxs",encoding="utf-8",xml_declaration=True)
-subprocess.run([WIX/"candle.exe","-nologo","-arch","x64","-out",OUT/"app.wixobj",OUT/"app.wxs"],check=True)
+subprocess.run([WIX/"candle.exe","-nologo","-arch",ARCH,"-out",OUT/"app.wixobj",OUT/"app.wxs"],check=True)
 subprocess.run([WIX/"light.exe","-nologo","-ext","WixUIExtension","-cultures:en-us",
                 "-spdb","-sval","-out",OUTFILE,OUT/"app.wixobj"],check=True)
-digest = hashlib.sha256(OUTFILE.read_bytes()).hexdigest()
-(OUT/"SHA256SUMS.txt").write_text(f"{digest}  {OUTFILE.name}\n",encoding="ascii")
-print(OUTFILE, digest)
-
+with zipfile.ZipFile(PORTABLE, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+    for dest,path in sorted(payload.items()):
+        archive.writestr(STEM+"/"+dest, source(str(path)))
+    archive.writestr(STEM+"/portable.flag", b"")
+    archive.writestr(STEM+"/PORTABLE.txt", (
+        "Extract this folder to a writable location and run fastbridge.exe.\r\n"
+        "Your catalog and previews are stored in UserData. Back it up before replacing this folder.\r\n"
+        "Do not redistribute the folder after use. It may contain private data.\r\n"))
+with (OUT/"SHA256SUMS.txt").open("w",encoding="ascii",newline="\n") as checksums:
+    for artifact in (OUTFILE, PORTABLE):
+        digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        checksums.write(f"{digest}  {artifact.name}\n")
+        print(artifact, digest)

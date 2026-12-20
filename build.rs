@@ -4,11 +4,23 @@ fn main() {
     shim.file("src/metadata.c");
     println!("cargo:rerun-if-changed=src/metadata.c");
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
-        let base = PathBuf::from(
-            env::var_os("LIBRAW_DIR").unwrap_or_else(|| "vendor/LibRaw-0.22.3".into()),
-        )
-        .canonicalize()
-        .expect("Run setup.ps1 first");
+        let (default, machine) = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+            "aarch64" => ("vendor/arm64/LibRaw-0.22.3", 0xaa64),
+            "x86_64" => ("vendor/LibRaw-0.22.3", 0x8664),
+            arch => panic!("Unsupported Windows architecture: {arch}"),
+        };
+        let base = PathBuf::from(env::var_os("LIBRAW_DIR").unwrap_or_else(|| default.into()))
+            .canonicalize()
+            .expect("Run setup.ps1 first");
+        let src = base.join("bin/libraw.dll");
+        let bytes = fs::read(&src).expect("Run setup.ps1 first");
+        let pe = u32::from_le_bytes(bytes[60..64].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[pe..pe + 4], b"PE\0\0");
+        assert_eq!(
+            u16::from_le_bytes(bytes[pe + 4..pe + 6].try_into().unwrap()),
+            machine,
+            "LibRaw DLL architecture does not match Cargo target. Run setup.ps1 -Arch x64 or -Arch arm64."
+        );
         shim.include(base.to_string_lossy().trim_start_matches(r"\\?\"));
         println!("cargo:rerun-if-env-changed=LIBRAW_DIR");
         println!("cargo:rerun-if-changed={}", base.display());
@@ -29,10 +41,9 @@ fn main() {
             .unwrap();
         for dest in [dir.to_owned(), dir.join("deps")] {
             fs::create_dir_all(&dest).unwrap();
-            let src = base.join("bin/libraw.dll");
             let dll = dest.join("libraw.dll");
-            if fs::read(&dll).ok().as_ref() != Some(&fs::read(&src).unwrap()) {
-                fs::copy(src, dll).unwrap();
+            if fs::read(&dll).ok().as_ref() != Some(&bytes) {
+                fs::copy(&src, dll).unwrap();
             }
         }
     } else {
