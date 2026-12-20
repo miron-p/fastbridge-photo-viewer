@@ -2,6 +2,8 @@
 
 Build each release on its matching architecture. Install native Rust stable (MSVC), Python 3.11+, Visual Studio C++ Build Tools and a Windows SDK. On ARM64, include the **MSVC C++ ARM64 build tools**. The setup script verifies downloads of LibRaw 0.22.3, WiX 3.14.1 and, on x64, NASM.
 
+The X3F bindings use libclang at build time only. Windows setup extracts a pinned native DLL. On Linux install libclang-dev.
+
 Use PowerShell from a fresh checkout. Set $arch to **arm64** on a Windows 11 ARM64 laptop, or **x64** on Intel and AMD systems. Check that the host printed by rustc is aarch64-pc-windows-msvc or x86_64-pc-windows-msvc respectively. Use a separate checkout per architecture.
 
 ```powershell

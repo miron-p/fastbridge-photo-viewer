@@ -98,7 +98,9 @@ for dest in ["ProgramMenuFolder", "DesktopFolder"]:
         Icon="App.ico", Description="A fast desktop photo viewer, built with Rust.")
 for path in ["target/release/libraw.dll","LICENSE","README.md","NOTICES.md","HISTORY.md","RECOVERY.md",
              "BROWSER-1.0.md","COLOUR-1.0.md","EXPORT-1.0.md","IMPORT-1.0.md","MERGE-1.0.md",
-             "METADATA-1.0.md","MIGRATION-1.0.md","PLACES-1.0.md"]:
+             "METADATA-1.0.md","MIGRATION-1.0.md","PLACES-1.0.md",
+             "RAW.md","RAW-PLAN.md","RAW-cameras.html","RAW-cameras.csv","raw-compatibility.csv",
+             "raw-1.2.2.csv","samples.csv"]:
     install(main,path)
 deps = component(legal)
 install(deps,OUT/"Cargo.txt")

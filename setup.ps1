@@ -47,6 +47,34 @@ try {
             Set-Content .cargo/config.toml -Encoding ascii -Value '[env]','NASM = {value = "vendor/nasm-2.16.03/nasm.exe", relative = true}'
         }
     }
+    # Bindgen uses libclang only at build time. Extract the native DLL from
+    # a pinned wheel without installing Python packages into the user's system.
+    if (!$env:LIBCLANG_PATH) {
+        $wheel = "vendor/clang-$Arch.zip"
+        if ($Arch -eq 'arm64') {
+            Get-FastBridgeAsset 'https://files.pythonhosted.org/packages/71/cf/e01dc4cc79779cd82d77888a88ae2fa424d93b445ad4f6c02bfc18335b70/libclang-18.1.1-py2.py3-none-win_arm64.whl' $wheel '3F0E1F49F04D3CD198985FEA0511576B0AEE16F9FF0E0F0CAD7F9C57EC3C20E8'
+        } else {
+            Get-FastBridgeAsset 'https://files.pythonhosted.org/packages/0b/2d/3f480b1e1d31eb3d6de5e3ef641954e5c67430d5ac93b7fa7e07589576c7/libclang-18.1.1-py2.py3-none-win_amd64.whl' $wheel '4DD2D3B82FAB35E2BF9CA717D7B63AC990A3519C7E312F19FA8E86DCC712F7FB'
+        }
+        New-Item -ItemType Directory -Force vendor/llvm,.cargo | Out-Null
+        tar.exe -xf $wheel -C vendor/llvm --strip-components 2 libclang-18.1.1.data/platlib/clang/native/libclang.dll
+        if ($LASTEXITCODE -ne 0) {throw 'libclang extraction failed'}
+        $config = '.cargo/config.toml'
+        $line = 'LIBCLANG_PATH = {value = "vendor/llvm/clang/native", relative = true}'
+        if (!(Test-Path $config)) {
+            Set-Content $config -Encoding ascii -Value '[env]',$line
+        } else {
+            $text = Get-Content $config -Raw
+            if ($text -notmatch '(?m)^\s*LIBCLANG_PATH\s*=') {
+                if ($text -match '(?m)^\[env\]\s*$') {
+                    $text = $text -replace '(?m)^\[env\]', "[env]`n$line"
+                } else {
+                    $text += "`n[env]`n$line`n"
+                }
+                [IO.File]::WriteAllText((Resolve-Path $config).Path, $text, [Text.UTF8Encoding]::new($false))
+            }
+        }
+    }
     if ($Installer) {
         New-Item -ItemType Directory -Force target | Out-Null
         $data = "vendor/lensfun-0.3.4"

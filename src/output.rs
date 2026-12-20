@@ -1056,6 +1056,50 @@ fn native_grid_parallel_matches_tile() {
     }
 }
 
+/// Run explicitly on a folder of RAW fixtures. Never write into that folder.
+#[test]
+fn raw_compatibility_exports() {
+    let Some(root) = std::env::var_os("FASTBRIDGE_EXPORT_SAMPLES") else {
+        return;
+    };
+    let out = PathBuf::from("target").join(format!("raw-exports-{}", std::process::id()));
+    fs::create_dir(&out).unwrap();
+    let mut count = 0;
+    for path in crate::decode::files(Path::new(&root)).unwrap() {
+        if !crate::decode::raw(&path) {
+            continue;
+        }
+        let mut batch = Batch::benchmark_fixture(
+            out.clone(),
+            path.clone(),
+            Recipe {
+                exposure: 0.5,
+                ..Default::default()
+            },
+        );
+        for fmt in [Format::Jpeg, Format::Tiff] {
+            batch.prefs.format = fmt;
+            let file = batch.one(0, &Default::default()).unwrap();
+            let image = image::open(&file).unwrap().into_rgb8();
+            assert!(
+                image
+                    .as_raw()
+                    .iter()
+                    .step_by(101)
+                    .any(|&v| v != image.as_raw()[0])
+            );
+            println!(
+                "{:?} {} {:?}",
+                path.file_name().unwrap(),
+                fmt.title(),
+                image.dimensions()
+            );
+        }
+        count += 1;
+    }
+    assert!(count > 0);
+}
+
 /// Optional local measurement using the same full-resolution RAW copies as Bridge.
 #[test]
 fn profile_sample_export() {

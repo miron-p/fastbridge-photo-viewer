@@ -9,6 +9,9 @@ accesskit_windows,0.24.1,MIT OR Apache-2.0,win,https://crates.io/crates/accesski
 accesskit_winit,0.23.1,Apache-2.0,win+linux,https://crates.io/crates/accesskit_winit/0.23.1
 adler2,2.0.1,0BSD OR MIT OR Apache-2.0,win+linux,https://crates.io/crates/adler2/2.0.1
 ahash,0.8.17,MIT OR Apache-2.0,win+linux,https://crates.io/crates/ahash/0.8.17
+aho-corasick,1.1.5,Unlicense OR MIT,win+linux,https://crates.io/crates/aho-corasick/1.1.5
+alloc-no-stdlib,2.0.4,BSD-3-Clause,win+linux,https://crates.io/crates/alloc-no-stdlib/2.0.4
+alloc-stdlib,0.2.4,BSD-3-Clause,win+linux,https://crates.io/crates/alloc-stdlib/0.2.4
 arboard,3.7.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/arboard/3.7.0
 arrayvec,0.7.9,MIT OR Apache-2.0,win+linux,https://crates.io/crates/arrayvec/0.7.9
 as-raw-xcb-connection,1.0.1,MIT OR Apache-2.0,linux,https://crates.io/crates/as-raw-xcb-connection/1.0.1
@@ -37,12 +40,14 @@ atspi-proxies,0.6.0,Apache-2.0 OR MIT,linux,https://crates.io/crates/atspi-proxi
 autocfg,1.5.2,Apache-2.0 OR MIT,win+linux,https://crates.io/crates/autocfg/1.5.2
 avif-decode,3.0.0,BSD-3-Clause,win+linux,https://crates.io/crates/avif-decode/3.0.0
 avif-parse,2.1.0,MPL-2.0,win+linux,https://crates.io/crates/avif-parse/2.1.0
+bindgen,0.71.1,BSD-3-Clause,win+linux,https://crates.io/crates/bindgen/0.71.1
 bit-set,0.8.0,Apache-2.0 OR MIT,win+linux,https://crates.io/crates/bit-set/0.8.0
 bit-vec,0.8.0,Apache-2.0 OR MIT,win+linux,https://crates.io/crates/bit-vec/0.8.0
 bitflags,2.13.2,MIT OR Apache-2.0,win+linux,https://crates.io/crates/bitflags/2.13.2
 bitreader,0.3.11,MIT OR Apache-2.0,win+linux,https://crates.io/crates/bitreader/0.3.11
 block-buffer,0.10.4,MIT OR Apache-2.0,linux,https://crates.io/crates/block-buffer/0.10.4
 blocking,1.7.0,Apache-2.0 OR MIT,linux,https://crates.io/crates/blocking/1.7.0
+brotli-decompressor,5.0.3,BSD-3-Clause/MIT,win+linux,https://crates.io/crates/brotli-decompressor/5.0.3
 bytemuck,1.25.2,Zlib OR Apache-2.0 OR MIT,win+linux,https://crates.io/crates/bytemuck/1.25.2
 bytemuck_derive,1.12.1,Zlib OR Apache-2.0 OR MIT,win+linux,https://crates.io/crates/bytemuck_derive/1.12.1
 byteorder,1.5.1,Unlicense OR MIT,win+linux,https://crates.io/crates/byteorder/1.5.1
@@ -52,8 +57,10 @@ calloop,0.14.5,MIT,linux,https://crates.io/crates/calloop/0.14.5
 calloop-wayland-source,0.3.0,MIT,linux,https://crates.io/crates/calloop-wayland-source/0.3.0
 calloop-wayland-source,0.4.2,MIT,linux,https://crates.io/crates/calloop-wayland-source/0.4.2
 cc,1.15.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/cc/1.15.0
+cexpr,0.6.0,Apache-2.0/MIT,win+linux,https://crates.io/crates/cexpr/0.6.0
 cfg-if,1.0.5,MIT OR Apache-2.0,win+linux,https://crates.io/crates/cfg-if/1.0.5
 cfg_aliases,0.2.2,MIT,win+linux,https://crates.io/crates/cfg_aliases/0.2.2
+clang-sys,1.9.1,Apache-2.0,win+linux,https://crates.io/crates/clang-sys/1.9.1
 clipboard-win,5.5.0,BSL-1.0,win,https://crates.io/crates/clipboard-win/5.5.0
 codespan-reporting,0.11.1,Apache-2.0,win+linux,https://crates.io/crates/codespan-reporting/0.11.1
 concurrent-queue,2.5.0,Apache-2.0 OR MIT,linux,https://crates.io/crates/concurrent-queue/2.5.0
@@ -112,6 +119,7 @@ getrandom,0.2.17,MIT OR Apache-2.0,linux,https://crates.io/crates/getrandom/0.2.
 getrandom,0.3.4,MIT OR Apache-2.0,linux,https://crates.io/crates/getrandom/0.3.4
 getrandom,0.4.4,MIT OR Apache-2.0,win+linux,https://crates.io/crates/getrandom/0.4.4
 gl_generator,0.14.0,Apache-2.0,win+linux,https://crates.io/crates/gl_generator/0.14.0
+glob,0.3.4,MIT OR Apache-2.0,win+linux,https://crates.io/crates/glob/0.3.4
 glow,0.16.0,MIT OR Apache-2.0 OR Zlib,win+linux,https://crates.io/crates/glow/0.16.0
 glutin,0.32.3,Apache-2.0,win+linux,https://crates.io/crates/glutin/0.32.3
 glutin-winit,0.5.0,MIT,win+linux,https://crates.io/crates/glutin-winit/0.5.0
@@ -145,8 +153,22 @@ image-webp,0.2.5,MIT OR Apache-2.0,win+linux,https://crates.io/crates/image-webp
 imgref,1.12.3,CC0-1.0 OR Apache-2.0,win+linux,https://crates.io/crates/imgref/1.12.3
 immutable-chunkmap,2.1.8,Apache-2.0 OR MIT,win+linux,https://crates.io/crates/immutable-chunkmap/2.1.8
 indexmap,2.15.0,Apache-2.0 OR MIT,win+linux,https://crates.io/crates/indexmap/2.15.0
+itertools,0.13.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/itertools/0.13.0
 itoa,1.0.19,MIT OR Apache-2.0,win+linux,https://crates.io/crates/itoa/1.0.19
 jobserver,0.1.36,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jobserver/0.1.36
+jxl-bitstream,1.1.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-bitstream/1.1.0
+jxl-coding,1.0.1,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-coding/1.0.1
+jxl-color,0.11.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-color/0.11.0
+jxl-frame,0.13.3,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-frame/0.13.3
+jxl-grid,0.6.2,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-grid/0.6.2
+jxl-image,0.13.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-image/0.13.0
+jxl-jbr,0.2.1,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-jbr/0.2.1
+jxl-modular,0.11.3,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-modular/0.11.3
+jxl-oxide,0.12.6,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-oxide/0.12.6
+jxl-oxide-common,1.0.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-oxide-common/1.0.0
+jxl-render,0.12.4,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-render/0.12.4
+jxl-threadpool,1.0.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-threadpool/1.0.0
+jxl-vardct,0.11.1,MIT OR Apache-2.0,win+linux,https://crates.io/crates/jxl-vardct/0.11.1
 kamadak-exif,0.6.2,BSD-2-Clause,win+linux,https://crates.io/crates/kamadak-exif/0.6.2
 khronos-egl,6.0.0,MIT/Apache-2.0,win+linux,https://crates.io/crates/khronos-egl/6.0.0
 khronos_api,3.1.0,Apache-2.0,win+linux,https://crates.io/crates/khronos_api/3.1.0
@@ -163,6 +185,7 @@ log,0.4.35,MIT OR Apache-2.0,win+linux,https://crates.io/crates/log/0.4.35
 memchr,2.8.4,Unlicense OR MIT,win+linux,https://crates.io/crates/memchr/2.8.4
 memmap2,0.9.12,MIT OR Apache-2.0,linux,https://crates.io/crates/memmap2/0.9.12
 memoffset,0.9.1,MIT,win+linux,https://crates.io/crates/memoffset/0.9.1
+minimal-lexical,0.2.1,MIT/Apache-2.0,win+linux,https://crates.io/crates/minimal-lexical/0.2.1
 miniz_oxide,0.8.9,MIT OR Zlib OR Apache-2.0,win+linux,https://crates.io/crates/miniz_oxide/0.8.9
 miniz_oxide,0.9.1,MIT OR Zlib OR Apache-2.0,win+linux,https://crates.io/crates/miniz_oxide/0.9.1
 moxcms,0.8.2,BSD-3-Clause OR Apache-2.0,win+linux,https://crates.io/crates/moxcms/0.8.2
@@ -171,6 +194,7 @@ naga,24.0.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/naga/24.0.0
 nasm-rs,0.3.2,MIT OR Apache-2.0,win+linux,https://crates.io/crates/nasm-rs/0.3.2
 nix,0.29.0,MIT,linux,https://crates.io/crates/nix/0.29.0
 nohash-hasher,0.2.0,Apache-2.0 OR MIT,win+linux,https://crates.io/crates/nohash-hasher/0.2.0
+nom,7.1.3,MIT,win+linux,https://crates.io/crates/nom/7.1.3
 num-traits,0.2.19,MIT OR Apache-2.0,win+linux,https://crates.io/crates/num-traits/0.2.19
 once_cell,1.21.4,MIT OR Apache-2.0,win+linux,https://crates.io/crates/once_cell/1.21.4
 ordered-float,4.6.0,MIT,win+linux,https://crates.io/crates/ordered-float/4.6.0
@@ -190,6 +214,7 @@ pollster,0.4.0,Apache-2.0/MIT,win+linux,https://crates.io/crates/pollster/0.4.0
 potential_utf,0.1.6,Unicode-3.0,win+linux,https://crates.io/crates/potential_utf/0.1.6
 ppv-lite86,0.2.21,MIT OR Apache-2.0,linux,https://crates.io/crates/ppv-lite86/0.2.21
 presser,0.3.1,MIT OR Apache-2.0,win,https://crates.io/crates/presser/0.3.1
+prettyplease,0.2.37,MIT OR Apache-2.0,win+linux,https://crates.io/crates/prettyplease/0.2.37
 proc-macro-crate,3.5.0,MIT OR Apache-2.0,linux,https://crates.io/crates/proc-macro-crate/3.5.0
 proc-macro2,1.0.107,MIT OR Apache-2.0,win+linux,https://crates.io/crates/proc-macro2/1.0.107
 profiling,1.0.18,MIT OR Apache-2.0,win+linux,https://crates.io/crates/profiling/1.0.18
@@ -210,6 +235,9 @@ raw-cpuid,11.6.0,MIT,win+linux,https://crates.io/crates/raw-cpuid/11.6.0
 raw-window-handle,0.6.2,MIT OR Apache-2.0 OR Zlib,win+linux,https://crates.io/crates/raw-window-handle/0.6.2
 rayon,1.12.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/rayon/1.12.0
 rayon-core,1.13.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/rayon-core/1.13.0
+regex,1.13.2,MIT OR Apache-2.0,win+linux,https://crates.io/crates/regex/1.13.2
+regex-automata,0.4.19,MIT OR Apache-2.0,win+linux,https://crates.io/crates/regex-automata/0.4.19
+regex-syntax,0.8.12,MIT OR Apache-2.0,win+linux,https://crates.io/crates/regex-syntax/0.8.12
 renderdoc-sys,1.1.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/renderdoc-sys/1.1.0
 rfd,0.15.4,MIT,win+linux,https://crates.io/crates/rfd/0.15.4
 rgb,0.8.53,MIT,win+linux,https://crates.io/crates/rgb/0.8.53
@@ -229,6 +257,7 @@ serde_json,1.0.157,MIT OR Apache-2.0,win+linux,https://crates.io/crates/serde_js
 serde_repr,0.1.21,MIT OR Apache-2.0,linux,https://crates.io/crates/serde_repr/0.1.21
 sha1,0.10.7,MIT OR Apache-2.0,linux,https://crates.io/crates/sha1/0.10.7
 shlex,2.0.1,MIT OR Apache-2.0,win+linux,https://crates.io/crates/shlex/2.0.1
+shlex,1.3.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/shlex/1.3.0
 signal-hook-registry,1.4.9,MIT OR Apache-2.0,linux,https://crates.io/crates/signal-hook-registry/1.4.9
 simd-adler32,0.3.10,MIT,win+linux,https://crates.io/crates/simd-adler32/0.3.10
 slab,0.4.12,MIT,linux,https://crates.io/crates/slab/0.4.12
@@ -250,7 +279,9 @@ thiserror,1.0.69,MIT OR Apache-2.0,win+linux,https://crates.io/crates/thiserror/
 thiserror,2.0.21,MIT OR Apache-2.0,win+linux,https://crates.io/crates/thiserror/2.0.21
 thiserror-impl,1.0.69,MIT OR Apache-2.0,win+linux,https://crates.io/crates/thiserror-impl/1.0.69
 thiserror-impl,2.0.21,MIT OR Apache-2.0,win+linux,https://crates.io/crates/thiserror-impl/2.0.21
+ticoraw,0.2.0,MIT OR Apache-2.0,win+linux,https://crates.io/crates/ticoraw/0.2.0
 tiff,0.11.3,MIT,win+linux,https://crates.io/crates/tiff/0.11.3
+tiff,0.10.3,MIT,win+linux,https://crates.io/crates/tiff/0.10.3
 tinystr,0.8.5,Unicode-3.0,win+linux,https://crates.io/crates/tinystr/0.8.5
 to_method,1.1.0,CC0-1.0,win+linux,https://crates.io/crates/to_method/1.1.0
 toml_datetime,1.1.3+spec-1.1.0,MIT OR Apache-2.0,linux,https://crates.io/crates/toml_datetime/1.1.3+spec-1.1.0
@@ -312,6 +343,8 @@ writeable,0.6.4,Unicode-3.0,win+linux,https://crates.io/crates/writeable/0.6.4
 x11-dl,2.21.0,MIT,linux,https://crates.io/crates/x11-dl/2.21.0
 x11rb,0.13.2,MIT OR Apache-2.0,linux,https://crates.io/crates/x11rb/0.13.2
 x11rb-protocol,0.13.2,MIT OR Apache-2.0,linux,https://crates.io/crates/x11rb-protocol/0.13.2
+x3f-core,0.5.0,Apache-2.0,win+linux,https://crates.io/crates/x3f-core/0.5.0
+x3f-sys,0.5.0,Apache-2.0,win+linux,https://crates.io/crates/x3f-sys/0.5.0
 xcursor,0.3.12,MIT,linux,https://crates.io/crates/xcursor/0.3.12
 xdg-home,1.3.0,MIT,linux,https://crates.io/crates/xdg-home/1.3.0
 xkbcommon-dl,0.4.2,MIT,linux,https://crates.io/crates/xkbcommon-dl/0.4.2
@@ -342,7 +375,9 @@ zerovec-derive,0.11.7,Unicode-3.0,win+linux,https://crates.io/crates/zerovec-der
 zlib-rs,0.6.10,Zlib,win+linux,https://crates.io/crates/zlib-rs/0.6.10
 zmij,1.0.23,MIT,win+linux,https://crates.io/crates/zmij/1.0.23
 zune-core,0.5.5,MIT OR Apache-2.0 OR Zlib,win+linux,https://crates.io/crates/zune-core/0.5.5
+zune-core,0.4.12,MIT OR Apache-2.0 OR Zlib,win+linux,https://crates.io/crates/zune-core/0.4.12
 zune-jpeg,0.5.17,MIT OR Apache-2.0 OR Zlib,win+linux,https://crates.io/crates/zune-jpeg/0.5.17
+zune-jpeg,0.4.21,MIT OR Apache-2.0 OR Zlib,win+linux,https://crates.io/crates/zune-jpeg/0.4.21
 zvariant,4.2.0,MIT,linux,https://crates.io/crates/zvariant/4.2.0
 zvariant,5.15.1,MIT,linux,https://crates.io/crates/zvariant/5.15.1
 zvariant_derive,4.2.0,MIT,linux,https://crates.io/crates/zvariant_derive/4.2.0

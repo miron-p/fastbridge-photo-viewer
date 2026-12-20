@@ -1,6 +1,6 @@
 [package]
 name = "fastbridge"
-version = "1.2.0"
+version = "1.2.2"
 description = "A fast desktop photo viewer, built with Rust."
 license = "MIT"
 repository = "https://github.com/miron-p/fastbridge-photo-viewer"
@@ -8,6 +8,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
+jxl-oxide = "=0.12.6"
+x3f-core = "=0.5.0"
+ticoraw = "=0.2.0"
 ab_glyph = "0.2.33"
 moxcms = "0.8.2"
 pollster = '0.4'

@@ -1287,7 +1287,11 @@ mod tests {
     }
     #[test]
     fn recognizes_camera_extensions() {
-        for p in ["a.ArW", "a.NeF", "a.ORF", "a.CR2", "a.cr3", "a.DNG"] {
+        for p in [
+            "a.ArW", "a.NeF", "a.ORF", "a.CR2", "a.cr3", "a.DNG", "a.3FR", "a.rAf", "a.RW2",
+            "a.pef", "a.IIQ", "a.srw", "a.ORI", "a.MRW", "a.RWL", "a.X3F", "a.sti",
+        ] {
+            assert!(decode::supported(Path::new(p)));
             assert!(decode::raw(Path::new(p)))
         }
         assert!(!decode::raw(Path::new("x.dng.xmp")));

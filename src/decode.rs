@@ -167,9 +167,12 @@ impl Drop for Output {
         unsafe { libraw_dcraw_clear_mem(self.0) }
     }
 }
+const LIBRAW_FILE_UNSUPPORTED: i32 = -2;
 fn check(n: i32) -> Result<(), String> {
     if n == 0 {
         Ok(())
+    } else if n == LIBRAW_FILE_UNSUPPORTED {
+        Err("Unsupported camera or RAW compression".into())
     } else {
         Err(format!("LibRaw error {n}"))
     }
@@ -238,7 +241,41 @@ pub fn extension(path: &Path) -> String {
 pub fn raw(path: &Path) -> bool {
     matches!(
         extension(path).as_str(),
-        "arw" | "sr2" | "srf" | "nef" | "nrw" | "orf" | "cr2" | "cr3" | "crw" | "dng"
+        "arw"
+            | "sr2"
+            | "srf"
+            | "nef"
+            | "nrw"
+            | "orf"
+            | "cr2"
+            | "cr3"
+            | "crw"
+            | "dng"
+            | "raf"
+            | "rw2"
+            | "rwl"
+            | "raw"
+            | "pef"
+            | "ptx"
+            | "srw"
+            | "mrw"
+            | "3fr"
+            | "fff"
+            | "iiq"
+            | "mos"
+            | "mef"
+            | "erf"
+            | "dcr"
+            | "kdc"
+            | "k25"
+            | "dcs"
+            | "mdc"
+            | "cap"
+            | "bay"
+            | "ori"
+            | "qtk"
+            | "sti"
+            | "x3f"
     )
 }
 pub fn supported(p: &Path) -> bool {
@@ -310,6 +347,14 @@ pub fn controlled(
 ) -> Result<(DynamicImage, String), String> {
     full_or_preview(path, preview, crate::baseline(), cancel)
 }
+#[path = "cr3_preview.rs"]
+mod cr3_preview;
+fn canon_preview(path: &Path, cancel: &crate::speed::Cancel) -> Option<(DynamicImage, String)> {
+    if crate::speed::cancelled(cancel) || extension(path) != "cr3" {
+        return None;
+    }
+    cr3_preview::load(path).map(|img| (img, "Canon CR3 · HDR preview (SDR)".into()))
+}
 fn full_or_preview(
     path: &Path,
     preview: bool,
@@ -323,6 +368,9 @@ fn full_or_preview(
         return linear_display(linear, cancel);
     }
     decode_file(path, preview, baseline, cancel, None, None, None).or_else(|e| {
+        if preview && let Some(image) = canon_preview(path, cancel) {
+            return Ok(image);
+        }
         if !preview || extension(path) != "dng" || crate::speed::cancelled(cancel) {
             return Err(e);
         }
@@ -373,6 +421,9 @@ pub fn browse(
         None,
     )
     .or_else(|e| {
+        if let Some(image) = canon_preview(path, cancel) {
+            return Ok(image);
+        }
         if extension(path) == "dng"
             && !crate::speed::cancelled(cancel)
             && let Some(img) = dng_preview(path, edge, size)
@@ -565,6 +616,31 @@ pub(crate) fn editor_source(
         _ => Err("No 16-bit sensor output".into()),
     }
 }
+fn nikon_he(input: Vec<u8>, cancel: &crate::speed::Cancel) -> Result<Vec<u8>, String> {
+    let info = ticoraw::inspect_nef(&input).map_err(|e| format!("Cannot inspect NEF: {e}"))?;
+    if info.codec != ticoraw::RawCodec::TicoRaw {
+        return Err("Unsupported Nikon compression or camera".into());
+    }
+    if !(1..=100_000_000).contains(&info.width.saturating_mul(info.height)) {
+        return Err("Unsupported sensor dimensions".into());
+    }
+    let raw = ticoraw::decode_nef(&input).map_err(|e| format!("Nikon High Efficiency: {e}"))?;
+    drop(input);
+    if crate::speed::cancelled(cancel) {
+        return Err("Superseded".into());
+    }
+    ticoraw::dng::encode_uncompressed_dng(&raw)
+        .map_err(|e| format!("Cannot unpack Nikon sensor data: {e}"))
+}
+
+#[path = "foveon.rs"]
+mod foveon;
+#[path = "jxl_dng.rs"]
+mod jxl_dng;
+
+#[path = "broadcom.rs"]
+mod broadcom;
+
 fn decode_file(
     path: &Path,
     preview: bool,
@@ -574,11 +650,6 @@ fn decode_file(
     sensor: Option<RawSettings>,
     white: Option<&mut Option<as_shot::Reading>>,
 ) -> Result<(DynamicImage, String), String> {
-    let linear = sensor.is_some();
-    let RawSettings {
-        recover,
-        camera_colour,
-    } = sensor.unwrap_or_default();
     if crate::speed::cancelled(cancel) {
         return Err("Superseded".into());
     }
@@ -589,11 +660,38 @@ fn decode_file(
     if len == 0 || len > MAX as u64 {
         return Err("Empty file or over 256 MiB".into());
     }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("x3f"))
+    {
+        return foveon::decode(path, file, len, preview, cancel, limit, sensor);
+    }
+    let mut file = file;
+    let mut pi = None;
+    if len > 0x61b800
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("raw"))
+    {
+        pi = broadcom::Sensor::detect(&mut file, len).map_err(|e| e.to_string())?;
+        if preview && let Some(s) = &pi {
+            let size = len - s.trailer();
+            if size > 32 << 20 {
+                return Err("Oversized embedded JPEG".into());
+            }
+            file.take(size)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            let (img, _) = standard(&bytes, Orientation::NoTransforms, limit)?;
+            return Ok((img, exif_summary(&bytes)));
+        }
+    }
     // Seek directly to previews. For small full decodes retain fast in-memory
     // random access. Stream larger originals to cap the input allocation.
     let stream = cfg!(any(windows, target_os = "linux"))
         && raw(path)
         && !baseline
+        && pi.is_none()
         && (preview || len > 16 << 20);
     if !stream {
         if !baseline {
@@ -604,6 +702,9 @@ fn decode_file(
             .map_err(|e| e.to_string())?;
         if bytes.is_empty() || bytes.len() > MAX {
             return Err("Empty file or over 256 MiB".into());
+        }
+        if let Some(s) = pi {
+            bytes = s.normalize(bytes, cancel)?;
         }
         if matches!(extension(path).as_str(), "heic" | "heif" | "hif" | "avif") {
             let avif =
@@ -621,19 +722,27 @@ fn decode_file(
             return Ok((img, summary));
         }
     }
+    let linear = sensor.is_some();
+    let RawSettings {
+        recover,
+        camera_colour,
+    } = sensor.unwrap_or_default();
     // One decoder per request, no context or pointer crosses threads.
     unsafe {
-        let ctx = Context(libraw_init(0));
-        let c = ctx.0;
-        if c.is_null() {
-            std::mem::forget(ctx);
-            return Err("LibRaw init failed".into());
-        }
-        libraw_set_progress_handler(
-            c,
-            progress,
-            std::sync::Arc::as_ptr(cancel).cast_mut().cast(),
-        );
+        let new_context = || -> Result<Context, String> {
+            let c = libraw_init(0);
+            if c.is_null() {
+                return Err("LibRaw init failed".into());
+            }
+            libraw_set_progress_handler(
+                c,
+                progress,
+                std::sync::Arc::as_ptr(cancel).cast_mut().cast(),
+            );
+            Ok(Context(c))
+        };
+        let mut ctx = new_context()?;
+        let mut c = ctx.0;
         if stream {
             ctx.open_path(path)?;
         } else {
@@ -686,7 +795,7 @@ fn decode_file(
         if crate::speed::cancelled(cancel) {
             return Err("Superseded".into());
         }
-        let baseline_ev = if linear && camera_colour {
+        let mut baseline_ev = if linear && camera_colour {
             grainstride_dng_baseline(c)
         } else {
             0.
@@ -699,7 +808,48 @@ fn decode_file(
             if linear {
                 grainstride_linear(c, recover.into(), camera_colour.into());
             }
-            check(libraw_unpack(c))?;
+            let status = libraw_unpack(c);
+            if status == LIBRAW_FILE_UNSUPPORTED
+                && matches!(extension(path).as_str(), "nef" | "dng")
+            {
+                // Keep the original camera metadata. Replace only the unsupported
+                // sensor stream with an in-memory DNG. Never run on thumbnail reads.
+                drop(ctx);
+                if crate::speed::cancelled(cancel) {
+                    return Err("Superseded".into());
+                }
+                if stream {
+                    bytes.reserve_exact(len as usize + 1);
+                    std::fs::File::open(path)
+                        .map_err(|e| e.to_string())?
+                        .take(MAX as u64 + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(|e| e.to_string())?;
+                    if bytes.len() != len as usize {
+                        return Err("RAW changed while opening".into());
+                    }
+                }
+                bytes = std::panic::catch_unwind(|| {
+                    if extension(path) == "nef" {
+                        nikon_he(bytes, cancel)
+                    } else {
+                        jxl_dng::expand(bytes, cancel)
+                    }
+                })
+                .map_err(|_| "Damaged compressed RAW")??;
+                ctx = new_context()?;
+                c = ctx.0;
+                check(libraw_open_buffer(c, bytes.as_ptr(), bytes.len()))?;
+                if linear {
+                    if camera_colour {
+                        baseline_ev = grainstride_dng_baseline(c);
+                    }
+                    grainstride_linear(c, recover.into(), camera_colour.into());
+                }
+                check(libraw_unpack(c))?;
+            } else {
+                check(status)?;
+            }
             if let Some(slot) = white {
                 let mut values = [0f32; 15 + 64 * 4];
                 grainstride_as_shot(c, values.as_mut_ptr());
@@ -733,6 +883,29 @@ fn decode_file(
                 }
                 img
             }),
+            2 if b.channels == 1
+                && linear
+                && b.bits == 16
+                && n == b.w as usize * b.h as usize * 2 =>
+            {
+                let samples: Vec<_> = data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .flat_map(|v| [u16::from_ne_bytes(*v); 3])
+                    .collect();
+                image::ImageBuffer::from_raw(b.w.into(), b.h.into(), samples)
+                    .map(DynamicImage::ImageRgb16)
+                    .ok_or("Malformed monochrome RAW".into())
+            }
+            2 if b.channels == 1 && !linear && b.bits == 8 && n == b.w as usize * b.h as usize => {
+                let mut mono = DynamicImage::ImageLuma8(
+                    image::GrayImage::from_raw(b.w.into(), b.h.into(), data.to_vec())
+                        .ok_or("Malformed monochrome RAW")?,
+                );
+                mono.apply_orientation(orientation);
+                Ok(mono)
+            }
             2 if linear
                 && b.bits == 16
                 && b.channels == 3
@@ -911,4 +1084,54 @@ fn container_image(bytes: &[u8], avif: bool, full: bool) -> Result<DynamicImage,
         Image::Gray8(i) => convert!(i, ImageLuma8, Luma, p, [p.value()]),
         Image::Gray16(i) => convert!(i, ImageLuma16, Luma, p, [p.value()]),
     })
+}
+
+#[test]
+fn damaged_he_is_rejected() {
+    assert!(nikon_he(b"II*\0broken".to_vec(), &Default::default()).is_err());
+}
+
+#[test]
+fn local_raw_editor_samples() {
+    let Some(dir) = std::env::var_os("FASTBRIDGE_RAW_SAMPLES") else {
+        return;
+    };
+    let mut count = 0;
+    let mut errors = Vec::new();
+    for path in files(Path::new(&dir))
+        .unwrap()
+        .into_iter()
+        .filter(|p| raw(p))
+    {
+        let mut white = None;
+        let start = std::time::Instant::now();
+        match editor_source(
+            &path,
+            &Default::default(),
+            RawSettings {
+                recover: true,
+                camera_colour: true,
+            },
+            Some(&mut white),
+        ) {
+            Ok(img) => {
+                let samples = img.as_raw();
+                assert!(
+                    samples.iter().step_by(101).any(|s| *s != samples[0]),
+                    "Uniform image {path:?}"
+                );
+                println!(
+                    "{:?} {:?} {:?} {:?}",
+                    path.file_name().unwrap(),
+                    img.dimensions(),
+                    white.map(|v| v.kelvin),
+                    start.elapsed()
+                );
+                count += 1;
+            }
+            Err(e) => errors.push((path, e)),
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(count > 0);
 }

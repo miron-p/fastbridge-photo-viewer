@@ -66,7 +66,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential pkg-config libraw-dev libjpeg-dev nasm dpkg-dev python3 desktop-file-utils xvfb xauth mesa-vulkan-drivers libxkbcommon-x11-0 libwayland-client0 libx11-xcb1 libgs-common liblcms2-2
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libclang-dev libraw-dev libjpeg-dev nasm dpkg-dev python3 desktop-file-utils xvfb xauth mesa-vulkan-drivers libxkbcommon-x11-0 libwayland-client0 libx11-xcb1 libgs-common liblcms2-2
           mkdir -p target/icc/usr/share/color/icc
           cp -r /usr/share/color/icc/ghostscript target/icc/usr/share/color/icc/
           python3 proof-reference.py
