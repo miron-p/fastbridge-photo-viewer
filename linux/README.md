@@ -4,8 +4,8 @@ The initial Linux targets are Ubuntu 24.04 on Intel/AMD 64-bit (amd64) and ARM64
 
 ## Try a package
 
-1. Check your architecture with `dpkg --print-architecture`. Download the matching .deb and .deb.sha256 into a new directory.
-2. Run `sha256sum -c fastbridge_*.deb.sha256`, then `sudo apt install ./fastbridge_*.deb` from that directory.
+1. Check your architecture with `dpkg --print-architecture`. Download the matching .deb and SHA256SUMS.txt into a new directory.
+2. Run `sha256sum -c SHA256SUMS.txt`, then `sudo apt install ./fastbridge_*.deb` from that directory.
 3. Launch **FastBridge Photo Viewer** from the desktop applications menu, or run `fastbridge "/path/to/photos"`. Choose **File → Open Folder**. The package leaves existing file associations alone.
 4. To remove the application, run `sudo apt remove fastbridge`. User catalogs and caches are stored separately. Back up your catalog and originals before trying a new version.
 
@@ -22,7 +22,7 @@ cargo test --release --locked
 bash linux/package.sh
 ```
 
-The package script checks ELF architecture and derives native dependencies from the build host. Build on the oldest supported Ubuntu release for that series. Files appear in `target/deb`. The launcher keeps the previous glibc arena and trim defaults to limit retained memory while browsing. User overrides take precedence.
+The package script checks ELF architecture and derives native dependencies from the build host. Build on the oldest supported Ubuntu release for that series. Files appear in `target/deb` with a local .deb.sha256 file. CI includes SHA256SUMS.txt in the artifact. The launcher keeps the previous glibc arena and trim defaults to limit retained memory while browsing. User overrides take precedence.
 
 ## Installed checks
 

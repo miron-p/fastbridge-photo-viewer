@@ -34,4 +34,7 @@ with (out / "SHA256SUMS.txt").open("w", encoding="ascii", newline="\n") as manif
         dest = shutil.copyfile(package, out / package.name)
         digest = hashlib.sha256(dest.read_bytes()).hexdigest()
         print(digest, package.name)
-        manifest.write(f"{digest}  {package.name}\n")
+        checksum = f"{digest}  {package.name}\n"
+        manifest.write(checksum)
+        if package.suffix == ".deb":
+            (out / (package.name + ".sha256")).write_text(checksum, encoding="ascii", newline="\n")

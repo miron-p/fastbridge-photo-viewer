@@ -49,6 +49,19 @@ try {
     }
     if ($Installer) {
         New-Item -ItemType Directory -Force target | Out-Null
+        $data = "vendor/lensfun-0.3.4"
+        New-Item -ItemType Directory -Force $data | Out-Null
+        Get-FastBridgeAsset 'https://archive.ubuntu.com/ubuntu/pool/universe/l/lensfun/liblensfun-data-v1_0.3.4-2_all.deb' 'target/lenses.deb' 'ACA7548E4EE47DC16F78593F1372E90B07F8BBB880FF3B4AB6DEA647BE8BD5C1'
+        tar.exe -xf target/lenses.deb -C target data.tar.zst
+        if ($LASTEXITCODE) {throw 'Cannot read the Lensfun archive'}
+        tar.exe -xf target/data.tar.zst -C $data
+        if ($LASTEXITCODE) {
+            # Older versions of Windows tar lack zstd support.
+            7z.exe x -y -otarget target/data.tar.zst
+            if ($LASTEXITCODE) {throw 'Extracting lens data requires zstd support or a current 7-Zip'}
+            tar.exe -xf target/data.tar -C $data
+            if ($LASTEXITCODE) {throw 'Cannot extract Lensfun profiles'}
+        }
         Get-FastBridgeAsset 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' 'target/wix.zip' '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31'
         Expand-Archive -LiteralPath target/wix.zip -DestinationPath target/wix -Force
     }

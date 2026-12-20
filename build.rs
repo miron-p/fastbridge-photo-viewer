@@ -52,9 +52,12 @@ fn main() {
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux" {
         shim.file("src/scaled_linux.c");
         println!("cargo:rerun-if-changed=src/scaled_linux.c");
-        println!("cargo:rustc-link-lib=jpeg");
     }
     shim.compile("grainstride_metadata");
+    // GNU ld with --as-needed needs the referencing objects before libjpeg.
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux" {
+        println!("cargo:rustc-link-lib=jpeg");
+    }
 }
 
 fn windows_resources(out: &std::path::Path) {
