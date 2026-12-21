@@ -686,6 +686,14 @@ impl Browser {
                 }
             }
         }
+        // Review owns its shortlist until Enter or Escape. Keep the module
+        // and folder controls from navigating behind it or changing inputs.
+        if self.editor.is_none() && self.desk.compare.reviewing() {
+            self.update_catalog(ctx);
+            if self.survey_ui(ctx) {
+                return;
+            }
+        }
         if self.workspace_frame(ctx) {
             return;
         }

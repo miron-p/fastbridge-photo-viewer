@@ -254,6 +254,18 @@ impl Store {
         tile: bool,
         token: &Cancel,
     ) -> Result<Photo, String> {
+        self.read_with_origin(path, develop, tile, token)
+            .map(|(photo, _)| photo)
+    }
+    // A native loupe must inspect the exact file that produced the preview,
+    // including the fallback when the matching JPEG is damaged.
+    pub(crate) fn read_with_origin<'a>(
+        &'a self,
+        path: &'a Path,
+        develop: bool,
+        tile: bool,
+        token: &Cancel,
+    ) -> Result<(Photo, &'a Path), String> {
         if !develop
             && !self.pairs.is_empty()
             && let Some(jpeg) = self.pairs.get(path)
@@ -265,10 +277,11 @@ impl Store {
                 photo
             });
             if result.is_ok() || cancelled(token) {
-                return result;
+                return result.map(|p| (p, jpeg.as_path()));
             }
         }
         self.read_source(path, develop, tile, token)
+            .map(|p| (p, path))
     }
     fn read_source(
         &self,

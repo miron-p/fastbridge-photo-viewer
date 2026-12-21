@@ -98,9 +98,20 @@ impl Lenses {
             error: None,
         });
     }
-    fn pan(&mut self, index: usize, delta: Vec2) {
+    pub(super) fn place(&mut self, index: usize, uv: Vec2, synchronize: bool) {
+        let uv = uv.clamp(Vec2::ZERO, Vec2::splat(1.));
+        if !self.active(index) {
+            self.toggle(index, uv);
+        }
         for lens in &mut self.lenses {
-            if lens.index == index || self.linked {
+            if lens.index == index || synchronize || self.linked {
+                lens.uv = uv;
+            }
+        }
+    }
+    fn pan(&mut self, index: usize, delta: Vec2, synchronize: bool) {
+        for lens in &mut self.lenses {
+            if lens.index == index || self.linked || synchronize {
                 lens.uv = (lens.uv + delta).clamp(Vec2::ZERO, Vec2::splat(1.));
             }
         }
@@ -112,18 +123,23 @@ impl Lenses {
         ui.separator();
         ui.checkbox(&mut self.linked, "Link pan")
             .on_hover_text("Move both loupes together while preserving their relative positions");
+        let zoom_out = ui.input(|i| i.key_pressed(egui::Key::Minus));
+        let zoom_in =
+            ui.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals));
         if ui
             .add_enabled(self.zoom > 0, egui::Button::new("−"))
             .clicked()
+            || zoom_out
         {
-            self.zoom -= 1;
+            self.zoom = self.zoom.saturating_sub(1);
         }
         ui.label(format!("{}%", 100 << self.zoom));
         if ui
             .add_enabled(self.zoom < 2, egui::Button::new("+"))
             .clicked()
+            || zoom_in
         {
-            self.zoom += 1;
+            self.zoom = (self.zoom + 1).min(2);
         }
         if ui.button("Clear loupes").clicked() {
             self.retain(&[]);
@@ -171,7 +187,6 @@ impl Lenses {
         }
         self.poll(ui.ctx());
         let ppp = ui.ctx().pixels_per_point();
-        let scale = (1u8 << self.zoom) as f32 / ppp;
         let size = image_rect
             .size()
             .min(Vec2::splat(176.0_f32.min(EDGE as f32 / ppp)));
@@ -184,11 +199,32 @@ impl Lenses {
             .interact(
                 bounds(self.lenses[slot].uv),
                 ui.id().with(("survey-loupe", index)),
-                egui::Sense::drag(),
+                egui::Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::Grab);
+        if hit.clicked() {
+            self.toggle(index, Vec2::ZERO);
+            ui.ctx().request_repaint();
+            return;
+        }
+        if hit.hovered() {
+            let wheel = ui.input(|i| i.raw_scroll_delta.y);
+            if wheel != 0. {
+                self.zoom = if wheel > 0. {
+                    (self.zoom + 1).min(2)
+                } else {
+                    self.zoom.saturating_sub(1)
+                };
+                ui.ctx().request_repaint();
+            }
+        }
+        let scale = (1u8 << self.zoom) as f32 / ppp;
         if hit.dragged() {
-            self.pan(index, hit.drag_delta() / image_rect.size());
+            self.pan(
+                index,
+                hit.drag_delta() / image_rect.size(),
+                ui.input(|i| i.modifiers.command),
+            );
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             ui.ctx().request_repaint();
         }
@@ -257,10 +293,10 @@ mod tests {
         let mut lenses = Lenses::default();
         lenses.toggle(2, vec2(0.1, 0.3));
         lenses.toggle(4, vec2(0.5, 0.4));
-        lenses.pan(4, vec2(0.25, 0.));
+        lenses.pan(4, vec2(0.25, 0.), false);
         assert_eq!(lenses.lenses[0].uv, vec2(0.1, 0.3));
         lenses.linked = true;
-        lenses.pan(4, vec2(0.5, 0.));
+        lenses.pan(4, vec2(0.5, 0.), false);
         assert_eq!(lenses.lenses[1].uv.x, 1.);
         assert_eq!(lenses.lenses[0].uv.x, 0.6);
         lenses.owner = Some(2);
@@ -271,6 +307,19 @@ mod tests {
         assert!(!lenses.active(4));
         lenses.toggle(3, Vec2::ZERO);
         assert!(lenses.lenses.is_empty());
+    }
+    #[test]
+    fn click_retargets_and_command_temporarily_aligns_detail() {
+        let mut lenses = Lenses::default();
+        lenses.place(1, Vec2::ZERO, false);
+        lenses.place(2, Vec2::splat(0.7), false);
+        lenses.place(1, Vec2::splat(0.3), false);
+        assert_eq!(lenses.lenses.len(), 2);
+        assert_eq!(lenses.lenses[1].uv, Vec2::splat(0.7));
+        lenses.place(1, Vec2::splat(0.2), true);
+        lenses.pan(2, Vec2::splat(0.3), true);
+        assert!(lenses.lenses.iter().all(|l| l.uv == Vec2::splat(0.5)));
+        assert!(!lenses.linked);
     }
     #[test]
     fn native_patches_cover_edges_without_upscaling() {

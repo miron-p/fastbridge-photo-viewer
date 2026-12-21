@@ -61,7 +61,7 @@ impl Shortlist {
 type Job = (
     usize,
     speed::Cancel,
-    mpsc::Receiver<Result<egui::ColorImage, String>>,
+    mpsc::Receiver<Result<(egui::ColorImage, PathBuf), String>>,
 );
 #[derive(Default)]
 pub(super) struct Survey {
@@ -70,7 +70,7 @@ pub(super) struct Survey {
     carousel: bool,
     lenses: lenses::Lenses,
     // At most nine small textures and one pending decode, regardless of folder size.
-    images: HashMap<usize, Result<colour::Preview, String>>,
+    images: HashMap<usize, Result<(colour::Preview, PathBuf), String>>,
     job: Option<Job>,
     motion: Option<(f64, i32)>,
 }
@@ -97,7 +97,8 @@ impl Survey {
             if !speed::cancelled(token) {
                 self.images.insert(
                     *i,
-                    result.map(|img| colour::Preview::new(ctx, "review-photo", img)),
+                    result
+                        .map(|(img, path)| (colour::Preview::new(ctx, "review-photo", img), path)),
                 );
             }
             self.job = None;
@@ -120,12 +121,17 @@ impl Survey {
         self.job = Some((i, token.clone(), rx));
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = store.read(&path, false, false, &token).map(|p| {
-                egui::ColorImage::from_rgba_unmultiplied(
-                    [p.img.width() as usize, p.img.height() as usize],
-                    p.img.as_raw(),
-                )
-            });
+            let result = store
+                .read_with_origin(&path, false, false, &token)
+                .map(|(p, source)| {
+                    (
+                        egui::ColorImage::from_rgba_unmultiplied(
+                            [p.img.width() as usize, p.img.height() as usize],
+                            p.img.as_raw(),
+                        ),
+                        source.to_owned(),
+                    )
+                });
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -424,7 +430,7 @@ fn review_frame(
             let mut photo = r.shrink(4.);
             photo.max.y -= 24.;
             let mut image = None;
-            if let Some(Ok(preview)) = s.images.get_mut(&i) {
+            if let Some(Ok((preview, _))) = s.images.get_mut(&i) {
                 let t = preview.get();
                 let dim = t.size_vec2();
                 let size = dim * (photo.width() / dim.x).min(photo.height() / dim.y);
@@ -463,7 +469,12 @@ fn review_frame(
                     && let Some(at) = hit.interact_pointer_pos()
                     && rect.contains(at)
                 {
-                    s.lenses.toggle(i, (at - rect.min) / rect.size());
+                    s.lenses.place(
+                        i,
+                        (at - rect.min) / rect.size(),
+                        ui.input(|i| i.modifiers.command),
+                    );
+                    ctx.request_repaint();
                 }
             }
             if hit.drag_started() {
@@ -497,8 +508,10 @@ fn review_frame(
             {
                 ui.data_mut(|d| d.insert_temp(hit.id, delta));
             }
-            if let Some(rect) = image {
-                s.lenses.draw(ui, i, &s.paths[i], rect, store)
+            if let Some(rect) = image
+                && let Some(Ok((_, source))) = s.images.get(&i)
+            {
+                s.lenses.draw(ui, i, source, rect, store)
             }
             if front || s.list.pin == Some(i) {
                 p.rect_stroke(
@@ -566,8 +579,13 @@ fn carousel_pointer_and_keyboard_review_on_laptop() {
         s.carousel = true;
         for i in 0..5 {
             let img = egui::ColorImage::from_rgb([60, 40], &[100; 7200]);
-            s.images
-                .insert(i, Ok(colour::Preview::new(&ctx, "fixture", img)));
+            s.images.insert(
+                i,
+                Ok((
+                    colour::Preview::new(&ctx, "fixture", img),
+                    PathBuf::from("fixture.jpg"),
+                )),
+            );
         }
         let mut clock = 0.;
         let mut run = |s: &mut Survey, events: Vec<Event>| {
@@ -634,8 +652,13 @@ fn carousel_pointer_and_keyboard_review_on_laptop() {
         // The hidden card's texture was evicted. Supply it again as the
         // foreground decoder would, without relying on a camera fixture.
         let img = egui::ColorImage::from_rgb([60, 40], &[100; 7200]);
-        s.images
-            .insert(2, Ok(colour::Preview::new(&ctx, "fixture", img)));
+        s.images.insert(
+            2,
+            Ok((
+                colour::Preview::new(&ctx, "fixture", img),
+                PathBuf::from("fixture.jpg"),
+            )),
+        );
         assert_eq!(s.list.current(), 2);
         run(&mut s, key(Key::G));
         assert!(!s.carousel);

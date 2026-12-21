@@ -449,7 +449,8 @@ fn paired_preview_prefers_jpeg_until_raw_is_edited() {
     store.enabled = false;
     store.pairs = Arc::new([(raw.clone(), jpeg.clone())].into());
     let token = Default::default();
-    let preview = store.read(&raw, false, true, &token).unwrap();
+    let (preview, origin) = store.read_with_origin(&raw, false, true, &token).unwrap();
+    assert_eq!(origin, jpeg);
     assert_eq!(preview.img.dimensions(), (32, 16));
     assert!(preview.dims.starts_with("JPEG preview"));
     assert!(
@@ -479,13 +480,9 @@ fn paired_preview_prefers_jpeg_until_raw_is_edited() {
         )]
         .into(),
     ));
-    assert!(
-        store
-            .read(&raw, false, false, &token)
-            .unwrap()
-            .detail
-            .starts_with("ADJUSTED")
-    );
+    let (adjusted, origin) = store.read_with_origin(&raw, false, false, &token).unwrap();
+    assert_eq!(origin, raw);
+    assert!(adjusted.detail.starts_with("ADJUSTED"));
     store.edits = Default::default();
     std::fs::remove_file(jpeg).unwrap();
     std::fs::remove_dir(dir).unwrap();
