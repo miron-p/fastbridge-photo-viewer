@@ -66,7 +66,7 @@ struct Reply {
 // Resolving both sides also catches parent aliases and nested folders via "..".
 fn within(dir: &Path, site: &Path) -> bool {
     dir.starts_with(site)
-        || matches!((dir.canonicalize(), site.canonicalize()), (Ok(d), Ok(s)) if d.starts_with(s))
+        || matches!((dir.canonicalize(), site.canonicalize()), (Ok(d), Ok(s)) if d.starts_with(&s))
 }
 impl Proof {
     pub fn contains_folder(&self, dir: &Path) -> bool {
