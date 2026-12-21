@@ -35,6 +35,7 @@ FastBridge began as Grainstride. This timeline summarizes the original local mil
 | 1.8.1 | Tool search, changed panels, focus peaking, channel previews and optional rating advance |
 | 1.9.0 | Client galleries, selective transfers, named versions, Survey, adaptive detail and embedded depth |
 | 1.9.1 | Camera Raw close confirmation, padded curve endpoints and laptop panel layout fixes |
+| 1.9.2 | Development preview of Browse, Develop, Deliver and Workflow with linked native windows, Quick Develop and off-canvas gradients |
 
 ## Historical browsing measurements
 

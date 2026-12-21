@@ -1,6 +1,52 @@
 use super::*;
+pub(super) struct Brushes {
+    tips: [[u8; 3]; 3],
+    paint: usize,
+}
+impl Default for Brushes {
+    fn default() -> Self {
+        Self {
+            tips: [[6, 50, 100], [2, 18, 70], [5, 30, 100]],
+            paint: 0,
+        }
+    }
+}
+impl Brushes {
+    pub(super) fn tip(&self, erase: bool) -> [u8; 3] {
+        self.tips[if erase { 2 } else { self.paint }]
+    }
+}
+pub(super) fn modes(ui: &mut Ui, s: &mut Controls) {
+    for (i, name) in ["Brush A", "B", "Erase"].into_iter().enumerate() {
+        if ui
+            .selectable_label(
+                if s.erase {
+                    i == 2
+                } else {
+                    s.brushes.paint == i
+                },
+                name,
+            )
+            .clicked()
+        {
+            s.erase = i == 2;
+            if !s.erase {
+                s.brushes.paint = i;
+            }
+            s.drawing = true;
+            s.overlay_hidden = false;
+        }
+    }
+}
+pub(super) fn sliders(ui: &mut Ui, s: &mut Controls) {
+    let idx = if s.erase { 2 } else { s.brushes.paint };
+    let [radius, feather, flow] = &mut s.brushes.tips[idx];
+    slider(ui, "Size", radius, 1..=50, 6);
+    slider(ui, "Feather", feather, 0..=100, 50);
+    slider(ui, "Flow", flow, 0..=100, 100);
+}
 // Draw brush swatches with the same smooth falloff as the mask renderer.
-pub(super) fn presets(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
+pub(super) fn presets(ui: &mut Ui, s: &mut Controls) {
     ui.horizontal_wrapped(|ui| {
         for (title, r, f, flow) in [
             ("Fine", 2, 18, 100),
@@ -8,7 +54,7 @@ pub(super) fn presets(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
             ("Hard", 5, 0, 100),
             ("Wash", 16, 75, 25),
         ] {
-            let active = m.radius == r && m.feather == f && m.flow == flow;
+            let active = s.brushes.tip(s.erase) == [r, f, flow];
             let (rect, res) = ui.allocate_exact_size(vec2(48., 54.), egui::Sense::click());
             let style = ui.style().interact_selectable(&res, active);
             let ink = style.fg_stroke.color;
@@ -36,20 +82,16 @@ pub(super) fn presets(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
                 .on_hover_text(format!("Radius {r}%   Feather {f}%   Flow {flow}%"))
                 .clicked()
             {
-                if m.count > 0 && m.starts[0] == 0 {
-                    m.starts[0] = m.radius as i8
-                }
-                m.radius = r;
-                m.feather = f;
-                m.flow = flow;
+                let idx = if s.erase { 2 } else { s.brushes.paint };
+                s.brushes.tips[idx] = [r, f, flow];
                 s.drawing = true;
-                s.erase = false;
+                s.overlay_hidden = false;
             }
         }
     });
 }
 pub(super) fn tools(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
-    presets(ui, m, s);
+    presets(ui, s);
     ui.horizontal_wrapped(|ui| {
         if ui
             .selectable_label(!m.select.connected && !s.edge_aware, "Free")
@@ -113,4 +155,15 @@ pub(super) fn magnify(
     painter.circle_stroke(c, 50., (1., C::WHITE));
     painter.circle_stroke(c, 4., (2., C::BLACK));
     painter.circle_stroke(c, 5., (1., C::WHITE));
+}
+
+#[test]
+fn brush_erase_does_not_change_active_paint_tip() {
+    let mut tips = Brushes::default();
+    tips.paint = 1;
+    tips.tips[2] = [12, 100, 35];
+    assert_eq!(tips.tip(true), [12, 100, 35]);
+    assert_eq!(tips.tip(false), [2, 18, 70]);
+    tips.paint = 0;
+    assert_eq!(tips.tip(false), [6, 50, 100]);
 }

@@ -47,6 +47,9 @@ pub(super) fn read_points<'de, D: serde::Deserializer<'de>>(
     out[..p.len()].copy_from_slice(&p);
     Ok(out)
 }
+pub(super) fn unstyled(v: &[[u8; 2]; CAPACITY]) -> bool {
+    *v == [[0; 2]; CAPACITY]
+}
 impl Mask {
     pub(super) fn brush_weight(&self, p: Vec2, aspect: Vec2, soft: f32, c: [f32; 3]) -> f32 {
         let mut w = 0_f32;
@@ -72,7 +75,14 @@ impl Mask {
             }
             let radius = size.unsigned_abs() as f32 * 0.01;
             if dist < radius * radius {
-                let amount = smooth((1. - dist.sqrt() / radius) / soft.max(0.001))
+                let [feather, flow] = self.stroke_v1[stroke];
+                let (soft, opacity) = if feather == 0 {
+                    (soft, 1.)
+                } else {
+                    ((feather - 1) as f32 * 0.01, flow as f32 * 0.01)
+                };
+                let amount = opacity
+                    * smooth((1. - dist.sqrt() / radius) / soft.max(0.001))
                     * affinity(self.edge[stroke], c, self.range);
                 w = if size < 0 {
                     w * (1. - amount)
@@ -97,6 +107,7 @@ impl Mask {
         self.count = i as u8;
         let remaining = self.strokes();
         self.edge[remaining..].fill(0);
+        self.stroke_v1[remaining..].fill([0; 2]);
     }
     pub(super) fn begin(&mut self, p: [u16; 2], erase: bool) -> bool {
         if self.strokes() >= CAPACITY {
@@ -216,4 +227,23 @@ mod tests {
         assert_eq!(weight(&m, [1.; 3]), 0.);
         assert_eq!(m.edge[1], 0);
     }
+}
+
+#[test]
+fn independent_brush_strokes_and_erase_round_trip() {
+    let mut m = Mask {
+        kind: Kind::Brush,
+        ..Default::default()
+    };
+    let p = Vec2::splat(0.5);
+    let sample = |m: &Mask| m.brush_weight(p, Vec2::splat(1.), 0., [0.; 3]);
+    m.begin(pack(p), false);
+    m.stroke_v1[0] = [1, 60];
+    m.begin(pack(p), true);
+    m.stroke_v1[1] = [91, 25];
+    assert!((sample(&m) - 0.45).abs() < 0.0001);
+    let mut read: Mask = serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+    read.undo_stroke();
+    assert_eq!(read.stroke_v1[1], [0, 0]);
+    assert!((sample(&read) - 0.6).abs() < 0.0001);
 }

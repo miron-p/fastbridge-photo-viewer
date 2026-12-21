@@ -1,6 +1,7 @@
 //! Workspace routing and native viewports. No secondary renderer or browser process.
 use super::*;
 use std::collections::BTreeSet;
+mod layout;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -18,15 +19,64 @@ pub(crate) struct Session {
     follow: bool,
     last: Option<PathBuf>,
     mirror: bool,
+    linked_zoom: bool,
     root_busy: BTreeSet<PathBuf>,
     profile: colour::ViewportProfile,
     refresh_profile: bool,
-    preview: colour::ViewportTexture,
+    preview: Option<Box<colour::ViewportTexture>>,
+    mirror_cache: Option<Box<Mirror>>,
+    pending_layout: Option<(layout::Layout, u8)>,
+    detach_requested: bool,
+}
+#[derive(Default)]
+struct Mirror {
+    profile: colour::ViewportProfile,
+    source: std::sync::Weak<egui::ColorImage>,
+    texture: Option<egui::TextureHandle>,
+}
+impl Mirror {
+    fn image(
+        &mut self,
+        ctx: &egui::Context,
+        source: &Arc<egui::ColorImage>,
+    ) -> egui::TextureHandle {
+        let (_restore, changed) = self.profile.enter(ctx);
+        let weak = Arc::downgrade(source);
+        if !changed
+            && self.source.ptr_eq(&weak)
+            && let Some(t) = &self.texture
+        {
+            return t.clone();
+        }
+        self.source = weak;
+        // Convert once from sRGB using the preview monitor's profile. Never
+        // transform the editor window's already monitor-corrected texture.
+        let pixels = egui::ImageData::Color(
+            colour::texture(source)
+                .map(Arc::new)
+                .unwrap_or_else(|| source.clone()),
+        );
+        if let Some(t) = self.texture.as_mut() {
+            t.set(pixels, Default::default());
+        } else {
+            self.texture = Some(ctx.load_texture("Live preview", pixels, Default::default()));
+        }
+        self.texture.as_ref().unwrap().clone()
+    }
 }
 fn viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("studio-develop")
 }
 impl Session {
+    pub(crate) fn browse_active(&self) -> bool {
+        self.page == Page::Browse
+    }
+    pub(crate) fn editing_elsewhere(&self) -> bool {
+        self.child.is_some() || !self.root_busy.is_empty()
+    }
+    pub(crate) fn show_workflow(&mut self) {
+        self.page = Page::Workflow;
+    }
     pub(crate) fn reserved(&self, path: &Path) -> bool {
         self.root_busy.contains(path)
             || self
@@ -49,9 +99,10 @@ impl Browser {
     }
 
     pub(crate) fn guard_studio_close(&mut self, ctx: &egui::Context) -> bool {
-        if self.desk.export_dialog.busy() {
+        if self.desk.export_dialog.busy() || self.org.pending > 0 {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.desk.message = "Finish or cancel the active export before quitting.".into();
+            self.desk.message =
+                "Wait for pending writes or finish the export before quitting.".into();
             return true;
         }
         if self.studio.child.is_none() {
@@ -83,7 +134,7 @@ impl Browser {
     }
 
     pub(super) fn workspace_frame(&mut self, ctx: &egui::Context) -> bool {
-        if self.smoke || self.bench.is_some() || self.fullscreen {
+        if self.smoke || self.fullscreen {
             return false;
         }
         let current = if self.editor.is_some() {
@@ -143,6 +194,10 @@ impl Browser {
                                     .selected(current == page),
                             )
                             .on_disabled_hover_text("Finish one Develop window first");
+                        guidance::anchor(ctx, label, r.rect);
+                        if current == page {
+                            guidance::active(ctx, label);
+                        }
                         if r.clicked() {
                             target = page;
                         }
@@ -156,7 +211,7 @@ impl Browser {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("Windows", |ui| {
+                        let windows = ui.menu_button("Windows", |ui| {
                             if ui
                                 .button(if self.studio.child.is_some() {
                                     "Show Develop window"
@@ -172,7 +227,10 @@ impl Browser {
                             if current == Page::Browse {
                                 ui.checkbox(&mut self.extra.second, "Second content panel");
                             }
+                            ui.checkbox(&mut self.extra.browse_detached, "Separate Browse window");
+                            self.layout_menu(ui);
                         });
+                        guidance::anchor(ctx, "Windows", windows.response.rect);
                         if current == Page::Develop && self.studio.child.is_none() {
                             ui.weak("Switching keeps edits in a separate window");
                         } else if current == Page::Browse && !self.paths.is_empty() {
@@ -181,6 +239,7 @@ impl Browser {
                     });
                 });
             });
+        detach |= std::mem::take(&mut self.studio.detach_requested);
         if target != current || detach {
             if current == Page::Workflow {
                 self.desk.export_dialog.leave_workflow();
@@ -238,15 +297,15 @@ impl Browser {
     }
 
     pub(super) fn studio_windows(&mut self, ctx: &egui::Context) {
+        self.apply_layout(ctx);
+        self.detached_browse(ctx);
         if self.studio.child.is_some() {
             self.develop_window(ctx);
         }
         if self.studio.mirror {
-            let texture = self
-                .editor
-                .as_ref()
-                .or(self.studio.child.as_deref())
-                .and_then(|e| e.texture.clone());
+            let editor = self.editor.as_ref().or(self.studio.child.as_deref());
+            let editing = editor.is_some();
+            let source = editor.and_then(develop::Editor::mirror_source);
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("studio-live"),
                 egui::ViewportBuilder::default()
@@ -263,19 +322,25 @@ impl Browser {
                         .frame(egui::Frame::NONE.fill(C::BLACK))
                         .show(ctx, |ui| {
                             ui.centered_and_justified(|ui| {
-                                if let Some(t) = texture.as_ref() {
+                                if let Some(image) = source.as_ref() {
+                                    self.studio.preview = None;
+                                    let t = self
+                                        .studio
+                                        .mirror_cache
+                                        .get_or_insert_with(Default::default)
+                                        .image(ctx, image);
                                     ui.add(
-                                        egui::Image::new(t)
+                                        egui::Image::new(&t)
                                             .fit_to_exact_size(ui.available_size())
                                             .maintain_aspect_ratio(true),
                                     );
-                                } else if let Some(photo) = &self.photo {
-                                    let t = self.studio.preview.get(
-                                        ctx,
-                                        &photo.img,
-                                        self.generation,
-                                        self.ev,
-                                    );
+                                } else if !editing && let Some(photo) = &self.photo {
+                                    self.studio.mirror_cache = None;
+                                    let t = self
+                                        .studio
+                                        .preview
+                                        .get_or_insert_with(Default::default)
+                                        .get(ctx, &photo.img, self.generation, self.ev);
                                     ui.add(
                                         egui::Image::new(&t)
                                             .fit_to_exact_size(ui.available_size())
@@ -289,6 +354,7 @@ impl Browser {
                 },
             );
         } else {
+            self.studio.mirror_cache = None;
             self.studio.preview = Default::default();
         }
     }
@@ -297,7 +363,7 @@ impl Browser {
         let Some(child) = self.studio.child.take() else {
             return;
         };
-        let root = self.editor.replace(*child);
+        let mut root = self.editor.replace(*child);
         if let Some(e) = &root {
             self.studio.root_busy.insert(e.file.clone());
             self.studio.root_busy.extend(e.roll.drafts.keys().cloned());
@@ -324,8 +390,42 @@ impl Browser {
                 egui::TopBottomPanel::top("develop-link").show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.strong("Develop");
-                        ui.toggle_value(&mut self.studio.follow, "Follow Browse")
-                            .on_hover_text("Turn off to pin this photo while browsing");
+                        if let Some(other) = root.as_ref() {
+                            if ui
+                                .toggle_value(&mut self.studio.linked_zoom, "Link zoom and pan")
+                                .changed()
+                                && self.studio.linked_zoom
+                            {
+                                editor.state.link_view(&other.state);
+                            }
+                            ui.add_enabled_ui(
+                                editor.texture.is_some()
+                                    && editor.single_paste.is_none()
+                                    && !editor.exporting
+                                    && editor.state.framing.is_none()
+                                    && !editor.output.visible()
+                                    && other.texture.is_some(),
+                                |ui| {
+                                    if ui
+                                        .button("Sync from main…")
+                                        .on_hover_text(format!(
+                                            "Review settings from {}",
+                                            name(&other.file)
+                                        ))
+                                        .clicked()
+                                    {
+                                        editor.copied = Some(other.recipe.clone());
+                                        editor.single_paste = Some(Box::default());
+                                    }
+                                },
+                            );
+                        } else if ui
+                            .toggle_value(&mut self.studio.follow, "Follow Browse")
+                            .on_hover_text("Turn off to pin this photo while browsing")
+                            .changed()
+                        {
+                            self.studio.last = None;
+                        }
                         ui.checkbox(&mut self.studio.mirror, "Live preview");
                         if ui
                             .add_enabled(
@@ -338,7 +438,8 @@ impl Browser {
                         }
                     });
                 });
-                if self.studio.follow
+                if root.is_none()
+                    && self.studio.follow
                     && let Some(path) = self.paths.get(self.selected)
                     && self.studio.last.as_ref() != Some(path)
                     && decode::supported(path)
@@ -354,12 +455,25 @@ impl Browser {
                     }
                 }
                 let previous = self.editor.as_ref().unwrap().file.clone();
+                if self.studio.linked_zoom
+                    && let Some(other) = &root
+                    && !ctx.input(|i| i.focused)
+                {
+                    self.editor.as_mut().unwrap().state.link_view(&other.state);
+                }
                 self.edit_film(ctx);
                 let e = self.editor.as_mut().unwrap();
                 if e.file != previous {
                     self.studio.follow = false;
                 }
                 closed = e.tick(ctx) || e.saved && !e.finishing;
+                if self.studio.linked_zoom
+                    && let Some(other) = &mut root
+                    && ctx.input(|i| i.focused)
+                    && other.state.link_view(&e.state)
+                {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
             },
         );
         self.studio.root_busy.clear();
@@ -377,11 +491,13 @@ impl Browser {
             return;
         }
         self.studio.child_multi.clear();
+        self.studio.linked_zoom = false;
         self.studio.last = None;
         if child.saved {
             let changed = child.changed_paths();
             let prime = child.browser_preview(self.store.edge);
             self.update_saved(&changed);
+            self.remember_developed(&child.file);
             self.nav.tiles.invalidate(&changed);
             self.ahead.cancel();
             if self

@@ -281,6 +281,37 @@ fn load(db: &rusqlite::Connection, p: &Path, s: Stamp) -> Result<Recipe> {
 pub(crate) fn saved_recipe(path: &Path) -> Result<Recipe> {
     load(&desk::db()?, path, stamp(path)?)
 }
+fn persist_draft(
+    db: &rusqlite::Connection,
+    p: &Path,
+    s: Stamp,
+    initial: &Recipe,
+    recipe: &Recipe,
+) -> Result<()> {
+    if load(db, p, s)? != *initial {
+        return Err(format!(
+            "{} changed elsewhere. Save your settings to a file before reopening.",
+            name(p)
+        ));
+    }
+    persist(db, p, s, recipe.clone())
+}
+#[test]
+fn editor_cannot_replace_a_newer_saved_edit() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)")
+        .unwrap();
+    let p = Path::new("README.md");
+    let s = stamp(p).unwrap();
+    let original = Recipe::default();
+    let updated = Recipe {
+        exposure: 0.25,
+        ..Default::default()
+    };
+    persist_draft(&db, p, s, &original, &updated).unwrap();
+    assert!(persist_draft(&db, p, s, &original, &original).is_err());
+    assert_eq!(load(&db, p, s).unwrap().exposure, 0.25);
+}
 fn persist(db: &rusqlite::Connection, p: &Path, s: Stamp, recipe: Recipe) -> Result<()> {
     if stamp(p)? != s {
         return Err("Source changed during editing".into());
@@ -1489,6 +1520,7 @@ impl Editor {
                 state.focus_strength = prefs.focus_strength.min(100);
                 state.advanced_ui.pen_pressure = prefs.pen_pressure;
                 state.advanced_ui.overlay = prefs.mask_overlay.min(3);
+                state.advanced_ui.keep_overlay_on_adjustment = prefs.keep_overlay_on_adjustment;
                 state
             },
             stamp: s,
@@ -1572,10 +1604,10 @@ impl Editor {
         let tx = c.transaction().map_err(err)?;
         for (file, draft) in &self.roll.drafts {
             if draft.recipe != draft.initial {
-                persist(&tx, file, draft.stamp, draft.recipe.clone())?;
+                persist_draft(&tx, file, draft.stamp, &draft.initial, &draft.recipe)?;
             }
         }
-        persist(&tx, &self.file, self.stamp, self.recipe.clone())?;
+        persist_draft(&tx, &self.file, self.stamp, &self.initial, &self.recipe)?;
         self.sync.apply(
             &tx,
             &self.others,
@@ -1652,6 +1684,9 @@ impl Editor {
             self.last = None;
             self.texture = None;
         }
+    }
+    pub(crate) fn mirror_source(&self) -> Option<Arc<egui::ColorImage>> {
+        self.displayed.clone()
     }
     fn display_pixels(&mut self, img: Arc<egui::ColorImage>) -> egui::ImageData {
         let img = self.state.proof.render(&img).map(Arc::new).unwrap_or(img);

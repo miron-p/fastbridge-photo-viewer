@@ -115,6 +115,7 @@ struct Review {
     files: Vec<PathBuf>,
     rows: Vec<Row>,
     skipped: Vec<String>,
+    first_error: Option<String>,
     index: usize,
     approved: BTreeSet<usize>,
     preview: Option<Preview>,
@@ -158,6 +159,7 @@ impl Plan {
         }
         let mut rows = vec![];
         let mut skipped = vec![];
+        let mut first_error = None;
         let mut bytes = 0;
         for path in files {
             let result = (|| -> Result<_> {
@@ -169,7 +171,7 @@ impl Plan {
                 }
                 let after = self.fields.merge(src, &before).validate()?;
                 if after == before {
-                    return Err("Already matches".into());
+                    return Ok(None);
                 }
                 let summary = format!(
                     "EV {:+.2} → {:+.2}   Shadows {:+.0} → {:+.0}   Temp {:+.0} → {:+.0}",
@@ -180,22 +182,27 @@ impl Plan {
                     before.temperature,
                     after.temperature
                 );
-                Ok(Row {
+                Ok(Some(Row {
                     path: path.clone(),
                     s,
                     prior,
                     summary,
-                })
+                }))
             })();
             match result {
-                Ok(row) => {
+                Ok(Some(row)) => {
                     bytes += row.prior.as_ref().map_or(0, String::len);
                     if bytes > 32 * 1024 * 1024 {
                         return Err("Review exceeds 32 MiB. Select a smaller batch.".into());
                     }
                     rows.push(row)
                 }
-                Err(e) => skipped.push(format!("{} · {e}", name(path))),
+                Ok(None) => skipped.push(format!("{} · Already matches", name(path))),
+                Err(e) => {
+                    let message = format!("{} · {e}", name(path));
+                    first_error.get_or_insert_with(|| message.clone());
+                    skipped.push(message);
+                }
             }
         }
         let approved = if self.fields.spatial() {
@@ -208,6 +215,7 @@ impl Plan {
             files: files.to_vec(),
             rows,
             skipped,
+            first_error,
             index: 0,
             approved,
             preview: None,
@@ -488,6 +496,34 @@ pub(crate) struct Paste {
     undo: bool,
 }
 impl Paste {
+    pub(crate) fn globals(source: Recipe, files: Vec<PathBuf>) -> Self {
+        let mut paste = Self::new(source, files);
+        paste.plan.fields.pick[..8].fill(true);
+        paste.plan.fields.pick[12] = true;
+        paste
+    }
+
+    pub(crate) fn relative(files: Vec<PathBuf>, delta: [f32; 3]) -> Self {
+        let mut paste = Self::new(Recipe::default(), files);
+        paste.plan.fields.delta = delta;
+        paste
+    }
+
+    fn quick(&mut self, db: &mut Connection) -> Result<Vec<PathBuf>> {
+        let tx = db.transaction().map_err(err)?;
+        let review = self.plan.stage(&tx, &self.files, &self.source)?;
+        if let Some(reason) = &review.first_error {
+            return Err(format!("{reason}. No changes applied."));
+        }
+        if review.rows.is_empty() {
+            return Err("Selection already at slider limit.".into());
+        }
+        self.plan.review = Some(review);
+        self.plan.apply(&tx, &self.files, &self.source)?;
+        tx.commit().map_err(err)?;
+        Ok(self.plan.approved_paths().collect())
+    }
+
     pub(crate) fn new(source: Recipe, files: Vec<PathBuf>) -> Self {
         Self {
             source,
@@ -498,10 +534,41 @@ impl Paste {
     }
 }
 impl Browser {
-    pub(super) fn request_restore(&mut self) {
+    pub(crate) fn request_restore(&mut self) {
         let mut p = Paste::new(Default::default(), vec![]);
         p.undo = true;
         self.paste_plan = Some(Box::new(p));
+    }
+    pub(crate) fn quick_apply(&mut self, delta: [f32; 3]) -> Result<String> {
+        let paths = self.selection();
+        if paths.is_empty() {
+            return Err("Select photos first.".into());
+        }
+        if paths.iter().any(|p| self.studio.reserved(p)) {
+            return Err("Finish editing the selected photo in Develop first.".into());
+        }
+        let count = paths.len();
+        let mut paste = Paste::relative(paths, delta);
+        if count > 24 {
+            self.paste_plan = Some(Box::new(paste));
+            return Ok("Review large batches before applying.".into());
+        }
+        let changed = paste.quick(&mut desk::db()?)?;
+        self.update_saved(&changed);
+        self.nav.tiles.invalidate(&changed);
+        self.ahead.cancel();
+        if self
+            .paths
+            .get(self.selected)
+            .is_some_and(|p| changed.contains(p))
+        {
+            let reveal = self.nav.reveal;
+            self.select(self.selected);
+            self.nav.reveal = reveal;
+            self.hist_cache = None;
+        }
+        self.nav.ctx.request_repaint();
+        Ok(format!("Updated {} of {count}", changed.len()))
     }
     pub(crate) fn paste_ui(&mut self, ctx: &egui::Context) -> bool {
         let Some(p) = &mut self.paste_plan else {
@@ -559,6 +626,17 @@ impl Browser {
         });
         if commit && !close {
             let result = (|| -> Result<()> {
+                if p.undo && self.studio.editing_elsewhere() {
+                    return Err(
+                        "Finish editing in the other window before restoring a batch.".into(),
+                    );
+                }
+                if p.plan
+                    .approved_paths()
+                    .any(|path| self.studio.reserved(&path))
+                {
+                    return Err("Finish editing the selected photo in Develop first.".into());
+                }
                 let mut c = desk::db()?;
                 let tx = c.transaction().map_err(err)?;
                 if p.undo {
@@ -587,6 +665,53 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn quick_develop_relative_global_and_atomic_undo() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)")
+            .unwrap();
+        let files = vec![PathBuf::from("Cargo.toml"), PathBuf::from("README.md")];
+        let read =
+            |db: &Connection, i: usize| load(db, &files[i], stamp(&files[i]).unwrap()).unwrap();
+        for (i, p) in files.iter().enumerate() {
+            let recipe = Recipe {
+                exposure: [-0.7, 0.4][i],
+                temperature: [-15., 99.][i],
+                turns: 1,
+                ..Default::default()
+            };
+            persist(&db, p, stamp(p).unwrap(), recipe).unwrap();
+        }
+        let mut paste = Paste::relative(files.clone(), [0.3, 0., 5.]);
+        assert_eq!(paste.quick(&mut db).unwrap(), files);
+        for i in 0..2 {
+            let recipe = read(&db, i);
+            assert!((recipe.exposure - [-0.4, 0.7][i]).abs() < 0.0001);
+            assert_eq!(recipe.temperature, [-10., 100.][i]);
+            assert_eq!(recipe.turns, 1);
+        }
+        let mut partial = Paste::relative(
+            vec![
+                files[0].clone(),
+                PathBuf::from("missing-fastbridge-photo.nef"),
+            ],
+            [0.3, 0., 0.],
+        );
+        assert!(partial.quick(&mut db).is_err());
+        assert!((read(&db, 0).exposure + 0.4).abs() < 0.0001);
+        assert_eq!(restore(&db).unwrap(), 2);
+        assert_eq!((read(&db, 0).exposure, read(&db, 1).exposure), (-0.7, 0.4));
+        let src = Recipe {
+            exposure: 1.5,
+            turns: 2,
+            ..Default::default()
+        };
+        let mut globals = Paste::globals(src, files.clone());
+        assert_eq!(globals.quick(&mut db).unwrap(), files);
+        for i in 0..2 {
+            assert_eq!((read(&db, i).exposure, read(&db, i).turns), (1.5, 1));
+        }
+    }
     #[test]
     fn selective_multi_paste_preserves_target_and_checks_conflicts() {
         let mut db = Connection::open_in_memory().unwrap();

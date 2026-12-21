@@ -257,6 +257,7 @@ fn folder(root: &Path, name: &str) -> Result<PathBuf> {
 #[derive(Default)]
 pub struct Dialog {
     visible: bool,
+    copy_only: bool,
     files: Vec<PathBuf>,
     root: PathBuf,
     dest: PathBuf,
@@ -269,6 +270,15 @@ pub struct Dialog {
     refresh: bool,
 }
 impl Dialog {
+    /// Stage a cross-pane copy. Opening this dialog never touches files.
+    pub(crate) fn open_copy(&mut self, files: Vec<PathBuf>, root: PathBuf, dest: PathBuf) {
+        if self.job.is_none() && !self.visible {
+            self.open(files, root);
+            self.dest = dest;
+            self.mode = Action::Copy;
+            self.copy_only = true;
+        }
+    }
     pub fn open(&mut self, files: Vec<PathBuf>, root: PathBuf) {
         if self.job.is_none() {
             *self = Self {
@@ -359,7 +369,7 @@ impl Dialog {
         let old = self.mode;
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.mode, Action::Copy, "Copy");
-            ui.add_enabled_ui(cfg!(windows), |ui| {
+            ui.add_enabled_ui(cfg!(windows) && !self.copy_only, |ui| {
                 ui.selectable_value(&mut self.mode, Action::Move, "Move");
                 ui.selectable_value(&mut self.mode, Action::Recycle, "Recycle Bin");
             });
@@ -437,6 +447,17 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pane_transfer_is_a_preview_only() {
+        let mut d = Dialog::default();
+        let files = vec![PathBuf::from("first/a.nef")];
+        d.open_copy(files.clone(), "first".into(), "second".into());
+        assert!(d.visible && d.copy_only && d.mode == Action::Copy);
+        assert!(d.steps.is_empty() && d.job.is_none() && !d.confirm);
+        d.open_copy(Vec::new(), "other".into(), "somewhere".into());
+        assert_eq!(d.files, files);
+        assert_eq!(d.dest, PathBuf::from("second"));
+    }
     #[test]
     fn shared_sidecars_and_conflicts() {
         let root = std::env::temp_dir().join(format!(

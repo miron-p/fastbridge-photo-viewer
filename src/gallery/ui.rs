@@ -297,7 +297,10 @@ impl Dialog {
                     }
                 } else {
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.import, false, "Create website");
+                        let create = ui.selectable_value(&mut self.import, false, "Create website");
+                        if !self.import {
+                            crate::guidance::first_use(ctx, "Gallery", create.rect);
+                        }
                         ui.selectable_value(&mut self.import, true, "Import client choices");
                     });
                     ui.separator();

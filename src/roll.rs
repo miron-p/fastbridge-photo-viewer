@@ -297,10 +297,19 @@ impl Browser {
         self.switch_editor(ctx, next);
     }
     pub(crate) fn switch_editor(&mut self, ctx: &egui::Context, next: usize) {
-        let Some(e) = self.editor.as_mut() else { return };
-        if e.named.branch.is_some() || e.output.visible() || e.finishing || e.exporting
-            || e.state.framing.is_some() || e.single_paste.is_some() || e.sync.active()
-            || next >= self.paths.len() || self.paths[next] == e.file {
+        let Some(e) = self.editor.as_mut() else {
+            return;
+        };
+        if e.named.branch.is_some()
+            || e.output.visible()
+            || e.finishing
+            || e.exporting
+            || e.state.framing.is_some()
+            || e.single_paste.is_some()
+            || e.sync.active()
+            || next >= self.paths.len()
+            || self.paths[next] == e.file
+        {
             return;
         }
         let p = self.paths[next].clone();
@@ -334,7 +343,11 @@ impl Browser {
                 return;
             }
         };
-        if e.roll.drafts.get(&p).is_some_and(|d| d.stamp != new.stamp) {
+        if e.roll
+            .drafts
+            .get(&p)
+            .is_some_and(|d| d.stamp != new.stamp || d.initial != new.initial)
+        {
             e.status = "File changed since editing. Cancel and reopen.".into();
             return;
         }

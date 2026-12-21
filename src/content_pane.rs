@@ -6,6 +6,9 @@ use std::collections::{BTreeSet, HashMap};
 enum Action {
     Info,
     Organize,
+    CopyFromMain,
+    CopyToMain,
+    Dropped(Vec<PathBuf>),
     Export,
     Open,
     Stars(u8),
@@ -123,6 +126,7 @@ struct Read {
 }
 #[derive(Default)]
 pub(super) struct Pane {
+    preview: Option<Box<Peek>>,
     folder: PathBuf,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
@@ -143,6 +147,88 @@ pub(super) struct Pane {
     read: Option<Read>,
     refresh: bool,
 }
+/// One shared-cache read at a time even during rapid arrow-key traversal.
+#[derive(Default)]
+struct Peek {
+    path: Option<PathBuf>,
+    pending: Option<(speed::Cancel, mpsc::Receiver<Result<Photo, String>>)>,
+    shown: Option<Result<Photo, String>>,
+    texture: colour::ViewportTexture,
+    stale: bool,
+}
+impl Drop for Peek {
+    fn drop(&mut self) {
+        if let Some((token, _)) = &self.pending {
+            speed::stop(token)
+        }
+    }
+}
+impl Peek {
+    fn show(&mut self, ui: &mut Ui, path: &Path, store: &speed::Store, excluded: bool) {
+        if self.path.as_deref() != Some(path) {
+            self.path = Some(path.to_owned());
+            self.shown = None;
+            self.texture = Default::default();
+            if let Some((cancel, _)) = &self.pending {
+                speed::stop(cancel);
+                self.stale = true;
+            }
+        }
+        if let Some((_, rx)) = &self.pending {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                result => {
+                    self.pending = None;
+                    if !self.stale {
+                        self.shown =
+                            Some(result.unwrap_or_else(|_| Err("Preview interrupted".into())))
+                    }
+                    self.stale = false;
+                }
+            }
+        }
+        if self.shown.is_none() && self.pending.is_none() {
+            let mut reader = store.clone();
+            reader.edge = if ui.available_width() * ui.ctx().pixels_per_point() > 1100. {
+                2560
+            } else {
+                1024
+            };
+            reader.enabled &= !excluded;
+            let path = path.to_owned();
+            let token: speed::Cancel = Default::default();
+            let (tx, rx) = mpsc::channel();
+            self.pending = Some((token.clone(), rx));
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(reader.read(&path, false, false, &token));
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            });
+        }
+        match &self.shown {
+            None => {
+                ui.spinner();
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Some(Err(e)) => {
+                ui.label(e);
+            }
+            Some(Ok(photo)) => {
+                let texture = self.texture.get(ui.ctx(), &photo.img, 0, 0.);
+                let rect = ui.available_rect_before_wrap();
+                let size = texture.size_vec2();
+                let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                ui.painter().image(
+                    texture.id(),
+                    egui::Rect::from_center_size(rect.center(), size * scale),
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                    C::WHITE,
+                );
+            }
+        }
+    }
+}
 impl Pane {
     fn navigate(&mut self, ctx: &egui::Context, dir: PathBuf, remember: bool) {
         if remember && self.folder != dir && !self.folder.as_os_str().is_empty() {
@@ -150,6 +236,7 @@ impl Pane {
             self.forward.clear();
         }
         self.folder = dir;
+        self.preview = None;
         self.files.clear();
         self.children.clear();
         self.view.clear();
@@ -162,6 +249,7 @@ impl Pane {
         self.scan = Some(library::scan(self.folder.clone(), ctx.clone(), false));
     }
     fn filter(&mut self) {
+        self.preview = None;
         let q = self.search.to_lowercase();
         self.view = (0..self.files.len())
             .filter(|&i| q.is_empty() || name(&self.files[i]).to_lowercase().contains(&q))
@@ -195,8 +283,16 @@ impl Pane {
         if !m.command && !m.alt {
             match k {
                 Key::Escape => {
+                    if self.preview.take().is_some() {
+                        return;
+                    }
                     self.selected = Default::default();
                     self.focused = false;
+                }
+                Key::Space if self.selected.cursor.is_some() => {
+                    if self.preview.take().is_none() {
+                        self.preview = Some(Box::default())
+                    }
                 }
                 Key::Enter => self.request = Some(Action::Open),
                 Key::X if !m.shift => self.request = Some(Action::Reject(true)),
@@ -420,9 +516,18 @@ impl Extras {
 impl Browser {
     pub(crate) fn content_keys(&mut self, ctx: &egui::Context) -> bool {
         let pane = &mut self.extra.pane;
-        if !self.extra.second || self.desk.hidden || self.fullscreen || !pane.focused {
+        if self.extra.browse_detached
+            || !self.extra.second
+            || self.desk.hidden
+            || self.fullscreen
+            || !pane.focused
+        {
             return false;
         }
+        Self::pane_keys(ctx, pane);
+        true
+    }
+    fn pane_keys(ctx: &egui::Context, pane: &mut Pane) {
         ctx.input_mut(|input| {
             input.events.retain(|event| {
                 if let egui::Event::Key {
@@ -453,9 +558,13 @@ impl Browser {
                 true
             })
         });
-        true
     }
     pub(super) fn second_content(&mut self, ctx: &egui::Context) {
+        if !self.extra.browse_detached {
+            self.content_body(ctx, false);
+        }
+    }
+    pub(super) fn content_body(&mut self, ctx: &egui::Context, detached: bool) {
         let w = &mut self.extra.pane;
         if !self.extra.second {
             *w = Default::default();
@@ -470,7 +579,18 @@ impl Browser {
             || self.desk.export_dialog.visible()
             || self.merge.visible
             || self.places.visible
-            || self.migration.visible;
+            || self.migration.visible
+            || self.gallery.is_some()
+            || self.paste_plan.is_some()
+            || self.editor.is_some()
+            || !self.studio.browse_active()
+            || self.fullscreen;
+        if detached {
+            w.focused = ctx.input(|i| i.focused);
+            if w.focused && !ctx.wants_keyboard_input() {
+                Self::pane_keys(ctx, w);
+            }
+        }
         if w.folder.as_os_str().is_empty() {
             w.edge = 110.;
             w.navigate(ctx, self.nav.folder.clone(), true);
@@ -493,113 +613,233 @@ impl Browser {
             }
             ctx.request_repaint();
         }
-        let panel = egui::SidePanel::right("second content")
-            .default_width(345.)
-            .resizable(true)
-            .show(ctx, |ui| {
-                if w.read.is_some() {
-                    ui.spinner();
-                    ui.label("Reading metadata…");
-                    ui.disable();
+        let render = |ui: &mut Ui| {
+            if w.read.is_some() {
+                ui.spinner();
+                ui.label("Reading metadata…");
+                ui.disable();
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(if detached {
+                        "Dock in Browse"
+                    } else {
+                        "Open in window"
+                    })
+                    .clicked()
+                {
+                    self.extra.browse_detached = !detached;
+                    w.focused = false;
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
-                w.top(ctx, ui, &mut self.extra.second);
-                let cols = (ui.available_width() / (w.edge + 10.)).floor().max(1.) as usize;
-                w.columns = cols;
-                let mut scroll = egui::ScrollArea::vertical().id_salt("content2");
-                if w.reveal {
-                    let row = w.selected.cursor.unwrap_or(0) / cols;
-                    scroll = scroll.vertical_scroll_offset(
-                        (row as f32 * (w.edge + ui.spacing().item_spacing.y)
-                            - ui.available_height() / 3.)
-                            .max(0.),
+                let same = w.folder == self.nav.folder;
+                let count = self
+                    .desk
+                    .multi
+                    .len()
+                    .max(usize::from(!self.paths.is_empty()));
+                if ui
+                    .add_enabled(
+                        !blocked && !same && count > 0,
+                        egui::Button::new(format!("Copy {count} here…")),
+                    )
+                    .on_hover_text(format!("Review copies from {}", self.nav.folder.display()))
+                    .clicked()
+                {
+                    w.request = Some(Action::CopyFromMain);
+                }
+                let selected = w.selected.chosen.len();
+                if ui
+                    .add_enabled(
+                        !blocked
+                            && !same
+                            && selected > 0
+                            && !self.nav.folder.as_os_str().is_empty(),
+                        egui::Button::new(format!("Copy {selected} to Browse…")),
+                    )
+                    .on_hover_text(format!("Review copies to {}", self.nav.folder.display()))
+                    .clicked()
+                {
+                    w.request = Some(Action::CopyToMain);
+                }
+            });
+            if detached && blocked {
+                ui.weak("Return to Browse in the main window for file actions.");
+            }
+            if detached
+                && !blocked
+                && let Some(drop) = ctx.input(|i| {
+                    (!i.raw.dropped_files.is_empty()).then(|| {
+                        i.raw
+                            .dropped_files
+                            .iter()
+                            .filter_map(|f| f.path.clone())
+                            .collect::<Vec<_>>()
+                    })
+                })
+            {
+                if drop.len() == 1 && drop[0].is_dir() {
+                    w.navigate(ctx, drop[0].clone(), true)
+                } else if !drop.is_empty() && drop.iter().all(|p| decode::supported(p)) {
+                    w.request = Some(Action::Dropped(drop))
+                } else {
+                    w.notice = "Drop a folder to browse or photos to review copying.".into()
+                }
+            }
+            w.top(ctx, ui, &mut self.extra.second);
+            if let Some(i) = w.selected.cursor {
+                let p = &w.files[w.view[i]];
+                if ui
+                    .button(if w.preview.is_some() {
+                        "Back to grid · Space"
+                    } else {
+                        "Preview · Space"
+                    })
+                    .clicked()
+                    && w.preview.take().is_none()
+                {
+                    w.preview = Some(Box::default());
+                }
+                if let Some(peek) = w.preview.as_mut() {
+                    w.columns = 1;
+                    peek.show(
+                        ui,
+                        p,
+                        &self.store,
+                        self.desk
+                            .maintenance
+                            .excluded
+                            .iter()
+                            .any(|dir| p.starts_with(dir)),
                     );
-                    w.reveal = false;
+                    return;
                 }
-                scroll.show_rows(ui, w.edge, w.view.len().div_ceil(cols), |ui, range| {
-                    for row in range {
-                        ui.horizontal(|ui| {
-                            for i in row * cols..((row + 1) * cols).min(w.view.len()) {
-                                let p = &w.files[w.view[i]];
-                                let (r, b) = ui.allocate_exact_size(
-                                    egui::vec2(w.edge, w.edge),
-                                    egui::Sense::click(),
+            } else {
+                w.preview = None;
+            }
+            let cols = (ui.available_width() / (w.edge + 10.)).floor().max(1.) as usize;
+            w.columns = cols;
+            let mut scroll = egui::ScrollArea::vertical().id_salt("content2");
+            if w.reveal {
+                let row = w.selected.cursor.unwrap_or(0) / cols;
+                scroll = scroll.vertical_scroll_offset(
+                    (row as f32 * (w.edge + ui.spacing().item_spacing.y)
+                        - ui.available_height() / 3.)
+                        .max(0.),
+                );
+                w.reveal = false;
+            }
+            scroll.show_rows(ui, w.edge, w.view.len().div_ceil(cols), |ui, range| {
+                for row in range {
+                    ui.horizontal(|ui| {
+                        for i in row * cols..((row + 1) * cols).min(w.view.len()) {
+                            let p = &w.files[w.view[i]];
+                            let (r, b) = ui.allocate_exact_size(
+                                egui::vec2(w.edge, w.edge),
+                                egui::Sense::click(),
+                            );
+                            let paint = ui.painter_at(r);
+                            if w.selected.chosen.contains(&i) {
+                                paint.rect_filled(
+                                    r,
+                                    2.,
+                                    crate::theme::panel().lerp_to_gamma(accent(), 0.21),
                                 );
-                                let paint = ui.painter_at(r);
-                                if w.selected.chosen.contains(&i) {
-                                    paint.rect_filled(
-                                        r,
-                                        2.,
-                                        crate::theme::panel().lerp_to_gamma(accent(), 0.21),
-                                    );
-                                    let width = if w.selected.cursor == Some(i) { 2. } else { 1. };
-                                    paint.rect_stroke(
-                                        r,
-                                        2.,
-                                        (width, accent()),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                } else if b.hovered() {
-                                    paint.rect_filled(r, 2., crate::theme::raised());
-                                }
-                                if let Some(Ok(t)) = self.nav.tiles.get(p) {
-                                    let sz = t.size_vec2();
-                                    let sz = sz
-                                        * ((r.width() - 6.) / sz.x).min((r.height() - 22.) / sz.y);
-                                    paint.image(
-                                        t.id(),
-                                        egui::Rect::from_center_size(
-                                            r.center() - egui::vec2(0., 9.),
-                                            sz,
-                                        ),
-                                        egui::Rect::from_min_max(
-                                            egui::Pos2::ZERO,
-                                            egui::pos2(1., 1.),
-                                        ),
-                                        C::WHITE,
-                                    );
-                                } else if !self.pending && !self.nav.tiles.busy() {
-                                    self.nav
-                                        .tiles
-                                        .request(ctx, p.clone(), self.store.disk.clone());
-                                }
-                                self.org.badge(p, &paint, r);
-                                paint.text(
-                                    r.center_bottom() - egui::vec2(0., 3.),
-                                    egui::Align2::CENTER_BOTTOM,
-                                    name(p),
-                                    egui::FontId::proportional(11.),
-                                    fg(),
+                                let width = if w.selected.cursor == Some(i) { 2. } else { 1. };
+                                paint.rect_stroke(
+                                    r,
+                                    2.,
+                                    (width, accent()),
+                                    egui::StrokeKind::Inside,
                                 );
-                                if b.clicked() {
-                                    w.selected.select(i, ui.input(|s| s.modifiers));
-                                }
-                                if b.double_clicked() {
-                                    w.selected.select(i, Modifiers::NONE);
+                            } else if b.hovered() {
+                                paint.rect_filled(r, 2., crate::theme::raised());
+                            }
+                            if let Some(Ok(t)) = self.nav.tiles.get(p) {
+                                let sz = t.size_vec2();
+                                let sz =
+                                    sz * ((r.width() - 6.) / sz.x).min((r.height() - 22.) / sz.y);
+                                paint.image(
+                                    t.id(),
+                                    egui::Rect::from_center_size(
+                                        r.center() - egui::vec2(0., 9.),
+                                        sz,
+                                    ),
+                                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                                    C::WHITE,
+                                );
+                            } else if (detached || !self.pending) && !self.nav.tiles.busy() {
+                                self.nav.tiles.request(
+                                    ctx,
+                                    p.clone(),
+                                    if self.store.enabled
+                                        && !self
+                                            .desk
+                                            .maintenance
+                                            .excluded
+                                            .iter()
+                                            .any(|dir| p.starts_with(dir))
+                                    {
+                                        self.store.disk.clone()
+                                    } else {
+                                        None
+                                    },
+                                );
+                            }
+                            self.org.badge(p, &paint, r);
+                            paint.text(
+                                r.center_bottom() - egui::vec2(0., 3.),
+                                egui::Align2::CENTER_BOTTOM,
+                                name(p),
+                                egui::FontId::proportional(11.),
+                                fg(),
+                            );
+                            if b.clicked() {
+                                w.selected.select(i, ui.input(|s| s.modifiers));
+                            }
+                            if b.double_clicked() {
+                                w.selected.select(i, Modifiers::NONE);
+                                if detached {
+                                    w.preview = Some(Box::default())
+                                } else {
                                     w.request = Some(Action::Open);
                                 }
-                                if b.secondary_clicked() && !w.selected.chosen.contains(&i) {
-                                    w.selected.select(i, Modifiers::NONE);
-                                }
-                                b.context_menu(|ui| {
-                                    for (label, a) in [
-                                        ("File Info…", Action::Info),
-                                        ("Organize files…", Action::Organize),
-                                        ("Export…", Action::Export),
-                                    ] {
-                                        if ui.button(label).clicked() {
-                                            w.request = Some(a);
-                                            ui.close_menu();
-                                        }
-                                    }
-                                    ui.separator();
-                                    w.actions(ui);
-                                });
                             }
-                        });
-                    }
-                });
+                            if b.secondary_clicked() && !w.selected.chosen.contains(&i) {
+                                w.selected.select(i, Modifiers::NONE);
+                            }
+                            b.context_menu(|ui| {
+                                for (label, a) in [
+                                    ("Open in main Browse", Action::Open),
+                                    ("File Info…", Action::Info),
+                                    ("Organize files…", Action::Organize),
+                                    ("Export…", Action::Export),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        w.request = Some(a);
+                                        ui.close_menu();
+                                    }
+                                }
+                                ui.separator();
+                                w.actions(ui);
+                            });
+                        }
+                    });
+                }
             });
+        };
+        let panel = if detached {
+            egui::CentralPanel::default().show(ctx, render)
+        } else {
+            egui::SidePanel::right("second content")
+                .default_width(345.)
+                .resizable(true)
+                .show(ctx, render)
+        };
         if blocked {
+            if w.request.take().is_some() {
+                w.notice = "Finish the current operation and return to Browse first.".into();
+            }
             return;
         }
         if let Some(pos) = ctx.input(|i| {
@@ -644,6 +884,30 @@ impl Browser {
         let Some(action) = w.request.take() else {
             return;
         };
+        if detached {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+        if matches!(
+            action,
+            Action::CopyFromMain | Action::CopyToMain | Action::Dropped(_)
+        ) {
+            let destination = if matches!(action, Action::CopyToMain) {
+                self.nav.folder.clone()
+            } else {
+                w.folder.clone()
+            };
+            w.refresh = true;
+            let files = match action {
+                Action::CopyFromMain => self.selection(),
+                Action::Dropped(files) => files,
+                _ => w.paths(),
+            };
+            if let Some(root) = files.first().and_then(|f| f.parent()).map(Path::to_owned) {
+                self.files.open_copy(files, root, destination);
+            }
+            return;
+        }
         let Some(i) = w.selected.cursor else { return };
         let active = w.files[w.view[i]].clone();
         match action {
@@ -727,6 +991,21 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_esc_preserves_selection_and_does_not_open_parent() {
+        let mut pane = Pane {
+            files: vec!["a.nef".into(), "b.nef".into()],
+            ..Default::default()
+        };
+        pane.filter();
+        pane.key(Key::Home, Modifiers::NONE);
+        pane.key(Key::Space, Modifiers::NONE);
+        assert!(pane.preview.is_some());
+        pane.key(Key::ArrowRight, Modifiers::NONE);
+        pane.key(Key::Escape, Modifiers::NONE);
+        assert!(pane.preview.is_none() && pane.request.is_none());
+        assert_eq!(pane.paths(), vec![PathBuf::from("b.nef")]);
+    }
     #[test]
     fn scoped_range_selection_and_filter() {
         let mut p = Pane {

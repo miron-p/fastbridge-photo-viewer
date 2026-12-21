@@ -5,15 +5,29 @@ use super::*;
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Local {
     pub linear: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    reduction: u8,
     sliders: [i8; 5],
     curve: [i16; 9],
 }
+fn is_zero(v: &u8) -> bool {
+    *v == 0
+}
 impl Local {
+    pub fn amount(&self) -> f32 {
+        1. - self.reduction as f32 * 0.01
+    }
+    pub fn amount_slider(&mut self, ui: &mut Ui) {
+        let mut amount = 100 - self.reduction;
+        slider(ui, "Amount %", &mut amount, 0..=100, 100);
+        self.reduction = 100 - amount;
+    }
     pub fn empty(&self) -> bool {
         *self == Self::default()
     }
     pub fn valid(&self) -> bool {
-        self.sliders.iter().all(|v| v.unsigned_abs() <= 100)
+        self.reduction <= 100
+            && self.sliders.iter().all(|v| v.unsigned_abs() <= 100)
             && self
                 .curve
                 .iter()
@@ -165,7 +179,8 @@ impl<'a> LinearMasks<'a> {
         let p = self.projection.map(vec2(x, y));
         let c = source_color(src, p);
         for (group, fields, gains) in &self.groups {
-            let w = overlay_colors(group, fields, p, self.projection.aspect(), c, c);
+            let w = overlay_colors(group, fields, p, self.projection.aspect(), c, c)
+                * group[0].local.amount();
             for i in 0..3 {
                 rgb[i] *= 1. + w * (gains[i] - 1.);
             }
@@ -216,5 +231,29 @@ mod tests {
         let mut a = Local::default();
         a.curve[8] = 5;
         assert!(!a.valid());
+    }
+}
+
+#[test]
+fn amount_zero_preserves_texture_with_linear_and_display_adjustments() {
+    let src = Linear::from_pixel(32, 32, image::Rgb([18000, 23000, 31000]));
+    let baseline = develop::render(&src, Recipe::default(), u32::MAX);
+    for linear in [false, true] {
+        let mut r = Recipe::default();
+        let mut m = Mask {
+            kind: Kind::Linear,
+            locked: true,
+            count: 2,
+            exposure: 100,
+            ..Default::default()
+        };
+        m.set_anchor(0, vec2(0., 0.));
+        m.set_anchor(1, vec2(1., 0.));
+        m.local.linear = linear;
+        m.local.reduction = 100;
+        r.advanced.replace_layers(vec![(1, m)]);
+        assert_eq!(develop::render(&src, r.clone(), u32::MAX), baseline);
+        r.advanced.mask_mut(0).local.reduction = 0;
+        assert_ne!(develop::render(&src, r, u32::MAX), baseline);
     }
 }

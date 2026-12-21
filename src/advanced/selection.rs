@@ -208,6 +208,7 @@ pub(super) fn build(
             shape.count = (end - start) as u8;
             shape.starts.fill(0);
             shape.starts[0] = m.starts[start].abs();
+            shape.stroke_v1[0] = m.stroke_v1[stroke];
         }
         seen.fill(false);
         seen[begin] = true;

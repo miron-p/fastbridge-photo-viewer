@@ -129,6 +129,7 @@ pub struct CameraPrefs {
     pub focus_strength: u8,
     pub pen_pressure: bool,
     pub mask_overlay: usize,
+    pub keep_overlay_on_adjustment: bool,
     pub show_detail: bool,
     pub show_optics: bool,
     pub show_grid: bool,
@@ -150,6 +151,7 @@ impl Default for CameraPrefs {
             focus_strength: 60,
             pen_pressure: false,
             mask_overlay: 0,
+            keep_overlay_on_adjustment: false,
             show_detail: false,
             show_optics: false,
             show_grid: false,
@@ -853,8 +855,12 @@ impl Browser {
         } else if m.command && key(Key::R) {
             self.raw_editor(ctx);
         } else if m.command && key(Key::B) {
-            self.nav.focus = true;
-            self.desk.compare = Default::default();
+            if self.desk.keys.bridge() && self.desk.multi.len()>=2 {
+                self.begin_survey(ctx);
+            } else {
+                self.nav.focus = true;
+                self.desk.compare = Default::default();
+            }
         } else if key(Key::Plus) || key(Key::Equals) || key(Key::Minus) {
             let sign = if key(Key::Minus) { -1. } else { 1. };
             if m.command && !self.nav.focus {
@@ -1057,7 +1063,15 @@ impl Browser {
                             self.nav.focus = true;
                             self.desk.compare = Default::default();
                         }
-                        if command(ui, "Survey selection…", "") {
+                        if command(
+                            ui,
+                            "Survey selection…",
+                            if self.desk.keys.bridge() {
+                                "Ctrl+B"
+                            } else {
+                                ""
+                            },
+                        ) {
                             self.begin_survey(ctx);
                         }
                         if command(ui, "Paint keywords…", "") {
@@ -1215,6 +1229,7 @@ impl Browser {
                         self.window_menu(ui);
                     });
                     ui.menu_button("Help", |ui| {
+                        guidance::help(ui);
                         if command(ui, "Keyboard Shortcuts", "F1") {
                             self.key_list();
                         }
@@ -1659,13 +1674,15 @@ impl Browser {
                     let content = |ui: &mut Ui| {
                         if show(
                             8,
-                            "general stacks pair raw jpeg jpg preview external editor application",
+                            "general stacks pair raw jpeg jpg preview external editor application guidance tour help tips upgrade",
                         ) {
                             ui.heading("Photo stacks");
                             ui.checkbox(&mut p.pairs, "Stack matching RAW + JPEG files");
                             ui.label("Match one RAW and one JPEG with the same name in the same folder. Preview the JPEG until the RAW is edited. Open the RAW in Camera Raw or your external editor. Expand to work on either file.");
                             ui.separator();
                             crate::external::settings(ui, &mut p.external);
+                            ui.separator();
+                            guidance::settings(ui);
                         }
                         if show(
                             7,
@@ -1836,6 +1853,10 @@ impl Browser {
                                 ui.checkbox(&mut p.camera.highlights, "Highlights");
                             });
                             ui.checkbox(&mut p.camera.alt_preview, "Alt / Option slider previews");
+                            ui.checkbox(
+                                &mut p.camera.keep_overlay_on_adjustment,
+                                "Keep mask overlay visible while adjusting",
+                            );
                             ui.checkbox(&mut p.camera.compact, "Compact editing sliders");
                             ui.checkbox(
                                 &mut p.camera.filenames,

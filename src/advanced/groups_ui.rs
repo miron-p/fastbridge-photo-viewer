@@ -186,6 +186,8 @@ fn kind(m: &Mask) -> &'static str {
 fn select(s: &mut Controls, row: &Row) {
     s.stop();
     s.erase = false;
+    s.overlay_hidden = false;
+    s.reveal_tool = true;
     s.mask_id = row.0;
     s.drawing = row.1.kind != Kind::Off && !row.1.hidden;
 }
@@ -199,6 +201,7 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
     if s.mask_id != 0 && s.mask_id != shown[i].0 {
         s.stop();
     }
+    s.thumbs.requested.clear();
     let mut changed = false;
     let mut action = None;
     let mut reveal = false;
@@ -244,15 +247,37 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
             reveal = true;
         }
         let pitch = h + ui.spacing().item_spacing.y;
+        let root_id = shown[group(&shown, i).start].0;
+        if reveal {
+            s.folded.remove(&root_id);
+        }
+        let mut expanded = true;
+        let visible: Vec<_> = shown
+            .iter()
+            .enumerate()
+            .filter_map(|(j, (id, m))| {
+                if m.operation == 0 {
+                    expanded = !s.folded.contains(id);
+                }
+                (expanded || m.operation == 0).then_some(j)
+            })
+            .collect();
         let mut area = egui::ScrollArea::vertical()
             .id_salt("mask-groups")
             .max_height(5. * pitch)
             .auto_shrink([false, true]);
         if reveal {
-            area = area.vertical_scroll_offset(i.saturating_sub(3) as f32 * pitch);
+            area = area.vertical_scroll_offset(
+                visible
+                    .iter()
+                    .position(|&j| j == i)
+                    .unwrap_or(0)
+                    .saturating_sub(3) as f32
+                    * pitch,
+            );
         }
-        area.show_rows(ui, h, shown.len(), |ui, range| {
-            for j in range {
+        area.show_rows(ui, h, visible.len(), |ui, range| {
+            for &j in &visible[range] {
                 let (id, mask) = &shown[j];
                 let child = mask.operation != 0;
                 let name = mask_name(mask);
@@ -279,7 +304,43 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                 ui.push_id(*id, |ui| {
                     ui.horizontal(|ui| {
                         if child {
-                            ui.add_space(16.);
+                            ui.add_space(20.);
+                        } else if group(&shown, j).len() > 1 {
+                            let folded = s.folded.contains(id);
+                            if ui
+                                .small_button(if folded { "▸" } else { "▾" })
+                                .on_hover_text("Show or hide components")
+                                .clicked()
+                            {
+                                if folded {
+                                    s.folded.remove(id);
+                                } else {
+                                    s.folded.insert(*id);
+                                    if *id == root_id && j != i {
+                                        i = j;
+                                        select(s, &shown[j]);
+                                    }
+                                }
+                            }
+                        } else {
+                            ui.add_space(12.);
+                        }
+                        s.thumbs.requested.push(*id);
+                        if let Some(texture) = s.thumbs.images.get(id) {
+                            let img = egui::Image::new((texture.id(), egui::vec2(30., 20.)))
+                                .sense(egui::Sense::click());
+                            if ui
+                                .add(img)
+                                .on_hover_text(
+                                    "Approximate coverage · white areas receive the adjustment",
+                                )
+                                .clicked()
+                            {
+                                i = j;
+                                select(s, &shown[j]);
+                            }
+                        } else {
+                            ui.add_space(30.);
                         }
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                         let text = egui::RichText::new(&label);
@@ -300,6 +361,34 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                 });
             }
         });
+        let g = group(&shown, i);
+        let scope = mask_name(&shown[g.start].1);
+        let scope = if scope.is_empty() {
+            format!(
+                "Mask {}",
+                shown[..=g.start]
+                    .iter()
+                    .filter(|(_, r)| r.operation == 0)
+                    .count()
+            )
+        } else {
+            scope.to_owned()
+        };
+        let current = &shown[i].1;
+        if current.operation != 0 {
+            ui.strong(format!(
+                "{}  ›  {}  ›  {}",
+                scope,
+                OPS[current.operation as usize],
+                kind(current)
+            ));
+            if ui.small_button("Edit shared adjustments").clicked() {
+                i = g.start;
+                select(s, &shown[i]);
+            }
+        } else {
+            ui.strong(format!("{}  ·  {}", scope, kind(current)));
+        }
         let (id, m) = &mut shown[i];
         let root = m.operation == 0;
         ui.push_id(*id, |ui| {
@@ -386,9 +475,28 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
             crate::hotkeys::hint(ui.ctx(), true, "O")
         ));
         for (i, name) in ["Red", "Blue", "None", "Edges"].iter().enumerate() {
-            ui.selectable_value(&mut s.overlay, i, *name);
+            if ui.selectable_label(s.overlay_mode() == i, *name).clicked() {
+                s.choose_overlay(i);
+            }
         }
-        ui.checkbox(&mut s.component_only, "Only selected component");
+        if ui
+            .selectable_label(!s.manual_overlay, "Auto")
+            .on_hover_text("Follow overlay preferences and show coverage when drawing")
+            .clicked()
+        {
+            s.manual_overlay = false;
+            s.overlay_hidden = false;
+            if s.overlay == 2 {
+                s.overlay = s.last_overlay;
+            }
+            s.drawing = true;
+        }
+        if ui
+            .checkbox(&mut s.component_only, "Only selected component")
+            .changed()
+        {
+            s.overlay_hidden = false;
+        }
     });
 }
 
@@ -474,5 +582,73 @@ mod tests {
         ] {
             assert!(!allowed(&full, 0, action));
         }
+    }
+}
+
+#[test]
+fn overlay_respects_explicit_colour_and_toggle() {
+    let mut s = Controls {
+        overlay: 1,
+        ..Default::default()
+    };
+    s.overlay_hidden = true;
+    assert_eq!(s.overlay_mode(), 2);
+    s.toggle_overlay();
+    assert_eq!(s.overlay_mode(), 1);
+    s.overlay_hidden = true;
+    assert_eq!(s.overlay_mode(), 1);
+    s.toggle_overlay();
+    s.overlay_hidden = false;
+    assert_eq!(s.overlay_mode(), 2);
+    s.toggle_overlay();
+    assert_eq!(s.overlay_mode(), 1);
+    s.manual_overlay = false;
+    s.keep_overlay_on_adjustment = true;
+    s.overlay_hidden = true;
+    assert_eq!(s.overlay_mode(), 1);
+}
+
+impl Controls {
+    pub(crate) fn scope(&self, a: &Advanced) -> String {
+        if self.section == 5 || self.section == 6 {
+            return if self.section == 6 {
+                "Defringe · Photo".into()
+            } else {
+                format!(
+                    "Spot {} · {}",
+                    self.spot + 1,
+                    if a.spots[self.spot].heal {
+                        "Heal"
+                    } else {
+                        "Clone"
+                    }
+                )
+            };
+        }
+        let mut current = 0;
+        let mut root = String::new();
+        for (i, (id, m)) in a.layer_refs().enumerate() {
+            if m.operation == 0 && m.kind != Kind::Off {
+                current += 1;
+                let name = mask_name(m);
+                root = if name.is_empty() {
+                    format!("Mask {current}")
+                } else {
+                    name.to_owned()
+                };
+            }
+            if id == self.mask_id || (self.mask_id == 0 && self.mask == i) {
+                if m.kind == Kind::Off {
+                    break;
+                }
+                let component = if m.operation == 0 {
+                    kind(m)
+                } else {
+                    OPS[m.operation as usize]
+                };
+                return format!("{root}  ›  {component}");
+            }
+        }
+        "Choose a mask tool".into()
     }
 }

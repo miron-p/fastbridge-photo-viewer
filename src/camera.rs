@@ -45,6 +45,7 @@ pub struct State {
     pub(crate) tab: u8,
     initialized: bool,
     basic: Option<usize>,
+    previous_global: Option<panels::Group>,
     pub(crate) compact: bool,
     pub(crate) jump: bool,
     color_restore: Option<f32>,
@@ -78,6 +79,34 @@ pub struct State {
 
 mod quick;
 impl State {
+    /// Synchronise the image-relative centre even on displays with different DPI.
+    pub(crate) fn link_view(&mut self, source: &Self) -> bool {
+        let (Some(a), Some(b)) = (source.sample_rect, self.sample_rect) else {
+            return false;
+        };
+        if !a.is_positive() || !b.is_positive() {
+            return false;
+        }
+        let zoom = source.zoom.max(1.);
+        let scale = if source.native {
+            1.
+        } else {
+            zoom / self.zoom.max(1.)
+        };
+        let pan = source.pan / a.size() * b.size() * scale;
+        if self.native == source.native
+            && (source.native || self.zoom == zoom)
+            && (self.pan - pan).length() < 0.05
+        {
+            return false;
+        }
+        self.native = source.native;
+        if !self.native {
+            self.zoom = zoom;
+        }
+        self.pan = pan;
+        true
+    }
     pub(crate) fn compare_loupe(&self) -> bool {
         self.loupe && self.split_loupe
     }
@@ -90,6 +119,7 @@ impl State {
         self.preview = old.preview;
         self.focus_strength = old.focus_strength;
         self.basic = old.basic;
+        self.previous_global = old.previous_global;
         self.tab = old.tab;
         self.advanced_ui = std::mem::take(&mut old.advanced_ui);
         self.advanced_ui.stop();
@@ -842,7 +872,9 @@ impl develop::Editor {
     fn clipping_buttons(&mut self, ui: &mut Ui) {
         let start = ui.next_widget_position();
         let width = ui.available_width();
-        let height = if ui.ctx().screen_rect().height() < 680. {
+        let height = if ui.available_height() < 390. {
+            40.
+        } else if ui.ctx().screen_rect().height() < 680. || ui.available_height() < 600. {
             57.
         } else {
             92.
@@ -1041,6 +1073,10 @@ impl develop::Editor {
                 } else if i.key_pressed(Key::A) {
                     self.state.toggle_ruler();
                     self.before = false;
+                } else if ready && i.modifiers.shift && i.key_pressed(Key::W) {
+                    self.roll.command = Some(10);
+                } else if ready && i.modifiers.is_none() && i.key_pressed(Key::Q) {
+                    self.roll.command = Some(11);
                 } else if i.key_pressed(Key::C) && ready {
                     self.state.framing = Some(crate::crop::Workspace::new(
                         crate::crop::Mode::Crop,
@@ -1249,6 +1285,20 @@ impl develop::Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn linked_views_preserve_relative_focus_across_different_window_sizes() {
+        let mut a = State::default();
+        a.sample_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(2000., 1000.)));
+        a.pan = vec2(200., -50.);
+        a.zoom = 2.;
+        let mut b = State::default();
+        b.sample_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(500., 250.)));
+        assert!(b.link_view(&a));
+        assert_eq!(b.pan, vec2(100., -25.));
+        assert_eq!(b.zoom, 2.);
+        b.sample_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000., 500.)));
+        assert!(!b.link_view(&a));
+    }
     #[test]
     fn loupe_clamps_and_slider_defaults() {
         assert_eq!(loupe_axis(0., 900, 200), (0, 200));

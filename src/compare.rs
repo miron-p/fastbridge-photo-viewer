@@ -265,6 +265,8 @@ pub struct Comparison {
     tiles: review::Review,
     scale: f32,
     offset: Vec2,
+    independent: bool,
+    b_offset: Vec2,
 }
 impl Drop for Comparison {
     fn drop(&mut self) {
@@ -293,6 +295,7 @@ impl Comparison {
         };
         if self.scale == 0. {
             self.offset = Vec2::ZERO;
+            self.b_offset = Vec2::ZERO;
         }
     }
 }
@@ -384,6 +387,7 @@ impl Browser {
             if ui.selectable_label(c.scale == 0., "Fit").clicked() {
                 c.scale = 0.;
                 c.offset = Vec2::ZERO;
+                c.b_offset = Vec2::ZERO;
             }
             if ui.selectable_label(c.scale == 1., "100%").clicked() {
                 c.scale = 1.;
@@ -391,11 +395,23 @@ impl Browser {
             if c.scale > 1. {
                 ui.label(format!("{:.0}%", 100. * c.scale));
             }
-            ui.small(if c.scale > 0. {
-                "Native detail   ·   Drag to pan both"
+            if c.scale > 0. {
+                if ui
+                    .selectable_label(!c.independent, "Link pan")
+                    .on_hover_text("Turn off to inspect different details. Linking aligns B to A.")
+                    .clicked()
+                {
+                    c.independent = !c.independent;
+                    c.b_offset = c.offset;
+                }
+                ui.small(if c.independent {
+                    "Drag either photo"
+                } else {
+                    "Drag to pan both"
+                });
             } else {
-                "Previews   ·   + / − zoom"
-            });
+                ui.small("Double-click a detail for 100%");
+            }
             if let Some(b) = self.paths.get(self.selected) {
                 ui.strong(format!("B   {}", name(b)));
             }
@@ -428,18 +444,23 @@ impl Browser {
                 c.scale = if next < 0.98 { 0. } else { next.clamp(1., 8.) };
                 if c.scale == 0. {
                     c.offset = Vec2::ZERO;
+                    c.b_offset = Vec2::ZERO;
                 }
             } else if p.factor > 1.01 {
                 c.scale = 1.;
                 ui.ctx().request_repaint();
             }
         }
+        let zoom_point = (!touch.multi && response.double_clicked() && c.scale == 0.)
+            .then(|| response.interact_pointer_pos())
+            .flatten();
         if !touch.multi && response.double_clicked() {
             if c.scale == 0. {
                 c.scale = 1.
             } else {
                 c.scale = 0.;
                 c.offset = Vec2::ZERO;
+                c.b_offset = Vec2::ZERO;
             }
         }
         for side in 0..2 {
@@ -485,6 +506,19 @@ impl Browser {
                     self.info.as_str(),
                 )
             };
+            let offset = if c.independent && side == 1 {
+                &mut c.b_offset
+            } else {
+                &mut c.offset
+            };
+            if let Some(point) = zoom_point
+                && r.contains(point)
+                && let Some((_, size, _)) = preview
+            {
+                let fit = (r.width() / size.x).min(r.height() / size.y);
+                *offset = ((r.center() - point) / (size * fit))
+                    .clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
+            }
             if c.scale > 0.
                 && let Some(img) = &native.img
             {
@@ -493,15 +527,14 @@ impl Browser {
                 if let Some(p) = touch.pinch
                     && r.contains(p.center)
                 {
-                    c.offset =
-                        (c.offset + p.delta / size).clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
+                    *offset = (*offset + p.delta / size).clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
                 } else if !touch.multi
                     && response.dragged()
                     && response
                         .interact_pointer_pos()
                         .is_some_and(|p| r.contains(p))
                 {
-                    c.offset = (c.offset + response.drag_delta() / size)
+                    *offset = (*offset + response.drag_delta() / size)
                         .clamp(Vec2::splat(-0.5), Vec2::splat(0.5));
                     ui.ctx().request_repaint();
                 }
@@ -509,7 +542,7 @@ impl Browser {
                     ui.ctx(),
                     &painter,
                     img,
-                    r.center() - size * 0.5 + c.offset * size,
+                    r.center() - size * 0.5 + *offset * size,
                     c.scale / ui.ctx().pixels_per_point(),
                     r,
                     ev,
@@ -643,6 +676,8 @@ impl Browser {
 
 // The survey owns only temporary previews. Excluding a photo never edits it.
 struct Survey {
+    remaining: std::collections::VecDeque<PathBuf>,
+    finalists: Vec<PathBuf>,
     grid: Quad,
     included: Vec<usize>,
     removed: Vec<(usize, usize)>,
@@ -650,6 +685,22 @@ struct Survey {
     cursor: usize,
 }
 impl Survey {
+    fn next_group(&mut self, store: speed::Store, ctx: &egui::Context) {
+        let n = survey_group(self.remaining.len());
+        if n == 0 {
+            return;
+        }
+        self.finalists.extend(
+            self.included
+                .iter()
+                .map(|&i| self.grid.cells[i].path.clone()),
+        );
+        self.grid = Quad::new(self.remaining.drain(..n).collect(), store, ctx);
+        self.included = (0..n).collect();
+        self.removed.clear();
+        self.pin = None;
+        self.cursor = 0;
+    }
     fn exclude(&mut self) {
         if self.included.len() > 1 && self.pin != Some(self.included[self.cursor]) {
             let i = self.included.remove(self.cursor);
@@ -664,21 +715,48 @@ impl Survey {
         }
     }
 }
+fn survey_group(len: usize) -> usize {
+    // Keep at least two candidates for the final comparison.
+    if len == 25 { 23 } else { len.min(24) }
+}
+#[test]
+fn large_survey_never_strands_a_single_final_candidate() {
+    for mut n in 2..4000 {
+        while n > 0 {
+            let take = survey_group(n);
+            assert!((2..=24).contains(&take));
+            n -= take;
+        }
+    }
+}
 impl Browser {
     pub fn begin_survey(&mut self, ctx: &egui::Context) {
-        let paths = self.selection();
-        if !(2..=24).contains(&paths.len()) {
-            self.desk.message = "Select 2–24 photographs for Survey".into();
+        let mut paths: Vec<_> = self
+            .paths
+            .iter()
+            .filter(|p| self.desk.multi.contains(*p))
+            .cloned()
+            .collect();
+        if paths.len() < 2 {
+            self.desk.message = "Select two or more photographs for Survey".into();
             return;
         }
+        let remaining = paths.split_off(survey_group(paths.len())).into();
+        let cursor = self
+            .paths
+            .get(self.selected)
+            .and_then(|current| paths.iter().position(|p| p == current))
+            .unwrap_or_default();
         let n = paths.len();
         self.desk.compare = Comparison::default();
         self.desk.compare.survey = Some(Survey {
+            remaining,
+            finalists: vec![],
             grid: Quad::new(paths, self.store.clone(), ctx),
             included: (0..n).collect(),
             removed: vec![],
             pin: None,
-            cursor: 0,
+            cursor,
         });
     }
     pub fn survey_ui(&mut self, ctx: &egui::Context) -> bool {
@@ -693,6 +771,7 @@ impl Browser {
             }
         }
         let mut apply = false;
+        let mut advance = false;
         let mut exit = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         egui::CentralPanel::default().show(ctx, |ui| {
             let count = s.included.len();
@@ -716,7 +795,15 @@ impl Browser {
                 if ui.selectable_label(s.pin == Some(i), "Pin").clicked() {
                     s.pin = (s.pin != Some(i)).then_some(i);
                 }
-                apply = ui.button("Select finalists").clicked();
+                if s.remaining.is_empty() {
+                    apply = ui.button("Select finalists").clicked();
+                } else {
+                    advance = ui.button(format!("Keep {count} and continue")).clicked();
+                    ui.small(format!("{} remaining", s.remaining.len()));
+                }
+                if !s.finalists.is_empty() {
+                    ui.small(format!("{} already kept", s.finalists.len()));
+                }
                 exit |= ui.button("Cancel").clicked();
             });
             let key = |k| ctx.input(|i| i.key_pressed(k));
@@ -815,22 +902,30 @@ impl Browser {
                 ctx.request_repaint();
             }
         });
+        if advance && !exit {
+            s.next_group(self.store.clone(), ctx);
+            ctx.request_repaint();
+        }
         if exit || apply {
             let s = self.desk.compare.survey.take().unwrap();
             if apply && !exit {
-                let chosen: Vec<_> = s
+                let focus = &s.grid.cells[s.pin.unwrap_or(s.included[s.cursor])].path;
+                let mut chosen: std::collections::BTreeSet<_> = s
                     .included
                     .iter()
                     .map(|&i| s.grid.cells[i].path.clone())
-                    .filter(|p| self.paths.contains(p))
+                    .chain(s.finalists)
                     .collect();
-                if let Some(index) = chosen
-                    .first()
-                    .and_then(|v| self.paths.iter().position(|p| p == v))
+                chosen.retain(|p| self.desk.multi.contains(p));
+                if let Some(index) = self
+                    .paths
+                    .iter()
+                    .position(|p| p == focus && chosen.contains(p))
+                    .or_else(|| self.paths.iter().position(|p| chosen.contains(p)))
                 {
                     self.select(index);
-                    self.desk.first = chosen.first().cloned();
-                    self.desk.multi = chosen.into_iter().collect();
+                    self.desk.first = Some(self.paths[index].clone());
+                    self.desk.multi = chosen;
                     self.nav.focus = false;
                 }
             }
@@ -842,6 +937,8 @@ impl Browser {
 #[test]
 fn survey_removal_is_reversible() {
     let mut s = Survey {
+        remaining: Default::default(),
+        finalists: vec![],
         grid: Quad::new(vec![], speed::Store::new(), &egui::Context::default()),
         included: vec![0, 1, 2],
         removed: vec![],

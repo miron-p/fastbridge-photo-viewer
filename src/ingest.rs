@@ -437,6 +437,16 @@ struct Report {
     checked: usize,
     eligible: bool,
 }
+impl Report {
+    // Transfer records the primary copy first. A sidecar, backup, collision
+    // or partial copy must never become another export source.
+    fn workflow_photos(&self) -> impl Iterator<Item = &PathBuf> {
+        self.receipts
+            .iter()
+            .filter_map(|r| r.copies.first().map(|(p, _)| p))
+            .filter(|p| decode::supported(p))
+    }
+}
 // A partial backup is also a collision. Never award cleanup receipts for
 // existing files, even if they compare byte for byte with the source.
 fn collision(e: &Entry, rel: &Path, dirs: &[PathBuf], work: &Work) -> Result<Option<&'static str>> {
@@ -736,6 +746,8 @@ enum Outcome {
 type Job = thread::JoinHandle<Result<Outcome>>;
 #[derive(Default)]
 pub struct Dialog {
+    workflow_requested: bool,
+    workflow_busy: bool,
     #[cfg(windows)]
     native: wpd::Native,
     presets: shoot::Presets,
@@ -762,6 +774,38 @@ pub struct Dialog {
 impl Drop for Dialog {
     fn drop(&mut self) {
         speed::stop(&self.work.stop)
+    }
+}
+impl crate::Browser {
+    pub(crate) fn import_frame(&mut self, ctx: &egui::Context) {
+        self.ingest.workflow_busy = self.desk.export_dialog.retained();
+        self.ingest.ui(ctx);
+        if !std::mem::take(&mut self.ingest.workflow_requested)
+            || self.ingest.workflow_busy
+            || self.ingest.job.is_some()
+        {
+            return;
+        }
+        let Some(report) = self.ingest.report.as_ref() else {
+            return;
+        };
+        let mut files = report.workflow_photos().cloned();
+        let Some(first) = files.next() else { return };
+        match crate::develop::saved_recipe(&first) {
+            Err(e) => self.ingest.status = e,
+            Ok(recipe) => {
+                self.desk.export_job = Some((first, files.collect(), recipe));
+                self.desk
+                    .export_dialog
+                    .open_browser(&self.desk.output_defaults);
+                self.desk
+                    .export_dialog
+                    .imported_workflow(&self.ingest.settings.destination);
+                self.studio.show_workflow();
+                self.ingest.reset();
+                ctx.request_repaint();
+            }
+        }
     }
 }
 impl Dialog {
@@ -1347,6 +1391,20 @@ impl Dialog {
             return;
         }
         ui.label("Originals retained. Close to finish.");
+        if r.workflow_photos().next().is_some() {
+            if ui
+                .add_enabled(
+                    !self.workflow_busy && self.clean == 0,
+                    egui::Button::new("Review imported photos in Workflow…"),
+                )
+                .on_hover_text("Use verified primary copies only. Nothing runs until you review the dry run and choose Run.")
+                .on_disabled_hover_text("Keep originals selected and finish or dismiss any earlier exports.")
+                .clicked()
+            {
+                self.workflow_requested = true;
+                return;
+            }
+        }
         if !r.eligible
             || r.receipts
                 .iter()
@@ -1509,6 +1567,7 @@ mod tests {
         stale.id.2 += 1;
         let skipped = transfer(&s, vec![stale], &Work::default()).unwrap();
         assert!(skipped.receipts.is_empty());
+        assert_eq!(skipped.workflow_photos().count(), 0);
         assert!(!s.destination.join("test-photo.jpg").exists());
         #[cfg(unix)]
         {
@@ -1524,6 +1583,10 @@ mod tests {
             fs::remove_file(link).unwrap();
         }
         let report = transfer(&s, entries.clone(), &w).unwrap();
+        assert_eq!(
+            report.workflow_photos().cloned().collect::<Vec<_>>(),
+            vec![s.destination.canonicalize().unwrap().join("test-photo.jpg")]
+        );
         assert!(complete(&entries, &report.receipts));
         assert!(!complete(&entries, &[]));
         assert!(verify(&report.receipts[0], &w).is_err()); // same disk

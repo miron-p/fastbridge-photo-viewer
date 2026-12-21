@@ -187,7 +187,7 @@ fn inspect(
                 plan.conflicts += 1
             }
             plan.rows.push(format!(
-                "{}    {}   →   {}   {details}",
+                "{}    {}   ->   {}   {details}",
                 b.title,
                 name(&input.path),
                 target.display()
@@ -368,7 +368,9 @@ impl Studio {
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.dnd_drag_source(ui.id().with("drag"), Drag(i), |ui| ui.label("≡"));
+                            ui.dnd_drag_source(ui.id().with("drag"), Drag(i), |ui| {
+                                ui.label("Drag")
+                            });
                             if ui
                                 .selectable_label(
                                     i == self.selected,
@@ -378,10 +380,10 @@ impl Studio {
                             {
                                 self.selected = i;
                             }
-                            if i > 0 && ui.small_button("↑").clicked() {
+                            if i > 0 && ui.small_button("Up").clicked() {
                                 action = Some((i, i - 1));
                             }
-                            if i + 1 < self.branches.len() && ui.small_button("↓").clicked() {
+                            if i + 1 < self.branches.len() && ui.small_button("Down").clicked() {
                                 action = Some((i, i + 1));
                             }
                         });
@@ -511,6 +513,33 @@ impl Studio {
 }
 
 impl Dialog {
+    pub(crate) fn workflow_names() -> Result<Vec<String>> {
+        let library: Library = desk::get(&desk::db()?, KEY)?;
+        Ok(library.into_keys().collect())
+    }
+
+    pub(crate) fn load_branch_recipe(&mut self, title: &str) -> Result<()> {
+        let mut library: Library = desk::get(&desk::db()?, KEY)?;
+        let branches = library
+            .remove(title)
+            .filter(|b| (1..=32).contains(&b.len()))
+            .ok_or("Workflow no longer available")?;
+        self.studio
+            .get_or_insert_with(Default::default)
+            .replace(title.to_owned(), branches);
+        Ok(())
+    }
+
+    pub(crate) fn imported_workflow(&mut self, destination: &Path) {
+        let s = self.studio.get_or_insert_with(Default::default);
+        self.imported_sources = true;
+        s.replace(
+            String::new(),
+            vec![Branch::new("Export", self.settings.clone())],
+        );
+        self.folder = destination.to_owned();
+    }
+
     pub(crate) fn leave_workflow(&mut self) {
         if let Some(s) = self.studio.as_mut() {
             s.invalidate();
@@ -660,6 +689,9 @@ impl Dialog {
             s.loaded = true;
         }
         s.library_ui(ui, &self.settings, &mut self.notice);
+        if self.imported_sources {
+            ui.weak("Newly copied photos only. Open their folder in Browse before using rating or label filters.");
+        }
         if self.resumed_sources {
             ui.weak("Resumed the previous export selection. Finish the queue and return to Browse before starting a new selection.");
         }
@@ -708,7 +740,7 @@ impl Dialog {
                 if ui.button("Cancel preview").clicked() {
                     s.invalidate();
                 }
-            } else if !org.ready
+            } else if (!org.ready || self.imported_sources)
                 && s.branches
                     .iter()
                     .any(|b| b.stars > 0 || !b.label.is_empty())

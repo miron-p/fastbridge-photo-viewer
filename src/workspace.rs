@@ -9,6 +9,7 @@ pub struct Extras {
     search_draft: rules::Search,
     searches: Option<BTreeMap<String, rules::Search>>,
     pub second: bool,
+    pub browse_detached: bool,
     pub detached: bool,
     pane: content_pane::Pane,
     preview: colour::ViewportTexture,
@@ -19,6 +20,39 @@ pub struct Extras {
     loaded: bool,
 }
 impl Browser {
+    /// Called from the root update, including when another workspace owns the canvas.
+    pub(crate) fn detached_browse(&mut self, ctx: &egui::Context) {
+        if !self.extra.browse_detached {
+            return;
+        }
+        self.extra.second = true;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("fastbridge-browse-2"),
+            egui::ViewportBuilder::default()
+                .with_title("FastBridge · Browse 2")
+                .with_inner_size([900., 650.])
+                .with_min_inner_size([400., 380.]),
+            |ctx, _| {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    self.extra.browse_detached = false;
+                    self.extra.second = false;
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    return;
+                }
+                if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F11)) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                        !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
+                    ));
+                }
+                self.nav.tiles.poll(ctx);
+                self.content_body(ctx, true);
+                if !self.extra.second || !self.extra.browse_detached {
+                    self.extra.browse_detached = false;
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            },
+        );
+    }
     pub fn extra_windows(&mut self, ctx: &egui::Context) {
         self.floating_panels(ctx);
         let w = &mut self.extra;

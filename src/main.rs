@@ -8,9 +8,8 @@ mod colour;
 mod compare;
 mod context;
 mod crop;
-mod desk;
 mod deliver;
-mod studio;
+mod desk;
 mod detail;
 mod develop;
 mod disk;
@@ -19,6 +18,7 @@ mod endurance;
 mod external;
 mod files;
 mod gallery;
+mod guidance;
 mod hotkeys;
 mod index;
 mod ingest;
@@ -47,6 +47,7 @@ mod scaled;
 mod scaled;
 mod sequences;
 mod speed;
+mod studio;
 mod touch;
 mod tree;
 mod workspace;
@@ -593,7 +594,14 @@ impl Browser {
 }
 impl eframe::App for Browser {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let guide = !self.smoke && self.bench.is_none();
+        if guide {
+            guidance::begin(ctx);
+        }
         self.root_frame(ctx, frame);
+        if guide {
+            guidance::show(ctx);
+        }
         self.studio_windows(ctx);
     }
 }
@@ -660,7 +668,9 @@ impl Browser {
                     }
                     self.remember_tabs();
                 }
-                if self.delivery.guard_close(ctx) { return; }
+                if self.delivery.guard_close(ctx) {
+                    return;
+                }
             }
         }
         if self.workspace_frame(ctx) {
@@ -722,6 +732,7 @@ impl Browser {
                 }
                 if saved {
                     self.update_saved(&changed);
+                    self.remember_developed(&target);
                     self.nav.tiles.invalidate(&changed);
                     self.ahead.cancel();
                     self.desk.compare = Default::default();
@@ -940,7 +951,7 @@ impl Browser {
         if self.ingest.visible() {
             self.controls(ctx);
             self.panels(ctx);
-            self.ingest.ui(ctx);
+            self.import_frame(ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }

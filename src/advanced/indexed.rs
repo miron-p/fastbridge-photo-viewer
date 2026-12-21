@@ -5,6 +5,7 @@ use super::{Advanced, Finish, Mask, Spot};
 pub(crate) struct Compact {
     depth: super::depth::Map,
     curves: [[i16; 9]; 4],
+    curve_inputs: super::point_curve::Inputs,
     mixer: [[i8; 3]; 8],
     grade: [[i16; 2]; 3],
     global: [i16; 2],
@@ -29,6 +30,7 @@ impl From<Advanced> for Compact {
         let Advanced {
             depth,
             curves,
+            curve_inputs,
             mixer,
             grade,
             global,
@@ -45,6 +47,7 @@ impl From<Advanced> for Compact {
         Self {
             depth,
             curves,
+            curve_inputs,
             mixer,
             grade,
             global,
@@ -64,6 +67,7 @@ impl Compact {
         let mut a = Advanced {
             depth: self.depth.clone(),
             curves: self.curves,
+            curve_inputs: self.curve_inputs,
             mixer: self.mixer,
             grade: self.grade,
             global: self.global,

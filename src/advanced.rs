@@ -6,7 +6,9 @@ mod groups;
 mod groups_ui;
 mod local;
 mod picker;
+mod point_curve;
 mod portrait;
+mod thumbnails;
 pub(crate) use local::{LinearMasks, linear};
 mod selection;
 const MAX_LAYERS: usize = 128;
@@ -34,6 +36,8 @@ pub struct Advanced {
     depth: depth::Map,
     // Nine evenly spaced knots, with offsets in 1/256 units.
     curves: [[i16; 9]; 4],
+    #[serde(skip_serializing_if = "point_curve::Inputs::untouched")]
+    curve_inputs: point_curve::Inputs,
     mixer: [[i8; 3]; 8],
     grade: [[i16; 2]; 3],
     global: [i16; 2],
@@ -119,6 +123,8 @@ struct Mask {
     hidden: bool,
     operation: u8,
     flow: u8,
+    #[serde(skip_serializing_if = "brush::unstyled")]
+    stroke_v1: [[u8; 2]; brush::CAPACITY],
     kind: Kind,
     invert: bool,
     feather: u8,
@@ -155,6 +161,7 @@ impl Default for Mask {
             hidden: false,
             operation: 0,
             flow: 100,
+            stroke_v1: [[0; 2]; brush::CAPACITY],
             kind: Kind::Off,
             invert: false,
             feather: 50,
@@ -189,16 +196,17 @@ pub fn neutral(a: &Advanced) -> bool {
     *a == Advanced::default()
 }
 pub fn valid(a: &Advanced) -> bool {
-    a.curves.iter().all(|c| {
-        c.iter()
-            .enumerate()
-            .all(|(i, &y)| (0..=256).contains(&(i as i32 * 32 + y as i32)))
-    }) && a
-        .mixer
-        .iter()
-        .flatten()
-        .chain(a.effects.iter())
-        .all(|v| (-100..=100).contains(v))
+    a.curve_inputs.valid()
+        && a.curves.iter().all(|c| {
+            c.iter()
+                .enumerate()
+                .all(|(i, &y)| (0..=256).contains(&(i as i32 * 32 + y as i32)))
+        })
+        && a.mixer
+            .iter()
+            .flatten()
+            .chain(a.effects.iter())
+            .all(|v| (-100..=100).contains(v))
         && a.grade
             .iter()
             .all(|[h, s]| (0..=360).contains(h) && (0..=100).contains(s))
@@ -238,6 +246,10 @@ pub fn valid(a: &Advanced) -> bool {
                         && m.offset_v1.iter().flatten().all(|v| v.unsigned_abs() <= 8)))
                 && m.starts.iter().all(|v| v.unsigned_abs() <= 50)
                 && m.strokes() <= brush::CAPACITY
+                && m.stroke_v1.iter().all(|&[f, v]| {
+                    (f == 0 && v == 0)
+                        || (m.kind == Kind::Brush && (1..=101).contains(&f) && v <= 100)
+                })
                 && m.light.iter().all(|v| v.unsigned_abs() <= 100)
                 && m.feather <= 100
                 && (5..=200).contains(&m.axis)
@@ -542,14 +554,16 @@ pub fn apply_source(
         let y = luma(tint);
         tint.map(|v| (v - y) * 0.45)
     });
-    let curves = a.curves != [[0; 9]; 4];
+    let curves = a.curves != [[0; 9]; 4] || !a.curve_inputs.untouched();
     let tables: Vec<Vec<u16>> = if curves {
+        let splines: [_; 4] =
+            std::array::from_fn(|i| point_curve::Spline::new(&a.curve_inputs.0[i], &a.curves[i]));
         (1..=3)
             .map(|i| {
                 (0..=65535)
                     .map(|k| {
-                        (curve(&a.curves[i], curve(&a.curves[0], k as f32 / 65535.)) * 65535.)
-                            .round() as u16
+                        (splines[i].sample(splines[0].sample(k as f32 / 65535.)) * 65535.).round()
+                            as u16
                     })
                     .collect()
             })
@@ -684,6 +698,7 @@ pub fn apply_source(
                             w = combine(w, next, f.operation);
                             i += 1;
                         }
+                        w *= m.local.amount();
                         if w <= 0. {
                             continue;
                         }
@@ -811,6 +826,14 @@ pub struct Controls {
     moving_drag: bool,
     spot: usize,
     pub(crate) overlay: usize,
+    pub(crate) keep_overlay_on_adjustment: bool,
+    manual_overlay: bool,
+    reveal_tool: bool,
+    overlay_hidden: bool,
+    last_overlay: usize,
+    brushes: picker::Brushes,
+    folded: std::collections::BTreeSet<u64>,
+    thumbs: thumbnails::Strip,
     component_only: bool,
     mask_hist: bool,
     mask_clip: bool,
@@ -836,11 +859,42 @@ pub struct Controls {
     knot: Option<usize>,
 }
 impl Controls {
+    fn overlay_mode(&self) -> usize {
+        if self.overlay_hidden && !self.manual_overlay && !self.keep_overlay_on_adjustment {
+            2
+        } else {
+            self.overlay
+        }
+    }
+    fn choose_overlay(&mut self, mode: usize) {
+        if self.overlay != 2 {
+            self.last_overlay = self.overlay;
+        }
+        self.overlay = mode;
+        self.manual_overlay = true;
+        self.overlay_hidden = false;
+        self.drawing = true;
+    }
+    fn toggle_overlay(&mut self) {
+        let mode = if self.overlay_mode() == 2 {
+            if self.overlay != 2 {
+                self.overlay
+            } else {
+                self.last_overlay
+            }
+        } else {
+            2
+        };
+        self.choose_overlay(mode);
+    }
     pub fn section(&self) -> usize {
         self.section
     }
     pub fn open(&mut self, i: usize) {
         self.stop();
+        if i != 4 {
+            self.thumbs = Default::default();
+        }
         self.section = i;
         self.split = false;
         self.knot = None;
@@ -981,14 +1035,28 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
         ui.spacing_mut().item_spacing.x = 3.;
         ui.small("Adjust");
         for (i, label) in ["RGB", "Red", "Green", "Blue"].iter().enumerate() {
-            ui.selectable_value(
-                &mut s.channel,
-                i,
-                egui::RichText::new(*label).color(line_color(i)),
-            );
+            let changed = a.curves[i] != [0; 9] || a.curve_inputs.0[i] != point_curve::LINEAR;
+            let name = if changed {
+                format!("{label} •")
+            } else {
+                label.to_string()
+            };
+            if ui
+                .selectable_value(
+                    &mut s.channel,
+                    i,
+                    egui::RichText::new(name).color(line_color(i)),
+                )
+                .changed()
+            {
+                s.knot = None;
+                s.sampled = None;
+            }
         }
     });
     let others = a.curves;
+    let inputs = a.curve_inputs.0;
+    let x = &mut a.curve_inputs.0[s.channel];
     let c = &mut a.curves[s.channel];
     let width = ui.available_width().max(24.);
     let height = (ui.ctx().screen_rect().height() * 0.32).clamp(168., 245.);
@@ -1042,13 +1110,14 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
     }
     painter.line_segment([pos(0., 0.), pos(1., 1.)], (1_f32, crate::muted()));
     for (channel, values) in others.iter().enumerate() {
-        if channel == s.channel || *values == [0; 9] {
+        if channel == s.channel || (*values == [0; 9] && inputs[channel] == point_curve::LINEAR) {
             continue;
         }
+        let spline = point_curve::Spline::new(&inputs[channel], values);
         let path = (0..=128)
             .map(|k| {
                 let x = k as f32 / 128.;
-                pos(x, curve(values, x))
+                pos(x, spline.sample(x))
             })
             .collect();
         painter.add(egui::Shape::line(
@@ -1057,42 +1126,68 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
         ));
     }
     if let Some(p) = response.interact_pointer_pos() {
-        let i = ((p.x - r.left()) * 8. / r.width()).round().clamp(0., 8.) as usize;
+        let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
+        let nearest = (0..9)
+            .map(|k| {
+                (
+                    k,
+                    pos(point_curve::input(x, k), point_curve::output(c, k)).distance(press),
+                )
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        let k = if nearest.1
+            <= if ui.spacing().interact_size.y >= 30. {
+                22.
+            } else {
+                12.
+            } {
+            nearest.0
+        } else {
+            point_curve::nearest(x, (press.x - r.left()) / r.width())
+        };
         if response.double_clicked() {
+            s.sampled = Some(k);
+            let limits = point_curve::limits(x, k);
+            x[k] = point_curve::LINEAR[k].clamp(*limits.start(), *limits.end());
+            c[k] = (point_curve::input(x, k) * 256.).round() as i16 - k as i16 * 32;
+        } else if response.is_pointer_button_down_on()
+            || response.clicked()
+            || response.drag_stopped()
+        {
+            let i = *s.knot.get_or_insert(k);
             s.sampled = Some(i);
-            c[i] = 0;
-        } else if response.is_pointer_button_down_on() || response.clicked() {
-            let j = *s.knot.get_or_insert(i);
-            s.sampled = Some(j);
-            c[j] = ((r.bottom() - p.y) * 256. / r.height())
-                .round()
-                .clamp(0., 256.) as i16
-                - j as i16 * 32;
+            if response.dragged() || response.drag_stopped() {
+                let limits = point_curve::limits(x, i);
+                let value = ((p.x - r.left()) * 255. / r.width()).round() as u8;
+                x[i] = value.clamp(*limits.start(), *limits.end());
+                c[i] = ((r.bottom() - p.y) * 256. / r.height())
+                    .round()
+                    .clamp(0., 256.) as i16
+                    - i as i16 * 32;
+            }
         }
     }
     if !response.is_pointer_button_down_on() {
         s.knot = None;
     }
-    let path = (0..=128)
+    let spline = point_curve::Spline::new(x, c);
+    let path = (0..=256)
         .map(|k| {
-            let x = k as f32 / 128.;
-            pos(x, curve(c, x))
+            let v = k as f32 / 256.;
+            pos(v, spline.sample(v))
         })
         .collect();
     painter.add(egui::Shape::line(path, (1.6_f32, accent)));
     for k in 0..=8 {
-        let x = k as f32 / 8.;
-        painter.circle_filled(
-            pos(x, curve(c, x)),
-            if k == 0 || k == 8 { 4.5 } else { 3.5 },
-            accent,
-        );
+        let at = pos(point_curve::input(x, k), point_curve::output(c, k));
+        painter.circle_filled(at, if k == 0 || k == 8 { 4.5 } else { 3.5 }, accent);
         if s.sampled == Some(k) {
-            painter.circle_stroke(pos(x, curve(c, x)), 6., (1.5, crate::fg()));
+            painter.circle_stroke(at, 6., (1.5, crate::fg()));
         }
     }
-    response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
-    ui.small("Drag vertically · Double-click a point to reset");
+    response.on_hover_cursor(egui::CursorIcon::Move);
+    ui.small("Drag a point in either axis · Double-click to reset");
     ui.horizontal_wrapped(|ui| {
         ui.small("Point Curve");
         let choices = [
@@ -1102,14 +1197,21 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
         ];
         let current = choices
             .iter()
-            .find(|(_, values)| values == c)
+            .find(|(_, values)| values == c && *x == point_curve::LINEAR)
             .map_or("Custom", |(name, _)| *name);
         egui::ComboBox::from_id_salt("point-curve-preset")
             .selected_text(current)
             .width(132.)
             .show_ui(ui, |ui| {
                 for (name, values) in choices {
-                    ui.selectable_value(c, values, name);
+                    if ui
+                        .selectable_label(*x == point_curve::LINEAR && *c == values, name)
+                        .clicked()
+                    {
+                        *x = point_curve::LINEAR;
+                        *c = values;
+                        ui.close_menu();
+                    }
                 }
             });
     });
@@ -1117,14 +1219,13 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
     let base = i as i16 * 32;
     ui.horizontal_wrapped(|ui| {
         ui.label("Input");
-        egui::ComboBox::from_id_salt("curve-knot")
-            .width(52.)
-            .selected_text(format!("{}", (i32::from(base) * 255 + 128) / 256))
-            .show_ui(ui, |ui| {
-                for j in 0..=8 {
-                    ui.selectable_value(&mut s.sampled, Some(j), format!("{}", (j * 255 + 4) / 8));
-                }
-            });
+        let bounds = point_curve::limits(x, i);
+        if ui
+            .add(egui::DragValue::new(&mut x[i]).range(bounds))
+            .changed()
+        {
+            s.sampled = Some(i);
+        }
         ui.label("Output");
         let mut out = ((base + c[i]) as f32 * 255. / 256.).round() as i16;
         if ui
@@ -1137,9 +1238,10 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
     ui.horizontal_wrapped(|ui| {
         if ui.button("Reset channel").clicked() {
             a.curves[s.channel] = [0; 9];
+            a.curve_inputs.0[s.channel] = point_curve::LINEAR;
         }
         if ui.button("Reset all curves").clicked() {
-            a.curves = Default::default();
+            reset(a, 0);
         }
     });
 }
@@ -1341,7 +1443,10 @@ pub fn modified(a: &Advanced, i: usize) -> bool {
 
 pub fn reset(a: &mut Advanced, i: usize) {
     match i {
-        0 => a.curves = Default::default(),
+        0 => {
+            a.curves = Default::default();
+            a.curve_inputs = Default::default();
+        }
         1 => a.mixer = Default::default(),
         2 => {
             a.grade = Default::default();
@@ -1663,12 +1768,9 @@ pub fn ui(
             if !ui.ctx().wants_keyboard_input()
                 && ui.input(|i| i.modifiers.is_none() && i.key_pressed(egui::Key::O))
             {
-                s.overlay = if s.overlay == 2 { 0 } else { 2 };
-                if s.overlay != 2 && m.kind != Kind::Off {
-                    s.drawing = true;
-                }
+                s.toggle_overlay();
             }
-            ui.horizontal_wrapped(|ui| {
+            let chooser = ui.horizontal_wrapped(|ui| {
                 for (kind, label) in [
                     (Kind::Brush, "Brush"),
                     (Kind::Wand, "Wand"),
@@ -1698,12 +1800,18 @@ pub fn ui(
                             m.offset_v1 = Default::default();
                             m.starts.fill(0);
                             m.edge.fill(0);
+                            m.stroke_v1.fill([0; 2]);
                             s.erase = false;
                         }
                         s.drawing = m.kind != Kind::Off;
+                        s.reveal_tool = true;
+                        s.overlay_hidden = false;
                     }
                 }
             });
+            if std::mem::take(&mut s.reveal_tool) {
+                chooser.response.scroll_to_me(Some(egui::Align::Min));
+            }
             if file
                 .extension()
                 .and_then(|v| v.to_str())
@@ -1729,6 +1837,7 @@ pub fn ui(
                     m.points.fill([0; 2]);
                     m.offset_v1 = Default::default();
                     m.edge.fill(0);
+                    m.stroke_v1.fill([0; 2]);
                     m.center = 50;
                     m.select = Default::default();
                     s.drawing = true;
@@ -1748,7 +1857,7 @@ pub fn ui(
             } else if m.spatial() {
                 ui.toggle_value(&mut s.drawing, "Draw on photo");
                 ui.small(if m.kind == Kind::Brush {
-                    "Hold Alt / Option to erase. Feather and Flow affect the whole brush."
+                    "Hold Alt / Option to erase. Size, feather and flow apply to the next stroke."
                 } else {
                     "Drag from the photo or margin. Move the centre pin to shift. The green pin rotates a line or adjusts radial feather."
                 });
@@ -1767,11 +1876,7 @@ pub fn ui(
                 }
                 if m.kind == Kind::Brush {
                     ui.horizontal_wrapped(|ui| {
-                        let paint = ui.selectable_value(&mut s.erase, false, "Paint").clicked();
-                        let erase = ui.selectable_value(&mut s.erase, true, "Erase").clicked();
-                        if paint || erase {
-                            s.drawing = true;
-                        }
+                        picker::modes(ui, s);
                         if ui
                             .add_enabled(m.count > 0, egui::Button::new("Undo stroke"))
                             .clicked()
@@ -1789,16 +1894,10 @@ pub fn ui(
                     if n >= brush::CAPACITY {
                         ui.label("Brush full. Undo a stroke or use Add on another mask.");
                     }
-                    if m.count > 0 && m.starts[0] == 0 {
-                        let old = m.radius;
-                        slider(ui, "Size", &mut m.radius, 1..=50, 6);
-                        if m.radius != old {
-                            m.starts[0] = old as i8;
-                        }
-                    } else {
-                        slider(ui, "Size", &mut m.radius, 1..=50, 6);
+                    picker::sliders(ui, s);
+                    if m.flow != 100 {
+                        slider(ui, "Layer flow", &mut m.flow, 0..=100, 100);
                     }
-                    slider(ui, "Flow", &mut m.flow, 0..=100, 100);
                 }
             } else {
                 if m.kind == Kind::Off {
@@ -1843,11 +1942,15 @@ pub fn ui(
                     slider(ui, "Expand / contract", &mut m.select.grow, -8..=8, 0);
                     ui.small("↑ Expand   ↓ Contract");
                 }
-                slider(ui, "Feather", &mut m.feather, 0..=100, 50);
+                if m.kind != Kind::Brush {
+                    slider(ui, "Feather", &mut m.feather, 0..=100, 50);
+                }
                 ui.checkbox(&mut m.invert, "Invert mask");
                 ui.separator();
                 if m.operation == 0 {
+                    let before = (m.exposure, m.light, m.saturation, m.local);
                     ui.strong("Local adjustment");
+                    m.local.amount_slider(ui);
                     let mut ev = m.exposure as f32 * 0.01;
                     slider(ui, "Exposure", &mut ev, -3.0..=3., 0.);
                     m.exposure = (ev * 100.).round() as i16;
@@ -1859,6 +1962,12 @@ pub fn ui(
                     }
                     slider(ui, "Saturation", &mut m.saturation, -100..=100, 0);
                     m.local.panel(ui);
+                    if before != (m.exposure, m.light, m.saturation, m.local) {
+                        s.overlay_hidden = true;
+                        if s.overlay_mode() == 2 {
+                            s.matte = None;
+                        }
+                    }
                     ui.checkbox(&mut s.mask_hist, "Selected source histogram");
                     if s.mask_hist {
                         ui.checkbox(&mut s.mask_clip, "Show source clipping");
@@ -2012,6 +2121,9 @@ pub fn canvas(
     source: [u32; 2],
     original: Option<&Linear>,
 ) {
+    if s.section == 4 && !source.contains(&0) && !s.thumbs.requested.is_empty() {
+        s.thumbs.refresh(ui.ctx(), r, source, original);
+    }
     if source.contains(&0) || !s.drawing || !image.is_positive() {
         return;
     }
@@ -2064,7 +2176,7 @@ pub fn canvas(
                 } else {
                     c[s.channel - 1]
                 };
-                let index = (v * 8.).round().clamp(0., 8.) as usize;
+                let index = point_curve::nearest(&r.advanced.curve_inputs.0[s.channel], v);
                 s.sampled = Some(index);
                 s.target_start = Some((p.y, r.advanced.curves[s.channel][index]));
             }
@@ -2249,20 +2361,19 @@ pub fn canvas(
     if m.kind == Kind::Brush {
         response.context_menu(|ui| {
             ui.strong("Brush");
-            picker::presets(ui, m, s);
-            slider(ui, "Size", &mut m.radius, 1..=50, 6);
-            slider(ui, "Feather", &mut m.feather, 0..=100, 50);
-            slider(ui, "Flow", &mut m.flow, 0..=100, 100);
-            ui.checkbox(&mut s.erase, "Erase");
+            picker::modes(ui, s);
+            picker::presets(ui, s);
+            picker::sliders(ui, s);
         });
     }
     let erase = s.erase || ui.input(|i| i.modifiers.alt);
+    let [tip_radius, tip_feather, tip_flow] = s.brushes.tip(erase);
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         if m.kind == Kind::Brush
             && let Some(pos) = response.hover_pos()
         {
-            let radius = m.radius as f32
+            let radius = tip_radius as f32
                 * 0.01
                 * projection.size.min_elem()
                 * projection.zoom
@@ -2272,7 +2383,7 @@ pub fn canvas(
             painter.circle_stroke(pos, radius, (1., C::WHITE));
             painter.circle_stroke(
                 pos,
-                radius * (1. - m.feather as f32 * 0.01),
+                radius * (1. - tip_feather as f32 * 0.01),
                 (1., C::from_white_alpha(150)),
             );
             painter.text(
@@ -2285,7 +2396,13 @@ pub fn canvas(
         }
     }
     let down = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+    if down || response.clicked() {
+        s.overlay_hidden = false;
+    }
     let gradient = matches!(m.kind, Kind::Linear | Kind::Radial);
+    if m.kind == Kind::Linear && !down && !response.dragged() {
+        crate::guidance::first_use(ui.ctx(), "Gradient", response.rect);
+    }
     let touch = ui.input(|i| i.any_touches());
     if down
         || response.clicked()
@@ -2353,7 +2470,12 @@ pub fn canvas(
                 }
             } else if m.kind == Kind::Brush {
                 if fresh || (response.clicked() && !s.painting) {
-                    let size = m.radius;
+                    let saved = m.radius;
+                    if m.count > 0 && m.starts[0] == 0 {
+                        m.starts[0] = saved as i8;
+                    }
+                    let size = tip_radius;
+                    m.radius = size;
                     if s.pen_pressure
                         && let Some(f) = ui.input(|i| {
                             i.events.iter().rev().find_map(|e| {
@@ -2372,7 +2494,10 @@ pub fn canvas(
                         m.radius = (size as f32 * f.clamp(0.1, 1.)).round().max(1.) as u8;
                     }
                     s.painting = m.begin(pack(sensor(start)), erase);
-                    m.radius = size;
+                    m.radius = saved;
+                    if s.painting {
+                        m.stroke_v1[m.strokes() - 1] = [tip_feather + 1, tip_flow];
+                    }
                     if s.painting
                         && s.edge_aware
                         && let Some(src) = original
@@ -2477,7 +2602,7 @@ pub fn canvas(
             touch,
         );
     }
-    if s.overlay == 2 {
+    if s.overlay_mode() == 2 {
         return;
     }
     let group = overlay_group(&r.advanced, s.mask, s.component_only);
@@ -2701,7 +2826,8 @@ mod tests {
     fn compact_valid_and_well_bounded() {
         // Each added vertex needs two coordinates and one signed stroke marker.
         let extra = 4 * ((brush::VERTICES - 14) * 4 + brush::VERTICES + 6 + brush::CAPACITY * 2)
-            + 2 * 412
+            + std::mem::size_of::<point_curve::Inputs>()
+            + 2 * (412 + brush::CAPACITY * 2) // inlined legacy masks include per-stroke styles
             + 6 * 50
             + 6 * std::mem::size_of::<Option<[[u16; 2]; 12]>>();
         assert!(std::mem::size_of::<Advanced>() <= 640 + extra);
@@ -2982,7 +3108,8 @@ impl Advanced {
     }
     pub(crate) fn transfer(&mut self, src: &Self, p: [bool; 13]) {
         if p[4] {
-            self.curves = src.curves
+            self.curves = src.curves;
+            self.curve_inputs = src.curve_inputs;
         }
         if p[5] {
             self.mixer = src.mixer

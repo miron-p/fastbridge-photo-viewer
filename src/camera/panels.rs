@@ -3,7 +3,7 @@ use super::*;
 // Basic indices also drive the selective recipe merge. Advanced section IDs
 // are retained for existing keyboard tools and the editor smoke tests.
 #[derive(Clone, Copy, PartialEq)]
-enum Group {
+pub(super) enum Group {
     Basic(usize),
     Advanced(usize),
 }
@@ -111,7 +111,7 @@ impl Layouts {
                                 "Edit",
                                 "Crop",
                                 "Straighten",
-                                "Repair",
+                                "Corrections",
                                 "Masking",
                                 "History",
                                 "Presets",
@@ -182,7 +182,7 @@ const GROUPS: [(Group, &str); 12] = [
     (Basic(3), "Optics"),
     (Basic(2), "Geometry"),
     (Advanced(4), "Masking"),
-    (Advanced(5), "Repair"),
+    (Advanced(5), "Corrections"),
 ];
 
 const TERMS: [&str; 12] = [
@@ -197,7 +197,7 @@ const TERMS: [&str; 12] = [
     "optics lens distortion vignette aberration",
     "geometry perspective angle rotate straighten horizontal vertical",
     "mask masking portrait eyes iris brush radial gradient lasso wand foreground sky selection range",
-    "repair heal clone dust spots remove defringe",
+    "corrections repair heal clone dust spots remove defringe",
 ];
 fn matches_tool(index: usize, query: &str) -> bool {
     query
@@ -225,7 +225,38 @@ impl State {
         }
     }
 
+    fn local_section(&self) -> Option<usize> {
+        match self.current_group() {
+            Some(Advanced(i @ (4 | 5))) => Some(i),
+            _ => None,
+        }
+    }
+    pub(super) fn activate_tool(&mut self, action: usize) {
+        self.search.clear();
+        self.changed_only = false;
+        self.ruler.clear();
+        self.picker = false;
+        self.sampler = false;
+        self.loupe = false;
+        let local = self.local_section();
+        match action {
+            10 => self.show_group(Some(Advanced(4))),
+            11 => self.show_group(Some(Advanced(5))),
+            _ => {
+                let previous = self.previous_global.unwrap_or(Basic(0));
+                self.show_group(Some(previous));
+                if local.is_some() {
+                    self.jump = false;
+                }
+            }
+        }
+    }
     fn show_group(&mut self, group: Option<Group>) {
+        if let Some(global) = self.current_group()
+            && self.local_section().is_none()
+        {
+            self.previous_global = Some(global);
+        }
         self.advanced_ui.stop();
         match group {
             Some(Advanced(i)) => {
@@ -507,9 +538,108 @@ impl develop::Editor {
         }
         ui.spacing_mut().item_spacing = vec2(5., 3.);
         super::reserve_scrollbar(ui);
-        // Keep the entire header reachable on short displays and with touch sizing.
-        let short = ui.available_height() < 490.
-            || (ui.spacing().interact_size.y >= 30. && ui.available_height() < 620.);
+        let height = ui.available_height();
+        let short = height < 550. || (ui.spacing().interact_size.y >= 30. && height < 690.);
+        // Keep the working scope and tool switcher independent of both scroll areas.
+        if height >= 225. {
+            self.clipping_buttons(ui);
+        }
+        let local = self.state.local_section();
+        let mut activate = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.;
+            ui.spacing_mut().button_padding.x = 2.;
+            let scale = if ui.available_width() < 255. {
+                12.
+            } else {
+                13.
+            };
+            for (id, label, active, hint) in [
+                (
+                    9,
+                    "Edit",
+                    local.is_none() && matches!(self.state.tab, 0 | 3),
+                    "Return to photo adjustments",
+                ),
+                (2, "Crop", false, "Crop and straighten   C"),
+                (
+                    11,
+                    "Corrections",
+                    local == Some(5),
+                    "Heal, clone, visualise dust or defringe   Q",
+                ),
+                (
+                    10,
+                    "Masking",
+                    local == Some(4),
+                    "Add or edit a local adjustment   Shift+W",
+                ),
+            ] {
+                if ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(Text::new(label).size(scale))
+                            .selected(active)
+                            .min_size(vec2(0., 24.)),
+                    )
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    activate = Some(id);
+                }
+            }
+        });
+        if let Some(id) = activate {
+            self.before = false;
+            if id == 2 {
+                self.state.framing = Some(crate::crop::Workspace::new(
+                    crate::crop::Mode::Crop,
+                    self.recipe.clone(),
+                ));
+            } else {
+                self.state.activate_tool(id);
+            }
+        }
+        if let Some(section) = self.state.local_section() {
+            let scope = self.state.advanced_ui.scope(&self.recipe.advanced);
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button(if section == 4 {
+                        "Masks ↑"
+                    } else {
+                        "Spots ↑"
+                    })
+                    .on_hover_text("Show the list and active tool")
+                    .clicked()
+                {
+                    self.state.jump = true;
+                }
+                ui.add(
+                    egui::Label::new(Text::new(&scope).strong().color(crate::accent())).truncate(),
+                )
+                .on_hover_text(scope);
+            });
+            let mut list = egui::ScrollArea::vertical()
+                .id_salt(("local-adjustments", section))
+                .animated(false)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .auto_shrink([false, false]);
+            if std::mem::take(&mut self.state.jump) {
+                list = list.vertical_scroll_offset(0.);
+            }
+            list.show(ui, |ui| {
+                ui.add_enabled_ui(ready, |ui| {
+                    crate::advanced::ui(
+                        ui,
+                        &mut self.recipe,
+                        &mut self.state.advanced_ui,
+                        &self.hist,
+                        &self.file,
+                    );
+                });
+            });
+            return;
+        }
         if !short {
             self.edit_header(ui, ready, automatic);
         }
@@ -535,7 +665,6 @@ impl develop::Editor {
             });
     }
     fn edit_header(&mut self, ui: &mut Ui, ready: bool, automatic: &mut bool) {
-        self.clipping_buttons(ui);
         ui.horizontal(|ui| {
             ui.small(decode::extension(&self.file).to_uppercase());
             if !self.dimensions.contains(&0) {
@@ -556,17 +685,7 @@ impl develop::Editor {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().button_padding.x = 4.;
-            if ui
-                .selectable_label(
-                    matches!(self.state.tab, 0 | 3),
-                    Text::new("Edit").strong().size(15.),
-                )
-                .clicked()
-            {
-                self.state.search.clear();
-                self.state.changed_only = false;
-                self.state.show_group(Some(Basic(0)));
-            }
+            ui.small("Photo");
             ui.menu_button("Panels", |ui| self.state.panel_menu(ui));
             if !self.recipe.soft_tone
                 && ui
@@ -819,7 +938,7 @@ mod laptop {
     }
     #[test]
     fn endpoint_drag_uses_padded_area_not_scroll_track() {
-        for touch in [false, true] {
+        for (touch, dx) in [(false, 0.), (true, 0.), (false, -20.), (true, -20.)] {
             let ctx = egui::Context::default();
             let mut s = State::default();
             let mut r = Recipe::default();
@@ -847,7 +966,7 @@ mod laptop {
                 .unwrap();
             assert!(white.x < 960. - 10. - if touch { 26. } else { 18. });
             let start = white + vec2(6., -3.);
-            let end = start + vec2(0., 50.);
+            let end = start + vec2(dx, 50.);
             let button = |pos, pressed| Event::PointerButton {
                 pos,
                 button: PointerButton::Primary,
@@ -860,6 +979,28 @@ mod laptop {
             let result = serde_json::to_value(&r.advanced).unwrap();
             assert!(result["curves"][0][8].as_i64().unwrap() < -40);
             assert_eq!(result["curves"][0][7], 0);
+            if dx < 0. {
+                let x = result["curve_inputs"][0][8].as_u64().unwrap();
+                assert!((224..255).contains(&x));
+            } else {
+                assert!(result.get("curve_inputs").is_none());
+            }
         }
     }
+}
+
+#[test]
+fn pinned_tools_restore_global_panel_and_clear_filters() {
+    let mut state = State::default();
+    state.show_group(Some(Advanced(0)));
+    state.search = "curve".into();
+    state.changed_only = true;
+    state.activate_tool(10);
+    assert_eq!(state.local_section(), Some(4));
+    assert!(state.search.is_empty() && !state.changed_only);
+    state.activate_tool(11);
+    assert_eq!(state.local_section(), Some(5));
+    state.activate_tool(9);
+    assert!(state.current_group() == Some(Advanced(0)));
+    assert!(!state.jump);
 }

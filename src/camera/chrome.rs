@@ -336,8 +336,12 @@ impl Editor {
                             (9, "Edit", tab == 0 || (tab == 3 && !matches!(group, 4..=6))),
                             (2, "Crop   C", false),
                             (1, "Straighten   A", self.state.ruler.active),
-                            (11, "Repair · Heal and Clone", tab == 3 && group == 5),
-                            (10, "Masking", tab == 3 && group == 4),
+                            (
+                                11,
+                                "Corrections · Heal, Clone and Defringe   Q",
+                                tab == 3 && matches!(group, 5 | 6),
+                            ),
+                            (10, "Masking   Shift+W", tab == 3 && group == 4),
                             (12, "Snapshots and history", tab == 1),
                             (14, "Presets", self.roll.presets_open),
                             (
@@ -398,16 +402,9 @@ impl Editor {
                 5 => self.show_grid = !self.show_grid,
                 6 => self.toggle_clipping(),
                 7 => self.before = !self.before,
-                9 => {
-                    self.state.tab = 0;
-                    self.state.basic = Some(0);
-                }
-                10 | 11 => {
+                9..=11 => {
                     self.before = false;
-                    self.state.tab = 3;
-                    self.state
-                        .advanced_ui
-                        .open(if action == 10 { 4 } else { 5 });
+                    self.state.activate_tool(action);
                 }
                 12 => self.state.tab = 1,
                 13 => self.state.tab = 2,

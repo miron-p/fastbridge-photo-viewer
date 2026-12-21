@@ -1,6 +1,7 @@
 use super::*;
 use egui::{Align2, FontId, Key, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 use library::{Page, Thumbs};
+mod quick;
 #[derive(Default)]
 struct Paint {
     words: String,
@@ -8,6 +9,8 @@ struct Paint {
     touched: Vec<PathBuf>,
 }
 pub struct Navigation {
+    quick: quick::Controls,
+    restore_selection: std::collections::BTreeSet<PathBuf>,
     paint: Option<Box<Paint>>,
     pub facts: order::Facts,
     pub fact_cancel: speed::Cancel,
@@ -34,6 +37,8 @@ pub struct Navigation {
 impl Navigation {
     pub fn new(ctx: egui::Context) -> Self {
         Self {
+            quick: Default::default(),
+            restore_selection: Default::default(),
             paint: None,
             facts: Default::default(),
             fact_cancel: Default::default(),
@@ -75,6 +80,7 @@ impl Browser {
         self.navigate(path);
     }
     pub(crate) fn refresh_view(&mut self) {
+        let selection = std::mem::take(&mut self.desk.multi);
         let filter = self.org.filter.clone();
         let scroll = self.desk.grid_scroll();
         let selected = self.paths.get(self.selected).cloned();
@@ -84,10 +90,12 @@ impl Browser {
             self.run_roots(filter.roots.clone(), filter.rule.clone());
         }
         self.nav.target = selected;
+        self.nav.restore_selection = selection;
         self.org.filter = filter;
         self.desk.restore = Some(scroll);
     }
     pub fn navigate(&mut self, path: PathBuf) {
+        self.nav.restore_selection.clear();
         self.nav.paint = None;
         self.desk.restore = None;
         self.desk.scroll = 0.;
@@ -151,7 +159,14 @@ impl Browser {
                 });
                 self.paths.sort();
                 self.org.dirty = true;
-                self.desk.multi.clear();
+                // Preserve selections made while streaming the first pages. A
+                // refresh also restores prior visible members, unless the user
+                // already made a new selection while the folder was loading.
+                let mut old = std::mem::take(&mut self.nav.restore_selection);
+                if targeted && self.desk.multi.is_empty() && !old.is_empty() {
+                    old.retain(|p| self.paths.binary_search(p).is_ok());
+                    self.desk.multi = old;
+                }
                 self.org.start(
                     &self.paths,
                     self.nav.ctx.clone(),
@@ -596,6 +611,7 @@ impl Browser {
             }
         }
         let painting = self.nav.paint.is_some();
+        let inline = ui.available_width() >= 500.;
 
         ui.horizontal(|ui| {
             let heading = ui.label(Text::new("Content").size(14.).strong().color(fg()));
@@ -606,6 +622,9 @@ impl Browser {
             );
             if !self.paths.is_empty() {
                 ui.small(format!("{} / {}", self.selected + 1, self.paths.len()));
+                if inline && !painting {
+                    self.quick_toggle(ui);
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.order_menu(ui);
@@ -625,6 +644,12 @@ impl Browser {
                 self.clear_filter(ui);
             });
             return;
+        }
+        if !painting {
+            if !inline {
+                self.quick_toggle(ui);
+            }
+            self.quick_develop(ui);
         }
         let touch = crate::touch::gesture(ui, ui.available_rect_before_wrap(), "grid");
         if let Some(p) = touch.pinch {

@@ -7,6 +7,7 @@ use egui::{
 
 #[derive(Default)]
 pub struct ImageMenu {
+    workflows: Option<Result<Vec<String>, String>>,
     menu: MenuRootManager,
     target: Option<PathBuf>,
     opening: Option<Pos2>,
@@ -60,6 +61,20 @@ pub(crate) fn reveal(file: &Path) -> std::io::Result<()> {
 }
 
 impl Browser {
+    fn review_workflow(&mut self, ctx: &egui::Context, title: Option<&str>) {
+        if let Some(title) = title
+            && let Err(e) = self.desk.export_dialog.load_branch_recipe(title)
+        {
+            self.desk.message = e;
+            return;
+        }
+        self.start_output();
+        if self.desk.export_dialog.visible() {
+            self.studio.show_workflow();
+            ctx.request_repaint();
+        }
+    }
+
     pub fn image_context(&mut self, i: usize, at: Pos2) {
         if self.settings || self.desk.rename.open || i >= self.paths.len() {
             return;
@@ -101,12 +116,14 @@ impl Browser {
         } else {
             MenuRoot::context_click_interaction(&hit, &mut popup.menu);
         }
-        popup.menu.show(&hit, |ui| self.image_actions(ui));
+        popup
+            .menu
+            .show(&hit, |ui| self.image_actions(ui, &mut popup.workflows));
         if popup.is_open() {
             self.desk.popup = popup;
         }
     }
-    fn image_actions(&mut self, ui: &mut Ui) {
+    fn image_actions(&mut self, ui: &mut Ui, workflows: &mut Option<Result<Vec<String>, String>>) {
         let path = self.paths[self.selected].clone();
         let n = self.desk.multi.len().max(1);
         ui.set_min_width(218.);
@@ -138,6 +155,42 @@ impl Browser {
         if action(ui, true, "Export…", "Ctrl+S") {
             self.start_output();
         }
+        ui.menu_button("Workflow", |ui| {
+            if self.desk.export_dialog.retained() {
+                ui.weak("Finish or dismiss the current export first.");
+                return;
+            }
+            if self.fullscreen {
+                ui.weak("Leave full screen to open Workflow.");
+                return;
+            }
+            if action(ui, true, "Open selection in Workflow…", "") {
+                self.review_workflow(ui.ctx(), None);
+                return;
+            }
+            match workflows.get_or_insert_with(output::Dialog::workflow_names) {
+                Ok(names) if !names.is_empty() => {
+                    ui.separator();
+                    ui.small("Review saved workflow");
+                    egui::ScrollArea::vertical()
+                        .max_height(240.)
+                        .show(ui, |ui| {
+                            for name in names.iter() {
+                                if action(ui, true, name, "") {
+                                    self.review_workflow(ui.ctx(), Some(name));
+                                    break;
+                                }
+                            }
+                        });
+                }
+                Ok(_) => {
+                    ui.weak("Save a recipe in Workflow to see it here.");
+                }
+                Err(e) => {
+                    ui.weak(e.as_str());
+                }
+            }
+        });
         if action(ui, true, "Review Mode", "Ctrl+B") {
             self.desk.compare = Default::default();
             self.nav.focus = true;
