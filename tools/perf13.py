@@ -5,6 +5,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -15,7 +16,7 @@ FIELDS = ("round", "build", "cache", "sha256", "files", "visits", "scan_ms",
           "ready_p50_ms", "ready_p95_ms", "visit_p50_ms", "visit_p95_ms",
           "peak_MB", "max_private_or_anon_MB", "ram", "disk", "rendered",
           "trim_visits", "throttle_visits", "gpu_waits", "max_gpu_wait_ms",
-          "prefetch_promotions", "redisplays")
+          "prefetch_promotions", "redisplays", "start_MB", "median_MB", "end_MB", "pairing")
 
 
 def populate(folder):
@@ -63,10 +64,13 @@ def trial(binary, folder, count, home, expected=2048):
         raise ValueError(f"Incomplete run. {len(visits)} visits, {ready[1]} deliveries")
     times = sorted(float(r[2]) for r in visits)
     peak, private = (round(max(int(r[i]) for r in visits) / 1e6, 2) for i in [4, 5])
+    start = next((round(int(r[3]) / 1e6, 2) for r in rows if r[:2] == ["METRIC", "empty"]), "")
+    rss = [int(r[3]) / 1e6 for r in visits]
     if not peak:
         raise ValueError("Missing memory metrics")
     return signature, (scan, ready[3], ready[4], round(statistics.median(times), 4),
-                       times[math.ceil(0.95 * count) - 1], peak, private, *cache, *pressure, redisplays)
+                       times[math.ceil(0.95 * count) - 1], peak, private, *cache, *pressure, redisplays,
+                       start, round(statistics.median(rss), 2), round(rss[-1], 2))
 
 
 def snapshot(folder):
@@ -89,6 +93,8 @@ def main():
     parser.add_argument("--visits", default=256, type=int)
     parser.add_argument("--folder", type=Path,
                         help="Browse an existing folder in place with isolated profiles. Report no filenames.")
+    parser.add_argument("--pairing", choices=("on", "off", "default"), default="default",
+                        help="Set identical RAW + JPEG pairing preferences for both builds.")
     args = parser.parse_args()
     if args.rounds < 1 or not 1 <= args.visits <= 2048:
         parser.error("Use positive rounds and 1 to 2048 visits")
@@ -114,6 +120,17 @@ def main():
         for seq in range(args.rounds):
             for label, binary, digest in builds[::(-1 if seq % 2 else 1)]:
                 with tempfile.TemporaryDirectory(dir=root) as home:
+                    if args.pairing != "default":
+                        profile = Path(home) / "Grainstride"
+                        profile.mkdir()
+                        db = sqlite3.connect(profile / "catalog.sqlite3")
+                        try:
+                            with db:
+                                db.execute("CREATE TABLE browser04(k TEXT PRIMARY KEY,v TEXT NOT NULL)")
+                                db.execute("INSERT INTO browser04 VALUES ('prefs',?)",
+                                           ('{"pairs":true}' if args.pairing == "on" else '{"pairs":false}',))
+                        finally:
+                            db.close()
                     for state in ("fresh", "reopened"):
                         current, row = trial(binary, photos, args.visits, home,
                                              None if args.folder else 2048)
@@ -123,7 +140,7 @@ def main():
                             raise ValueError("Folder order or content changed")
                         signature = current
                         writer.writerow([seq + 1, label, state, digest, current[1],
-                                         args.visits, *row])
+                                         args.visits, *row, args.pairing])
                         sys.stdout.flush()
 
 

@@ -102,6 +102,13 @@ impl Workspace {
         let Some(dir) = self.destination.clone() else {
             return;
         };
+        if self.public_folder(&dir) {
+            self.status.clear();
+            self.destination = None;
+            self.note =
+                "Choose a JPEG destination outside your web gallery and proof folders.".into();
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let token: speed::Cancel = Default::default();
         self.job = Some(Job {

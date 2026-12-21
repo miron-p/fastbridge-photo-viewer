@@ -55,7 +55,10 @@ pub(super) enum Drag {
         a: Vec2,
         b: Vec2,
     },
-    Axis,
+    Axis {
+        origin: Vec2,
+        initial: u8,
+    },
     Feather(Vec2),
     Rotate {
         center: Vec2,
@@ -94,7 +97,7 @@ pub(super) fn handles(m: &Mask, projection: &Projection, image: Rect) -> Option<
     Some([x, y, z, fourth])
 }
 // Offset grips, not geometry. Short lines still offer four separate controls.
-fn grips(m: &Mask, [mut a, mut b, c, mut h]: Pins) -> Pins {
+fn grips(m: &Mask, [mut a, mut b, mut c, mut h]: Pins) -> Pins {
     if m.kind == Kind::Linear && a.distance(b) < 52. {
         let n = if a == b {
             vec2(0., 1.)
@@ -104,8 +107,28 @@ fn grips(m: &Mask, [mut a, mut b, c, mut h]: Pins) -> Pins {
         a -= n * 30.;
         b += n * 30.;
         h = c + n * 65.;
-    } else if m.kind == Kind::Radial && h.distance(a) < 24. {
-        h = a - (b - a).normalized() * 24.;
+    } else if m.kind == Kind::Radial {
+        // Keep the centre available even on a tiny or very thin ellipse.
+        // Tethers in paint() still point to the true projected handles.
+        let major = if b == a {
+            vec2(1., 0.)
+        } else {
+            (b - a).normalized()
+        };
+        if b.distance(a) < 30. {
+            b = a + major * 30.;
+        }
+        if c.distance(a) < 30. {
+            let minor = if c == a {
+                vec2(-major.y, major.x)
+            } else {
+                (c - a).normalized()
+            };
+            c = a + minor * 30.;
+        }
+        if h.distance(a) < 30. {
+            h = a - major * 30.;
+        }
     }
     [a, b, c, h]
 }
@@ -215,7 +238,10 @@ impl Drag {
         match (pins.and_then(|p| hit(m, p, mouse, touch)), m.kind) {
             (Some(0), Kind::Linear) => Self::Start(a - origin),
             (Some(1), _) => Self::End(b - origin),
-            (Some(2), Kind::Radial | Kind::Eye | Kind::Portrait) => Self::Axis,
+            (Some(2), Kind::Radial | Kind::Eye | Kind::Portrait) => Self::Axis {
+                origin,
+                initial: m.axis,
+            },
             (Some(3), Kind::Linear) => Self::Rotate {
                 center: (a + b) * 0.5,
                 arm: (b - a) * 0.5,
@@ -269,19 +295,23 @@ impl Drag {
                 m.set_anchor(0, center - d);
                 m.set_anchor(1, center + d);
             }
-            Self::Feather(_) | Self::Axis => {
+            Self::Feather(offset) => {
                 let a = m.anchor(0);
                 let d = (m.anchor(1) - a) * asp;
-                let v = (end - a) * asp;
+                let v = (end - a + offset) * asp;
                 let scale = d.length_sq().max(1e-10);
-                if let Self::Feather(offset) = self {
-                    let v = v + offset * asp;
-                    m.feather = (100. * (1. + v.dot(d) / scale)).round().clamp(0., 100.) as u8;
-                } else {
-                    m.axis = (100. * (v.x * d.y - v.y * d.x).abs() / scale)
-                        .round()
-                        .clamp(5., 200.) as u8;
-                }
+                m.feather = (100. * (1. + v.dot(d) / scale)).round().clamp(0., 100.) as u8;
+            }
+            Self::Axis { origin, initial } => {
+                // Use displacement from the actual press, not the grip position.
+                // This also avoids a jump when a finger lands off centre.
+                let d = (m.anchor(1) - m.anchor(0)) * asp;
+                let v = (end - origin) * asp;
+                let delta = v.dot(vec2(-d.y, d.x)) / d.length_sq().max(1e-10);
+                m.axis = (initial as f32 + 100. * delta)
+                    .abs()
+                    .round()
+                    .clamp(5., 200.) as u8;
             }
             Self::Miss => {}
         }
@@ -322,7 +352,11 @@ mod tests {
         Drag::Shift { origin: a, a, b }.update(&mut m, vec2(0.9, 0.4), asp);
         assert!(((m.anchor(1) - m.anchor(0)).length() - 0.2).abs() < 0.0001);
         assert!((m.anchor(1).x - 1.1).abs() < 0.0001);
-        Drag::Axis.update(&mut m, vec2(0.8, 0.55), asp);
+        Drag::Axis {
+            origin: vec2(0.8, 0.7),
+            initial: m.axis,
+        }
+        .update(&mut m, vec2(0.8, 0.55), asp);
         assert_eq!(m.axis, 50);
     }
 
@@ -375,6 +409,41 @@ mod tests {
         .update(&mut m, center + vec2(-1., 0.), asp);
         assert!((m.anchor(1) - vec2(0.5, 0.52)).length() < 0.00002);
         assert!((m.anchor(0) - vec2(0.5, 0.48)).length() < 0.00002);
+    }
+    #[test]
+    fn thin_radial_grips_preserve_press_offset_and_original_geometry() {
+        let image = Rect::from_min_size(pos2(0., 0.), vec2(600., 300.));
+        let projection = Projection::new(Recipe::default(), [600, 300]);
+        let asp = projection.aspect();
+        for radius in [0.01, 0.2] {
+            let mut m = Mask {
+                kind: Kind::Radial,
+                axis: 5,
+                feather: 100,
+                ..Default::default()
+            };
+            Drag::New(vec2(0.5, 0.5)).update(&mut m, vec2(0.5 + radius, 0.5), asp);
+            let pins = handles(&m, &projection, image).unwrap();
+            let controls = grips(&m, pins);
+            let before = m;
+            for (i, grip) in controls.into_iter().enumerate() {
+                assert_eq!(hit(&m, pins, grip, false), Some(i));
+                let press = grip + vec2(4., 7.);
+                assert_eq!(hit(&m, pins, press, true), Some(i));
+                let origin = projection.map(press.to_vec2() / image.size());
+                let drag = Drag::begin(&m, Some(pins), press, origin, true);
+                drag.update(&mut m, origin, asp);
+                assert_eq!(m, before);
+            }
+            let press = controls[2] + vec2(4., 7.);
+            let origin = projection.map(press.to_vec2() / image.size());
+            let drag = Drag::begin(&m, Some(pins), press, origin, true);
+            drag.update(&mut m, origin + vec2(0., radius), asp);
+            assert_eq!(m.axis, 55);
+            assert_eq!(m.points, before.points);
+            drag.update(&mut m, origin, asp);
+            assert_eq!(m, before);
+        }
     }
     #[test]
     fn radial_feather_pin_drives_slider_including_full_feather() {

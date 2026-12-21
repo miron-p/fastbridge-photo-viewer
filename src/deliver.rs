@@ -177,12 +177,7 @@ impl Workspace {
             p.set_extension("fbdelivery");
             (p, None)
         };
-        if self
-            .web_destination
-            .as_ref()
-            .is_some_and(|web| path.starts_with(web))
-            || self.project.web.contains_public_path(&path)
-        {
+        if path.parent().is_some_and(|dir| self.public_folder(dir)) {
             self.note = "Save the private project outside your web proof folder.".into();
             return;
         }

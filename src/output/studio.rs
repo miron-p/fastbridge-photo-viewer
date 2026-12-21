@@ -90,7 +90,38 @@ impl Drop for Pending {
 struct Plan {
     batches: VecDeque<Batch>,
     rows: Vec<String>,
-    conflicts: usize,
+    conflicts: Vec<Conflict>,
+    only_conflicts: bool,
+}
+#[derive(Clone, Copy, Debug)]
+struct Conflict {
+    row: usize,
+    branch: usize,
+    node: flow::Node,
+}
+impl Plan {
+    // Store only indexes for problem rows. Filtering never changes frozen jobs or numbering.
+    fn flag(&mut self, branch: usize, node: flow::Node) {
+        self.conflicts.push(Conflict {
+            row: self.rows.len(),
+            branch,
+            node,
+        });
+        self.only_conflicts = true;
+    }
+    fn review_row(&self, index: usize) -> (&str, Option<Conflict>) {
+        if self.only_conflicts {
+            let conflict = self.conflicts[index];
+            (&self.rows[conflict.row], Some(conflict))
+        } else {
+            let issue = self
+                .conflicts
+                .binary_search_by_key(&index, |c| c.row)
+                .ok()
+                .map(|i| self.conflicts[i]);
+            (&self.rows[index], issue)
+        }
+    }
 }
 struct Input {
     version: Option<String>,
@@ -99,6 +130,25 @@ struct Input {
     label: String,
 }
 struct Drag(usize);
+
+fn retry_row(batch: &Batch, index: usize) -> Result<String> {
+    if index >= batch.task_count() {
+        return Err("Invalid task index".into());
+    }
+    if let Some(pdf) = &batch.pdf {
+        return Ok(format!("{} photos → {}", batch.files.len(), pdf.display()));
+    }
+    let file = &batch.files[index];
+    let dest = batch
+        .prefs
+        .target(file, &batch.folder, &batch.custom, index)?;
+    Ok(format!(
+        "#{}   {} → {}",
+        index + 1,
+        name(file),
+        dest.display()
+    ))
+}
 
 fn pdf_target(dir: &Path, stem: &str) -> Result<PathBuf> {
     let stem = stem.trim();
@@ -197,10 +247,11 @@ fn inspect_with(
     let mut plan = Plan {
         batches: VecDeque::new(),
         rows: vec![],
-        conflicts: 0,
+        conflicts: vec![],
+        only_conflicts: false,
     };
     let mut cameras = vec![None; inputs.len()];
-    for b in branches {
+    for (branch, b) in branches.into_iter().enumerate() {
         if b.disconnected {
             plan.rows
                 .push(format!("{}    Disconnected · skipped", b.title));
@@ -276,15 +327,15 @@ fn inspect_with(
                 let caption = b.output.sheet.preview_caption(&input.path, files.len())?;
                 let missing = !input.path.is_file();
                 if missing {
-                    plan.conflicts += 1;
+                    plan.flag(branch, flow::Node::Source);
                 }
                 plan.rows.push(format!(
-                    "{}    #{}   {}    {}{}",
+                    "{}{}    #{}   {}    {}",
+                    if missing { "Source missing · " } else { "" },
                     b.title,
                     files.len() + 1,
                     display,
-                    caption,
-                    if missing { "    Source missing" } else { "" }
+                    caption
                 ));
                 files.push(input.path.clone());
                 continue;
@@ -295,11 +346,11 @@ fn inspect_with(
                 .to_string_lossy()
                 .to_lowercase();
             let (problem, details) = if !input.path.is_file() {
-                (true, "Source missing".to_owned())
+                (Some(flow::Node::Source), "Source missing".to_owned())
             } else if !names.insert(identity) {
-                (true, "Duplicate output".to_owned())
+                (Some(flow::Node::Name), "Duplicate output".to_owned())
             } else if target.try_exists().map_err(err)? {
-                (true, "Already exists".to_owned())
+                (Some(flow::Node::Output), "Already exists".to_owned())
             } else {
                 match Fields::read(&input.path, &b.output) {
                     Ok(fields) => {
@@ -310,7 +361,7 @@ fn inspect_with(
                             .map(|(k, v)| format!("{k} = {v}"))
                             .collect::<Vec<_>>();
                         (
-                            false,
+                            None,
                             if entries.is_empty() {
                                 "No EXIF".into()
                             } else {
@@ -318,18 +369,30 @@ fn inspect_with(
                             },
                         )
                     }
-                    Err(reason) => (true, format!("Metadata unavailable • {reason}")),
+                    Err(reason) => (
+                        Some(flow::Node::Metadata),
+                        format!("Metadata unavailable • {reason}"),
+                    ),
                 }
             };
-            if problem {
-                plan.conflicts += 1
+            if let Some(node) = problem {
+                plan.flag(branch, node);
             }
-            plan.rows.push(format!(
-                "{}    {}   ->   {}   {details}",
-                b.title,
-                display,
-                target.display()
-            ));
+            plan.rows.push(if problem.is_some() {
+                format!(
+                    "{details} · {}   {} → {}",
+                    b.title,
+                    display,
+                    target.display()
+                )
+            } else {
+                format!(
+                    "{}   {} → {}   {details}",
+                    b.title,
+                    display,
+                    target.display()
+                )
+            });
             files.push(input.path.clone());
         }
         if files.is_empty() {
@@ -349,15 +412,16 @@ fn inspect_with(
                 ""
             };
             if !issue.is_empty() {
-                plan.conflicts += 1;
+                plan.flag(branch, flow::Node::Sheet);
             }
             plan.rows.push(format!(
-                "{}    {} photos, {} pages   ->   {}    {}",
+                "{}{}{}    {} photos, {} pages   →   {}",
+                issue,
+                if issue.is_empty() { "" } else { " · " },
                 b.title,
                 files.len(),
                 files.len().div_ceil(b.output.sheet.capacity()),
-                target.display(),
-                issue
+                target.display()
             ));
         }
         let (first, same) = match b.edits {
@@ -927,6 +991,26 @@ impl Dialog {
             }
         }
         if !self.busy() && self.retry.is_some() {
+            if let Some((batch, tasks)) = &self.retry {
+                ui.collapsing("Review unfinished outputs", |ui| {
+                    ui.small("Retry keeps the original numbering. Existing outputs will not be overwritten.");
+                    egui::ScrollArea::vertical()
+                        .id_salt("retry-targets")
+                        .max_height(90.)
+                        .show_rows(ui, 20., tasks.len(), |ui, range| {
+                            for &index in &tasks[range] {
+                                match retry_row(batch, index) {
+                                    Ok(line) => {
+                                        ui.add(egui::Label::new(&line).truncate()).on_hover_text(line.as_str());
+                                    }
+                                    Err(e) => {
+                                        ui.colored_label(ui.visuals().error_fg_color, e);
+                                    }
+                                }
+                            }
+                        });
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 if !self.failures.is_empty()
                     && ui.button("Next failed job").clicked()
@@ -1141,12 +1225,15 @@ impl Dialog {
                     Err(e) => self.notice = err(e),
                 }
             }
-            if let Some(plan) = &s.plan {
+            if let Some(plan) = &mut s.plan {
                 let n = plan.batches.iter().map(Batch::task_count).sum::<usize>();
-                ui.label(format!("{n} files   •   {} conflicts", plan.conflicts));
+                ui.label(format!("{n} files   •   {} conflicts", plan.conflicts.len())).on_hover_text("New files only. Originals and XMP sidecars stay unchanged.");
+                if !plan.conflicts.is_empty() {
+                    ui.checkbox(&mut plan.only_conflicts, "Conflicts only").on_hover_text("Filters the report only. Resolve every conflict and repeat the dry run before starting.");
+                }
                 if ui
                     .add_enabled(
-                        !self.busy() && n > 0 && plan.conflicts == 0,
+                        !self.busy() && n > 0 && plan.conflicts.is_empty(),
                         egui::Button::new("Run workflow"),
                     )
                     .clicked()
@@ -1165,15 +1252,37 @@ impl Dialog {
             }
         });
         if let Some(plan) = &s.plan {
+            let count = if plan.only_conflicts {
+                plan.conflicts.len()
+            } else {
+                plan.rows.len()
+            };
+            let mut jump = None;
             egui::ScrollArea::vertical()
-                .id_salt("destinations")
+                .id_salt(("destinations", plan.only_conflicts))
                 .max_height((ui.available_height() * self.view.preview_height()).max(24.))
-                .show_rows(ui, 20., plan.rows.len(), |ui, range| {
-                    for line in &plan.rows[range] {
-                        ui.add(egui::Label::new(line).truncate())
-                            .on_hover_text(line);
+                .show_rows(ui, 20., count, |ui, range| {
+                    for index in range {
+                        let (line, issue) = plan.review_row(index);
+                        if let Some(issue) = issue {
+                            ui.horizontal(|ui| {
+                                if view != 2 && ui.small_button(format!("Inspect #{}", issue.branch + 1))
+                                    .on_hover_text("Select the affected branch. Flowchart also selects the relevant step.")
+                                    .clicked() {
+                                    jump = Some(issue);
+                                }
+                                ui.add(egui::Label::new(egui::RichText::new(line).color(ui.visuals().error_fg_color)).truncate()).on_hover_text(line);
+                            });
+                        } else {
+                            ui.add(egui::Label::new(line).truncate()).on_hover_text(line);
+                        }
                     }
                 });
+            if let Some(issue) = jump {
+                s.selected = issue.branch;
+                s.node = issue.node;
+                s.reveal = true;
+            }
         }
         let order = self.view.inspector_first();
         if view == views::FLOW {
@@ -1305,12 +1414,19 @@ mod tests {
             )
             .unwrap()
         };
-        assert_eq!(review(vec![Branch::proof(), Branch::proof()]).conflicts, 1);
+        assert_eq!(
+            review(vec![Branch::proof(), Branch::proof()])
+                .conflicts
+                .len(),
+            1
+        );
         let mut plan = review(vec![Branch::proof()]);
-        assert_eq!(plan.conflicts, 0);
+        assert_eq!(plan.conflicts.len(), 0);
         let batch = plan.batches.pop_front().unwrap();
         let pdf = dir.join("Proof.pdf");
         assert_eq!(batch.task_count(), 1);
+        assert!(retry_row(&batch, 0).unwrap().ends_with("Proof.pdf"));
+        assert!(retry_row(&batch, 1).is_err());
         let token = speed::Cancel::default();
         assert!(
             batch
@@ -1331,7 +1447,7 @@ mod tests {
         assert_eq!(job.progress.lock().unwrap().done, 1);
         let proof = fs::read(&pdf).unwrap();
         assert!(proof.starts_with(b"%PDF-1.4") && proof.ends_with(b"%%EOF\n"));
-        assert_eq!(review(vec![Branch::proof()]).conflicts, 1);
+        assert_eq!(review(vec![Branch::proof()]).conflicts.len(), 1);
         assert!(job.batch.one(0, &Default::default()).is_err());
         assert_eq!(fs::read(&pdf).unwrap(), proof);
         assert_eq!(fs::read(&src).unwrap(), original);
@@ -1378,7 +1494,7 @@ mod tests {
             .unwrap()
         };
         let plan = inspect_both();
-        assert_eq!((plan.conflicts, plan.batches.len()), (0, 2));
+        assert_eq!((plan.conflicts.len(), plan.batches.len()), (0, 2));
         for batch in plan.batches {
             batch.one(0, &Default::default()).unwrap();
         }
@@ -1390,7 +1506,7 @@ mod tests {
             image::image_dimensions(dir.join("proof-edited.jpg")).unwrap(),
             (100, 50)
         );
-        assert_eq!(inspect_both().conflicts, 2);
+        assert_eq!(inspect_both().conflicts.len(), 2);
         assert_eq!(fs::read(&file).unwrap(), bytes);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1444,12 +1560,47 @@ mod tests {
             &Default::default(),
         )
         .unwrap();
-        assert_eq!(plan.conflicts, 1);
+        assert_eq!(plan.conflicts.len(), 1);
+        assert!(plan.only_conflicts);
+        let (line, issue) = plan.review_row(0);
+        let issue = issue.unwrap();
+        assert_eq!((issue.branch, issue.node), (1, flow::Node::Name));
+        assert!(line.contains("Duplicate output"));
+        let mut plan = plan;
+        plan.only_conflicts = false;
+        assert!(plan.review_row(0).1.is_none());
+        assert_eq!(plan.review_row(issue.row).1.unwrap().branch, 1);
         assert_eq!(plan.batches.len(), 2);
         for job in plan.batches {
             assert_eq!(job.files.len(), 1);
             assert!(job.recipe.is_none());
         }
+    }
+    #[test]
+    fn missing_sources_and_pdf_collisions_are_actionable() {
+        let missing =
+            std::env::temp_dir().join(format!("missing-source-{}.NEF", std::process::id()));
+        let mut branch = Branch::proof();
+        branch.pdf = Some(format!("missing-proof-{}", std::process::id()));
+        let plan = inspect(
+            vec![Input {
+                version: None,
+                path: missing.clone(),
+                stars: 0,
+                label: String::new(),
+            }],
+            vec![branch.clone(), branch],
+            std::env::temp_dir(),
+            missing,
+            Recipe::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.conflicts.len(), 3);
+        assert_eq!(plan.review_row(0).1.unwrap().node, flow::Node::Source);
+        assert_eq!(plan.review_row(1).1.unwrap().branch, 1);
+        assert_eq!(plan.review_row(2).1.unwrap().node, flow::Node::Sheet);
+        assert!(plan.review_row(2).0.contains("Duplicate output"));
     }
     #[test]
     fn portable_workflow_never_imports_destination() {

@@ -62,9 +62,15 @@ struct Reply {
     revision: u32,
     picks: BTreeMap<String, String>,
 }
+// Compare the actual destination folder, since the output file may not exist yet.
+// Resolving both sides also catches parent aliases and nested folders via "..".
+fn within(dir: &Path, site: &Path) -> bool {
+    dir.starts_with(site)
+        || matches!((dir.canonicalize(), site.canonicalize()), (Ok(d), Ok(s)) if d.starts_with(s))
+}
 impl Proof {
-    pub fn contains_public_path(&self, path: &Path) -> bool {
-        self.sites.iter().any(|site| path.starts_with(&site.dir))
+    pub fn contains_folder(&self, dir: &Path) -> bool {
+        self.sites.iter().any(|site| within(dir, &site.dir))
     }
     pub fn validate(&self) -> Result<()> {
         if self.title.chars().count() > 128
@@ -208,6 +214,9 @@ fn build(
         return Err("Choose a local folder without links".into());
     }
     let old = p.web.sites.iter().find(|s| s.dir == dir);
+    if old.is_none() && p.web.contains_folder(dir) {
+        return Err("Choose a separate folder outside existing galleries and proofs.".into());
+    }
     let index = dir.join("index.html");
     if let Some(site) = old {
         if site.proof != (view.base == 3) {
@@ -302,6 +311,12 @@ impl Build {
     }
 }
 impl Workspace {
+    pub(super) fn public_folder(&self, dir: &Path) -> bool {
+        self.web_destination
+            .as_ref()
+            .is_some_and(|web| within(dir, web))
+            || self.project.web.contains_folder(dir)
+    }
     pub(super) fn start_sheet(&mut self, ctx: egui::Context) -> Result<()> {
         let Some(mut path) = rfd::FileDialog::new()
             .set_file_name(if self.view.base == views::BOOK {
@@ -315,7 +330,7 @@ impl Workspace {
             return Ok(());
         };
         path.set_extension("pdf");
-        if self.project.web.contains_public_path(&path) {
+        if path.parent().is_some_and(|dir| self.public_folder(dir)) {
             return Err("Save the PDF outside the web gallery folder.".into());
         }
         let prefs = self.view.output(&Default::default())?;
@@ -480,6 +495,92 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn public_folders_exclude_private_projects_and_separate_jpeg_jobs() {
+        let lab = super::super::tests::Lab::new();
+        let site = lab.0.join("client");
+        let nested = site.join("nested");
+        let sibling = lab.0.join("client-private");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let alias = sibling.join("..").join("client").join("nested");
+        let mut w = Workspace::default();
+        w.web_destination = Some(site.clone());
+        assert!(w.public_folder(&site));
+        assert!(w.public_folder(&alias));
+        assert!(!w.public_folder(&sibling));
+        w.web_destination = None;
+        w.project.web.sites.push(Site {
+            dir: site,
+            proof: true,
+            index: 0,
+            photos: BTreeMap::new(),
+        });
+        assert!(w.public_folder(&alias));
+        assert!(!w.public_folder(&sibling));
+        w.destination = Some(alias);
+        w.status.insert(1, Status::New);
+        w.run(egui::Context::default(), true);
+        assert!(w.job.is_none() && w.destination.is_none() && w.status.is_empty());
+        assert!(w.note.contains("JPEG destination"));
+        assert!(fs::read_dir(nested).unwrap().next().is_none());
+    }
+
+    #[test]
+    #[ignore = "exercise a complete 800-photo client proof with 12 changes"]
+    fn web_twelve_of_eight_hundred() {
+        let lab = super::super::tests::Lab::new();
+        let dir = lab.0.join("proof");
+        fs::create_dir(&dir).unwrap();
+        let mut p = Project::default();
+        p.web.id = "3".repeat(32);
+        let paths = (0..800)
+            .map(|i| lab.0.join(format!("confidential-source-{i}.jpg")))
+            .collect::<Vec<_>>();
+        let frame = image::RgbImage::from_pixel(120, 80, image::Rgb([27, 90, 120]));
+        for path in &paths {
+            frame.save(path).unwrap();
+        }
+        p.include(paths.clone(), false);
+        let mut w = Workspace::default();
+        views::apply(&mut w, 3, "");
+        let run = |project: &Project| {
+            build(
+                project,
+                &dir,
+                &Default::default(),
+                &AtomicUsize::default(),
+                w.view,
+            )
+        };
+        let first = run(&p).unwrap();
+        assert_eq!(first.reused, 0);
+        p.web.sites.push(first.site);
+        p.web.picks.insert(id(6), "private note".into());
+        let changed = image::RgbImage::from_pixel(150, 90, image::Rgb([220, 120, 100]));
+        for path in paths.iter().take(12) {
+            changed.save(path).unwrap();
+        }
+        p.items.reverse();
+        let next = run(&p).unwrap();
+        assert_eq!(next.reused, 788);
+        assert_eq!(next.site.photos.len(), 800);
+        let index = dir.join("index.html");
+        let html = fs::read_to_string(&index).unwrap();
+        assert!(!html.contains("private note") && !html.contains("confidential-source"));
+        assert_eq!(p.web.picked(6), Some("private note"));
+        for (key, photo) in &next.site.photos {
+            let previous = p.web.sites[0].photos[key].filenames(key);
+            let now = photo.filenames(key);
+            assert_eq!(previous != now, key[1..].parse::<usize>().unwrap() <= 12);
+            assert!(now.iter().all(|file| html.contains(file)));
+        }
+        p.web.sites[0] = next.site;
+        fs::remove_file(&paths[799]).unwrap();
+        assert!(run(&p).is_err());
+        assert_eq!(fs::read_to_string(index).unwrap(), html);
+    }
+
     #[test]
     fn refresh_reuses_derivatives_preserves_favourites_and_rejects_missing_sources() {
         let lab = super::super::tests::Lab::new();

@@ -902,7 +902,7 @@ mod tests {
         assert_eq!(calls, 1);
         assert!(plan.rows.iter().any(|r| r.contains("[V1]")));
         assert!(plan.rows.iter().any(|r| r.contains("[active copy: V0]")));
-        assert_eq!(plan.conflicts, 0);
+        assert_eq!(plan.conflicts.len(), 0);
         let images = Arc::new(plan.batches.pop_front().unwrap());
         let sheet = plan.batches.pop_front().unwrap();
         let reference = plan.batches.pop_front().unwrap();
@@ -1003,7 +1003,7 @@ mod tests {
             &Default::default(),
         )
         .unwrap();
-        assert_eq!((plan.conflicts, plan.batches.len()), (0, 2));
+        assert_eq!((plan.conflicts.len(), plan.batches.len()), (0, 2));
         assert!(plan.rows.iter().any(|r| r.contains("Disconnected")));
         let sheet = &plan.batches[0];
         let images = &plan.batches[1];
