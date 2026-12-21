@@ -451,6 +451,22 @@ fn paired_preview_prefers_jpeg_until_raw_is_edited() {
     let token = Default::default();
     let preview = store.read(&raw, false, true, &token).unwrap();
     assert_eq!(preview.img.dimensions(), (32, 16));
+    assert!(preview.dims.starts_with("JPEG preview"));
+    assert!(
+        !store
+            .read(&jpeg, false, true, &token)
+            .unwrap()
+            .dims
+            .starts_with("JPEG preview")
+    );
+    assert_ne!(
+        store
+            .read(&raw, true, false, &token)
+            .unwrap()
+            .img
+            .dimensions(),
+        (32, 16)
+    );
     assert!(preview.thumb.is_some());
     let recipe = Recipe {
         exposure: 1.,

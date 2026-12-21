@@ -259,7 +259,11 @@ impl Store {
             && let Some(jpeg) = self.pairs.get(path)
             && self.edits.get(path).is_none()
         {
-            let result = self.read_source(jpeg, false, tile, token);
+            // Label the returned copy only. The cached JPEG also serves its own tile.
+            let result = self.read_source(jpeg, false, tile, token).map(|mut photo| {
+                photo.dims.insert_str(0, "JPEG preview · ");
+                photo
+            });
             if result.is_ok() || cancelled(token) {
                 return result;
             }

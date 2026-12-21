@@ -2,7 +2,7 @@
 
 ## RAW + JPEG and external editing
 
-Open **Preferences → General** (Ctrl+K) and enable **Stack matching RAW + JPEG files**. This starts off. FastBridge pairs one visible RAW and one visible JPG or JPEG with the same base name in the same folder. Ambiguous groups stay separate. The **Stacks** menu changes the same saved preference.
+**Stack matching RAW + JPEG files** is on by default. Change it in **Preferences → General** (Ctrl+K). Existing saved choices are preserved. FastBridge pairs one visible RAW and one visible JPG or JPEG with the same base name in the same folder. Ambiguous groups stay separate. The **Stacks** menu changes the same saved preference.
 
 Collapsed pairs keep the RAW selected. The thumbnail and browsing preview use the JPEG until the RAW has saved adjustments. If the JPEG cannot be decoded, FastBridge tries the RAW. Click the stack count to expand it and choose a particular file. Ctrl+Right and Ctrl+Left open and close a stack.
 

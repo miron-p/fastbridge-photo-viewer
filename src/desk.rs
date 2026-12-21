@@ -203,7 +203,7 @@ impl Default for Prefs {
             camera: Default::default(),
             layout: Layout::default(),
             external: None,
-            pairs: false,
+            pairs: true,
             ram: speed::DEFAULT_MIB,
             ahead: 2,
             disk: true,
@@ -370,7 +370,7 @@ impl Desk {
         let mut pairs = HashMap::new();
         let mut previews = HashMap::new();
         let manual: HashSet<_> = self.manual.iter().flatten().collect();
-        if self.pairs {
+        if self.pairs && paths.iter().any(|p| jpeg(p)) {
             let mut stems = HashMap::<_, Vec<_>>::new();
             for p in paths.iter() {
                 if decode::raw(p) || jpeg(p) {
@@ -1944,7 +1944,7 @@ impl Browser {
                                     p.ahead = defaults.ahead
                                 }
                                 8 => {
-                                    p.pairs = false;
+                                    p.pairs = defaults.pairs;
                                     p.external = None;
                                 }
                                 4 => p.camera = defaults.camera,
@@ -2277,7 +2277,12 @@ mod tests {
             .unwrap();
         let defaults: Prefs = get(&c, "prefs").unwrap();
         assert!(defaults.xmp);
-        assert!(!defaults.pairs && defaults.external.is_none());
+        assert!(defaults.pairs && defaults.external.is_none());
+        assert!(serde_json::from_str::<Prefs>("{}").unwrap().pairs);
+        let mut disabled = defaults.clone();
+        disabled.pairs = false;
+        put(&c, "prefs", &disabled).unwrap();
+        assert!(!get::<Prefs>(&c, "prefs").unwrap().pairs);
         assert_eq!(defaults.ram, 64);
         let mut p = Prefs {
             ram: 32,
