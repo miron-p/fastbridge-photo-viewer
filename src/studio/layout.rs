@@ -102,6 +102,33 @@ fn bounds(ctx: &egui::Context, id: ViewportId) -> Option<Bounds> {
     })
 }
 type Screen = [i32; 4];
+
+#[cfg(any(target_os = "linux", test))]
+fn monitor_areas(mut found: Vec<(bool, Screen)>) -> Vec<Screen> {
+    found.retain(|(_, [l, t, r, b])| l < r && t < b);
+    found.sort_by_key(|&(primary, area)| (!primary, area));
+    let mut list = Vec::new();
+    for (_, area) in found {
+        if !list.contains(&area) {
+            list.push(area);
+        }
+    }
+    list
+}
+
+#[test]
+fn mirrored_outputs_and_disabled_screens_do_not_create_move_targets() {
+    let primary = [1920, 0, 3840, 1080];
+    let left = [0, 0, 1920, 1080];
+    let list = monitor_areas(vec![
+        (false, left),
+        (false, primary),
+        (true, primary),
+        (false, [0; 4]),
+    ]);
+    assert_eq!(list, [primary, left]);
+    assert_eq!(fallback(0, &list), Some([1952., 32.]));
+}
 #[cfg(windows)]
 fn screens() -> Vec<Screen> {
     use std::ffi::c_void;
@@ -164,13 +191,18 @@ fn screens() -> Vec<Screen> {
     list.sort_by_key(|&(secondary, r)| (secondary, r[0], r[1]));
     list.into_iter().map(|(_, area)| area).collect()
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn screens() -> Vec<Screen> {
     Vec::new()
 }
 
 // Only queried by explicit Window commands or with a secondary window active.
 // Avoid enumerating monitors on the frame path, including during layout retries.
+#[cfg(target_os = "linux")]
+mod x11;
+#[cfg(target_os = "linux")]
+use x11::display_list;
+#[cfg(not(target_os = "linux"))]
 fn display_list(ctx: &egui::Context) -> std::sync::Arc<Vec<Screen>> {
     type Cache = (std::time::Instant, std::sync::Arc<Vec<Screen>>);
     let id = egui::Id::new("studio-displays");
@@ -199,7 +231,7 @@ fn visible(origin: [f32; 2], displays: &[Screen]) -> bool {
 }
 // A user can deliberately leave a window overhanging a desktop edge.
 // Only recover it when no screen has a reachable section of its title bar.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 fn reachable(window: Bounds, scale: f32, displays: &[Screen]) -> bool {
     let [x, y] = window.origin;
     let right = x + window.size[0] * scale;
@@ -314,9 +346,13 @@ impl Browser {
             }
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn recover_windows(&mut self, ctx: &egui::Context) {
         if self.studio.child.is_none() && !self.studio.mirror && !self.extra.browse_detached {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if !x11::available() {
             return;
         }
         let id = egui::Id::new("studio-screen-check");
@@ -327,9 +363,14 @@ impl Browser {
             ctx.request_repaint_after(delay);
             return;
         }
+        let displays = display_list(ctx);
+        #[cfg(target_os = "linux")]
+        if x11::waiting(ctx) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         ctx.data_mut(|d| d.insert_temp(id, std::time::Instant::now()));
         ctx.request_repaint_after(interval);
-        let displays = display_list(ctx);
         // Avoid dragging a window back while the user is moving it. Monitor
         // removal can also happen while minimized, so retry on later polls.
         if displays.is_empty() || ctx.input(|i| i.pointer.any_down()) {
@@ -529,11 +570,17 @@ impl Browser {
             self.finish_moves(ctx);
         }
         let Some((mut layout, remaining)) = self.studio.pending_layout.take() else {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             self.recover_windows(ctx);
             return;
         };
         let displays = display_list(ctx);
+        #[cfg(target_os = "linux")]
+        if x11::waiting(ctx) {
+            self.studio.pending_layout = Some((layout, remaining));
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         if remaining == 6 {
             if layout.windows[1].is_some() {
                 self.studio.follow = layout.follow;
