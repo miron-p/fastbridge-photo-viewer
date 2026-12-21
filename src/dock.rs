@@ -104,6 +104,33 @@ impl Dock {
                     })
             })
     }
+    fn visible_in(&self, i: usize, focus: bool) -> bool {
+        self.active(i).is_some_and(|active| {
+            !(focus
+                && active == Panel::Preview
+                && self.groups[i]
+                    .iter()
+                    .all(|p| matches!(p, Panel::Preview | Panel::Loupe) || self.hidden.contains(p)))
+        })
+    }
+    pub(crate) fn sketch_sides(
+        &self,
+        focus: bool,
+        width: f32,
+    ) -> [(f32, f32, [Option<&'static str>; 2]); 2] {
+        let max = (width * if focus { 0.52 } else { 0.38 }).clamp(170., 610.);
+        std::array::from_fn(|side| {
+            let names = std::array::from_fn(|row| {
+                let slot = side * 2 + row;
+                if side == 0 && focus || !self.visible_in(slot, focus) {
+                    None
+                } else {
+                    self.active(slot).map(Panel::name)
+                }
+            });
+            (self.widths[side].clamp(170., max), self.splits[side], names)
+        })
+    }
     fn active(&self, slot: usize) -> Option<Panel> {
         let panes = &self.groups[slot];
         let current = self.selected[slot];
@@ -290,17 +317,7 @@ impl Browser {
                 continue;
             }
             let slot = side * 2;
-            // Review already occupies the main canvas. A standalone Preview
-            // group gives its space to the other panels while reviewing.
-            let visible = |i: usize| {
-                self.dock.active(i).is_some()
-                    && !(self.nav.focus
-                        && self.dock.active(i) == Some(Panel::Preview)
-                        && self.dock.groups[i].iter().all(|p| {
-                            matches!(p, Panel::Preview | Panel::Loupe)
-                                || self.dock.hidden.contains(p)
-                        }))
-            };
+            let visible = |i| self.dock.visible_in(i, self.nav.focus);
             let top = visible(slot);
             let bottom = visible(slot + 1);
             if !top && !bottom && !dragging {

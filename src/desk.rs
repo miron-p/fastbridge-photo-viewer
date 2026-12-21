@@ -43,12 +43,148 @@ pub(crate) struct Layout {
     film: bool,
     hidden: bool,
     edge: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) review_options: Option<ReviewOptions>,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ReviewOptions {
+    pub quad: bool,
+    pub independent: bool,
+    pub survey: bool,
+    pub linked: bool,
+    pub zoom: u8,
+}
+
 impl Layout {
+    pub(crate) fn for_view(base: usize, options: &str) -> Self {
+        serde_json::from_str::<Self>(options)
+            .ok()
+            .filter(Self::valid)
+            .unwrap_or_else(|| {
+                Workspace::ORDER
+                    .get(base)
+                    .copied()
+                    .unwrap_or_default()
+                    .layout()
+            })
+    }
+    pub(crate) fn sketch(&self, ui: &mut Ui, base: usize, rect: egui::Rect) {
+        use egui::{Align2, FontId, Rect};
+        let paint = ui.painter_at(rect);
+        let fg = ui.visuals().text_color();
+        let tile = ui.visuals().widgets.inactive.bg_fill;
+        let accent = ui.visuals().selection.bg_fill;
+        let block = |r: Rect, selected: bool| {
+            if r.width() > 2. && r.height() > 2. {
+                paint.rect_filled(r.shrink(1.), 2., if selected { accent } else { tile });
+            }
+        };
+        let grid = |r: Rect, cols: usize, rows: usize| {
+            let step = r.size() / vec2(cols as f32, rows as f32);
+            for y in 0..rows {
+                for x in 0..cols {
+                    block(
+                        Rect::from_min_size(
+                            r.min + vec2(x as f32 * step.x, y as f32 * step.y),
+                            step,
+                        ),
+                        x == 0 && y == 0,
+                    );
+                }
+            }
+        };
+        let mut area = rect.shrink(4.);
+        let o = self.review_options.unwrap_or_default();
+        if base == 8 {
+            grid(area, 2, if o.quad { 2 } else { 1 });
+            return;
+        }
+        if base == 9 {
+            if o.survey {
+                grid(area, 3, 3);
+            } else {
+                for i in [-2i32, 2, -1, 1, 0] {
+                    let center = area.center() + vec2(area.width() * 0.16 * i as f32, 0.);
+                    let size = area.size() * vec2(0.35, 1.) * (1. - 0.16 * i.abs() as f32);
+                    let card = Rect::from_center_size(center, size);
+                    paint.rect_filled(card, 2., ui.visuals().extreme_bg_color);
+                    block(card, i == 0);
+                }
+            }
+            return;
+        }
+        let width = ui.ctx().screen_rect().width().max(540.);
+        let scale = area.width() / width;
+        if !self.hidden {
+            for (side, (w, split, labels)) in self
+                .dock
+                .sketch_sides(self.focus, width)
+                .into_iter()
+                .enumerate()
+            {
+                if labels == [None, None] {
+                    continue;
+                }
+                let mut col = area;
+                let extent = (scale * w).min(rect.width() * 0.36);
+                if side == 0 {
+                    col.max.x = area.left() + extent;
+                    area.min.x = col.right() + 2.;
+                } else {
+                    col.min.x = area.right() - extent;
+                    area.max.x = col.left() - 2.;
+                }
+                let divided = labels.iter().all(Option::is_some);
+                for (i, label) in labels.into_iter().enumerate() {
+                    let Some(label) = label else { continue };
+                    let mut r = col;
+                    if divided {
+                        let y = col.top() + split * col.height();
+                        if i == 0 {
+                            r.max.y = y;
+                        } else {
+                            r.min.y = y;
+                        }
+                    }
+                    block(r, false);
+                    if r.height() > 14. && r.width() > label.len() as f32 * 5.5 + 4. {
+                        paint.text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            FontId::proportional(10.),
+                            fg,
+                        );
+                    }
+                }
+            }
+        }
+        if self.focus {
+            if self.film && !self.hidden {
+                let mut strip = area;
+                strip.min.y = area.bottom() - area.height() * 0.22;
+                grid(strip, (strip.width() / 22.).round().max(1.) as usize, 1);
+                area.max.y = strip.top() - 2.;
+            }
+            block(area, true);
+        } else if self.details {
+            grid(area, 1, 5);
+        } else {
+            let cols = (area.width() / (scale * self.edge)).floor().clamp(1., 16.) as usize;
+            grid(
+                area,
+                cols,
+                (area.height() / (scale * self.edge)).ceil().clamp(1., 6.) as usize,
+            );
+        }
+    }
     pub(crate) fn valid(&self) -> bool {
         (130.0..=300.0).contains(&self.edge)
             && self.captions.order.valid_layout(&self.captions.columns)
             && self.dock.valid_layout()
+            && self.review_options.is_none_or(|o| o.zoom <= 2)
     }
 }
 impl Default for Layout {
@@ -60,6 +196,7 @@ impl Default for Layout {
             details: false,
             focus: false,
             film: false,
+            review_options: None,
             hidden: false,
             edge: 155.,
         }
@@ -471,6 +608,7 @@ impl Browser {
             edge: self.nav.edge,
             hidden: self.desk.hidden,
             film: self.desk.film,
+            review_options: None,
         }
     }
     pub(crate) fn load_layout(&mut self, l: Layout) {
@@ -656,13 +794,37 @@ impl Browser {
         layout.edge = self.nav.edge;
         self.load_layout(layout);
     }
-    pub(crate) fn view_options(ui: &mut Ui, options: &mut String) {
-        let mut layout = serde_json::from_str::<Layout>(options).unwrap_or_default();
+    pub(crate) fn view_options(ui: &mut Ui, base: usize, options: &mut String) {
+        let mut layout = Layout::for_view(base, options);
+        if matches!(base, 8 | 9) {
+            let o = layout.review_options.get_or_insert_default();
+            if base == 8 {
+                ui.checkbox(&mut o.quad, "Start with four photos");
+                ui.add_enabled_ui(!o.quad, |ui| {
+                    ui.checkbox(&mut o.independent, "Pan each photo independently");
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut o.survey, false, "Carousel");
+                    ui.selectable_value(&mut o.survey, true, "Survey");
+                });
+                ui.checkbox(&mut o.linked, "Link loupe panning");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Loupe");
+                    for (i, label) in ["100%", "200%", "400%"].into_iter().enumerate() {
+                        ui.selectable_value(&mut o.zoom, i as u8, label);
+                    }
+                });
+                ui.small("Select two or more photos before starting Review.");
+            }
+            *options = serde_json::to_string(&layout).unwrap_or_default();
+            return;
+        }
         ui.label("The current panel arrangement is included.");
         ui.checkbox(&mut layout.details, "Show details");
         ui.checkbox(&mut layout.hidden, "Hide side panels");
         ui.checkbox(&mut layout.focus, "Large preview");
-        ui.add_enabled_ui(layout.focus, |ui| {
+        ui.add_enabled_ui(layout.focus && !layout.hidden, |ui| {
             ui.checkbox(&mut layout.film, "Show filmstrip");
         });
         ui.add(egui::Slider::new(&mut layout.edge, 130.0..=300.0).text("Thumbnail size"));

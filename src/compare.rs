@@ -303,6 +303,19 @@ impl Comparison {
     }
 }
 impl Browser {
+    pub(crate) fn named_compare(&mut self, ctx: &egui::Context, o: desk::ReviewOptions) {
+        if !self.desk.compare.active() {
+            self.toggle_compare(ctx);
+        }
+        if self.desk.compare.active() {
+            self.desk.compare.independent = o.independent;
+            if o.quad && self.desk.compare.quad.is_none() {
+                self.start_quad(ctx);
+            } else if !o.quad {
+                self.desk.compare.quad = None;
+            }
+        }
+    }
     pub fn toggle_compare(&mut self, ctx: &egui::Context) {
         if self.desk.compare.active() {
             self.desk.compare = Default::default();

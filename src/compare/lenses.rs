@@ -50,8 +50,8 @@ struct Lens {
 #[derive(Default)]
 pub(super) struct Lenses {
     lenses: Vec<Lens>,
-    linked: bool,
-    zoom: u8,
+    pub(super) linked: bool,
+    pub(super) zoom: u8,
     owner: Option<usize>,
     worker: speed::Inspection,
 }

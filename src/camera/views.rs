@@ -184,6 +184,238 @@ pub(crate) fn valid(base: usize, options: &str) -> bool {
     decode(base, options).is_some()
 }
 
+// Use the same opening rules as the live editor, including solo mode and
+// the single advanced tool that can be active alongside basic panels.
+fn initial_group(view: &View) -> Option<usize> {
+    let mut opened = view
+        .layout
+        .panels
+        .into_iter()
+        .filter(|&i| view.expanded[i] && !view.layout.hidden[i]);
+    let first = opened.next();
+    if view.solo {
+        first
+    } else {
+        first
+            .into_iter()
+            .chain(opened)
+            .find(|&i| matches!(GROUPS[i].0, super::panels::Group::Advanced(_)))
+            .or(first)
+    }
+}
+
+fn sketch_rows(v: &View) -> impl Iterator<Item = (usize, bool)> + '_ {
+    let active = initial_group(v);
+    let local = active.is_some_and(|id| id >= 10);
+    v.layout.panels.into_iter().filter_map(move |id| {
+        if v.layout.hidden[id] || (local && active != Some(id)) {
+            return None;
+        }
+        let open = active == Some(id)
+            || (!v.solo
+                && v.expanded[id]
+                && matches!(GROUPS[id].0, super::panels::Group::Basic(_)));
+        Some((id, open))
+    })
+}
+
+/// Illustrate the draft layout without opening an editor or sampling any image.
+pub(crate) fn sketch(ui: &mut egui::Ui, base: usize, options: &str, rect: egui::Rect) {
+    use super::scope::Mode;
+    use egui::{Align2, FontId, Rect, StrokeKind, pos2, vec2};
+    let Some(v) = decode(base, options) else {
+        return;
+    };
+    if rect.width() < 140. || rect.height() < 64. || !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter_at(rect);
+    let theme = ui.visuals();
+    let ink = theme.text_color();
+    let muted = theme.weak_text_color();
+    let accent = theme.selection.stroke.color;
+    let panel = theme.panel_fill;
+    let canvas = theme.extreme_bg_color;
+    let frame = rect.shrink(2.);
+    let film = if v.filmstrip {
+        (frame.height() * 0.16).max(14.)
+    } else {
+        0.
+    };
+    let bottom = frame.bottom() - film;
+    let top = frame.top();
+    let rail = frame.right() - 9.;
+    let right = (frame.width() * v.width as f32 / 1050.).max(60.);
+    let left = rail - right;
+    let controls = Rect::from_min_max(pos2(left, top), pos2(rail, bottom));
+    let stage = Rect::from_min_max(frame.min, pos2(left - 2., bottom));
+    p.rect_filled(rect, 3., panel);
+    p.rect_filled(stage, 1., canvas);
+    let h = (stage.height() - 10.).min((stage.width() - 10.) / 1.5);
+    let photo = Rect::from_center_size(stage.center(), vec2(h * 1.5, h));
+    p.rect_filled(photo, 1., accent.gamma_multiply(0.26));
+    let pos = |u: f32, w: f32| photo.min + photo.size() * vec2(u, w);
+    p.circle_filled(pos(0.72, 0.27), h * 0.085, accent);
+    for (x, y, width, tint) in [(0.69, 0.48, 0.31, muted), (0.38, 0.32, 0.38, accent)] {
+        p.add(egui::Shape::convex_polygon(
+            vec![pos(x - width, 1.), pos(x, y), pos(x + width, 1.)],
+            tint.gamma_multiply(0.6),
+            egui::Stroke::NONE,
+        ));
+    }
+    if v.compare {
+        // Develop compares the same patch in a split 100% loupe.
+        let lens = Rect::from_center_size(photo.center(), egui::Vec2::splat(h * 0.68));
+        p.rect_filled(lens, 1., panel);
+        for (x, colour) in [(0., muted), (0.5, accent)] {
+            let at = |u: f32, y: f32| lens.min + lens.size() * vec2(x + u, y);
+            p.add(egui::Shape::convex_polygon(
+                vec![at(0., 1.), at(0.5, 1.), at(0.5, 0.24), at(0., 0.65)],
+                colour,
+                egui::Stroke::NONE,
+            ));
+        }
+        p.vline(lens.center().x, lens.y_range(), (1., ink));
+        p.rect_stroke(lens, 1., (1., ink), StrokeKind::Inside);
+    }
+    if v.filmstrip {
+        let step = film * 1.2;
+        for n in 0..(frame.width() / step) as usize {
+            let tile = Rect::from_min_size(
+                pos2(frame.left() + n as f32 * step, bottom + 2.),
+                vec2(step - 2., film - if v.filenames { 6. } else { 3. }),
+            );
+            p.rect_filled(
+                tile,
+                1.,
+                if n == 1 {
+                    accent
+                } else {
+                    muted.gamma_multiply(0.5)
+                },
+            );
+            if v.filenames {
+                p.hline(tile.x_range(), frame.bottom() - 1., (1., muted));
+            }
+        }
+    }
+    let tool = match initial_group(&v) {
+        Some(10) => 4,
+        Some(11) => 3,
+        _ => 0,
+    };
+    for (i, id) in v
+        .layout
+        .tools
+        .into_iter()
+        .filter(|&id| !v.layout.removed[id])
+        .enumerate()
+    {
+        let y = top + 3. + i as f32 * (controls.height() / 12.).min(8.);
+        p.circle_filled(
+            pos2(rail + 5., y),
+            2.,
+            if id == tool { accent } else { muted },
+        );
+    }
+    let mut y = top;
+    let chart_height = (controls.height() * 0.22).clamp(13., 23.);
+    if v.histogram && v.scope != Mode::Scope {
+        for (n, t) in [
+            0.35, 0.6, 0.88, 0.7, 0.45, 0.56, 0.38, 0.25, 0.54, 0.66, 0.34, 0.2,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let step = right / 12.;
+            let x = left + (n as f32 + 0.5) * step;
+            p.vline(
+                x,
+                y + chart_height * (1. - t)..=y + chart_height,
+                (step - 1., accent),
+            );
+        }
+        y += chart_height + 2.;
+    }
+    if v.histogram && v.scope != Mode::Histogram {
+        let c = pos2(controls.center().x, y + chart_height * 0.5);
+        let r = chart_height * 0.46;
+        p.circle_stroke(c, r, (1., muted));
+        if v.skin {
+            p.line_segment([c, c + vec2(-0.5, -0.86) * r], (1., muted));
+        }
+        p.line_segment(
+            [c + vec2(-0.64, 0.36) * r, c + vec2(0.65, -0.58) * r],
+            (2., accent),
+        );
+        y += chart_height + 2.;
+    }
+    let q = ui.painter_at(controls.intersect(rect));
+    if v.proof {
+        q.text(
+            pos2(left, y),
+            Align2::LEFT_TOP,
+            "Proof",
+            FontId::proportional(10.),
+            accent,
+        );
+        y += 12.;
+    }
+    let pitch = if v.compact { 10. } else { 12. };
+    for (id, open) in sketch_rows(&v) {
+        if y + pitch > bottom {
+            break;
+        }
+        let tint = if open { accent } else { muted };
+        q.text(
+            pos2(left, y),
+            Align2::LEFT_TOP,
+            if open { "▾" } else { "▸" },
+            FontId::proportional(10.),
+            tint,
+        );
+        q.text(
+            pos2(left + 10., y),
+            Align2::LEFT_TOP,
+            GROUPS[id].1,
+            FontId::proportional(10.),
+            ink,
+        );
+        y += pitch;
+        if open {
+            let range = match id {
+                0 => 0..6,
+                1 => 6..10,
+                7 => 10..16,
+                8 => 16..20,
+                9 => 20..22,
+                _ => 0..0,
+            };
+            let count = if range.is_empty() {
+                3
+            } else {
+                v.hidden[range]
+                    .iter()
+                    .filter(|&&hidden| !hidden)
+                    .count()
+                    .min(3)
+            };
+            for k in 0..count {
+                if y + 4. > bottom {
+                    break;
+                }
+                q.hline(left + 10. ..=rail - 4., y + 2., (1., muted));
+                q.circle_filled(
+                    pos2(left + right * [0.55, 0.38, 0.69][k], y + 2.),
+                    1.6,
+                    accent,
+                );
+                y += if v.compact { 4. } else { 5. };
+            }
+        }
+    }
+}
+
 fn row(
     ui: &mut egui::Ui,
     label: &str,
@@ -376,21 +608,7 @@ fn install_layout(state: &mut super::State, view: View) {
     state.search.clear();
     state.changed_only = false;
     state.initialized = true;
-    let mut opened = view
-        .layout
-        .panels
-        .into_iter()
-        .filter(|&i| view.expanded[i] && !view.layout.hidden[i]);
-    let first = opened.next();
-    let active = if view.solo {
-        first
-    } else {
-        first
-            .into_iter()
-            .chain(opened)
-            .find(|&i| matches!(GROUPS[i].0, super::panels::Group::Advanced(_)))
-            .or(first)
-    };
+    let active = initial_group(&view);
     // A view change is neither Done nor Cancel. Preserve the active tool,
     // component, draft and original snapshot until the user leaves that tool.
     if state.local_section().is_some() {
@@ -473,6 +691,71 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sketch_matches_initial_panel_selection() {
+        assert_eq!(sketch_rows(&factory(6)).collect::<Vec<_>>(), [(10, true)]);
+        assert_eq!(sketch_rows(&factory(4)).collect::<Vec<_>>(), [(11, true)]);
+        let mut v = factory(1);
+        v.layout.panels.swap(0, 1);
+        v.layout.hidden[2] = true;
+        assert_eq!(
+            sketch_rows(&v).take(3).collect::<Vec<_>>(),
+            [(1, true), (0, true), (3, false)]
+        );
+        v.solo = true;
+        assert_eq!(
+            sketch_rows(&v).take(2).collect::<Vec<_>>(),
+            [(1, true), (0, false)]
+        );
+        v.layout.hidden[1] = true;
+        assert_eq!(initial_group(&v), Some(0));
+    }
+
+    #[test]
+    fn sketch_clips_paint_and_leaves_editor_and_ui_untouched() {
+        use egui::{Rect, pos2, vec2};
+        let ctx = egui::Context::default();
+        for (size, theme) in [
+            (vec2(210., 86.), egui::Visuals::light()),
+            (vec2(430., 135.), egui::Visuals::dark()),
+        ] {
+            ctx.set_visuals(theme);
+            let area = Rect::from_min_size(pos2(32., 32.), size);
+            let count = |options: &str| {
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let cursor = ui.cursor();
+                            sketch(ui, 0, options, area);
+                            assert_eq!(cursor, ui.cursor());
+                        });
+                });
+                let id = key(&ctx);
+                assert!(ctx.data_mut(|d| d.get_temp::<View>(id)).is_none());
+                output
+                    .shapes
+                    .iter()
+                    .filter(|s| area.contains_rect(s.clip_rect))
+                    .count()
+            };
+            let mut v = factory(2);
+            let shapes = |v: &View| count(&serde_json::to_string(v).unwrap());
+            let minimal = shapes(&v);
+            assert!(minimal > 5);
+            assert_eq!(count("invalid"), 0);
+            v.filmstrip = true;
+            let with_strip = shapes(&v);
+            assert!(with_strip > minimal);
+            v.compare = true;
+            let with_loupe = shapes(&v);
+            assert!(with_loupe > with_strip);
+            v.histogram = true;
+            v.scope = super::super::scope::Mode::Both;
+            assert!(shapes(&v) > with_loupe);
+        }
+    }
+
     #[test]
     fn named_views_are_layout_only() {
         for base in 0..NAMES.len() {

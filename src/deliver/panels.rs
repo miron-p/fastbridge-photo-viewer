@@ -3,6 +3,10 @@
 use super::*;
 use egui::{Rect, Ui, vec2};
 const DIV: f32 = 7.;
+pub(super) fn sketch_widths(width: f32, prefs: views::Panels) -> (f32, f32) {
+    let columns = layout(width, prefs, None);
+    (columns.left, columns.right)
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Columns {
     left: f32,

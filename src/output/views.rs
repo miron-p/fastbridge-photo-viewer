@@ -190,9 +190,217 @@ pub(crate) fn apply(dialog: &mut super::Dialog, base: usize, options: &str) {
     };
 }
 
+// A schematic of the wide workspace. Painting never applies a view, looks
+// up a linked recipe or opens a job. Keep the low-height variant legible.
+fn sketch_panels(
+    mut area: egui::Rect,
+    p: &Options,
+    flow: bool,
+) -> (Option<egui::Rect>, egui::Rect, egui::Rect) {
+    let library = (flow && p.show_library).then(|| {
+        let mut list = area;
+        list.max.x = area.left() + area.width() * 0.145;
+        area.min.x = list.right() + 2.;
+        list
+    });
+    let width = (area.width() - 2.) * p.inspector_width as f32 / 100.;
+    let (mut settings, mut branches) = (area, area);
+    if p.inspector_first {
+        settings.max.x = area.left() + width;
+        branches.min.x = settings.right() + 2.;
+    } else {
+        settings.min.x = area.right() - width;
+        branches.max.x = settings.left() - 2.;
+    }
+    (library, branches, settings)
+}
+
+pub(crate) fn sketch(ui: &mut egui::Ui, base: usize, options: &str, rect: egui::Rect) {
+    use egui::{Align2, FontId, Rect, pos2, vec2};
+    let Some(p) = Options::parse(base, options) else {
+        return;
+    };
+    if !rect.is_finite() || rect.width() < 160. || rect.height() < 76. || !ui.is_rect_visible(rect)
+    {
+        return;
+    }
+    let paint = ui.painter_at(rect);
+    let visual = ui.visuals();
+    let ink = visual.text_color();
+    let panel = visual.widgets.inactive.bg_fill;
+    let accent = visual.selection.stroke.color;
+    let muted = visual.weak_text_color().gamma_multiply(0.55);
+    paint.rect_filled(rect, 4., visual.extreme_bg_color);
+    let mut body = rect.shrink(4.);
+    let step = if p.compact { 5. } else { 7. };
+    let section = |r: Rect, title: &str, selected: bool| {
+        let brush = paint.with_clip_rect(r.intersect(paint.clip_rect()));
+        brush.rect_filled(
+            r,
+            2.,
+            if selected {
+                visual.selection.bg_fill
+            } else {
+                panel
+            },
+        );
+        if r.height() >= 10. {
+            brush.text(
+                r.center_top() + vec2(0., 1.),
+                Align2::CENTER_TOP,
+                title,
+                FontId::proportional(9.),
+                if selected { accent } else { ink },
+            );
+        }
+        let mut y = r.top()
+            + if r.height() >= 10. {
+                15.
+            } else {
+                r.height() * 0.5
+            };
+        let mut long = true;
+        while y < r.bottom() - 1. {
+            let end = r.left() + r.width() * if long { 0.86 } else { 0.63 };
+            brush.line_segment(
+                [pos2(r.left() + 4., y), pos2(end, y)],
+                (
+                    1.5,
+                    if selected {
+                        accent.gamma_multiply(0.55)
+                    } else {
+                        muted
+                    },
+                ),
+            );
+            long = !long;
+            y += step;
+        }
+    };
+    if base == 4 {
+        section(body, "Export history", false);
+        return;
+    }
+    let mut header = |height: f32, title: &str, selected: bool| {
+        let mut row = body;
+        row.max.y = body.top() + height;
+        section(row, title, selected);
+        body.min.y = row.bottom() + 2.;
+    };
+    if base == 3 {
+        header(if p.compact { 18. } else { 24. }, "Processing queue", true);
+        if !p.show_history {
+            body.max.y = body.min.y + 13.;
+        }
+        section(body, "Queue history", false);
+        return;
+    }
+    if p.show_history {
+        header(if p.compact { 12. } else { 16. }, "Queue history", false);
+    }
+    if p.show_library {
+        header(if p.compact { 12. } else { 16. }, "Recipe toolbar", false);
+    }
+    let mut report = body;
+    report.max.y = report.min.y
+        + (body.height() * p.preview_height as f32 / 100.).clamp(11., body.height() - 15.);
+    section(report, "Dry run", false);
+    body.min.y = report.bottom() + 2.;
+    if base == 2 {
+        section(body, "Batch outputs", true);
+        return;
+    }
+    let (library, branches, settings) = sketch_panels(body, &p, base == FLOW);
+    if let Some(list) = library {
+        section(
+            list,
+            if list.width() >= 40. {
+                "Recipes"
+            } else {
+                "List"
+            },
+            false,
+        );
+    }
+    section(settings, "Settings", true);
+    if base != FLOW {
+        section(branches, "Branches", false);
+        return;
+    }
+    paint.rect_filled(branches, 2., panel);
+    let chart = branches.shrink(3.);
+    let point = |x: f32, y: f32| {
+        pos2(
+            chart.left() + chart.width() * x,
+            chart.top() + chart.height() * y,
+        )
+    };
+    let node = vec2(
+        (chart.width() * 0.28).min(42.),
+        (chart.height() * 0.22).min(8.),
+    );
+    let line = |a, b| paint.line_segment([a, b], (1., ink));
+    line(point(0.5, 0.12), point(0.5, 0.42));
+    line(point(0.23, 0.42), point(0.77, 0.42));
+    for x in [0.23, 0.77] {
+        line(point(x, 0.42), point(x, 0.87));
+        paint.rect_filled(Rect::from_center_size(point(x, 0.87), node), 1., ink);
+        if chart.height() > 26. {
+            paint.rect_filled(Rect::from_center_size(point(x, 0.58), node), 1., accent);
+        }
+    }
+    paint.rect_filled(Rect::from_center_size(point(0.5, 0.12), node), 1., accent);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sketch_preserves_inspector_proportion_and_branch_order() {
+        for width in [210., 430.] {
+            for base in [0, 1, FLOW] {
+                let mut options = Options::factory(base);
+                for first in [false, true] {
+                    for size in [35, 65] {
+                        options.inspector_first = first;
+                        options.inspector_width = size;
+                        let area = egui::Rect::from_min_size(
+                            egui::pos2(4., 4.),
+                            egui::vec2(width - 8., 16.),
+                        );
+                        let (list, branches, settings) =
+                            sketch_panels(area, &options, base == FLOW);
+                        assert_eq!(list.is_some(), base == FLOW);
+                        assert!(area.contains_rect(settings) && area.contains_rect(branches));
+                        assert!(!settings.intersects(branches));
+                        assert_eq!(settings.right() < branches.left(), first);
+                        let ratio = settings.width() / (settings.width() + branches.width());
+                        assert!((ratio - size as f32 / 100.).abs() < 0.001);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn sketch_paints_without_allocating_widgets_or_resolving_recipes() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(210., 86.));
+                let before = ui.cursor();
+                for base in 0..NAMES.len() {
+                    let mut options = Options::factory(base);
+                    options.recipe = Some(u64::MAX);
+                    options.show_history = true;
+                    options.preview_height = 75;
+                    sketch(ui, base, &serde_json::to_string(&options).unwrap(), rect);
+                    sketch(ui, base, "{}", rect);
+                }
+                sketch(ui, NAMES.len(), "bad", rect);
+                assert_eq!(ui.cursor(), before);
+            });
+        });
+    }
     #[test]
     fn options_do_not_contain_recipe_contents() {
         let name = "Private client wedding";

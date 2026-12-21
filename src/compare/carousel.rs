@@ -181,6 +181,19 @@ impl Browser {
             self.nav.focus = true;
         }
     }
+    pub(crate) fn named_review(&mut self, ctx: &egui::Context, o: desk::ReviewOptions) {
+        if self.desk.multi.len() < 2 {
+            self.begin_review(ctx);
+            self.desk.film = false;
+            self.desk.message = "Select two or more photos for Review".into();
+            return;
+        }
+        self.review_selection(ctx, !o.survey);
+        if let Some(review) = self.desk.compare.survey.as_mut() {
+            review.lenses.zoom = o.zoom.min(2);
+            review.lenses.linked = o.linked;
+        }
+    }
     pub fn begin_survey(&mut self, ctx: &egui::Context) {
         self.review_selection(ctx, false)
     }

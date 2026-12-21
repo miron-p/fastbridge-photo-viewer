@@ -187,6 +187,9 @@ pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
     if base != 5 {
         ui.checkbox(&mut s.pages, "Open in layout preview");
     }
+    if matches!(base, 2 | 3) && s.pages {
+        ui.checkbox(&mut s.panels.phone, "Phone layout preview");
+    }
     ui.checkbox(&mut s.compact, "Compact list · hide private captions");
     ui.checkbox(&mut s.reuse, "Remember output settings with this view");
     if s.reuse {
@@ -257,10 +260,8 @@ pub(super) fn controls(ui: &mut egui::Ui, base: usize, s: &mut Settings) {
         _ => {}
     });
 }
-pub(crate) fn apply(workspace: &mut super::Workspace, base: usize, options: &str) {
-    let Some(mut prefs) = decode(base, options) else {
-        return;
-    };
+fn resolved(base: usize, options: &str) -> Option<View> {
+    let mut prefs = decode(base, options)?;
     if !prefs.reuse {
         prefs = Settings {
             panels: prefs.panels,
@@ -269,7 +270,178 @@ pub(crate) fn apply(workspace: &mut super::Workspace, base: usize, options: &str
             ..factory(base)
         };
     }
-    workspace.activate(View { base, prefs });
+    Some(View { base, prefs })
+}
+pub(crate) fn apply(workspace: &mut super::Workspace, base: usize, options: &str) {
+    if let Some(view) = resolved(base, options) {
+        workspace.activate(view);
+    }
+}
+
+fn sketch_page(view: View, area: egui::Rect) -> (egui::Rect, usize, usize) {
+    use egui::{Rect, vec2};
+    let s = view.prefs;
+    if !s.pages {
+        let w = area.width().min(area.height() * 1.5);
+        return (
+            Rect::from_center_size(area.center(), vec2(w, w / 1.5)),
+            1,
+            1,
+        );
+    }
+    if view.is_web() {
+        let paper = if s.panels.phone {
+            Rect::from_center_size(
+                area.center(),
+                vec2(area.width().min(area.height() * 0.52), area.height()),
+            )
+        } else {
+            area
+        };
+        let (cols, rows) = match s.layout {
+            1 => (1, 1),
+            _ if s.panels.phone => (1, 2),
+            2 => (4, 3),
+            _ => (3, 2),
+        };
+        return (paper, cols, rows);
+    }
+    if view.base == 5 {
+        return (area, 3, 2);
+    }
+    let (cols, rows) = view.shape();
+    if !matches!(view.base, 1 | 4 | BOOK) {
+        return (area, cols, rows);
+    }
+    let mut paper = if s.letter {
+        vec2(612., 792.)
+    } else {
+        vec2(595., 842.)
+    };
+    if s.landscape {
+        paper = vec2(paper.y, paper.x);
+    }
+    let scale = (area.width() / paper.x).min(area.height() / paper.y);
+    (
+        Rect::from_center_size(area.center(), paper * scale),
+        cols,
+        rows,
+    )
+}
+
+/// A miniature of this window after applying the view, with representative
+/// photo blocks only. Never open a project, start a worker or allocate a tile.
+pub(crate) fn sketch(ui: &mut egui::Ui, base: usize, options: &str, rect: egui::Rect) {
+    use egui::{Color32, Rect, pos2, vec2};
+    let Some(view) = resolved(base, options) else {
+        return;
+    };
+    if rect.width() < 100. || rect.height() < 50. || !ui.is_rect_visible(rect) {
+        return;
+    }
+    let s = view.prefs;
+    let p = s.panels;
+    let painter = ui.painter_at(rect);
+    let v = ui.visuals();
+    let accent = v.selection.stroke.color;
+    let muted = v.text_color().gamma_multiply(0.35);
+    let screen = ui.ctx().screen_rect();
+    let width =
+        (screen.width() - egui::Frame::central_panel(ui.style()).inner_margin.sum().x).max(1.);
+    let height = (screen.height() - 96.).max(1.);
+    let (left, right) = panels::sketch_widths(width, p);
+    painter.rect_filled(rect, 3., v.extreme_bg_color);
+    let mut center = rect.shrink(3.);
+    let scale = center.width() / width;
+    if p.strip && height >= 260. && width >= 140. {
+        let h = (center.height() * (p.strip_height as f32 / height).min(0.22)).max(6.);
+        let count = (center.width() / (h * 1.45)).round().clamp(3., 20.) as usize;
+        let step = center.width() / count as f32;
+        for i in 0..count {
+            let tile = Rect::from_min_size(
+                pos2(center.left() + i as f32 * step, center.bottom() - h),
+                vec2(step - 1., h),
+            );
+            painter.rect_filled(tile, 1., if i == 0 { accent } else { muted });
+        }
+        center.max.y -= h + 3.;
+    }
+    for (project, span) in [(true, left * scale), (false, right * scale)] {
+        if span < 5. {
+            continue;
+        }
+        let mut panel = center;
+        if project {
+            panel.max.x = center.left() + span;
+            center.min.x = panel.right() + 2.;
+        } else {
+            panel.min.x = center.right() - span;
+            center.max.x = panel.left() - 2.;
+        }
+        painter.rect_filled(panel, 2., v.panel_fill);
+        let step = if project && !s.compact { 13. } else { 8. };
+        let mut y = panel.top() + 4.;
+        while y + step <= panel.bottom() {
+            let row =
+                Rect::from_min_size(pos2(panel.left() + 3., y), vec2((span - 6.).max(1.), 2.));
+            painter.rect_filled(row, 1., muted);
+            if project && !s.compact {
+                painter.rect_filled(
+                    Rect::from_min_size(row.min + vec2(0., 4.), vec2(row.width() * 0.6, 2.)),
+                    1.,
+                    muted,
+                );
+            }
+            y += step;
+        }
+        if !project {
+            let button = Rect::from_center_size(
+                panel.center_bottom() - vec2(0., 5.),
+                vec2((span - 6.).max(1.), 4.),
+            );
+            painter.rect_filled(button, 1., accent);
+        }
+    }
+    let (paper, cols, rows) = sketch_page(view, center.shrink(2.));
+    let mut body = paper;
+    if s.pages && view.is_web() {
+        let (bg, ink) = if s.dark {
+            (Color32::from_gray(22), Color32::LIGHT_GRAY)
+        } else {
+            (Color32::from_gray(247), Color32::DARK_GRAY)
+        };
+        painter.rect_filled(paper, 2., bg);
+        painter.rect_filled(
+            Rect::from_center_size(
+                paper.center_top() + vec2(0., 4.),
+                vec2(paper.width() * 0.42, 2.),
+            ),
+            1.,
+            ink,
+        );
+        body = paper.shrink(2.);
+        body.min.y += 6.;
+    } else if s.pages && matches!(base, 1 | 4 | BOOK) {
+        painter.rect_filled(paper, 0., Color32::WHITE);
+        body = paper.shrink(
+            paper.width().min(paper.height()) * s.margin as f32
+                / if s.letter { 612. } else { 595. },
+        );
+    }
+    let cell = vec2(body.width() / cols as f32, body.height() / rows as f32);
+    for row in 0..rows {
+        for col in 0..cols {
+            let r = Rect::from_min_size(
+                body.min + vec2(col as f32 * cell.x, row as f32 * cell.y),
+                cell,
+            );
+            painter.rect_filled(
+                r.shrink(0.8),
+                1.,
+                accent.gamma_multiply(if (row + col) % 2 == 0 { 0.8 } else { 0.5 }),
+            );
+        }
+    }
 }
 impl Workspace {
     pub(super) fn activate(&mut self, view: View) {
@@ -291,6 +463,64 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sketch_matches_applied_settings_for_paper_and_mobile_views() {
+        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(180., 76.));
+        let mut s = factory(1);
+        s.rows = 6;
+        s.cols = 3;
+        s.landscape = true;
+        for reuse in [false, true] {
+            s.reuse = reuse;
+            let options = serde_json::to_string(&s).unwrap();
+            let view = resolved(1, &options).unwrap();
+            let (page, cols, rows) = sketch_page(view, area);
+            assert!(area.expand(0.01).contains_rect(page));
+            assert_eq!(page.width() > page.height(), reuse);
+            assert_eq!((cols, rows), if reuse { (3, 6) } else { (2, 2) });
+            let mut workspace = Workspace::default();
+            apply(&mut workspace, 1, &options);
+            assert_eq!(workspace.view.prefs, view.prefs);
+        }
+        let mut web = resolved(3, "").unwrap();
+        web.prefs.panels.phone = true;
+        let (page, cols, rows) = sketch_page(web, area);
+        assert_eq!((cols, rows), (1, 2));
+        assert!((page.width() / page.height() - 0.52).abs() < 0.001);
+        web.prefs.layout = 1;
+        assert_eq!(sketch_page(web, area), (page, 1, 1));
+        web.prefs.pages = false;
+        assert!(sketch_page(web, area).0.width() > page.width());
+    }
+
+    #[test]
+    fn sketch_is_paint_only_for_all_views_and_narrow_drawers() {
+        let ctx = egui::Context::default();
+        for (window, size) in [
+            (780., egui::vec2(210., 86.)),
+            (1440., egui::vec2(430., 135.)),
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(window, 720.),
+                )),
+                ..Default::default()
+            };
+            let rect = egui::Rect::from_min_size(egui::pos2(30., 30.), size);
+            let out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let cursor = ui.cursor();
+                    for base in 0..NAMES.len() {
+                        sketch(ui, base, "", rect);
+                    }
+                    sketch(ui, NAMES.len(), "invalid", rect);
+                    assert_eq!(ui.cursor(), cursor);
+                });
+            });
+            assert!(out.shapes.iter().filter(|s| s.clip_rect == rect).count() > NAMES.len());
+        }
+    }
     #[test]
     fn views_isolate_content_and_validate_options() {
         let mut w = Workspace::default();

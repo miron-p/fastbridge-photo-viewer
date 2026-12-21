@@ -208,6 +208,7 @@ struct Edit {
     view: View,
     delete: bool,
     focus: bool,
+    opening: Option<String>,
 }
 #[derive(Clone, Copy)]
 enum Action {
@@ -417,20 +418,17 @@ impl Browser {
         }
         match p {
             Page::Browse => {
-                if let Ok(layout) = serde_json::from_str::<desk::Layout>(&v.options) {
-                    self.load_layout(layout)
-                } else if v.base == 8 {
-                    if !self.desk.compare.active() {
-                        self.toggle_compare(ctx)
-                    }
-                } else if v.base == 9 {
-                    if self.desk.multi.len() >= 2 {
-                        self.begin_review(ctx);
+                if v.base == 8 || v.base == 9 {
+                    let settings = desk::Layout::for_view(v.base, &v.options)
+                        .review_options
+                        .unwrap_or_default();
+                    if v.base == 8 {
+                        self.named_compare(ctx, settings);
                     } else {
-                        self.desk.compare = Default::default();
-                        self.nav.focus = true;
-                        self.desk.film = false
+                        self.named_review(ctx, settings);
                     }
+                } else if let Ok(layout) = serde_json::from_str::<desk::Layout>(&v.options) {
+                    self.load_layout(layout)
                 } else if v.base != 0 || self.studio.explicit_browse {
                     self.standard_workspace(desk::Workspace::ORDER[v.base])
                 }
@@ -471,8 +469,9 @@ impl Browser {
                     view,
                     delete: matches!(a, Action::Delete(_)),
                     focus: true,
+                    opening: None,
                 }));
-                if capture {
+                if capture && !(p == Page::Browse && m.edit.as_ref().unwrap().view.base >= 8) {
                     let options = match p {
                         Page::Browse => serde_json::to_string(&self.layout()).unwrap_or_default(),
                         Page::Develop => self
@@ -530,6 +529,7 @@ impl Browser {
                             original: None,
                             delete: false,
                             focus: true,
+                            opening: None,
                         }));
                     }
                     Err(e) => m.notice = e,
@@ -565,76 +565,7 @@ impl Browser {
         }
         let mut edit = m.edit.take().unwrap();
         let b = &mut m.shelf.as_mut().unwrap().books[p as usize];
-        let mut save = false;
-        let mut cancel = false;
-        let response = egui::Modal::new(egui::Id::new(("custom-view", slot))).show(ctx, |ui| {
-            ui.set_width((ctx.screen_rect().width() - 60.).clamp(240., 430.));
-            if edit.delete {
-                ui.heading(format!("Delete “{}”?", edit.view.name));
-                ui.label("Photographs and edits will be kept.");
-            } else {
-                ui.heading(format!("{} view", p.title()));
-                ui.label(format!("Based on {}", p.names()[edit.view.base]));
-                let mut name = egui::TextEdit::singleline(&mut edit.view.name)
-                    .char_limit(48)
-                    .desired_width(f32::INFINITY)
-                    .show(ui);
-                if std::mem::take(&mut edit.focus) {
-                    name.response.request_focus();
-                    let end = egui::text::CCursor::new(edit.view.name.chars().count());
-                    name.state
-                        .cursor
-                        .set_char_range(Some(egui::text::CCursorRange::two(
-                            egui::text::CCursor::new(0),
-                            end,
-                        )));
-                    name.state.store(ctx, name.response.id);
-                }
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.screen_rect().height() - 240.).max(95.))
-                    .show(ui, |ui| {
-                        let v = &mut edit.view;
-                        match p {
-                            Page::Browse => Browser::view_options(ui, &mut v.options),
-                            Page::Develop => camera::views::configure(ui, v.base, &mut v.options),
-                            Page::Deliver => deliver::views::configure(ui, v.base, &mut v.options),
-                            Page::Workflow => output::views::configure(ui, v.base, &mut v.options),
-                        }
-                    });
-            }
-            let ok = edit.delete || b.unique(p, edit.view.name.trim(), edit.original);
-            if !ok {
-                ui.colored_label(
-                    egui::Color32::LIGHT_RED,
-                    "Choose a unique name up to 48 characters.",
-                );
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                save = ui
-                    .add_enabled(
-                        ok,
-                        egui::Button::new(if edit.delete {
-                            "Delete view"
-                        } else {
-                            "Save and use"
-                        }),
-                    )
-                    .clicked();
-                cancel = ui.button("Cancel").clicked();
-            });
-        });
-        // The modal has processed its input. Do not pass shortcuts (including
-        // Escape, D, and Delete) through to the document behind it.
-        ctx.input_mut(|input| {
-            input.events.retain(|e| {
-                !matches!(
-                    e,
-                    egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)
-                )
-            })
-        });
+        let (save, cancel) = edit.dialog(ctx, p, b);
         if save {
             edit.view.name = edit.view.name.trim().into();
             if edit.delete {
@@ -666,7 +597,7 @@ impl Browser {
             }
             m.persist();
             ctx.request_repaint();
-        } else if !cancel && !response.should_close() {
+        } else if !cancel {
             m.edit = Some(edit)
         }
     }
@@ -870,4 +801,237 @@ fn older_delivery_views_keep_their_default_and_pin_choices() {
     assert_eq!(b.unpinned, [6, n + 1]);
     assert_eq!(b.name(Page::Deliver, n), "Book 2");
     assert_eq!(b.view(Page::Deliver, n).base, 1);
+}
+
+impl Edit {
+    fn dialog(&mut self, ctx: &egui::Context, p: Page, b: &Library) -> (bool, bool) {
+        let edit = self;
+        let slot = edit.slot;
+        let mut save = false;
+        let mut cancel = false;
+        let response = egui::Modal::new(egui::Id::new(("custom-view", slot))).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 60.).clamp(240., 430.));
+            if edit.delete {
+                ui.heading(format!("Delete “{}”?", edit.view.name));
+                ui.label("Photographs and edits will be kept.");
+            } else {
+                ui.heading(format!("{} view", p.title()));
+                ui.label(format!("Based on {}", p.names()[edit.view.base]));
+                let mut name = egui::TextEdit::singleline(&mut edit.view.name)
+                    .char_limit(48)
+                    .desired_width(f32::INFINITY)
+                    .show(ui);
+                if std::mem::take(&mut edit.focus) {
+                    name.response.request_focus();
+                    let end = egui::text::CCursor::new(edit.view.name.chars().count());
+                    name.state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            end,
+                        )));
+                    name.state.store(ctx, name.response.id);
+                }
+                let opening = edit
+                    .opening
+                    .get_or_insert_with(|| edit.view.options.clone());
+                let mut before = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.small("Layout preview");
+                    before = ui.button("Hold for original").is_pointer_button_down_on();
+                    if ui
+                        .button("Restore")
+                        .on_hover_text("Reset layout settings and keep the typed name")
+                        .clicked()
+                    {
+                        edit.view.options.clone_from(opening);
+                    }
+                });
+                let height = (ctx.screen_rect().height() * 0.16).clamp(86., 135.);
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), height),
+                    egui::Sense::hover(),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .id_salt(("options", slot))
+                    .max_height((ctx.screen_rect().height() - 246. - height).max(56.))
+                    .show(ui, |ui| {
+                        let v = &mut edit.view;
+                        match p {
+                            Page::Browse => Browser::view_options(ui, v.base, &mut v.options),
+                            Page::Develop => camera::views::configure(ui, v.base, &mut v.options),
+                            Page::Deliver => deliver::views::configure(ui, v.base, &mut v.options),
+                            Page::Workflow => output::views::configure(ui, v.base, &mut v.options),
+                        }
+                    });
+                let options = if before {
+                    opening.as_str()
+                } else {
+                    edit.view.options.as_str()
+                };
+                let base = edit.view.base;
+                ui.painter()
+                    .rect_filled(rect, 4., ui.visuals().extreme_bg_color);
+                match p {
+                    Page::Browse => desk::Layout::for_view(base, options).sketch(ui, base, rect),
+                    Page::Develop => camera::views::sketch(ui, base, options, rect),
+                    Page::Deliver => deliver::views::sketch(ui, base, options, rect),
+                    Page::Workflow => output::views::sketch(ui, base, options, rect),
+                }
+            }
+            let ok = edit.delete || b.unique(p, edit.view.name.trim(), edit.original);
+            if !ok {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "Choose a unique name up to 48 characters.",
+                );
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                save = ui
+                    .add_enabled(
+                        ok,
+                        egui::Button::new(if edit.delete {
+                            "Delete view"
+                        } else {
+                            "Save and use"
+                        }),
+                    )
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        // The modal has processed its input. Do not pass shortcuts (including
+        // Escape, D, and Delete) through to the document behind it.
+        ctx.input_mut(|input| {
+            input.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)
+                )
+            })
+        });
+
+        (save, cancel || response.should_close())
+    }
+}
+
+#[test]
+fn view_dialog_fits_compact_screens_and_keeps_actions_in_reach() {
+    for (slot, p) in SLOTS.into_iter().enumerate() {
+        let book = Library::default();
+        for base in 0..p.names().len() {
+            let ctx = egui::Context::default();
+            let mut view = book.view(p, base);
+            view.name = "Test layout".into();
+            let mut edit = Edit {
+                slot,
+                view,
+                original: None,
+                delete: false,
+                focus: true,
+                opening: None,
+            };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760., 460.));
+            let mut run = |events| {
+                let mut actions = (false, false);
+                let out = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        actions = edit.dialog(ctx, p, &book);
+                    },
+                );
+                (out, actions)
+            };
+            run(vec![]);
+            run(vec![]);
+            let (out, actions) = run(vec![]);
+            assert_eq!(actions, (false, false));
+            let center = |label: &str| {
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            let r = egui::Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(
+                                screen.contains_rect(r) && s.clip_rect.contains_rect(r),
+                                "{} {base} {label} {r:?}",
+                                p.title()
+                            );
+                            Some(r.center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{} {base} missing {label}", p.title()))
+            };
+            center("Restore");
+            center("Save and use");
+            let pos = center("Cancel");
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            run(vec![egui::Event::PointerMoved(pos), button(true)]);
+            assert_eq!(
+                run(vec![button(false)]).1,
+                (false, true),
+                "{} {base}",
+                p.title()
+            );
+            assert!(p.valid(&edit.view));
+            assert!(book.custom.is_empty());
+        }
+    }
+}
+
+#[test]
+fn review_options_are_portable_bounded_and_do_not_change_browse_presets() {
+    let opts = desk::ReviewOptions {
+        linked: true,
+        survey: true,
+        zoom: 2,
+        ..Default::default()
+    };
+    let mut layout = desk::Layout::for_view(9, "");
+    layout.review_options = Some(opts);
+    let mut view = Library::default().view(Page::Browse, 9);
+    view.name = "Survey at 400%".into();
+    view.options = serde_json::to_string(&layout).unwrap();
+    let restored = Portable {
+        module: "Browse".into(),
+        method: "Review".into(),
+        view,
+    }
+    .unpack(Page::Browse)
+    .unwrap();
+    assert_eq!(
+        desk::Layout::for_view(9, &restored.options).review_options,
+        Some(opts)
+    );
+    layout.review_options.as_mut().unwrap().zoom = 3;
+    assert!(!layout.valid());
+    for (i, preset) in [
+        "Essentials",
+        "Filmstrip",
+        "Preview",
+        "Metadata",
+        "Keywords",
+        "Collections",
+        "Inspection",
+        "LightTable",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let value = serde_json::to_value(desk::Layout::for_view(i, "")).unwrap();
+        assert_eq!(value["preset"], *preset);
+        assert!(value.get("review_options").is_none());
+    }
 }
