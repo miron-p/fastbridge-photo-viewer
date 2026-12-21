@@ -346,6 +346,12 @@ impl Desk {
         self.expanded.clear();
         self.compare = Default::default();
     }
+    pub fn may_group(&self, paths: &[PathBuf]) -> bool {
+        !self.manual.is_empty()
+            || (self.pairs
+                && paths.iter().any(|p| jpeg(p))
+                && paths.iter().any(|p| !jpeg(p) && decode::raw(p)))
+    }
     pub fn grouped(&self) -> bool {
         self.pairs || !self.manual.is_empty()
     }
@@ -2219,6 +2225,22 @@ mod tests {
         assert_eq!(d.panel_rects[2], Some(rect));
         d.maximize_at(Some(egui::pos2(300., 300.)));
         assert_eq!(d.maximized, Some(Maximized::Content));
+    }
+    #[test]
+    fn one_format_needs_no_duplicate_folder_list() {
+        let mut d = Desk {
+            pairs: true,
+            ..Default::default()
+        };
+        for files in [["a.jpg", "b.JPEG"], ["a.NEF", "b.ARW"], ["a.jpg", "b.png"]] {
+            assert!(!d.may_group(&files.map(PathBuf::from)));
+        }
+        let files = ["a.NEF", "a.jpg"].map(PathBuf::from);
+        assert!(d.may_group(&files));
+        d.pairs = false;
+        assert!(!d.may_group(&files));
+        d.manual.push(files.to_vec());
+        assert!(d.may_group(&files));
     }
     #[test]
     fn pair_scope_and_stack_cover() {

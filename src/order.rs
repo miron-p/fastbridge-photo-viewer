@@ -160,6 +160,9 @@ impl Facts {
     }
 }
 impl Order {
+    pub(crate) fn uses_marks(self) -> bool {
+        matches!(self.field, 3 | 4)
+    }
     pub fn active(self) -> bool {
         self != Self::default()
     }

@@ -81,6 +81,16 @@ pub struct Filter {
     kind: u8,
 }
 impl Filter {
+    fn uses_marks(&self) -> bool {
+        self.rating != 0
+            || self.rejected != 0
+            || self.rule.is_some()
+            || !self.text.is_empty()
+            || !self.keyword.is_empty()
+            || !self.collection.is_empty()
+            || !self.label.is_empty()
+    }
+
     pub(crate) fn clear_criteria(&mut self) {
         let roots = std::mem::take(&mut self.roots);
         *self = Self {
@@ -162,6 +172,7 @@ pub struct Organizer {
     pub dirty: bool,
     generation: u64,
     pub(crate) tag_revision: u64,
+    arranged_revision: u64,
     pub ready: bool,
     pub pending: usize,
     pub error: String,
@@ -193,6 +204,7 @@ impl Organizer {
             dirty: false,
             generation: 0,
             tag_revision: 0,
+            arranged_revision: 0,
             ready: false,
             pending: 0,
             error: String::new(),
@@ -341,9 +353,8 @@ impl Organizer {
                 self.undo.pop_front();
             }
         }
-        if self.all.is_some() || self.filter != Filter::default() {
-            self.dirty = true;
-        }
+        // update_catalog observes tag_revision. A rating in a name-sorted
+        // folder must not tear down the selection, prefetch queue or pairs.
     }
     // The second pane can target a folder outside the primary catalog view.
     // Use its real prior row for undo and only persist the explicitly edited mask.
@@ -473,7 +484,6 @@ impl Browser {
                         o.tag_revision += 1;
                         o.local = rows;
                         o.ready = true;
-                        o.dirty = true;
                     }
                     Err(e) => o.error = format!("Catalog unavailable · {e}"),
                 },
@@ -525,12 +535,17 @@ impl Browser {
                 _ => {}
             }
         }
+        let order = self.desk.captions.order;
+        if o.arranged_revision != o.tag_revision {
+            o.arranged_revision = o.tag_revision;
+            o.dirty |= order.uses_marks() || o.filter.uses_marks();
+        }
         if !o.dirty || self.nav.scan.is_some() {
             return;
         }
         o.dirty = false;
-        let order = self.desk.captions.order;
-        let grouped = self.desk.grouped() || order.active();
+        let grouped =
+            order.active() || self.desk.may_group(o.all.as_deref().unwrap_or(&self.paths));
         if !grouped && o.filter == Filter::default() && o.all.is_none() {
             return;
         }
@@ -543,6 +558,14 @@ impl Browser {
         let original = selected.clone();
         if !grouped && o.filter == Filter::default() {
             self.paths = o.all.take().unwrap();
+        } else if o.filter == Filter::default() {
+            // Keep the original sorted list only when a stack or custom
+            // order needs it. Skip a metadata lookup per photo.
+            if let Some(all) = &o.all {
+                self.paths.clone_from(all);
+            } else {
+                o.all = Some(self.paths.clone());
+            }
         } else {
             let mut f = o.filter.clone();
             f.text = f.text.trim().to_lowercase();
@@ -1237,5 +1260,36 @@ mod tests {
         m.inherit(&x);
         assert!(m.keywords.is_empty());
         assert_eq!(m.label, "Blue");
+    }
+}
+
+#[test]
+fn metadata_refresh_depends_on_sort_and_filter_not_stacks() {
+    assert!(!Filter::default().uses_marks());
+    assert!(
+        !Filter {
+            kind: 1,
+            ..Default::default()
+        }
+        .uses_marks()
+    );
+    assert!(
+        Filter {
+            rating: 2,
+            ..Default::default()
+        }
+        .uses_marks()
+    );
+    assert!(
+        Filter {
+            text: "trip".into(),
+            ..Default::default()
+        }
+        .uses_marks()
+    );
+    for field in 0..=8 {
+        let o: crate::order::Order =
+            serde_json::from_value(serde_json::json!({"field":field,"reverse":true})).unwrap();
+        assert_eq!(o.uses_marks(), matches!(field, 3 | 4));
     }
 }
