@@ -11,6 +11,8 @@ pub(crate) struct Endurance {
     edits: usize,
     editing: bool,
     changed: bool,
+    check_undo: bool,
+    original: Option<Box<crate::develop::Recipe>>,
     last_report: Instant,
     finished: bool,
 }
@@ -47,6 +49,8 @@ impl Endurance {
             edits: 0,
             editing: false,
             changed: false,
+            check_undo: number("GRAINSTRIDE_EDITOR_UNDO") == 1,
+            original: None,
             last_report: start,
             finished: false,
         })
@@ -65,10 +69,25 @@ impl Endurance {
             return false;
         }
         if !self.changed {
+            if self.check_undo {
+                self.original = Some(Box::new(e.recipe.clone()));
+                e.state.record(e.recipe.clone(), false);
+            }
             e.recipe.exposure = 0.45;
             e.recipe.vibrance = 35.;
             e.recipe.blacks = 18.;
             self.changed = true;
+            return false;
+        }
+        if let Some(original) = self.original.take() {
+            assert!(e.recipe != *original, "Cycle did not change the recipe");
+            e.state.step(&mut e.recipe, false);
+            assert!(
+                e.recipe == *original,
+                "Undo did not restore the full recipe"
+            );
+            println!("ENDURANCE_UNDO,{}", self.edits + 1);
+            // Wait for the restored preview before closing the editor.
             return false;
         }
         self.edits += 1;

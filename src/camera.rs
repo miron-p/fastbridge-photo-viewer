@@ -158,7 +158,7 @@ impl State {
         self.advanced_ui.stop();
         self.ruler.toggle();
     }
-    fn record(&mut self, previous: Recipe, held: bool) {
+    pub(crate) fn record(&mut self, previous: Recipe, held: bool) {
         if !self.dragging {
             if self.undo.len() == 100 {
                 self.undo.remove(0);
@@ -170,7 +170,7 @@ impl State {
         self.dragging = held;
     }
 
-    fn step(&mut self, recipe: &mut Recipe, redo: bool) {
+    pub(crate) fn step(&mut self, recipe: &mut Recipe, redo: bool) {
         let (from, to) = if redo {
             (&mut self.redo, &mut self.undo)
         } else {

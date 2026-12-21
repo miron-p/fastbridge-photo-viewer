@@ -1,4 +1,4 @@
-"""Exercise editor open, change and discard on a disposable v9 catalog."""
+"""Exercise editor open, change, optional undo and discard on a disposable v9 catalog."""
 import argparse
 import hashlib
 import json
@@ -40,13 +40,14 @@ def fixture(folder, home, grouped):
     return originals
 
 
-def run(binary, grouped, count):
+def run(binary, grouped, count, undo):
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="mask-check-") as temp:
         home = Path(temp).resolve()
         folder = home / "photos"
         originals = fixture(folder, home, grouped)
         env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
         env.update(GRAINSTRIDE_BENCH="1", GRAINSTRIDE_EDITOR_CYCLES=str(count),
+                   GRAINSTRIDE_EDITOR_UNDO=str(int(undo)),
                    GRAINSTRIDE_CACHE_HOME=str(home), GRAINSTRIDE_DATA_HOME=str(home))
         result = subprocess.run([binary, folder], cwd=home, env=env, text=True,
                                 capture_output=True, timeout=600, check=True)
@@ -57,13 +58,15 @@ def run(binary, grouped, count):
         if len(cycles) != count or len(settled) < count or not any(
                 r[0] == "ENDURANCE_DONE" and int(r[2]) == count for r in rows):
             raise RuntimeError("Incomplete editor cycles")
+        if undo and [int(r[1]) for r in rows if r[:1] == ["ENDURANCE_UNDO"]] != list(range(1, count + 1)):
+            raise RuntimeError("Missing or repeated undo verification")
         if any(hashlib.sha256(p.read_bytes()).digest() != h for p, h in originals.items()):
             raise RuntimeError("Fixture changed")
         if grouped:
             proxies = (home / "Grainstride").rglob("*.proxy")
             if not any(b'"groups":' in f.read_bytes()[:65536] for f in proxies):
                 raise RuntimeError("Could not verify the grouped preview cache")
-        print("Grouped" if grouped else "Control", len(cycles), "cycles",
+        print("Grouped" if grouped else "Control", len(cycles), "cycles with undo" if undo else "cycles",
               "median ms", round(statistics.median(cycles), 2))
         for label, series in [("working set", settled), ("GPU allocations", gpu)]:
             if series:
@@ -76,8 +79,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--cycles", type=int, default=50)
+    parser.add_argument("--undo", action="store_true", help="Restore and verify every edit before closing")
     args = parser.parse_args()
     if not 10 <= args.cycles <= 500:
         parser.error("Choose between 10 and 500 cycles")
     for grouped in (False, True):
-        run(args.binary.resolve(strict=True), grouped, args.cycles)
+        run(args.binary.resolve(strict=True), grouped, args.cycles, args.undo)
