@@ -195,8 +195,7 @@ impl Browser {
             }
         });
         if action(ui, true, "Review Mode", "Ctrl+B") {
-            self.desk.compare = Default::default();
-            self.nav.focus = true;
+            self.begin_review(ui.ctx());
         }
         if action(ui, !self.fullscreen, "Full Screen Preview", "Space") {
             self.desk.return_focus = self.nav.focus;

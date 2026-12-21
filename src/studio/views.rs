@@ -424,9 +424,13 @@ impl Browser {
                         self.toggle_compare(ctx)
                     }
                 } else if v.base == 9 {
-                    self.desk.compare = Default::default();
-                    self.nav.focus = true;
-                    self.desk.film = false
+                    if self.desk.multi.len() >= 2 {
+                        self.begin_review(ctx);
+                    } else {
+                        self.desk.compare = Default::default();
+                        self.nav.focus = true;
+                        self.desk.film = false
+                    }
                 } else if v.base != 0 || self.studio.explicit_browse {
                     self.standard_workspace(desk::Workspace::ORDER[v.base])
                 }

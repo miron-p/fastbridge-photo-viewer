@@ -689,7 +689,9 @@ impl Browser {
         if self.workspace_frame(ctx) {
             return;
         }
-        self.custom_key(ctx);
+        if !self.desk.compare.reviewing() {
+            self.custom_key(ctx);
+        }
         // Keep the configured cache as an upper bound. Only trim idle previews
         // under sustained pressure and resume speculative reads after recovery.
         #[cfg(any(windows, target_os = "linux"))]

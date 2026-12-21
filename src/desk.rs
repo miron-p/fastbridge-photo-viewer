@@ -881,12 +881,7 @@ impl Browser {
         } else if m.command && key(Key::R) {
             self.raw_editor(ctx);
         } else if m.command && key(Key::B) {
-            if self.desk.keys.bridge() && self.desk.multi.len() >= 2 {
-                self.begin_survey(ctx);
-            } else {
-                self.nav.focus = true;
-                self.desk.compare = Default::default();
-            }
+            self.begin_review(ctx);
         } else if key(Key::Plus) || key(Key::Equals) || key(Key::Minus) {
             let sign = if key(Key::Minus) { -1. } else { 1. };
             if m.command && !self.nav.focus {
@@ -1091,18 +1086,9 @@ impl Browser {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                         }
                         if command(ui, "Review Mode", "Ctrl+B") {
-                            self.nav.focus = true;
-                            self.desk.compare = Default::default();
+                            self.begin_review(ctx);
                         }
-                        if command(
-                            ui,
-                            "Survey selection…",
-                            if self.desk.keys.bridge() {
-                                "Ctrl+B"
-                            } else {
-                                ""
-                            },
-                        ) {
+                        if command(ui, "Survey selection…", "") {
                             self.begin_survey(ctx);
                         }
                         if command(ui, "Paint keywords…", "") {

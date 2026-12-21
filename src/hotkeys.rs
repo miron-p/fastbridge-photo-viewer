@@ -158,7 +158,7 @@ impl Browser {
             Some(0) => self.raw_editor(ctx),
             Some(1) => self.start_output(),
             Some(2) => self.duplicate_tab(),
-            Some(3) => self.nav.focus = true,
+            Some(3) => self.begin_review(ctx),
             Some(4) => self.pick_folder(),
             Some(5) => self.settings = true,
             Some(6) => self.ingest.open(false),
