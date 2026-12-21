@@ -29,7 +29,10 @@ impl Browser {
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("fastbridge-browse-2"),
             egui::ViewportBuilder::default()
-                .with_title("FastBridge · Browse 2")
+                .with_title(format!(
+                    "FastBridge · Browse 2 · {}",
+                    crate::guidance::BUILD
+                ))
                 .with_inner_size([900., 650.])
                 .with_min_inner_size([400., 380.]),
             |ctx, _| {

@@ -1266,12 +1266,6 @@ impl Browser {
                         if command(ui, "Keyboard Shortcuts", "F1") {
                             self.key_list();
                         }
-                        ui.separator();
-                        ui.strong(concat!(
-                            "FastBridge Photo Viewer ",
-                            env!("CARGO_PKG_VERSION")
-                        ));
-                        ui.label(env!("CARGO_PKG_DESCRIPTION"));
                     });
                     modules(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

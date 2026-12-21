@@ -1291,6 +1291,7 @@ fn main() -> eframe::Result {
     }
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_title(guidance::TITLE)
             .with_icon({
                 let icon = image::load_from_memory(include_bytes!("../assets/fastbridge.png"))
                     .expect("bundled icon")

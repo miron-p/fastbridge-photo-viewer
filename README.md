@@ -5,6 +5,10 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
+## Identifying your build
+
+The title bar shows the version and short Git revision. In any module, choose **Help → About FastBridge → Copy build info** to include the platform and build type in a test report. “Local edits” means the source differs from the displayed commit.
+
 ## Four modules in the development build
 
 Menus stay at the top left. The four modules share the top row when space permits. Use the smaller row below to switch views. A single folder tab shares the Browse path row. Opening a second folder restores the tab strip. Use **+** to save a named view and **Views...** to manage it. The [2.0 plan](PLAN-2.0.md) lists the remaining work.

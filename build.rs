@@ -1,5 +1,66 @@
 use std::{env, fs, path::PathBuf};
+// Build identity is resolved here, never by launching Git from the viewer.
+fn git(args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("--no-optional-locks")
+        .args(args)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+fn build_identity() {
+    println!(
+        "cargo:rustc-env=FASTBRIDGE_TARGET={}",
+        env::var("TARGET").unwrap()
+    );
+    for path in ["src", "assets", "Cargo.toml", "Cargo.lock", "build.rs"] {
+        println!("cargo:rerun-if-changed={path}");
+    }
+    let mut revision = String::from("source build");
+    if std::path::Path::new(".git").exists() {
+        for reference in [
+            Some("HEAD".to_string()),
+            git(&["symbolic-ref", "-q", "HEAD"]),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(path) = git(&["rev-parse", "--git-path", &reference])
+                && std::path::Path::new(&path).is_file()
+            {
+                println!("cargo:rerun-if-changed={path}");
+            }
+        }
+        if let Some(hash) = git(&["rev-parse", "--verify", "HEAD"])
+            && hash.len() >= 12
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            revision = hash[..10].to_string();
+            match git(&[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--",
+                "src",
+                "assets",
+                "Cargo.toml",
+                "Cargo.lock",
+                "build.rs",
+            ]) {
+                Some(files) if !files.is_empty() => revision.push_str(" + local edits"),
+                None => revision.push_str(" (unverified)"),
+                _ => {}
+            }
+        }
+    }
+    println!("cargo:rustc-env=FASTBRIDGE_REVISION={revision}");
+}
+
 fn main() {
+    build_identity();
     let mut shim = cc::Build::new();
     shim.file("src/metadata.c");
     println!("cargo:rerun-if-changed=src/metadata.c");

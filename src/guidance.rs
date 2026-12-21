@@ -4,6 +4,17 @@ use crate::{desk, egui};
 use egui::{Context, Id, Key, Rect, Ui, vec2};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+pub(crate) const BUILD: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " · ",
+    env!("FASTBRIDGE_REVISION")
+);
+pub(crate) const TITLE: &str = concat!(
+    "FastBridge Photo Viewer ",
+    env!("CARGO_PKG_VERSION"),
+    " · ",
+    env!("FASTBRIDGE_REVISION")
+);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const KEY: &str = "guidance-v1";
 const TARGETS: [&str; 7] = [
@@ -235,6 +246,7 @@ struct Card {
 }
 #[derive(Default, Clone)]
 struct State {
+    about: bool,
     anchors: [Option<Rect>; 7],
     active: Option<usize>,
     prefs: Preferences,
@@ -399,6 +411,12 @@ pub(crate) fn active(ctx: &Context, label: &str) {
     ctx.data_mut(|d| d.get_temp_mut_or_default::<State>(id()).active = index(label));
 }
 pub(crate) fn help(ui: &mut Ui) {
+    if ui.button(format!("About FastBridge {VERSION}…")).clicked() {
+        ui.ctx()
+            .data_mut(|d| d.get_temp_mut_or_default::<State>(id()).about = true);
+        ui.close_menu();
+    }
+    ui.separator();
     let mut choice = None;
     ui.menu_button("Replay tours", |ui| {
         for t in [
@@ -510,7 +528,47 @@ pub(crate) fn show(ctx: &Context) {
     let mut s = ctx
         .data_mut(|d| d.remove_temp::<State>(id()))
         .unwrap_or_default();
-    draw(ctx, &mut s);
+    if s.about {
+        let response = egui::Modal::new("about-fastbridge".into()).show(ctx, |ui| {
+            ui.set_width(334.);
+            ui.heading("FastBridge Photo Viewer");
+            ui.label(env!("CARGO_PKG_DESCRIPTION"));
+            ui.separator();
+            let target = env!("FASTBRIDGE_TARGET");
+            let mode = if cfg!(debug_assertions) {
+                "Debug"
+            } else {
+                "Optimized"
+            };
+            egui::Grid::new("build-details").show(ui, |ui| {
+                for (name, value) in [
+                    ("Version", VERSION),
+                    ("Revision", env!("FASTBRIDGE_REVISION")),
+                    ("Platform", target),
+                    ("Build", mode),
+                    ("License", env!("CARGO_PKG_LICENSE")),
+                ] {
+                    ui.weak(name);
+                    ui.label(value);
+                    ui.end_row();
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Copy build info").clicked() {
+                    ctx.copy_text(format!("{TITLE} · {target} · {mode}"));
+                }
+                if ui.button("Close").clicked() {
+                    s.about = false;
+                }
+            });
+        });
+        if response.should_close() {
+            s.about = false;
+        }
+    } else {
+        draw(ctx, &mut s);
+    }
     s.flush();
     ctx.data_mut(|d| d.insert_temp(id(), s));
 }
@@ -750,4 +808,12 @@ mod tests {
         s.open(Tour::Gradient, false);
         assert!(s.card.is_some());
     }
+}
+
+#[test]
+fn build_identifier_is_visible_and_portable() {
+    assert!(TITLE.contains(BUILD));
+    assert!(BUILD.starts_with(env!("CARGO_PKG_VERSION")));
+    assert!(!env!("FASTBRIDGE_REVISION").is_empty());
+    assert!(!env!("FASTBRIDGE_TARGET").is_empty());
 }

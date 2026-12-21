@@ -12,6 +12,17 @@ const DIV: f32 = 7.;
 fn visible(x: std::ops::Range<f32>, step: f32, count: usize) -> std::ops::Range<usize> {
     ((x.start / step).floor() as usize).min(count)..((x.end / step).ceil() as usize).min(count)
 }
+// Avoid clipping a sliver of the last thumbnail if a small spacing
+// adjustment will fit the full project. Long strips retain their scale.
+fn cell_width(height: f32, width: f32, count: usize) -> f32 {
+    let desired = (height * 1.45).round().max(76.);
+    let fit = (width / count.max(1) as f32).floor();
+    if fit >= (desired * 0.9).max(76.) {
+        desired.min(fit)
+    } else {
+        desired
+    }
+}
 fn split(area: &mut Rect, enabled: bool, height: u16) -> Option<Rect> {
     if !enabled || area.height() < 260. || area.width() < 140. {
         return None;
@@ -96,7 +107,7 @@ impl Workspace {
         ui.painter()
             .rect_filled(area, 2., ui.visuals().extreme_bg_color);
         let h = area.height() - 10.;
-        let step = (h * 1.45).round().max(76.);
+        let step = cell_width(h, area.width(), n);
         let key = (
             self.project.items[active].id,
             active,
@@ -292,6 +303,12 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn eight_photos_fit_without_clipping_at_minimum_window_size() {
+        assert_eq!(cell_width(84., 944., 8), 118.);
+        assert_eq!(cell_width(84., 944., 80), 122.);
+        assert_eq!(cell_width(84., 944., 4), 122.);
+    }
     #[test]
     fn strip_bounds_and_views_keep_the_preview_and_selection() {
         let mut w = Workspace::default();

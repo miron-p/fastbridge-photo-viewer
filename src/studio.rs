@@ -486,7 +486,10 @@ impl Browser {
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("studio-live"),
                 egui::ViewportBuilder::default()
-                    .with_title("FastBridge · Live preview")
+                    .with_title(format!(
+                        "FastBridge · Live preview · {}",
+                        crate::guidance::BUILD
+                    ))
                     .with_inner_size([850., 640.]),
                 |ctx, _| {
                     if ctx.input(|i| {
@@ -551,7 +554,7 @@ impl Browser {
         ctx.show_viewport_immediate(
             viewport(),
             egui::ViewportBuilder::default()
-                .with_title("FastBridge · Develop")
+                .with_title(format!("FastBridge · Develop · {}", crate::guidance::BUILD))
                 .with_inner_size([1152., 780.])
                 .with_min_inner_size([860., 530.]),
             |ctx, _| {
