@@ -164,3 +164,20 @@ fn twelve_of_eight_hundred() {
         );
     }
 }
+
+#[test]
+fn workflow_source_preserves_project_order_and_rejects_named_versions() {
+    let mut project = Project::default();
+    assert!(project.workflow_source().is_err());
+    project.include(vec!["z.jpg".into(), "a.jpg".into()], false);
+    project.items[1].version = Some("Proof".into());
+    assert!(
+        project
+            .workflow_source()
+            .err()
+            .unwrap()
+            .contains("working edits")
+    );
+    assert_eq!(project.items[0].path, Path::new("z.jpg"));
+    assert_eq!(project.items[1].version.as_deref(), Some("Proof"));
+}

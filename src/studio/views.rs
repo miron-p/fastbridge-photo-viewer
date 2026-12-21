@@ -659,6 +659,15 @@ impl Manager {
             self.notice = format!("View settings could not be saved: {e}")
         }
     }
+}
+impl Session {
+    pub(crate) fn project_flow(&mut self) {
+        self.page = Page::Workflow;
+        self.views.active[Page::Workflow as usize] = output::views::FLOW;
+        self.views.entering(Page::Workflow);
+    }
+}
+impl Manager {
     pub(super) fn entering(&mut self, p: Page) {
         self.applied[p as usize] = false
     }

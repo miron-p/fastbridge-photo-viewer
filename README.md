@@ -5,6 +5,15 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
+## Four modules in the development build
+
+The top menu stays in place. Choose a module in the centre, then use the smaller row below it to switch views. Use **+** to save a named view and **Views...** to manage it. The [2.0 plan](PLAN-2.0.md) lists the remaining work.
+
+* **Browse** a folder, select photos and press **D** to edit the selection. Space opens a preview. Use the Window menu for a separate Develop window.
+* **Develop** the photo. Hold a panel eye to see what that adjustment contributes. Alt/Option-click pins the comparison until dismissed. It has no effect on saved edits or exports. Try the individual eyes under the Color Grading wheels. Above the adjustments choose **Vectorscope** or **Both** to see how hues cluster in the sRGB preview. Neutral colours sit in the centre. The optional Skin line is a visual reference.
+* **Deliver** a selection. Use the project controls on the left to arrange photos, inspect the result in the centre and choose output settings on the right. **Open in Workflow** sends the current project order and uses the first photo as the active source. This handoff requires working edits for every photo. Rating and label conditions require all the inputs to be available in Browse.
+* **Workflow** normally starts from Browse. Choose **Flowchart** to build parallel outputs. For example, add a PDF contact sheet alongside a resized JPEG branch. Click a step to edit it, disconnect a branch to skip it or drag a branch to change run order. Within each branch the processing order is fixed. Check destinations with **Dry run workflow** before starting. Choosing a view does not run the recipe.
+
 ## FastBridge 1.9.1
 
 Camera Raw reserves room for scrollbars and makes the ends of the tone curve easier to grab on small displays. Use the window close button to choose between returning to the browser and keeping your edit open. **Quit FastBridge…** asks for a second choice. Finish an active crop or virtual copy first. The browser still closes normally.

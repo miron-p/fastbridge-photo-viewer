@@ -330,6 +330,13 @@ impl Workspace {
         }
         ui.separator();
         ui.strong(format!("{count} photos"));
+        if ui.add_enabled(working, egui::Button::new("Open in Workflow…"))
+            .on_hover_text("Use this project order and the first photo as the active edit. Review the flowchart before running.")
+            .on_disabled_hover_text("Workflow requires working edits for every photo.")
+            .clicked()
+        {
+            action = Some(Action::Workflow);
+        }
         if base == 0 {
             ui.weak("Set the folder, naming and watermark before saving.");
         }

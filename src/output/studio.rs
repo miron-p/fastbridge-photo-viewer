@@ -1028,14 +1028,16 @@ impl Dialog {
                 if ui.button("Cancel preview").clicked() {
                     s.invalidate();
                 }
-            } else if (!org.ready || self.imported_sources)
+            } else if (!org.ready || self.imported_sources || self.project_unrated)
                 && s.branches
                     .iter()
                     .any(|b| !b.disconnected && (b.stars > 0 || !b.label.is_empty()))
             {
-                ui.weak(
-                    "Ratings and labels are unavailable. Wait for Browse to finish loading them.",
-                );
+                ui.weak(if self.project_unrated {
+                    "This project includes photos outside the current Browse list. Open all inputs in Browse or remove rating and label conditions."
+                } else {
+                    "Ratings and labels are unavailable. Wait for Browse to finish loading them."
+                });
             } else if ui.button("Dry run workflow").clicked() {
                 s.invalidate();
                 self.notice.clear();

@@ -48,6 +48,7 @@ enum Confirm {
     New,
 }
 enum Action {
+    Workflow,
     Export,
     Gallery,
 }
@@ -586,6 +587,37 @@ impl Browser {
                 .map(|i| i.path.clone())
                 .collect::<Vec<_>>();
             match action {
+                Action::Workflow => {
+                    if self.desk.export_dialog.retained() || self.desk.export_dialog.busy() {
+                        d.note =
+                            "Finish the current output job before changing Workflow inputs.".into();
+                        return;
+                    }
+                    match d.project.workflow_source() {
+                        Ok(recipe) => {
+                            let mut missing: HashSet<_> =
+                                files.iter().map(PathBuf::as_path).collect();
+                            for path in &self.paths {
+                                missing.remove(path.as_path());
+                                if missing.is_empty() {
+                                    break;
+                                }
+                            }
+                            let project_unrated = !missing.is_empty();
+                            let mut files = files.into_iter();
+                            let Some(first) = files.next() else { return };
+                            self.desk.export_job = Some((first, files.collect(), recipe));
+                            self.desk
+                                .export_dialog
+                                .open_browser(&self.desk.output_defaults);
+                            self.desk.export_dialog.project_unrated = project_unrated;
+                            d.leave_view();
+                            self.studio.project_flow();
+                            ui.ctx().request_repaint();
+                        }
+                        Err(e) => d.note = e,
+                    }
+                }
                 Action::Gallery => {
                     if self.gallery.is_none() {
                         self.gallery = Some(Box::new(gallery::Dialog::new(files)))

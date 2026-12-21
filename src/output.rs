@@ -1418,6 +1418,7 @@ pub struct Dialog {
     studio: Option<Box<studio::Studio>>,
     resumed_sources: bool,
     imported_sources: bool,
+    pub(crate) project_unrated: bool,
     local: Option<Arc<Vec<PathBuf>>>,
     scanning: Option<mpsc::Receiver<Result<Vec<PathBuf>>>>,
     workflows: workflows::Workflows,
@@ -1492,6 +1493,7 @@ impl Dialog {
         }
         self.resumed_sources = false;
         self.imported_sources = false;
+        self.project_unrated = false;
         self.local = None;
         self.scanning = None;
         self.workflows = Default::default();
