@@ -79,12 +79,15 @@ pub(in crate::advanced) fn draw(
             if fresh {
                 m.count = 0;
                 m.starts.fill(0);
+                m.append_point(pack(snap(src, point(pack(start)), m.range)), 0);
             }
             m.append_point(pack(snap(src, point(at), m.range)), 0);
         }
         _ if s.guide == 0 || m.count < 2 => {
+            if fresh || m.count < 2 {
+                m.points[0] = pack(start);
+            }
             m.count = 2;
-            m.points[0] = pack(start);
             m.points[1] = at;
             m.starts.fill(0);
         }

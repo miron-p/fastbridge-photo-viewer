@@ -74,6 +74,19 @@ fn viewport() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("studio-develop")
 }
 impl Session {
+    // A module click requests save/close during this frame. Only a committed
+    // save waiting for its final preview can carry the request to another frame.
+    fn retain_route(&mut self, saved: bool, finishing: bool) {
+        if !(saved && finishing) {
+            self.after_editor = None;
+        }
+    }
+
+    fn take_route(&mut self, saved: bool) -> Option<Page> {
+        self.after_editor
+            .take()
+            .filter(|_| saved || self.clean_exit)
+    }
     pub(crate) fn browse_active(&self) -> bool {
         self.page == Page::Browse
     }
@@ -241,15 +254,34 @@ impl Browser {
         };
         ctx.request_repaint();
     }
-    pub(crate) fn editor_return(&mut self, ctx: &egui::Context, saved: bool) {
-        if let Some(next) = self.studio.after_editor.take()
-            && (saved || self.studio.clean_exit)
-        {
-            self.navigate_module(next, ctx)
+    pub(crate) fn editor_return(&mut self, ctx: &egui::Context, saved: bool, target: &Path) {
+        let Some(next) = self.studio.take_route(saved) else {
+            return;
+        };
+        if matches!(next, Page::Deliver | Page::Workflow) {
+            // Develop's filmstrip moves independently of the Browse cursor.
+            // Never route an unrelated Browse selection into a fresh output.
+            let Some((index, replace)) =
+                output_selection(&self.paths, self.selected, &self.desk.multi, target)
+            else {
+                self.desk.message =
+                    "Photo no longer in Browse. Select it before preparing output.".into();
+                return;
+            };
+            if replace {
+                self.choose(index, egui::Modifiers::NONE);
+            } else if index != self.selected {
+                self.select(index);
+            }
         }
+        self.navigate_module(next, ctx);
     }
     pub(super) fn workspace_frame(&mut self, ctx: &egui::Context) -> bool {
-        self.studio.after_editor = None;
+        let editor = self.editor.as_ref();
+        self.studio.retain_route(
+            editor.is_some_and(|e| e.saved),
+            editor.is_some_and(|e| e.finishing),
+        );
         if self.smoke || self.fullscreen {
             return false;
         }
@@ -703,6 +735,67 @@ impl Browser {
         ctx.request_repaint();
     }
 }
+fn output_selection(
+    paths: &[PathBuf],
+    current: usize,
+    multi: &BTreeSet<PathBuf>,
+    target: &Path,
+) -> Option<(usize, bool)> {
+    let index = if paths.get(current).is_some_and(|p| p == target) {
+        current
+    } else {
+        paths.iter().position(|p| p == target)?
+    };
+    Some((index, !multi.is_empty() && !multi.contains(target)))
+}
+
+#[test]
+fn dirty_module_route_survives_preview_but_not_failed_save() {
+    let mut session = Session::default();
+    for page in [Page::Workflow, Page::Deliver] {
+        session.after_editor = Some(page);
+        for _ in 0..3 {
+            session.retain_route(true, true);
+        }
+        assert_eq!(session.take_route(true), Some(page));
+        assert_eq!(session.take_route(true), None);
+        session.after_editor = Some(page);
+        session.retain_route(false, false);
+        assert_eq!(session.take_route(true), None);
+        session.after_editor = Some(page);
+        assert_eq!(session.take_route(false), None);
+    }
+    session.clean_exit = true;
+    session.after_editor = Some(Page::Workflow);
+    assert_eq!(session.take_route(false), Some(Page::Workflow));
+}
+
+#[test]
+fn output_uses_filmstrip_target_without_leaking_unrelated_selection() {
+    let paths = ["a.NEF", "b.NEF", "c.NEF"].map(PathBuf::from);
+    let multi = BTreeSet::from([paths[0].clone(), paths[1].clone()]);
+    assert_eq!(
+        output_selection(&paths, 0, &multi, &paths[1]),
+        Some((1, false))
+    );
+    assert_eq!(
+        output_selection(&paths, 0, &multi, &paths[2]),
+        Some((2, true))
+    );
+    assert_eq!(
+        output_selection(&paths, 2, &multi, &paths[2]),
+        Some((2, true))
+    );
+    assert_eq!(
+        output_selection(&paths, 0, &BTreeSet::new(), &paths[2]),
+        Some((2, false))
+    );
+    assert_eq!(
+        output_selection(&paths, 0, &multi, Path::new("gone.NEF")),
+        None
+    );
+}
+
 fn fullscreen_key(ctx: &egui::Context) {
     if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(

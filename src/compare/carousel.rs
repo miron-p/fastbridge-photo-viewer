@@ -144,8 +144,8 @@ fn frame(area: Rect, slot: i32, n: usize, carousel: bool, shift: f32) -> Rect {
     let track = |p: i32| {
         let (x, y, w, h) = match p.abs() {
             0 => (0., 0.535, if n == 1 { 0.96 } else { 0.56 }, 0.90),
-            1 => (0.35, 0.44, 0.26, 0.63),
-            _ => (0.44, 0.34, 0.11, 0.39),
+            1 => (0.33, 0.47, 0.24, 0.60),
+            _ => (0.43, 0.20, 0.13, 0.35),
         };
         Rect::from_center_size(
             area.min + area.size() * vec2(0.5 + x * p.signum() as f32, y),
@@ -217,290 +217,15 @@ impl Browser {
         let Some(s) = self.desk.compare.survey.as_mut() else {
             return false;
         };
-        let key = |k| ctx.input(|i| i.key_pressed(k));
-        use egui::Key;
-        let mut exit = key(Key::Escape);
-        let mut apply = key(Key::Enter);
-        let mut hide = key(Key::Delete);
-        let mut restore = key(Key::Backspace);
-        let mut step = i32::from(key(Key::ArrowRight)) - i32::from(key(Key::ArrowLeft));
-        let mut pin = key(Key::P);
-        let mut toggle = key(Key::Space);
-        let mut target = None;
-        let mut rating = None;
-        let now = ctx.input(|i| i.time);
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if key(Key::G) {
-                s.carousel = !s.carousel
-            }
-            let current = s.list.current();
-            let count = s.list.included.len();
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("Review");
-                ui.selectable_value(&mut s.carousel, true, "Carousel");
-                ui.selectable_value(&mut s.carousel, false, "Survey")
-                    .on_hover_text("G  ·  Switch layout");
-                ui.separator();
-                if ui
-                    .button("‹")
-                    .on_hover_text("Previous  ·  Left arrow")
-                    .clicked()
-                {
-                    step = -1
-                }
-                ui.label(format!("{} / {}", s.list.cursor + 1, count));
-                if ui
-                    .button("›")
-                    .on_hover_text("Next  ·  Right arrow")
-                    .clicked()
-                {
-                    step = 1
-                }
-                pin |= ui
-                    .selectable_label(s.list.pin == Some(current), "Pin")
-                    .on_hover_text("P  ·  Protect this photo and keep it in the carousel")
-                    .clicked();
-                hide |= ui
-                    .add_enabled(
-                        count > 1 && s.list.pin != Some(current),
-                        egui::Button::new("Hide"),
-                    )
-                    .on_hover_text("Hide only from this review  ·  Delete")
-                    .clicked();
-                restore |= ui
-                    .add_enabled(
-                        !s.list.removed.is_empty(),
-                        egui::Button::new("Restore last"),
-                    )
-                    .on_hover_text("Backspace")
-                    .clicked();
-                apply |= ui
-                    .button(format!("Select {count} finalists"))
-                    .on_hover_text("Return to Browse with these photos selected  ·  Enter")
-                    .clicked();
-                exit |= ui
-                    .button("Cancel")
-                    .on_hover_text("Keep the original selection  ·  Esc")
-                    .clicked();
-            });
-            ui.horizontal_wrapped(|ui| {
-                toggle |= ui
-                    .selectable_label(s.lenses.active(current), "Loupe")
-                    .on_hover_text("Click the photo or press Space")
-                    .clicked();
-                s.lenses.controls(ui);
-                ui.separator();
-                let stars = self.org.mark(&s.paths[current]).map_or(0, |m| m.stars);
-                ui.add_enabled_ui(self.org.ready, |ui| {
-                    for (n, k) in [
-                        Key::Num0,
-                        Key::Num1,
-                        Key::Num2,
-                        Key::Num3,
-                        Key::Num4,
-                        Key::Num5,
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        let icon = if n == 0 {
-                            "×"
-                        } else if n <= stars as usize {
-                            "★"
-                        } else {
-                            "☆"
-                        };
-                        if ui
-                            .small_button(icon)
-                            .on_hover_text(format!("Rate this photo only  ·  {n}"))
-                            .clicked()
-                            || self.org.ready && key(k)
-                        {
-                            rating = Some(n as u8)
-                        }
-                    }
-                });
-                if !s.lenses.active(current) {
-                    ui.weak(if s.carousel {
-                        "Drag to turn  ·  ↓ to hide  ·  Click for detail"
-                    } else {
-                        "Click for detail  ·  G for carousel"
-                    });
-                }
-            });
-            if toggle {
-                s.lenses.toggle(current, Vec2::splat(0.5))
-            }
-            if pin {
-                s.list.pin = (s.list.pin != Some(current)).then_some(current)
-            }
-            let area = ui.available_rect_before_wrap().shrink(4.);
-            if area.width() < 32. || area.height() < 32. {
-                return;
-            }
-            let slots = s.list.slots(s.carousel, area.width() > 840.);
-            let visible: Vec<_> = slots.iter().map(|&(j, _)| s.list.included[j]).collect();
-            s.load(ctx, &visible, &self.store);
-            if s.carousel {
-                hide |= key(Key::ArrowDown);
-                restore |= key(Key::ArrowUp);
-            } else {
-                let cols = columns(slots.len(), area);
-                if key(Key::ArrowDown) {
-                    target = Some((s.list.cursor + cols).min(count - 1))
-                }
-                if key(Key::ArrowUp) {
-                    target = Some(s.list.cursor.saturating_sub(cols))
-                }
-            }
-            let shift = if let Some((at, direction)) = s.motion
-                && s.carousel
-                && now - at < 0.145
-            {
-                ctx.request_repaint();
-                (1. - ((now - at) / 0.145).clamp(0., 1.) as f32).powi(2) * direction as f32
-            } else {
-                s.motion = None;
-                0.
-            };
-            for &(j, slot) in slots.iter().rev() {
-                let i = s.list.included[j];
-                let front = i == current;
-                let r = frame(area, slot, slots.len(), s.carousel, shift);
-                if r.width() < 20. || r.height() < 38. {
-                    continue;
-                }
-                let p = ui.painter_at(r);
-                p.rect_filled(r, 5., C::from_gray(22));
-                let mut photo = r.shrink(4.);
-                photo.max.y -= 24.;
-                let mut image = None;
-                if let Some(Ok(preview)) = s.images.get_mut(&i) {
-                    let t = preview.get();
-                    let dim = t.size_vec2();
-                    let size = dim * (photo.width() / dim.x).min(photo.height() / dim.y);
-                    let rect = Rect::from_center_size(photo.center(), size);
-                    p.image(
-                        t.id(),
-                        rect,
-                        Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
-                        C::WHITE,
-                    );
-                    image = Some(rect);
-                } else {
-                    p.text(
-                        photo.center(),
-                        egui::Align2::CENTER_CENTER,
-                        if s.images.contains_key(&i) {
-                            "Unavailable"
-                        } else {
-                            "Loading…"
-                        },
-                        egui::FontId::default(),
-                        muted(),
-                    );
-                }
-                let hit = ui.interact(
-                    r,
-                    ui.id().with(("review-card", i)),
-                    egui::Sense::click_and_drag(),
-                );
-                if hit.clicked() {
-                    target = Some(j);
-                    if (front || !s.carousel)
-                        && let Some(rect) = image
-                        && let Some(at) = hit.interact_pointer_pos()
-                        && rect.contains(at)
-                    {
-                        s.lenses.toggle(i, (at - rect.min) / rect.size());
-                    }
-                }
-                if hit.drag_stopped()
-                    && s.carousel
-                    && let Some(delta) = ctx
-                        .input(|i| {
-                            i.pointer
-                                .press_origin()
-                                .zip(i.pointer.latest_pos())
-                                .map(|(a, b)| b - a)
-                        })
-                        .or_else(|| ui.data(|d| d.get_temp::<Vec2>(hit.id)))
-                {
-                    if delta.y > 64. && delta.y > delta.x.abs() {
-                        target = Some(j);
-                        hide = true
-                    } else if delta.x.abs() > 42. {
-                        step = if delta.x > 0. { -1 } else { 1 }
-                    }
-                }
-                if hit.dragged()
-                    && let Some(delta) = ctx.input(|i| {
-                        i.pointer
-                            .press_origin()
-                            .zip(i.pointer.latest_pos())
-                            .map(|(a, b)| b - a)
-                    })
-                {
-                    ui.data_mut(|d| d.insert_temp(hit.id, delta));
-                }
-                if let Some(rect) = image {
-                    s.lenses.draw(ui, i, &s.paths[i], rect, &self.store)
-                }
-                if front || s.list.pin == Some(i) {
-                    p.rect_stroke(
-                        r,
-                        5.,
-                        (if front { 2. } else { 1. }, accent()),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                let label = name(&s.paths[i]);
-                p.text(
-                    r.left_bottom() + vec2(7., -6.),
-                    egui::Align2::LEFT_BOTTOM,
-                    if s.list.pin == Some(i) {
-                        format!("Pinned · {label}")
-                    } else {
-                        label.to_string()
-                    },
-                    egui::FontId::proportional(13.),
-                    if front { accent() } else { C::LIGHT_GRAY },
-                );
-                if let Some(Err(e)) = s.images.get(&i) {
-                    hit.on_hover_text(e);
-                }
-            }
-        });
+        let current = s.list.current();
+        let stars = self.org.mark(&s.paths[current]).map_or(0, |m| m.stars);
+        let (exit, apply, rating) = review_frame(s, ctx, &self.store, self.org.ready, stars);
         if let Some(stars) = rating {
-            let path = &s.paths[s.list.current()];
+            let path = &s.paths[current];
             let mut mark = self.org.mark(path).cloned().unwrap_or_default();
             mark.stars = stars;
             mark.mask |= 1;
             self.org.save(path, Some(mark), true);
-        }
-        if let Some(j) = target {
-            if j != s.list.cursor {
-                let n = s.list.included.len();
-                let forward = (j + n - s.list.cursor) % n;
-                if s.carousel && n > 2 && (forward == 1 || forward == n - 1) {
-                    s.motion = Some((now, if forward == 1 { 1 } else { -1 }))
-                }
-                s.list.cursor = j;
-                ctx.request_repaint();
-            }
-        } else if step != 0 && s.list.included.len() > 1 {
-            if s.carousel && s.list.included.len() > 2 {
-                s.motion = Some((now, step))
-            }
-            s.list.step(step as isize);
-            ctx.request_repaint();
-        }
-        if restore {
-            s.list.restore();
-            ctx.request_repaint()
-        } else if hide {
-            s.list.exclude();
-            ctx.request_repaint()
         }
         if exit || apply {
             let s = self.desk.compare.survey.take().unwrap();
@@ -529,6 +254,402 @@ impl Browser {
             ctx.request_repaint()
         }
         true
+    }
+}
+
+fn review_frame(
+    s: &mut Survey,
+    ctx: &egui::Context,
+    store: &speed::Store,
+    ready: bool,
+    stars: u8,
+) -> (bool, bool, Option<u8>) {
+    let key = |k| ctx.input(|i| i.key_pressed(k));
+    use egui::Key;
+    let mut exit = key(Key::Escape);
+    let mut apply = key(Key::Enter);
+    let mut hide = key(Key::Delete);
+    let mut restore = key(Key::Backspace);
+    let mut step = i32::from(key(Key::ArrowRight)) - i32::from(key(Key::ArrowLeft));
+    let mut pin = key(Key::P);
+    let mut toggle = key(Key::Space);
+    let mut target = None;
+    let mut rating = None;
+    let now = ctx.input(|i| i.time);
+    egui::CentralPanel::default().show(ctx, |ui| {
+        if key(Key::G) {
+            s.carousel = !s.carousel
+        }
+        let current = s.list.current();
+        let count = s.list.included.len();
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Review");
+            ui.selectable_value(&mut s.carousel, true, "Carousel");
+            ui.selectable_value(&mut s.carousel, false, "Survey")
+                .on_hover_text("G  ·  Switch layout");
+            ui.separator();
+            if ui
+                .button("‹")
+                .on_hover_text("Previous  ·  Left arrow")
+                .clicked()
+            {
+                step = -1
+            }
+            ui.label(format!("{} / {}", s.list.cursor + 1, count));
+            if ui
+                .button("›")
+                .on_hover_text("Next  ·  Right arrow")
+                .clicked()
+            {
+                step = 1
+            }
+            pin |= ui
+                .selectable_label(s.list.pin == Some(current), "Pin")
+                .on_hover_text("P  ·  Protect this photo and keep it in the carousel")
+                .clicked();
+            hide |= ui
+                .add_enabled(
+                    count > 1 && s.list.pin != Some(current),
+                    egui::Button::new("Hide"),
+                )
+                .on_hover_text("Hide only from this review  ·  Delete")
+                .clicked();
+            restore |= ui
+                .add_enabled(
+                    !s.list.removed.is_empty(),
+                    egui::Button::new("Restore last"),
+                )
+                .on_hover_text("Backspace")
+                .clicked();
+            apply |= ui
+                .button(format!("Select {count} finalists"))
+                .on_hover_text("Return to Browse with these photos selected  ·  Enter")
+                .clicked();
+            exit |= ui
+                .button("Cancel")
+                .on_hover_text("Keep the original selection  ·  Esc")
+                .clicked();
+        });
+        ui.horizontal_wrapped(|ui| {
+            toggle |= ui
+                .selectable_label(s.lenses.active(current), "Loupe")
+                .on_hover_text("Click the photo or press Space")
+                .clicked();
+            s.lenses.controls(ui);
+            ui.separator();
+
+            ui.add_enabled_ui(ready, |ui| {
+                for (n, k) in [
+                    Key::Num0,
+                    Key::Num1,
+                    Key::Num2,
+                    Key::Num3,
+                    Key::Num4,
+                    Key::Num5,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let icon = if n == 0 {
+                        "×"
+                    } else if n <= stars as usize {
+                        "★"
+                    } else {
+                        "☆"
+                    };
+                    if ui
+                        .small_button(icon)
+                        .on_hover_text(format!("Rate this photo only  ·  {n}"))
+                        .clicked()
+                        || ready && key(k)
+                    {
+                        rating = Some(n as u8)
+                    }
+                }
+            });
+            if !s.lenses.active(current) {
+                ui.weak(if s.carousel {
+                    "Drag to turn  ·  ↓ to hide  ·  Click for detail"
+                } else {
+                    "Click for detail  ·  G for carousel"
+                });
+            }
+        });
+        if toggle {
+            s.lenses.toggle(current, Vec2::splat(0.5))
+        }
+        if pin {
+            s.list.pin = (s.list.pin != Some(current)).then_some(current)
+        }
+        let area = ui.available_rect_before_wrap().shrink(4.);
+        if area.width() < 32. || area.height() < 32. {
+            return;
+        }
+        let slots = s.list.slots(s.carousel, area.width() > 840.);
+        let visible: Vec<_> = slots.iter().map(|&(j, _)| s.list.included[j]).collect();
+        s.load(ctx, &visible, store);
+        if s.carousel {
+            hide |= key(Key::ArrowDown);
+            restore |= key(Key::ArrowUp);
+        } else {
+            let cols = columns(slots.len(), area);
+            if key(Key::ArrowDown) {
+                target = Some((s.list.cursor + cols).min(count - 1))
+            }
+            if key(Key::ArrowUp) {
+                target = Some(s.list.cursor.saturating_sub(cols))
+            }
+        }
+        let shift = if let Some((at, direction)) = s.motion
+            && s.carousel
+            && now - at < 0.145
+        {
+            ctx.request_repaint();
+            (1. - ((now - at) / 0.145).clamp(0., 1.) as f32).powi(2) * direction as f32
+        } else {
+            s.motion = None;
+            0.
+        };
+        for &(j, slot) in slots.iter().rev() {
+            let i = s.list.included[j];
+            let front = i == current;
+            let r = frame(area, slot, slots.len(), s.carousel, shift);
+            if r.width() < 20. || r.height() < 38. {
+                continue;
+            }
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(egui::Id::new(("test-review-card", i)), r));
+            let p = ui.painter_at(r);
+            p.rect_filled(r, 5., C::from_gray(22));
+            let mut photo = r.shrink(4.);
+            photo.max.y -= 24.;
+            let mut image = None;
+            if let Some(Ok(preview)) = s.images.get_mut(&i) {
+                let t = preview.get();
+                let dim = t.size_vec2();
+                let size = dim * (photo.width() / dim.x).min(photo.height() / dim.y);
+                let rect = Rect::from_center_size(photo.center(), size);
+                #[cfg(test)]
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(("test-review-photo", i)), rect));
+                p.image(
+                    t.id(),
+                    rect,
+                    Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
+                    C::WHITE,
+                );
+                image = Some(rect);
+            } else {
+                p.text(
+                    photo.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if s.images.contains_key(&i) {
+                        "Unavailable"
+                    } else {
+                        "Loading…"
+                    },
+                    egui::FontId::default(),
+                    muted(),
+                );
+            }
+            let hit = ui.interact(
+                r,
+                ui.id().with(("review-card", i)),
+                egui::Sense::click_and_drag(),
+            );
+            if hit.clicked() {
+                target = Some(j);
+                if (front || !s.carousel)
+                    && let Some(rect) = image
+                    && let Some(at) = hit.interact_pointer_pos()
+                    && rect.contains(at)
+                {
+                    s.lenses.toggle(i, (at - rect.min) / rect.size());
+                }
+            }
+            if hit.drag_started() {
+                ui.data_mut(|d| d.remove::<Vec2>(hit.id));
+            }
+            if hit.drag_stopped()
+                && s.carousel
+                && let Some(delta) = ctx
+                    .input(|i| {
+                        i.pointer
+                            .press_origin()
+                            .zip(i.pointer.latest_pos())
+                            .map(|(a, b)| b - a)
+                    })
+                    .or_else(|| ui.data(|d| d.get_temp::<Vec2>(hit.id)))
+            {
+                if delta.y > 64. && delta.y > delta.x.abs() {
+                    target = Some(j);
+                    hide = true
+                } else if delta.x.abs() > 42. {
+                    step = if delta.x > 0. { -1 } else { 1 }
+                }
+            }
+            if hit.dragged()
+                && let Some(delta) = ctx.input(|i| {
+                    i.pointer
+                        .press_origin()
+                        .zip(i.pointer.latest_pos())
+                        .map(|(a, b)| b - a)
+                })
+            {
+                ui.data_mut(|d| d.insert_temp(hit.id, delta));
+            }
+            if let Some(rect) = image {
+                s.lenses.draw(ui, i, &s.paths[i], rect, store)
+            }
+            if front || s.list.pin == Some(i) {
+                p.rect_stroke(
+                    r,
+                    5.,
+                    (if front { 2. } else { 1. }, accent()),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let label = name(&s.paths[i]);
+            p.text(
+                r.left_bottom() + vec2(7., -6.),
+                egui::Align2::LEFT_BOTTOM,
+                if s.list.pin == Some(i) {
+                    format!("Pinned · {label}")
+                } else {
+                    label.to_string()
+                },
+                egui::FontId::proportional(13.),
+                if front { accent() } else { C::LIGHT_GRAY },
+            );
+            if let Some(Err(e)) = s.images.get(&i) {
+                hit.on_hover_text(e);
+            }
+        }
+    });
+    if let Some(j) = target {
+        if j != s.list.cursor {
+            let n = s.list.included.len();
+            let forward = (j + n - s.list.cursor) % n;
+            if s.carousel && n > 2 && (forward == 1 || forward == n - 1) {
+                s.motion = Some((now, if forward == 1 { 1 } else { -1 }))
+            }
+            s.list.cursor = j;
+            ctx.request_repaint();
+        }
+    } else if step != 0 && s.list.included.len() > 1 {
+        if s.carousel && s.list.included.len() > 2 {
+            s.motion = Some((now, step))
+        }
+        s.list.step(step as isize);
+        ctx.request_repaint();
+    }
+    if restore {
+        s.list.restore();
+        ctx.request_repaint()
+    } else if hide {
+        s.list.exclude();
+        ctx.request_repaint()
+    }
+    (exit, apply, rating)
+}
+
+#[test]
+fn carousel_pointer_and_keyboard_review_on_laptop() {
+    use egui::{Event, Key, PointerButton};
+    for size in [vec2(910., 512.), vec2(1366., 768.), vec2(1920., 1080.)] {
+        let ctx = egui::Context::default();
+        let store = speed::Store::new();
+        let mut s = Survey::default();
+        s.list.included = (0..5).collect();
+        s.paths = (0..5)
+            .map(|i| PathBuf::from(format!("fixture-{i}.jpg")))
+            .collect();
+        s.carousel = true;
+        for i in 0..5 {
+            let img = egui::ColorImage::from_rgb([60, 40], &[100; 7200]);
+            s.images
+                .insert(i, Ok(colour::Preview::new(&ctx, "fixture", img)));
+        }
+        let mut clock = 0.;
+        let mut run = |s: &mut Survey, events: Vec<Event>| {
+            clock += 0.2;
+            let mut answer = Default::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    events,
+                    time: Some(clock),
+                    ..Default::default()
+                },
+                |ctx| {
+                    answer = review_frame(s, ctx, &store, true, 0);
+                },
+            );
+            answer
+        };
+        let at = |i: usize| {
+            ctx.data(|d| {
+                d.get_temp::<Rect>(egui::Id::new(("test-review-photo", i)))
+                    .unwrap()
+                    .center()
+            })
+        };
+        let pointer = |pos, pressed| {
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]
+        };
+        let key = |key| {
+            [true, false]
+                .into_iter()
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                })
+                .collect::<Vec<_>>()
+        };
+        run(&mut s, vec![]);
+        let side = at(1);
+        run(&mut s, pointer(side, true));
+        run(&mut s, pointer(side, false));
+        assert_eq!(s.list.current(), 1);
+        run(&mut s, vec![]);
+        run(&mut s, vec![]);
+        let front = at(1);
+        run(&mut s, pointer(front, true));
+        run(&mut s, vec![Event::PointerMoved(front - vec2(100., 0.))]);
+        run(&mut s, pointer(front - vec2(100., 0.), false));
+        assert_eq!(s.list.current(), 2);
+        run(&mut s, key(Key::ArrowDown));
+        assert_eq!(s.list.included, vec![0, 1, 3, 4]);
+        run(&mut s, key(Key::ArrowUp));
+        // The hidden card's texture was evicted. Supply it again as the
+        // foreground decoder would, without relying on a camera fixture.
+        let img = egui::ColorImage::from_rgb([60, 40], &[100; 7200]);
+        s.images
+            .insert(2, Ok(colour::Preview::new(&ctx, "fixture", img)));
+        assert_eq!(s.list.current(), 2);
+        run(&mut s, key(Key::G));
+        assert!(!s.carousel);
+        for i in [2, 3] {
+            run(&mut s, vec![]);
+            let pos = at(i);
+            run(&mut s, pointer(pos, true));
+            run(&mut s, pointer(pos, false));
+            assert!(s.lenses.active(i));
+        }
+        assert!(s.lenses.active(2));
+        assert_eq!(run(&mut s, key(Key::Num4)).2, Some(4));
+        assert!(run(&mut s, key(Key::Enter)).1);
+        assert!(run(&mut s, key(Key::Escape)).0);
     }
 }
 

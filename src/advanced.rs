@@ -876,6 +876,7 @@ pub struct Controls {
     drawing: bool,
     erase: bool,
     painting: bool,
+    mask_press: Option<egui::Pos2>,
     knot: Option<usize>,
 }
 impl Controls {
@@ -931,6 +932,7 @@ impl Controls {
         true
     }
     pub fn cancel_drag(&mut self) {
+        self.mask_press = None;
         self.gradient = None;
         self.redraw_gradient = None;
         self.target_start = None;
@@ -946,6 +948,7 @@ impl Controls {
         self.dust && self.section == 5
     }
     pub fn stop(&mut self) {
+        self.mask_press = None;
         self.matte = None;
         self.mask_base = None;
         self.gradient = None;
@@ -2540,20 +2543,45 @@ pub fn canvas(
         crate::guidance::first_use(ui.ctx(), "Gradient", response.rect);
     }
     let touch = ui.input(|i| i.any_touches());
-    if down
-        || response.clicked()
-        || ((gradient || m.kind == Kind::Portrait) && response.drag_stopped())
+    // egui clears press_origin on release. A quick stroke may also arrive
+    // entirely inside one frame and never raise drag_started/drag_stopped.
+    // Respect canvas ownership and use the actual release, not a later hover.
+    let (press, release, pointer, focused) = ui.input(|input| {
+        let mut press = None;
+        let mut release = None;
+        for event in &input.events {
+            if let egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                ..
+            } = event
+            {
+                if *pressed {
+                    press = Some(*pos);
+                    release = None;
+                } else {
+                    release = Some(*pos);
+                }
+            }
+        }
+        (press, release, input.pointer.interact_pos(), input.focused)
+    });
+    let quick = press.is_some() && release.is_some() && response.hovered();
+    if !focused {
+        s.cancel_drag();
+    } else if let Some(at) = press {
+        s.mask_press = ((down || quick || response.clicked())
+            && response.rect.contains(at)
+            && (gradient || image.contains(at)))
+        .then_some(at);
+    }
+    let fresh = press.is_some();
+    let released = release.is_some() && !response.clicked();
+    if (down || release.is_some())
+        && let Some(start) = s.mask_press
     {
-        let (origin, pos, fresh) = ui.input(|i| {
-            (
-                i.pointer.press_origin(),
-                i.pointer.interact_pos(),
-                i.pointer.primary_pressed(),
-            )
-        });
-        if let Some(end) = pos
-            && let Some(start) = origin.or(pos).filter(|p| gradient || image.contains(*p))
-        {
+        if let Some(end) = release.or(pointer) {
             let p = pack(sensor(image.clamp(end)));
             if s.loupe
                 && down
@@ -2570,7 +2598,7 @@ pub fn canvas(
                         sensor(start),
                         point(p),
                         response.clicked(),
-                        response.drag_stopped(),
+                        released,
                     )
                 })
             {
@@ -2652,7 +2680,7 @@ pub fn canvas(
                 if s.painting {
                     m.append_point(p, 0)
                 }
-            } else if m.spatial() && (down || (gradient && s.gradient.is_some())) {
+            } else if m.spatial() && (down || released) {
                 let id = r.advanced.layer_refs().nth(s.mask).unwrap().0;
                 let (drag, active, _) = s.gradient.get_or_insert_with(|| {
                     (
@@ -2671,7 +2699,7 @@ pub fn canvas(
                         Box::new(*m),
                     )
                 });
-                if id == *active && (!gradient || response.dragged() || response.drag_stopped()) {
+                if id == *active && (!gradient || response.dragged() || released) {
                     drag.update(
                         m,
                         if gradient { sensor(end) } else { point(p) },
@@ -2723,6 +2751,7 @@ pub fn canvas(
         }
     }
     if !down {
+        s.mask_press = None;
         s.painting = false;
         s.gradient = None;
     }

@@ -751,10 +751,6 @@ impl Browser {
                 let prime = editor.browser_preview(self.store.edge);
                 self.copied = editor.copied.take();
                 self.editor = None;
-                self.editor_return(ctx, saved);
-                if quit {
-                    self.close_window(ctx);
-                }
                 if saved {
                     self.update_saved(&changed);
                     self.remember_developed(&target);
@@ -810,6 +806,12 @@ impl Browser {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     }
+                }
+                // Workflow snapshots the active recipe and selection on entry.
+                // Finish updating Browse and the saved edit cache first.
+                self.editor_return(ctx, saved, &target);
+                if quit {
+                    self.close_window(ctx);
                 }
                 ctx.request_repaint();
             } else if self.smoke && std::env::var_os("GRAINSTRIDE_RAW_TEST").is_some() {

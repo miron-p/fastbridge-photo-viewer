@@ -6,7 +6,7 @@ use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read,
+    io::{Read, Seek, Write},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -148,22 +148,92 @@ fn jpeg(image: &image::DynamicImage, q: u8) -> Result<Vec<u8>> {
     enc.encode_image(&image.to_rgb8()).map_err(err)?;
     Ok(bytes)
 }
-fn store_asset(path: &Path, bytes: &[u8]) -> Result<()> {
-    if path.try_exists().map_err(err)? {
-        if fingerprint(path)? != hash(bytes) {
-            return Err("A proof asset was changed externally. Choose a new empty folder.".into());
+// Keep new derivatives outside the site until every photo has rendered.
+// One private sequential spool bounds memory regardless of gallery size.
+#[derive(Default)]
+struct PendingAssets {
+    spool: Option<fs::File>,
+    entries: Vec<(PathBuf, usize, u64)>,
+    installed: Vec<(PathBuf, u64)>,
+}
+impl PendingAssets {
+    fn open_spool() -> Result<fs::File> {
+        let path = std::env::temp_dir().join(format!(
+            "fastbridge-proof-{}-{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(err)?
+                .as_nanos()
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE,
+        );
+        let file = options.open(&path).map_err(err)?;
+        #[cfg(unix)]
+        fs::remove_file(path).map_err(err)?;
+        Ok(file)
+    }
+    fn add(&mut self, path: PathBuf, bytes: &[u8], digest: u64) -> Result<()> {
+        if path.try_exists().map_err(err)? {
+            if fingerprint(&path)? != digest {
+                return Err(
+                    "A proof asset was changed externally. Choose a new empty folder.".into(),
+                );
+            }
+            return Ok(());
         }
-    } else {
-        stage(path, bytes, None)?;
-        if fingerprint(path)? != hash(bytes) {
-            return Err("Proof asset did not verify".into());
+        if self.spool.is_none() {
+            self.spool = Some(Self::open_spool()?);
+        }
+        self.spool.as_mut().unwrap().write_all(bytes).map_err(err)?;
+        self.entries.push((path, bytes.len(), digest));
+        Ok(())
+    }
+    fn install(&mut self, token: &speed::Cancel) -> Result<()> {
+        let Some(mut file) = self.spool.take() else {
+            return Ok(());
+        };
+        file.rewind().map_err(err)?;
+        let mut bytes = Vec::new();
+        for (path, len, digest) in self.entries.drain(..) {
+            if speed::cancelled(token) {
+                return Err("Cancelled · Existing proof unchanged".into());
+            }
+            bytes.resize(len, 0);
+            file.read_exact(&mut bytes).map_err(err)?;
+            if hash(&bytes) != digest {
+                return Err("Staged proof asset did not verify".into());
+            }
+            stage(&path, &bytes, None)?;
+            self.installed.push((path.clone(), digest));
+            if fingerprint(&path)? != digest {
+                return Err("Proof asset did not verify".into());
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for PendingAssets {
+    fn drop(&mut self) {
+        // Only roll back files created by this transaction and still unchanged.
+        for (path, digest) in &self.installed {
+            if fingerprint(path) == Ok(*digest) {
+                let _ = fs::remove_file(path);
+            }
         }
     }
-    Ok(())
 }
 fn render(
     item: &Item,
     dir: &Path,
+    pending: &mut PendingAssets,
     key: &str,
     old: Option<&Asset>,
     cancel: &speed::Cancel,
@@ -188,8 +258,8 @@ fn render(
         preview: hash(&preview),
     };
     let [a, b] = asset.filenames(key);
-    store_asset(&dir.join(a), &thumb)?;
-    store_asset(&dir.join(b), &preview)?;
+    pending.add(dir.join(a), &thumb, asset.thumb)?;
+    pending.add(dir.join(b), &preview, asset.preview)?;
     Ok((asset, false))
 }
 struct Report {
@@ -238,6 +308,7 @@ fn build(
     let mut thumbs = Vec::new();
     let mut photos = BTreeMap::new();
     let mut reused = 0;
+    let mut pending = PendingAssets::default();
     for item in &p.items {
         if speed::cancelled(token) {
             return Err("Cancelled · Existing proof unchanged".into());
@@ -254,8 +325,15 @@ fn build(
             return Err("Cancelled · Existing proof unchanged".into());
         }
         let key = id(item.id);
-        let (asset, hit) = render(item, dir, &key, old.and_then(|s| s.photos.get(&key)), token)
-            .map_err(|e| format!("{key} · {e}"))?;
+        let (asset, hit) = render(
+            item,
+            dir,
+            &mut pending,
+            &key,
+            old.and_then(|s| s.photos.get(&key)),
+            token,
+        )
+        .map_err(|e| format!("{key} · {e}"))?;
         reused += usize::from(hit);
         let [thumb, preview] = asset.filenames(&key);
         thumbs.push(json!({"id":key,"thumb":thumb,"preview":preview,"full":""}));
@@ -264,12 +342,14 @@ fn build(
     }
     let html = p.web.html(thumbs, view);
     let digest = hash(html.as_bytes());
+    pending.install(token)?;
     if speed::cancelled(token) {
         return Err("Cancelled · Existing proof unchanged".into());
     }
     if old.map(|s| s.index) != Some(digest) {
         stage(&index, html.as_bytes(), old.map(|s| s.index))?;
     }
+    pending.installed.clear();
     Ok(Report {
         site: Site {
             dir: dir.to_owned(),
@@ -495,6 +575,85 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_render_failure_allows_first_build_retry_and_preserves_existing_proofs() {
+        let lab = super::super::tests::Lab::new();
+        let dir = lab.0.join("gallery");
+        fs::create_dir(&dir).unwrap();
+        let a = lab.0.join("a.jpg");
+        let b = lab.0.join("b.jpg");
+        let frame = image::RgbImage::from_pixel(120, 80, image::Rgb([27, 90, 120]));
+        frame.save(&a).unwrap();
+        fs::write(&b, b"broken jpeg").unwrap();
+        let mut p = Project::default();
+        p.web.id = "b".repeat(32);
+        p.include(vec![a.clone(), b.clone()], false);
+        let mut w = Workspace::default();
+        views::apply(&mut w, 3, "");
+        let run = |project: &Project, count: &AtomicUsize| {
+            build(project, &dir, &Default::default(), count, w.view)
+        };
+        let snapshot = || {
+            fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| {
+                    let e = entry.unwrap();
+                    (e.file_name(), fs::read(e.path()).unwrap())
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let count = AtomicUsize::default();
+        assert!(run(&p, &count).is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert!(snapshot().is_empty());
+        frame.save(&b).unwrap();
+        let first = run(&p, &AtomicUsize::default()).unwrap();
+        p.web.sites.push(first.site);
+        fs::write(dir.join("unrelated.txt"), b"keep").unwrap();
+        let before = snapshot();
+        image::RgbImage::from_pixel(150, 90, image::Rgb([220, 100, 100]))
+            .save(&a)
+            .unwrap();
+        fs::write(&b, b"broken jpeg").unwrap();
+        let count = AtomicUsize::default();
+        assert!(run(&p, &count).is_err());
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(snapshot(), before);
+        frame.save(&b).unwrap();
+        let report = run(&p, &AtomicUsize::default()).unwrap();
+        assert_ne!(report.site.index, p.web.sites[0].index);
+        let refreshed = snapshot();
+        for (name, bytes) in before {
+            if name != "index.html" {
+                assert_eq!(refreshed[&name], bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn interrupted_proof_install_only_rolls_back_its_own_unchanged_files() {
+        let lab = super::super::tests::Lab::new();
+        let a = lab.0.join("a.jpg");
+        let b = lab.0.join("b.jpg");
+        let c = lab.0.join("c.jpg");
+        {
+            let mut pending = PendingAssets::default();
+            for path in [&a, &b, &c] {
+                pending
+                    .add(path.clone(), b"preview", hash(b"preview"))
+                    .unwrap();
+                assert!(!path.exists());
+            }
+            fs::write(&c, b"other job").unwrap();
+            assert!(pending.install(&Default::default()).is_err());
+            assert!(a.exists() && b.exists());
+            fs::write(&b, b"external edit").unwrap();
+        }
+        assert!(!a.exists());
+        assert_eq!(fs::read(b).unwrap(), b"external edit");
+        assert_eq!(fs::read(c).unwrap(), b"other job");
+    }
+
     #[test]
     fn public_folders_exclude_private_projects_and_separate_jpeg_jobs() {
         let lab = super::super::tests::Lab::new();

@@ -33,7 +33,9 @@ Open several selected photos, then open **Sync** on the active image. Choose **C
 
 ## Review and shortcuts
 
-- **View → Survey selection** opens 2–24 selected photos. Arrow keys move the highlight. Delete hides a candidate from Survey only. Backspace restores the last hidden photo. Pin protects one candidate. Escape cancels. **Select finalists** replaces the browser selection without deleting or rating photos.
+- Select two or more photos and press **Ctrl+B** or choose **View → Review Mode**. Click a side photo, drag horizontally or use Left and Right to turn the carousel. Press **G** to switch between Carousel and Survey. **View → Survey selection** starts in the grid, with up to nine photos on each page. Left and Right continue across pages.
+- Click the front image or press **Space** to inspect native detail. In Survey, click two images to compare two loupes. Drag to move a loupe, choose **Link pan** to move both and use the zoom buttons for 100%, 200% or 400%. Moving off the visible page closes that photo’s loupe.
+- **P** pins one candidate. **Delete** hides the current candidate only in Review. **Backspace** restores it. In Carousel, Down hides and Up restores. **Enter** selects the finalists in Browse. **Esc** cancels the shortlist. Ratings made with 0–5 apply immediately to the foreground photo and survive cancellation.
 - **View → Paint keywords** lets you drag over thumbnails. Choose Add or Remove. Commas separate keywords. Each gesture has one organizing undo. Done exits the tool. As with other organizing edits, publish metadata separately if needed.
 - **View & adjust** in the editor provides a touch toggle and surround colours. Hold E, S or T and drag on the image for exposure, shadows or temperature. Hold Shift to fine-tune. D cycles normal, dim, black and neutral grey. Click the surround or press Escape to return. The image pixels are unchanged by dimming.
 - Camera Raw preferences provide overlay colour and initial pen pressure. Check [detail and masking](DETAIL-1.9.md), [versions, references and exposure matching](VERSIONS-1.9.md) and [client galleries](GALLERIES-1.9.md) for the other workflows.

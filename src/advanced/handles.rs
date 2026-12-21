@@ -464,6 +464,104 @@ mod tests {
         let h = handles(&m, &projection, image).unwrap()[3];
         assert!(h.distance(pos2(150., 250.)) < 0.1);
     }
+    fn simulate(kind: Kind, quick: bool, cancel: bool) -> Mask {
+        let ctx = egui::Context::default();
+        let mut r = Recipe::default();
+        r.advanced.masks[0].kind = kind;
+        let source = Linear::new(400, 400);
+        let mut c = Controls {
+            drawing: true,
+            section: 4,
+            overlay: 2,
+            mask_id: 1,
+            ..Default::default()
+        };
+        let image = Rect::from_min_size(pos2(150., 100.), vec2(400., 400.));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let frame = |events: Vec<egui::Event>, r: &mut Recipe, c: &mut Controls| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(700., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (_, response) = ui.allocate_exact_size(
+                            ui.available_size(),
+                            egui::Sense::click_and_drag(),
+                        );
+                        canvas(ui, &response, image, r, c, [400, 400], Some(&source));
+                    });
+                },
+            );
+        };
+
+        let a = pos2(230., 180.);
+        let mid = pos2(350., 300.);
+        let end = pos2(470., 420.);
+        frame(vec![egui::Event::PointerMoved(a)], &mut r, &mut c);
+        if quick {
+            frame(
+                vec![
+                    button(a, true),
+                    egui::Event::PointerMoved(end),
+                    button(end, false),
+                ],
+                &mut r,
+                &mut c,
+            );
+        } else {
+            frame(vec![button(a, true)], &mut r, &mut c);
+            frame(vec![egui::Event::PointerMoved(mid)], &mut r, &mut c);
+            if cancel {
+                c.cancel_drag();
+            }
+            frame(
+                vec![
+                    egui::Event::PointerMoved(end),
+                    button(end, false),
+                    egui::Event::PointerMoved(mid),
+                ],
+                &mut r,
+                &mut c,
+            );
+        }
+        assert!(c.mask_press.is_none() && !c.painting && c.gradient.is_none());
+        r.advanced.masks[0]
+    }
+    #[test]
+    fn canvas_records_release_and_preserves_initial_anchor() {
+        for kind in [
+            Kind::Foreground,
+            Kind::Lasso,
+            Kind::Brush,
+            Kind::Eye,
+            Kind::Radial,
+        ] {
+            for quick in [false, true] {
+                let m = simulate(kind, quick, false);
+                assert!(m.count >= 2, "{kind:?} quick={quick}");
+                assert!(
+                    (m.anchor(0) - Vec2::splat(0.2)).length() < 0.0001,
+                    "{kind:?} quick={quick}"
+                );
+                let last = point(m.points[m.count as usize - 1]);
+                assert!(
+                    (last - Vec2::splat(0.8)).length() < 0.0001,
+                    "{kind:?} quick={quick} last={last:?}"
+                );
+            }
+        }
+        let m = simulate(Kind::Brush, false, true);
+        let last = point(m.points[m.count as usize - 1]);
+        assert!((last - Vec2::splat(0.5)).length() < 0.0001);
+    }
     #[test]
     fn canvas_captures_margin_release_and_escape_restores() {
         let ctx = egui::Context::default();
