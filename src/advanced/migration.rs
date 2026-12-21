@@ -27,8 +27,8 @@ pub(crate) fn gradients(a: &mut Advanced, layers: &[Gradient]) {
         m.saturation = g.saturation;
         m.light = g.light;
         m.count = 2;
-        for (dest, [x, y]) in m.points.iter_mut().zip(g.points) {
-            *dest = super::pack(super::vec2(x, y));
+        for (i, [x, y]) in g.points.into_iter().enumerate() {
+            m.set_anchor(i, super::vec2(x, y));
         }
     }
 }

@@ -44,6 +44,7 @@ enum Action {
     New,
     Add,
     Subtract,
+    Intersect,
     Up,
     Down,
     Duplicate,
@@ -55,7 +56,7 @@ fn allowed(rows: &[Row], i: usize, action: Action) -> bool {
     let root = i == g.start;
     match action {
         Action::New => rows.len() < MAX_LAYERS,
-        Action::Add | Action::Subtract => {
+        Action::Add | Action::Subtract | Action::Intersect => {
             rows.len() < MAX_LAYERS && rows[g.start].1.kind != Kind::Off
         }
         Action::Up => {
@@ -87,12 +88,14 @@ fn apply(rows: &mut Vec<Row>, i: usize, action: Action, mut fresh: impl FnMut() 
     let root = i == g.start;
     let unit = if root { g.clone() } else { i..i + 1 };
     match action {
-        Action::New | Action::Add | Action::Subtract => {
-            let component = matches!(action, Action::Add | Action::Subtract);
+        Action::New | Action::Add | Action::Subtract | Action::Intersect => {
+            let component = matches!(action, Action::Add | Action::Subtract | Action::Intersect);
             let item = Mask {
                 locked: true,
                 kind: Kind::Brush,
-                operation: if matches!(action, Action::Subtract) {
+                operation: if matches!(action, Action::Intersect) {
+                    3
+                } else if matches!(action, Action::Subtract) {
                     2
                 } else {
                     u8::from(component)
@@ -218,6 +221,11 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                     Action::Subtract,
                     "Subtract",
                     "Exclude a shape from this adjustment",
+                ),
+                (
+                    Action::Intersect,
+                    "Intersect",
+                    "Keep only the overlap with a new shape or range",
                 ),
             ] {
                 if ui
@@ -453,8 +461,17 @@ mod tests {
         assert_eq!(rows[2], row(10, 1));
         assert_eq!(apply(&mut rows, 1, Action::New, || 11), 3);
         assert_eq!(rows[3], row(11, 0));
+        assert_eq!(apply(&mut rows, 0, Action::Intersect, || 12), 3);
+        assert_eq!(rows[3], row(12, 3));
+        assert_eq!(apply(&mut rows, 3, Action::Add, || 13), 4);
+        assert_eq!(rows[4], row(13, 1));
         let full: Vec<_> = (0..MAX_LAYERS).map(|i| row(7 + i as u64, 0)).collect();
-        for action in [Action::Add, Action::New, Action::Duplicate] {
+        for action in [
+            Action::Add,
+            Action::Intersect,
+            Action::New,
+            Action::Duplicate,
+        ] {
             assert!(!allowed(&full, 0, action));
         }
     }

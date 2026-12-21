@@ -979,7 +979,12 @@ impl develop::Editor {
         if !ctx.wants_keyboard_input() && !self.exporting && !modal {
             ctx.input(|i| {
                 if i.key_pressed(Key::Escape) {
-                    if self.state.quick.escape(&mut self.recipe) {
+                    if self.state.advanced_ui.rollback_gradient(&mut self.recipe) {
+                        if self.state.dragging && self.state.undo.last() == Some(&self.recipe) {
+                            self.state.undo.pop();
+                        }
+                        self.state.dragging = false;
+                    } else if self.state.quick.escape(&mut self.recipe) {
                     } else if self.state.picker
                         || self.state.sampler
                         || self.state.loupe

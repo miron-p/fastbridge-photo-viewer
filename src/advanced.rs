@@ -134,6 +134,8 @@ struct Mask {
     )]
     starts: [i8; brush::VERTICES],
     edge: [u16; brush::CAPACITY],
+    #[serde(skip_serializing_if = "handles::zero")]
+    offset_v1: [[i8; 2]; 2],
     axis: u8,
     light: [i8; 5],
     #[serde(
@@ -164,6 +166,7 @@ impl Default for Mask {
             count: 0,
             starts: [0; brush::VERTICES],
             edge: [0; brush::CAPACITY],
+            offset_v1: [[0; 2]; 2],
             axis: 100,
             light: [0; 5],
             points: [[0; 2]; brush::VERTICES],
@@ -229,6 +232,10 @@ pub fn valid(a: &Advanced) -> bool {
                 return false;
             }
             m.count as usize <= m.points.len()
+                && (handles::zero(&m.offset_v1)
+                    || (matches!(m.kind, Kind::Linear | Kind::Radial)
+                        && m.count == 2
+                        && m.offset_v1.iter().flatten().all(|v| v.unsigned_abs() <= 8)))
                 && m.starts.iter().all(|v| v.unsigned_abs() <= 50)
                 && m.strokes() <= brush::CAPACITY
                 && m.light.iter().all(|v| v.unsigned_abs() <= 100)
@@ -404,8 +411,8 @@ impl Mask {
         )
     }
     fn weight(&self, p: Vec2, aspect: Vec2, c: [f32; 3]) -> f32 {
-        let a = point(self.points[0]) * aspect;
-        let d = point(self.points[1]) * aspect - a;
+        let a = self.anchor(0) * aspect;
+        let d = self.anchor(1) * aspect - a;
         let rel = p * aspect - a;
         let soft = self.feather as f32 * 0.01;
         if self.spatial() && (self.count == 0 || (self.kind != Kind::Brush && d.length_sq() < 1e-8))
@@ -813,7 +820,8 @@ pub struct Controls {
     guide: usize,
     loupe: bool,
     edge_aware: bool,
-    gradient: Option<handles::Drag>,
+    redraw_gradient: Option<u64>,
+    gradient: Option<(handles::Drag, u64, Box<Mask>)>,
     mask_base: Option<Box<(usize, Recipe, Linear)>>,
     sampled: Option<usize>,
     section: usize,
@@ -837,8 +845,20 @@ impl Controls {
         self.split = false;
         self.knot = None;
     }
+    pub(crate) fn rollback_gradient(&mut self, r: &mut Recipe) -> bool {
+        let Some((_, id, before)) = self.gradient.take() else {
+            return false;
+        };
+        let index = r.advanced.layer_refs().position(|(key, _)| key == id);
+        if let Some(i) = index {
+            *r.advanced.mask_mut(i) = *before;
+        }
+        self.stop();
+        true
+    }
     pub fn cancel_drag(&mut self) {
         self.gradient = None;
+        self.redraw_gradient = None;
         self.target_start = None;
         self.spot_origin = None;
         self.source_drag = None;
@@ -855,6 +875,7 @@ impl Controls {
         self.matte = None;
         self.mask_base = None;
         self.gradient = None;
+        self.redraw_gradient = None;
         self.target_start = None;
         self.spot_origin = None;
         self.edit_source = false;
@@ -1674,6 +1695,7 @@ pub fn ui(
                             m.center = if kind == Kind::Color { 0 } else { 50 };
                             m.count = 0;
                             m.points.fill([0; 2]);
+                            m.offset_v1 = Default::default();
                             m.starts.fill(0);
                             m.edge.fill(0);
                             s.erase = false;
@@ -1705,6 +1727,7 @@ pub fn ui(
                     m.count = 0;
                     m.starts.fill(0);
                     m.points.fill([0; 2]);
+                    m.offset_v1 = Default::default();
                     m.edge.fill(0);
                     m.center = 50;
                     m.select = Default::default();
@@ -1727,8 +1750,17 @@ pub fn ui(
                 ui.small(if m.kind == Kind::Brush {
                     "Hold Alt / Option to erase. Feather and Flow affect the whole brush."
                 } else {
-                    "Drag to draw. Move the middle pin to shift a linear gradient, or the center pin to move an ellipse. Drag the other pins to reshape."
+                    "Drag from the photo or margin. Move the centre pin to shift. The green pin rotates a line or adjusts radial feather."
                 });
+                if matches!(m.kind, Kind::Linear | Kind::Radial)
+                    && m.count == 2
+                    && ui
+                        .selectable_label(s.redraw_gradient == Some(s.mask_id), "Redraw gradient")
+                        .clicked()
+                {
+                    s.redraw_gradient = (s.redraw_gradient != Some(s.mask_id)).then_some(s.mask_id);
+                    s.drawing = true;
+                }
                 if m.kind == Kind::Radial {
                     slider(ui, "Axis ratio %", &mut m.axis, 5..=200, 100);
                     ui.small("Drag from the center to set radius and rotation.");
@@ -2253,7 +2285,12 @@ pub fn canvas(
         }
     }
     let down = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
-    if down || response.clicked() || (m.kind == Kind::Portrait && response.drag_stopped()) {
+    let gradient = matches!(m.kind, Kind::Linear | Kind::Radial);
+    let touch = ui.input(|i| i.any_touches());
+    if down
+        || response.clicked()
+        || ((gradient || m.kind == Kind::Portrait) && response.drag_stopped())
+    {
         let (origin, pos, fresh) = ui.input(|i| {
             (
                 i.pointer.press_origin(),
@@ -2262,7 +2299,7 @@ pub fn canvas(
             )
         });
         if let Some(end) = pos
-            && let Some(start) = origin.or(pos).filter(|p| image.contains(*p))
+            && let Some(start) = origin.or(pos).filter(|p| gradient || image.contains(*p))
         {
             let p = pack(sensor(image.clamp(end)));
             if s.loupe
@@ -2354,16 +2391,32 @@ pub fn canvas(
                 if s.painting {
                     m.append_point(p, 0)
                 }
-            } else if m.spatial() && down {
-                let drag = s.gradient.get_or_insert_with(|| {
-                    handles::Drag::begin(
-                        m,
-                        handles::handles(m, &projection, image),
-                        start,
-                        sensor(start),
+            } else if m.spatial() && (down || (gradient && s.gradient.is_some())) {
+                let id = r.advanced.layer_refs().nth(s.mask).unwrap().0;
+                let (drag, active, _) = s.gradient.get_or_insert_with(|| {
+                    (
+                        if gradient && s.redraw_gradient.take() == Some(s.mask_id) {
+                            handles::Drag::New(sensor(start))
+                        } else {
+                            handles::Drag::begin(
+                                m,
+                                handles::handles(m, &projection, image),
+                                start,
+                                sensor(start),
+                                touch,
+                            )
+                        },
+                        id,
+                        Box::new(*m),
                     )
                 });
-                drag.update(m, point(p), projection.aspect());
+                if id == *active && (!gradient || response.dragged() || response.drag_stopped()) {
+                    drag.update(
+                        m,
+                        if gradient { sensor(end) } else { point(p) },
+                        projection.aspect(),
+                    );
+                }
             } else if m.kind == Kind::Depth && response.clicked() {
                 m.center = r.advanced.depth.sample(point(p));
             } else if !m.spatial()
@@ -2416,7 +2469,13 @@ pub fn canvas(
         *r.advanced.mask_mut(s.mask) = *m;
     }
     if let Some(pins) = handles::handles(m, &projection, image) {
-        handles::paint(&painter, m, pins);
+        handles::paint(
+            &ui.painter_at(response.rect),
+            m,
+            pins,
+            response.hover_pos(),
+            touch,
+        );
     }
     if s.overlay == 2 {
         return;

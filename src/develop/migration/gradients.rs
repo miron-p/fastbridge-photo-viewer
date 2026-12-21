@@ -163,10 +163,10 @@ fn parse_layer(item: Node<'_, '_>, group: &str) -> Result<(Gradient, Option<f32>
     }
     let coord = |key| {
         num(key).and_then(|v| {
-            if (0.0..=1.).contains(&v) {
+            if (-8.0..=9.).contains(&v) {
                 Ok(v)
             } else {
-                Err(format!("{key} outside the image"))
+                Err(format!("{key} outside the supported gradient range"))
             }
         })
     };
@@ -358,6 +358,14 @@ mod tests {
         s.gradients
             .finish(frame, &mut s.camera.summary, &mut s.report);
         s
+    }
+    #[test]
+    fn signed_gradient_import_keeps_bounded_coordinates() {
+        let s = resolve(&source(&L.replace("FullY='0.1'", "FullY='-0.125'")), None);
+        assert_eq!(s.gradients.ready[0].points[0][1], -0.125);
+        assert!(s.recipe().is_ok());
+        let bad = resolve(&source(&L.replace("FullY='0.1'", "FullY='-99'")), None);
+        assert!(bad.gradients.ready.is_empty());
     }
     #[test]
     fn local_gradients_never_overwrite_global_sliders() {
