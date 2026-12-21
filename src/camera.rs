@@ -8,6 +8,7 @@ pub(crate) fn reserve_scrollbar(ui: &mut egui::Ui) {
 mod calibrate;
 mod chrome;
 mod closing;
+pub(crate) mod eyes;
 mod histogram;
 mod panels;
 pub(crate) mod views;
@@ -129,6 +130,7 @@ impl State {
         self.precision = old.precision;
         self.tab = old.tab;
         self.advanced_ui = std::mem::take(&mut old.advanced_ui);
+        self.advanced_ui.eyes.clear();
         self.advanced_ui.stop();
     }
     fn white_sample(&mut self, sample: crate::precision::Sample, commit: bool, stay: bool) {
@@ -217,7 +219,7 @@ impl State {
             loupe_size,
             before,
         } = view;
-        let drawing = self.advanced_ui.drawing();
+        let drawing = self.advanced_ui.drawing() && self.advanced_ui.eyes.target.is_none();
         let pointer_tool =
             self.picker || self.sampler || self.loupe || drawing || self.ruler.active;
         self.hover = None;
@@ -1016,7 +1018,9 @@ impl develop::Editor {
         if !ctx.wants_keyboard_input() && !self.exporting && !modal {
             ctx.input(|i| {
                 if i.key_pressed(Key::Escape) {
-                    if self.state.advanced_ui.rollback_gradient(&mut self.recipe) {
+                    if self.state.advanced_ui.eyes.target.is_some() {
+                        self.state.advanced_ui.eyes.clear();
+                    } else if self.state.advanced_ui.rollback_gradient(&mut self.recipe) {
                         if self.state.dragging && self.state.undo.last() == Some(&self.recipe) {
                             self.state.undo.pop();
                         }
@@ -1120,9 +1124,10 @@ impl develop::Editor {
         } else {
             panel.width_range(285.0..=475.)
         };
-        panel.frame(frame).show(ctx, |ui| {
+        let controls = panel.frame(frame).show(ctx, |ui| {
             self.edit_panel(ui, ready, raw, &mut automatic);
         });
+        self.state.view.width = controls.response.rect.width().round().clamp(285., 475.) as u16;
         if automatic {
             self.auto_tone();
         }
@@ -1167,6 +1172,16 @@ impl develop::Editor {
         } else {
             self.state.preview
         };
+        if self.before
+            || self.output.visible()
+            || self.state.framing.is_some()
+            || self.recipe != previous
+            || export
+            || done
+            || close
+        {
+            self.state.advanced_ui.eyes.clear();
+        }
         self.show_reference(ctx);
         egui::CentralPanel::default()
             .frame(frame.fill(crate::bg()).inner_margin(18.))
@@ -1174,14 +1189,19 @@ impl develop::Editor {
                 if self.before || (self.state.compare_loupe() && self.named.baseline.is_some()) {
                     ui.label(format!("Before · {}", self.named.label));
                 }
-                if let Some(t) = &self.texture {
+                let eye = self
+                    .eye_frame
+                    .as_ref()
+                    .filter(|f| Some(f.target) == self.state.advanced_ui.eyes.target);
+                if let Some(t) = eye.map(|f| &f.texture).or(self.texture.as_ref()) {
+                    let framing = (self.state.pan, self.state.zoom);
                     self.region = self.state.canvas(
                         ui,
                         Canvas {
                             texture: t,
-                            dims: self.dimensions,
+                            dims: eye.map_or(self.dimensions, |f| f.dims),
                             grid: self.show_grid,
-                            detail: self.detail.as_ref(),
+                            detail: eye.map_or_else(|| self.detail.as_ref(), |f| f.detail.as_ref()),
                             recipe: &mut self.recipe,
                             source: self.source,
                             original: self.original.as_deref(),
@@ -1189,6 +1209,12 @@ impl develop::Editor {
                             before: self.before,
                         },
                     );
+                    if eye.is_some()
+                        && self.state.advanced_ui.eyes.target == Some(eyes::Target::Basic(2))
+                    {
+                        (self.state.pan, self.state.zoom) = framing;
+                    }
+                    self.state.advanced_ui.eyes.banner(ui, eye.is_some());
                     if self.state.sampler
                         && let Some(r) = self.state.sample_rect
                     {
@@ -1261,6 +1287,7 @@ impl develop::Editor {
         }
         self.sync_chart(&previous);
         if self.recipe != previous {
+            self.state.advanced_ui.eyes.clear();
             self.before = false;
             self.state
                 .record(previous, ctx.input(|i| i.pointer.primary_down()));

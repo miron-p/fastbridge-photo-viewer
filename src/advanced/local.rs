@@ -1,6 +1,7 @@
 //! Local tone and detail. Spatial taps read the immutable source so a tile
 //! and a full-frame export have identical support at their borders.
 use super::*;
+use crate::camera::eyes::{Eyes, Part, Target};
 #[derive(Default, Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Local {
@@ -34,61 +35,41 @@ impl Local {
                 .enumerate()
                 .all(|(i, &v)| (0..=256).contains(&(v as i32 + 32 * i as i32)))
     }
-    pub fn panel(&mut self, ui: &mut Ui) {
-        ui.checkbox(&mut self.linear, "Linear exposure and white balance")
-            .on_hover_text("Apply before tone mapping using source-based coverage. CPU preview.");
-        ui.collapsing("Local effects and detail", |ui| {
-            for (i, (v, name)) in self
-                .sliders
-                .iter_mut()
-                .zip([
-                    "Texture",
-                    "Clarity",
-                    "Dehaze",
-                    "Sharpness",
-                    "Noise reduction",
-                ])
-                .enumerate()
-            {
-                slider(ui, name, v, if i == 4 { 0..=100 } else { -100..=100 }, 0);
-            }
-        });
-        ui.collapsing("Local curve", |ui| {
-            let (r, res) = ui.allocate_exact_size(
-                vec2(ui.available_width(), 120.),
-                egui::Sense::click_and_drag(),
-            );
-            if let Some(p) = res.interact_pointer_pos() {
-                let i = ((p.x - r.left()) * 8. / r.width()).round().clamp(0., 8.) as usize;
-                self.curve[i] = if res.double_clicked() {
-                    0
-                } else {
-                    ((r.bottom() - p.y) * 256. / r.height())
-                        .round()
-                        .clamp(0., 256.) as i16
-                        - i as i16 * 32
-                };
-            }
-            ui.painter().rect_filled(r, 3., C::from_gray(34));
-            ui.painter()
-                .line_segment([r.left_bottom(), r.right_top()], (1., C::GRAY));
-            let pos = |x: f32| {
-                pos2(
-                    r.left() + x * r.width(),
-                    r.bottom() - curve(&self.curve, x) * r.height(),
-                )
+    fn curve_panel(&mut self, ui: &mut Ui) {
+        let (r, res) = ui.allocate_exact_size(
+            vec2(ui.available_width(), 120.),
+            egui::Sense::click_and_drag(),
+        );
+        if let Some(p) = res.interact_pointer_pos() {
+            let i = ((p.x - r.left()) * 8. / r.width()).round().clamp(0., 8.) as usize;
+            self.curve[i] = if res.double_clicked() {
+                0
+            } else {
+                ((r.bottom() - p.y) * 256. / r.height())
+                    .round()
+                    .clamp(0., 256.) as i16
+                    - i as i16 * 32
             };
-            ui.painter().add(egui::Shape::line(
-                (0..=128).map(|i| pos(i as f32 / 128.)).collect(),
-                (1.5, C::LIGHT_BLUE),
-            ));
-            for i in 0..=8 {
-                ui.painter().circle_filled(pos(i as f32 / 8.), 3., C::WHITE);
-            }
-            if ui.button("Reset local curve").clicked() {
-                self.curve = [0; 9];
-            }
-        });
+        }
+        ui.painter().rect_filled(r, 3., C::from_gray(34));
+        ui.painter()
+            .line_segment([r.left_bottom(), r.right_top()], (1., C::GRAY));
+        let pos = |x: f32| {
+            pos2(
+                r.left() + x * r.width(),
+                r.bottom() - curve(&self.curve, x) * r.height(),
+            )
+        };
+        ui.painter().add(egui::Shape::line(
+            (0..=128).map(|i| pos(i as f32 / 128.)).collect(),
+            (1.5, C::LIGHT_BLUE),
+        ));
+        for i in 0..=8 {
+            ui.painter().circle_filled(pos(i as f32 / 8.), 3., C::WHITE);
+        }
+        if ui.button("Reset local curve").clicked() {
+            self.curve = [0; 9];
+        }
     }
     pub fn apply(&self, c: &mut [f32; 3], w: f32, p: Vec2, src: Option<&Linear>) {
         let [texture, clarity, haze, sharp, noise] = self.sliders.map(|v| v as f32 * 0.01);
@@ -256,4 +237,124 @@ fn amount_zero_preserves_texture_with_linear_and_display_adjustments() {
         r.advanced.mask_mut(0).local.reduction = 0;
         assert_ne!(develop::render(&src, r, u32::MAX), baseline);
     }
+}
+
+fn clear(m: &mut Mask, part: Part) {
+    match part {
+        Part::Layer => m.hidden = true,
+        Part::Tone => {
+            m.exposure = 0;
+            m.light[..3].fill(0);
+        }
+        Part::Color => {
+            m.saturation = 0;
+            m.light[3..].fill(0);
+        }
+        Part::Effects => m.local.sliders[..3].fill(0),
+        Part::Detail => m.local.sliders[3..].fill(0),
+        Part::Curve => m.local.curve.fill(0),
+    }
+}
+pub(crate) fn bypass_local(a: &mut Advanced, id: u64, part: Part) {
+    let pos = a.layer_refs().position(|(key, _)| key == id);
+    if let Some(i) = pos {
+        clear(a.mask_mut(i), part);
+    }
+}
+pub(super) fn panel(ui: &mut Ui, m: &mut Mask, id: u64, eyes: &mut Eyes) {
+    ui.checkbox(&mut m.local.linear, "Linear exposure and white balance")
+        .on_hover_text("Apply before tone mapping using source-based coverage. CPU preview.");
+    for (part, label) in [
+        (Part::Tone, "Tone"),
+        (Part::Color, "Color"),
+        (Part::Effects, "Effects"),
+        (Part::Detail, "Detail"),
+        (Part::Curve, "Curve"),
+    ] {
+        let active = match part {
+            Part::Tone => m.exposure != 0 || m.light[..3] != [0; 3],
+            Part::Color => m.saturation != 0 || m.light[3..] != [0; 2],
+            Part::Effects => m.local.sliders[..3] != [0; 3],
+            Part::Detail => m.local.sliders[3..] != [0; 2],
+            Part::Curve => m.local.curve != [0; 9],
+            Part::Layer => false,
+        };
+        let key = ui.make_persistent_id(("local-section", label));
+        let mut open = ui
+            .data(|d| d.get_temp::<bool>(key))
+            .unwrap_or(matches!(part, Part::Tone | Part::Color));
+        ui.horizontal(|ui| {
+            let title = format!("{} {}", if open { "▾" } else { "▸" }, label);
+            if ui
+                .add_sized(
+                    [
+                        (ui.available_width() - ui.spacing().item_spacing.x - 22.).max(40.),
+                        20.,
+                    ],
+                    egui::Button::new(title).frame(false),
+                )
+                .clicked()
+            {
+                open = !open;
+                ui.data_mut(|d| d.insert_temp(key, open));
+            }
+            if eyes.button(ui, Target::Local(id, part), active, true) {
+                clear(m, part);
+            }
+        });
+        if !open {
+            continue;
+        }
+        ui.push_id(label, |ui| match part {
+            Part::Tone => {
+                let mut ev = m.exposure as f32 * 0.01;
+                slider(ui, "Exposure", &mut ev, -3.0..=3., 0.);
+                m.exposure = (ev * 100.).round() as i16;
+                for (name, v) in ["Contrast", "Highlights", "Shadows"]
+                    .into_iter()
+                    .zip(&mut m.light[..3])
+                {
+                    slider(ui, name, v, -100..=100, 0);
+                }
+            }
+            Part::Color => {
+                for (name, v) in ["Temperature", "Tint"].into_iter().zip(&mut m.light[3..]) {
+                    slider(ui, name, v, -100..=100, 0);
+                }
+                slider(ui, "Saturation", &mut m.saturation, -100..=100, 0);
+            }
+            Part::Effects => {
+                for (name, v) in ["Texture", "Clarity", "Dehaze"]
+                    .into_iter()
+                    .zip(&mut m.local.sliders[..3])
+                {
+                    slider(ui, name, v, -100..=100, 0);
+                }
+            }
+            Part::Detail => {
+                slider(ui, "Sharpness", &mut m.local.sliders[3], -100..=100, 0);
+                slider(ui, "Noise reduction", &mut m.local.sliders[4], 0..=100, 0);
+            }
+            Part::Curve => m.local.curve_panel(ui),
+            Part::Layer => {}
+        });
+    }
+}
+#[test]
+fn bypass_uses_stable_mask_ids_without_mutating_sources() {
+    let mut a = Advanced::default();
+    let mut m = Mask::default();
+    m.kind = Kind::Brush;
+    m.exposure = 100;
+    m.light = [1, 2, 3, 4, 5];
+    m.saturation = 50;
+    a.replace_layers(vec![(47, m), (63, m)]);
+    let mut preview = a.clone();
+    bypass_local(&mut preview, 63, Part::Tone);
+    assert_eq!(preview.mask_at(1).light, [0, 0, 0, 4, 5]);
+    assert_eq!(preview.mask_at(1).saturation, 50);
+    assert_eq!(preview.mask_at(0), &m);
+    assert_eq!(a.mask_at(1), &m);
+    bypass_local(&mut preview, 47, Part::Layer);
+    assert!(preview.mask_at(0).hidden && !a.mask_at(0).hidden);
 }

@@ -10,12 +10,23 @@ pub struct Run {
     pub frames: usize,
     pub slider: Option<Instant>,
     pub ready_ms: Vec<f64>,
+    pub redisplays: usize,
 }
 
 impl Run {
     // Measure selection to foreground delivery independently of upload and
     // the two presentation passes. Keep stdout off the delivery path.
+    pub fn first_delivery(&mut self, ms: f64) {
+        // A refresh of a selected path can deliver twice before its next visit.
+        // Keep the first presentation latency and report refreshes separately.
+        if self.ready_ms.len() == self.step {
+            self.ready_ms.push(ms);
+        } else if self.ready_ms.len() > self.step {
+            self.redisplays += 1;
+        }
+    }
     pub fn report_ready(&mut self) {
+        println!("REDISPLAYS,{}", self.redisplays);
         let n = self.ready_ms.len();
         if n == 0 {
             return;
@@ -111,4 +122,15 @@ pub fn working_set() -> Option<f64> {
     // Windows fills the base counters in this exact-size structure.
     (unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut m, size) } != 0)
         .then_some(m.WorkingSetSize as f64 / 1e6)
+}
+
+#[test]
+fn ready_latency_counts_only_first_delivery_per_visit() {
+    let mut r = Run::default();
+    r.first_delivery(14.);
+    r.first_delivery(29.);
+    r.step += 1;
+    r.first_delivery(11.);
+    assert_eq!(r.ready_ms, [14., 11.]);
+    assert_eq!(r.redisplays, 1);
 }

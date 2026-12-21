@@ -15,6 +15,7 @@ mod slides;
 mod tests;
 pub(crate) mod views;
 mod web;
+mod welcome;
 use project::*;
 use publish::{Job, Status};
 #[derive(Default)]
@@ -47,7 +48,38 @@ enum Action {
     Export,
     Gallery,
 }
-struct MovePhoto(u64);
+struct MovePhoto(u64, usize);
+fn move_button(ui: &mut egui::Ui, enabled: bool, earlier: bool) -> bool {
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new("").min_size(egui::vec2(28., 21.)),
+    );
+    let center = response.rect.center();
+    let direction = if earlier { -1. } else { 1. };
+    let tip = center + egui::vec2(0., 5. * direction);
+    let color = ui.style().interact(&response).fg_stroke.color;
+    let stroke = egui::Stroke::new(
+        1.6_f32,
+        if enabled {
+            color
+        } else {
+            color.gamma_multiply(0.35)
+        },
+    );
+    for offset in [-5., 5.] {
+        ui.painter()
+            .line_segment([tip, center + egui::vec2(offset, 0.)], stroke);
+    }
+    ui.painter()
+        .line_segment([tip, center - egui::vec2(0., 5. * direction)], stroke);
+    response
+        .on_hover_text(if earlier {
+            "Move one position earlier"
+        } else {
+            "Move one position later"
+        })
+        .clicked()
+}
 impl Workspace {
     pub(crate) fn leave_view(&mut self) {
         self.playing = None;
@@ -160,34 +192,9 @@ impl Workspace {
         self.status.clear();
         self.note="Project order is independent of Browse. Changes to the selection will not change this list.".into();
     }
-    fn toolbar(
-        &mut self,
-        ui: &mut egui::Ui,
-        paths: &[PathBuf],
-        selected: &std::collections::BTreeSet<PathBuf>,
-        active: usize,
-    ) -> Option<Action> {
+    fn toolbar(&mut self, ui: &mut egui::Ui, selection: &welcome::Selection<'_>) -> Option<Action> {
         let mut action = None;
-        let n = if selected.is_empty() {
-            usize::from(active < paths.len())
-        } else {
-            selected.len()
-        };
-        let selection = || -> Vec<PathBuf> {
-            if selected.is_empty() {
-                return paths.get(active).cloned().into_iter().collect();
-            }
-            let mut list = paths
-                .iter()
-                .filter(|p| selected.contains(*p))
-                .cloned()
-                .collect::<Vec<_>>();
-            if list.len() < selected.len() {
-                let visible: HashSet<_> = list.iter().cloned().collect();
-                list.extend(selected.iter().filter(|p| !visible.contains(*p)).cloned());
-            }
-            list
-        };
+        let n = selection.len();
         ui.horizontal_wrapped(|ui| {
             ui.heading(
                 self.file
@@ -246,21 +253,18 @@ impl Workspace {
             return None;
         }
         let count = self.project.items.len();
+        if count == 0 {
+            return None;
+        }
         let working = self.project.items.iter().all(|i| i.version.is_none());
         ui.horizontal_wrapped(|ui| {
             ui.strong(format!("{count} photos"));
             ui.add_enabled_ui(n > 0, |ui| {
-                if count == 0 {
-                    if ui.button(format!("Use {n} selected")).clicked() {
-                        self.include(selection(), false)
-                    }
-                } else {
-                    if ui.button(format!("Append {n}")).clicked() {
-                        self.include(selection(), false)
-                    }
-                    if ui.button(format!("Replace with {n}…")).clicked() {
-                        self.confirm = Some(Confirm::Replace(selection()))
-                    }
+                if ui.button(format!("Append {n}")).clicked() {
+                    self.include(selection.ordered(), false)
+                }
+                if ui.button(format!("Replace with {n}…")).clicked() {
+                    self.confirm = Some(Confirm::Replace(selection.ordered()))
                 }
             });
             ui.separator();
@@ -353,12 +357,6 @@ impl Workspace {
             self.playing = None;
         }
         if count == 0 {
-            ui.vertical_centered(|ui|{
-                ui.add_space(28.0);
-                ui.heading("Build a proof from your Browse selection");
-                ui.label("Choose photos in Browse, then use the selection here. Append photos from other folders and arrange them before exporting.");
-                ui.weak("Keep the private project file outside your public gallery.");
-            });
             return;
         }
         if self.page.is_some() {
@@ -384,25 +382,33 @@ impl Workspace {
                 let row = ui
                     .push_id(item.id, |ui| {
                         ui.horizontal(|ui| {
-                            ui.dnd_drag_source(ui.id().with("order"), MovePhoto(item.id), |ui| {
-                                ui.label("≡")
-                            })
+                            ui.dnd_drag_source(
+                                ui.id().with("order"),
+                                MovePhoto(item.id, index),
+                                |ui| {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        egui::vec2(24., 38.),
+                                        egui::Sense::hover(),
+                                    );
+                                    let stroke =
+                                        egui::Stroke::new(1.7_f32, ui.visuals().text_color());
+                                    for y in [-5., 0., 5.] {
+                                        ui.painter().hline(
+                                            r.center().x - 6. ..=r.center().x + 6.,
+                                            r.center().y + y,
+                                            stroke,
+                                        );
+                                    }
+                                },
+                            )
                             .response
-                            .on_hover_text("Drag to change the order");
+                            .on_hover_text("Drag to reorder this photo in the delivery project");
                             ui.vertical(|ui| {
-                                if ui
-                                    .add_enabled(index > 0, egui::Button::new("▲"))
-                                    .on_hover_text("Move earlier")
-                                    .clicked()
-                                {
-                                    reorder = Some((index, index - 1))
+                                if move_button(ui, index > 0, true) {
+                                    reorder = Some((index, index - 1));
                                 }
-                                if ui
-                                    .add_enabled(index + 1 < count, egui::Button::new("▼"))
-                                    .on_hover_text("Move later")
-                                    .clicked()
-                                {
-                                    reorder = Some((index, index + 1))
+                                if move_button(ui, index + 1 < count, false) {
+                                    reorder = Some((index, index + 1));
                                 }
                             });
                             let (r, _) = ui.allocate_exact_size(
@@ -531,7 +537,11 @@ impl Workspace {
                 {
                     ui.painter().hline(
                         row.rect.x_range(),
-                        row.rect.top(),
+                        if source.1 < index {
+                            row.rect.bottom()
+                        } else {
+                            row.rect.top()
+                        },
                         egui::Stroke::new(2_f32, ui.visuals().selection.bg_fill),
                     );
                 }
@@ -564,6 +574,11 @@ impl Browser {
         d.poll(ui.ctx());
         self.nav.tiles.poll(ui.ctx());
         let mut action = None;
+        let selection = welcome::Selection {
+            paths: &self.paths,
+            selected: &self.desk.multi,
+            active: self.selected,
+        };
         if let Some(job) = &d.web_job {
             job.progress(ui, d.project.items.len());
         } else if let Some(job) = &d.job {
@@ -578,7 +593,7 @@ impl Browser {
                 }
             });
         } else {
-            action = d.toolbar(ui, &self.paths, &self.desk.multi, self.selected);
+            action = d.toolbar(ui, &selection);
             if !d.project.items.is_empty() && d.confirm.is_none() {
                 d.publishing(ui)
             }
@@ -624,7 +639,13 @@ impl Browser {
         }
         ui.add_enabled_ui(
             d.job.is_none() && d.web_job.is_none() && d.confirm.is_none(),
-            |ui| d.rows(ui, &mut self.nav.tiles),
+            |ui| {
+                if d.project.items.is_empty() && d.confirm.is_none() {
+                    action = d.welcome(ui, &selection, &mut self.nav.tiles);
+                } else {
+                    d.rows(ui, &mut self.nav.tiles)
+                }
+            },
         );
         if let Some(action) = action {
             let files = d

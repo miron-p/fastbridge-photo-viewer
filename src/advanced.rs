@@ -10,7 +10,7 @@ mod point_color;
 mod point_curve;
 mod portrait;
 mod thumbnails;
-pub(crate) use local::{LinearMasks, linear};
+pub(crate) use local::{LinearMasks, bypass_local, linear};
 mod selection;
 const MAX_LAYERS: usize = 128;
 pub(crate) use groups::{history_bytes, uses_groups};
@@ -825,6 +825,7 @@ struct MatteKey {
 }
 #[derive(Default)]
 pub struct Controls {
+    pub(crate) eyes: crate::camera::eyes::Eyes,
     pub(crate) pen_pressure: bool,
     depth_reader: depth::Reader,
     matte: Option<(Box<MatteKey>, egui::TextureHandle)>,
@@ -2039,17 +2040,8 @@ pub fn ui(
                     let before = (m.exposure, m.light, m.saturation, m.local);
                     ui.strong("Local adjustment");
                     m.local.amount_slider(ui);
-                    let mut ev = m.exposure as f32 * 0.01;
-                    slider(ui, "Exposure", &mut ev, -3.0..=3., 0.);
-                    m.exposure = (ev * 100.).round() as i16;
-                    for (label, v) in ["Contrast", "Highlights", "Shadows", "Temperature", "Tint"]
-                        .into_iter()
-                        .zip(&mut m.light)
-                    {
-                        slider(ui, label, v, -100..=100, 0);
-                    }
-                    slider(ui, "Saturation", &mut m.saturation, -100..=100, 0);
-                    m.local.panel(ui);
+                    let id = a.layer_refs().nth(s.mask).unwrap().0;
+                    local::panel(ui, m, id, &mut s.eyes);
                     if before != (m.exposure, m.light, m.saturation, m.local) {
                         s.overlay_hidden = true;
                         if s.overlay_mode() == 2 {

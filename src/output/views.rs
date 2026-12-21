@@ -156,6 +156,9 @@ pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
         *options = serde_json::to_string(&p).unwrap_or_default();
     }
 }
+pub(crate) fn capture(dialog: &super::Dialog) -> String {
+    serde_json::to_string(&dialog.view.options).unwrap_or_default()
+}
 pub(crate) fn apply(dialog: &mut super::Dialog, base: usize, options: &str) {
     let Some(prefs) = Options::parse(base, options) else {
         dialog.notice = "Invalid Workflow view. The current view is unchanged.".into();

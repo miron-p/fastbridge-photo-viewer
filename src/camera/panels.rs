@@ -215,7 +215,7 @@ fn find_panels_by_effect() {
     assert!(matches_tool(3, "tone curve"));
 }
 impl State {
-    fn current_group(&self) -> Option<Group> {
+    pub(super) fn current_group(&self) -> Option<Group> {
         match self.tab {
             0 => self.basic.map(Basic),
             3 => Some(Advanced(match self.advanced_ui.section() {
@@ -226,7 +226,7 @@ impl State {
         }
     }
 
-    fn local_section(&self) -> Option<usize> {
+    pub(super) fn local_section(&self) -> Option<usize> {
         match self.current_group() {
             Some(Advanced(i @ (4 | 5))) => Some(i),
             _ => None,
@@ -248,6 +248,8 @@ impl State {
                 self.show_group(Some(previous));
                 if local.is_some() {
                     self.jump = false;
+                    self.loupe = self.view.compare;
+                    self.split_loupe = self.view.compare;
                 }
             }
         }
@@ -459,10 +461,28 @@ impl develop::Editor {
             visible += 1;
             ui.separator();
             let short = self.state.compact || ui.ctx().screen_rect().height() < 810.;
-            let (r, header) = ui.allocate_exact_size(
-                vec2(ui.available_width(), if short { 18. } else { 23. }),
-                Sense::click(),
+            let (row, _) = ui.allocate_exact_size(
+                vec2(ui.available_width(), if short { 20. } else { 23. }),
+                Sense::hover(),
             );
+            let (eye_rect, r) = row.split_left_right_at_x(row.left() + 24.);
+            let eye = ui.interact(eye_rect, ui.id().with(("panel-eye", index)), Sense::click());
+            let target = match group {
+                Basic(i) => eyes::Target::Basic(i),
+                Advanced(i) => eyes::Target::Advanced(i),
+            };
+            if self
+                .state
+                .advanced_ui
+                .eyes
+                .paint(ui, eye_rect, eye, target, modified, true)
+            {
+                match group {
+                    Basic(i) => self.recipe = reset_group(self.recipe.clone(), i),
+                    Advanced(i) => crate::advanced::reset(&mut self.recipe.advanced, i),
+                }
+            }
+            let header = ui.interact(r, ui.id().with(("panel-heading", index)), Sense::click());
             header.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::SelectableLabel,
@@ -705,6 +725,15 @@ impl develop::Editor {
             }
             let scope = self.state.advanced_ui.scope(&self.recipe.advanced);
             ui.horizontal(|ui| {
+                if self.state.advanced_ui.eyes.button(
+                    ui,
+                    eyes::Target::Advanced(section),
+                    crate::advanced::modified(&self.recipe.advanced, section),
+                    true,
+                ) {
+                    self.state.advanced_ui.stop();
+                    crate::advanced::reset(&mut self.recipe.advanced, section);
+                }
                 if ui
                     .small_button(if section == 4 {
                         "Masks ↑"

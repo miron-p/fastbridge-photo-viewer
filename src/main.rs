@@ -526,7 +526,7 @@ impl Browser {
                                     && run.selections > 0
                                     && let Some(start) = run.started
                                 {
-                                    run.ready_ms.push(start.elapsed().as_secs_f64() * 1000.);
+                                    run.first_delivery(start.elapsed().as_secs_f64() * 1000.);
                                 }
                                 if let Some(tile) = photo.thumb.take() {
                                     self.nav.tiles.put(

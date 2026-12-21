@@ -2,6 +2,13 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 const KEY: &str = "module-views-v1";
+const SLOTS: [Page; 5] = [
+    Page::Browse,
+    Page::Develop,
+    Page::Deliver,
+    Page::Workflow,
+    Page::Develop,
+];
 const BROWSE: &[&str] = &[
     "Essentials",
     "Filmstrip",
@@ -171,6 +178,7 @@ enum Action {
     Import,
     Export(usize),
     Reset(usize),
+    Update(usize),
 }
 fn choices(ui: &mut egui::Ui, p: Page, b: &Library, i: usize, action: &mut Option<Action>) {
     let custom = i >= p.names().len();
@@ -185,6 +193,7 @@ fn choices(ui: &mut egui::Ui, p: Page, b: &Library, i: usize, action: &mut Optio
     item("Save view as…", Action::Edit(i, true));
     if custom {
         item("Edit or rename…", Action::Edit(i, false));
+        item("Update from current layout…", Action::Update(i));
     }
     item(
         if b.unpinned.contains(&i) {
@@ -202,14 +211,26 @@ fn choices(ui: &mut egui::Ui, p: Page, b: &Library, i: usize, action: &mut Optio
         },
         Action::Default(i),
     );
-    item("Reset to original", Action::Reset(i));
+    item("Use original layout", Action::Reset(i));
     item("Export view…", Action::Export(i));
     if custom {
         item("Delete view…", Action::Delete(i));
     }
 }
 impl Browser {
-    fn ensure_views(&mut self) {
+    pub(crate) fn cycle_view(&mut self, back: bool) {
+        self.ensure_views();
+        let m = &mut self.studio.views;
+        let n = m.shelf.as_ref().unwrap().books[0].count(Page::Browse);
+        let next = (m.active[0] + if back { n - 1 } else { 1 }) % n;
+        self.view_action(Page::Browse, 0, Action::Use(next));
+        self.nav.ctx.request_repaint();
+    }
+    pub(crate) fn highlight_browse(&mut self, i: usize) {
+        self.studio.views.active[0] = i;
+        self.studio.views.applied[0] = true;
+    }
+    pub(super) fn ensure_views(&mut self) {
         if self.studio.views.shelf.is_some() {
             return;
         }
@@ -236,14 +257,7 @@ impl Browser {
             }
             s.migrated = true;
         }
-        for i in 0..5 {
-            let p = [
-                Page::Browse,
-                Page::Develop,
-                Page::Deliver,
-                Page::Workflow,
-                Page::Develop,
-            ][i];
+        for (i, p) in SLOTS.into_iter().enumerate() {
             let b = &s.books[p as usize];
             self.studio.views.active[i] = if b.default < b.count(p) { b.default } else { 0 };
         }
@@ -276,7 +290,6 @@ impl Browser {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.;
-                        ui.weak("View");
                         if ui
                             .button("+")
                             .on_hover_text("Create a named view from the current layout")
@@ -284,7 +297,7 @@ impl Browser {
                         {
                             action = Some(Action::Edit(i, true))
                         }
-                        ui.menu_button("Views ▾", |ui| {
+                        ui.menu_button("Views…", |ui| {
                             choices(ui, p, b, i, &mut action);
                             ui.separator();
                             ui.menu_button("All views", |ui| {
@@ -394,13 +407,17 @@ impl Browser {
                 self.studio.explicit_browse = p == Page::Browse;
                 return;
             }
-            Action::Edit(i, _) | Action::Delete(i) => {
+            Action::Edit(i, _) | Action::Delete(i) | Action::Update(i) => {
                 let mut view = b.view(p, i);
                 let copy = matches!(a, Action::Edit(_, true));
                 if copy {
                     view.name = b.suggest(p, &view.name)
                 }
-                let capture = p == Page::Browse && i == m.active[slot] && copy;
+                let capture = i == m.active[slot] && (copy || matches!(a, Action::Update(_)));
+                if matches!(a, Action::Update(_)) && !capture {
+                    m.notice = "Switch to this view before updating it.".into();
+                    return;
+                }
                 m.edit = Some(Box::new(Edit {
                     slot,
                     original: (!copy).then_some(i),
@@ -409,9 +426,17 @@ impl Browser {
                     focus: true,
                 }));
                 if capture {
-                    let l = self.layout();
-                    self.studio.views.edit.as_mut().unwrap().view.options =
-                        serde_json::to_string(&l).unwrap_or_default();
+                    let options = match p {
+                        Page::Browse => serde_json::to_string(&self.layout()).unwrap_or_default(),
+                        Page::Develop => self
+                            .editor
+                            .as_ref()
+                            .map(camera::views::capture)
+                            .unwrap_or_default(),
+                        Page::Deliver => deliver::views::capture(&self.delivery),
+                        Page::Workflow => output::views::capture(&self.desk.export_dialog),
+                    };
+                    self.studio.views.edit.as_mut().unwrap().view.options = options;
                 }
                 return;
             }
@@ -503,9 +528,20 @@ impl Browser {
             } else {
                 ui.heading(format!("{} view", p.title()));
                 ui.label(format!("Based on {}", p.names()[edit.view.base]));
-                let name = ui.text_edit_singleline(&mut edit.view.name);
+                let mut name = egui::TextEdit::singleline(&mut edit.view.name)
+                    .char_limit(48)
+                    .desired_width(f32::INFINITY)
+                    .show(ui);
                 if std::mem::take(&mut edit.focus) {
-                    name.request_focus()
+                    name.response.request_focus();
+                    let end = egui::text::CCursor::new(edit.view.name.chars().count());
+                    name.state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            end,
+                        )));
+                    name.state.store(ctx, name.response.id);
                 }
                 ui.separator();
                 egui::ScrollArea::vertical()
@@ -541,6 +577,16 @@ impl Browser {
                     .clicked();
                 cancel = ui.button("Cancel").clicked();
             });
+        });
+        // The modal has processed its input. Do not pass shortcuts (including
+        // Escape, D, and Delete) through to the document behind it.
+        ctx.input_mut(|input| {
+            input.events.retain(|e| {
+                !matches!(
+                    e,
+                    egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)
+                )
+            })
         });
         if save {
             edit.view.name = edit.view.name.trim().into();
@@ -579,6 +625,25 @@ impl Browser {
     }
 }
 impl Manager {
+    pub(super) fn layout_names(&self) -> [String; 5] {
+        std::array::from_fn(|i| {
+            let p = SLOTS[i];
+            self.shelf
+                .as_ref()
+                .map(|s| s.books[p as usize].name(p, self.active[i]).to_owned())
+                .unwrap_or_default()
+        })
+    }
+    pub(super) fn restore_names(&mut self, names: &[String; 5]) {
+        let Some(s) = self.shelf.as_ref() else { return };
+        for (i, p) in SLOTS.into_iter().enumerate() {
+            let b = &s.books[p as usize];
+            if let Some(active) = (0..b.count(p)).find(|&j| b.name(p, j) == names[i]) {
+                self.active[i] = active;
+                self.applied[i] = false;
+            }
+        }
+    }
     fn persist(&mut self) {
         if let Err(e) = desk::db().and_then(|db| desk::put(&db, KEY, &self.shelf)) {
             self.notice = format!("View settings could not be saved: {e}")
@@ -640,5 +705,53 @@ fn incompatible_views_do_not_apply() {
             },
         };
         assert!(file.unpack(p).is_err());
+    }
+}
+
+#[test]
+fn window_layout_resolves_names_and_retains_independent_editors() {
+    let mut m = Manager {
+        shelf: Some(Box::default()),
+        ..Default::default()
+    };
+    m.active = [1, 3, 2, 1, 6];
+    let mut names = m.layout_names();
+    assert_eq!(
+        names,
+        [
+            "Filmstrip",
+            "Colour",
+            "Web Gallery",
+            "Recipe Builder",
+            "Masking"
+        ]
+    );
+    names[0] = "Missing saved view".into();
+    m.active = [0; 5];
+    m.applied = [true; 5];
+    m.restore_names(&names);
+    assert_eq!(m.active, [0, 3, 2, 1, 6]);
+    assert!(m.applied[0] && !m.applied[1]);
+}
+#[test]
+fn named_views_survive_restart_for_all_modules() {
+    let mut s = Shelf::default();
+    for p in &SLOTS[..4] {
+        let b = &mut s.books[*p as usize];
+        b.custom.push(View {
+            name: "My layout".into(),
+            base: 1,
+            options: String::new(),
+        });
+        b.default = b.count(*p) - 1;
+        b.unpinned.push(0);
+    }
+    let saved = serde_json::to_string(&s).unwrap();
+    let s: Shelf = serde_json::from_str(&saved).unwrap();
+    for p in &SLOTS[..4] {
+        let b = &s.books[*p as usize];
+        assert_eq!(b.name(*p, b.default), "My layout");
+        assert!(p.valid(&b.view(*p, b.default)));
+        assert_eq!(b.unpinned, [0]);
     }
 }

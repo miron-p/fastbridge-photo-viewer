@@ -1216,6 +1216,7 @@ pub(crate) fn export_tagged(
 
 #[derive(Clone, PartialEq)]
 struct Request {
+    eye: Option<camera::eyes::Target>,
     baseline: Option<Arc<Recipe>>,
     split: bool,
     recipe: Recipe,
@@ -1244,7 +1245,16 @@ enum Reply {
 
     Failed(String),
 }
+// Isolate comparison pixels from the displayed/clean buffers used for
+// browser previews. Releasing the eye simply drops this extra texture.
+pub(crate) struct EyeFrame {
+    pub target: camera::eyes::Target,
+    pub texture: egui::TextureHandle,
+    pub dims: [u32; 2],
+    pub detail: Option<([u32; 4], egui::TextureHandle)>,
+}
 pub struct Editor {
+    pub(crate) eye_frame: Option<Box<EyeFrame>>,
     pub file: PathBuf,
     pub recipe: Recipe,
     pub before: bool,
@@ -1511,6 +1521,7 @@ impl Editor {
             texture: None,
             clean: None,
             displayed: None,
+            eye_frame: None,
             hist: Default::default(),
             status: "Loading source…".into(),
             exporting: false,
@@ -1671,6 +1682,7 @@ impl Editor {
         }
     }
     pub fn invalidate_display(&mut self) {
+        self.eye_frame = None;
         self.detail = None;
         // The retained editor samples are unproofed sRGB. Reapply proof
         // and display transforms without scheduling another RAW render.
@@ -1709,7 +1721,27 @@ impl Editor {
                 .as_ref()
                 .is_some_and(|q| q.recipe == self.current() && q.edge == self.settled)
     }
+    fn matching_eye(&self, q: &Request) -> bool {
+        q.eye.is_some_and(|target| {
+            Some(target) == self.state.advanced_ui.eyes.target
+                && !self.before
+                && !self.saved
+                && q.clip == self.clipping
+                && q.diagnostic == self.diagnostic
+                && q.gpu == self.gpu
+                && q.recipe == target.preview(&self.recipe)
+        })
+    }
     pub fn tick(&mut self, ctx: &egui::Context) -> bool {
+        let (focused, down) = ctx.input(|i| (i.focused, i.pointer.primary_down()));
+        self.state.advanced_ui.eyes.update(
+            focused && !self.saved && !self.finishing && !self.output.visible(),
+            down,
+            false,
+        );
+        if self.state.advanced_ui.eyes.target.is_none() {
+            self.eye_frame = None;
+        }
         while !self.failed {
             match self.rx.try_recv() {
                 Ok(Reply::Ready(g, src, white)) => {
@@ -1738,6 +1770,22 @@ impl Editor {
                 }
                 Ok(Reply::Preview(q, img, clean, h, dims, ms)) => {
                     self.busy = false;
+                    if let Some(target) = q.eye {
+                        if self.matching_eye(&q) {
+                            let pixels = self.display_pixels(Arc::new(img));
+                            self.eye_frame = Some(Box::new(EyeFrame {
+                                target,
+                                dims,
+                                texture: ctx.load_texture(
+                                    "panel comparison",
+                                    pixels,
+                                    Default::default(),
+                                ),
+                                detail: None,
+                            }));
+                        }
+                        continue;
+                    }
                     if q.recipe != self.current()
                         || q.clip != self.clipping
                         || q.diagnostic != self.diagnostic
@@ -1788,6 +1836,24 @@ impl Editor {
                 }
                 Ok(Reply::Detail(q, area, img)) => {
                     self.busy = false;
+                    if q.eye.is_some() {
+                        if self.region == Some(area)
+                            && self.matching_eye(&q)
+                            && let Some(frame) = &mut self.eye_frame
+                            && Some(frame.target) == q.eye
+                        {
+                            let img = self.state.proof.render(&img).unwrap_or(img);
+                            frame.detail = Some((
+                                area,
+                                ctx.load_texture(
+                                    "panel comparison detail",
+                                    colour::texture(&img).unwrap_or(img),
+                                    egui::TextureOptions::NEAREST,
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
                     if self.region == Some(area)
                         && q.baseline == self.named.baseline
                         && q.split == (self.state.compare_loupe() && !self.before)
@@ -1875,9 +1941,19 @@ impl Editor {
         if changed || self.region.is_none() {
             self.detail = None;
         }
+        let eye = self.state.advanced_ui.eyes.target;
+        if changed
+            || self
+                .eye_frame
+                .as_ref()
+                .is_some_and(|f| Some(f.target) != eye)
+        {
+            self.eye_frame = None;
+        }
         if !self.busy && !self.exporting && !self.failed && self.ready {
             let held = ctx.input(|i| i.pointer.primary_down());
-            let q = Request {
+            let mut q = Request {
+                eye: None,
                 baseline: self.named.baseline.clone(),
                 split: self.state.compare_loupe() && !self.before,
                 recipe,
@@ -1890,7 +1966,32 @@ impl Editor {
                 },
                 gpu: self.gpu,
             };
-            if changed
+            if let Some(target) = eye
+                && !changed
+                && !self.finishing
+                && !self.before
+            {
+                let area = self
+                    .region
+                    .filter(|a| (1..=2048).contains(&a[2]) && (1..=2048).contains(&a[3]));
+                let detail = area.filter(|a| {
+                    self.eye_frame
+                        .as_ref()
+                        .and_then(|f| f.detail.as_ref())
+                        .is_none_or(|(last, _)| last != a)
+                });
+                if self.eye_frame.is_none() || detail.is_some() {
+                    q.eye = Some(target);
+                    q.recipe = target.preview(&self.recipe);
+                    q.split = false;
+                    q.edge = self.settled;
+                    let job = match detail {
+                        Some(area) if self.eye_frame.is_some() => Job::Detail(q, area),
+                        _ => Job::Preview(q),
+                    };
+                    self.busy = self.tx.send(job).is_ok();
+                }
+            } else if changed
                 || ((self.finishing || !held)
                     && self.last.as_ref().is_some_and(|last| last.edge != q.edge))
             {

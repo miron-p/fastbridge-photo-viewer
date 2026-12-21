@@ -343,6 +343,15 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                             ui.add_space(30.);
                         }
                         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        s.eyes.button(
+                            ui,
+                            crate::camera::eyes::Target::Local(
+                                *id,
+                                crate::camera::eyes::Part::Layer,
+                            ),
+                            !mask.hidden && mask.kind != Kind::Off,
+                            false,
+                        );
                         let text = egui::RichText::new(&label);
                         let text = if child { text } else { text.strong() };
                         let text = if mask.hidden { text.weak() } else { text };

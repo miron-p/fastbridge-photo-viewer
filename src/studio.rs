@@ -186,10 +186,6 @@ impl Browser {
                             e.roll.export = true;
                             ui.close_menu()
                         }
-                        if ui.button("Close Window").clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            ui.close_menu()
-                        }
                     });
                     ui.menu_button("View", |ui| self.view_menu(ui, current));
                     let window = ui.menu_button("Window", |ui| self.studio_menu(ui));
@@ -256,6 +252,7 @@ impl Browser {
         }
         let mut target = current;
         let mut detach = false;
+        self.ensure_views();
         self.module_menu(ctx, current, &mut target);
         if current == Page::Browse && self.editor.is_some() {
             ctx.request_repaint();
@@ -324,7 +321,7 @@ impl Browser {
                 });
             });
         detach |= std::mem::take(&mut self.studio.detach_requested);
-        if blocked.is_none() && (target != current || detach) {
+        if blocked.is_none() && !self.studio.views.editing(false) && (target != current || detach) {
             if detach && self.studio.child.is_some() {
                 ctx.send_viewport_cmd_to(viewport(), egui::ViewportCommand::Focus);
                 return false;
@@ -359,10 +356,7 @@ impl Browser {
             }
         }
         self.view_bar(ctx, current, false);
-        if self.studio.views.editing(false) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-            return true;
-        }
+
         match current {
             Page::Browse | Page::Develop => return false,
             Page::Deliver => {
@@ -538,10 +532,9 @@ impl Browser {
                     });
                 });
                 self.view_bar(ctx, Page::Develop, true);
-                if self.studio.views.editing(true) {
-                    return;
-                }
+
                 if root.is_none()
+                    && !self.studio.views.editing(true)
                     && self.studio.follow
                     && let Some(path) = self.paths.get(self.selected)
                     && self.studio.last.as_ref() != Some(path)

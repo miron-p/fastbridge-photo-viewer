@@ -259,7 +259,6 @@ pub struct Desk {
     tabs: Vec<Tab>,
     tab: usize,
     pub(crate) layouts: Vec<(String, Layout)>,
-    current: usize,
     pub compare: compare::Comparison,
     pub rename: rename::Dialog,
     draft: Option<Prefs>,
@@ -638,6 +637,7 @@ impl Browser {
         self.desk.restore = Some(t.scroll);
     }
     pub(crate) fn standard_workspace(&mut self, preset: Workspace) {
+        self.highlight_browse(preset as usize);
         let mut layout = preset.layout();
         layout.captions = self.desk.captions.clone();
         layout.edge = self.nav.edge;
@@ -665,12 +665,6 @@ impl Browser {
             if command(ui, preset.title(), &hint) {
                 self.standard_workspace(preset);
             }
-        }
-    }
-    fn workspace(&mut self, i: usize) {
-        if let Some((_, l)) = self.desk.layouts.get(i) {
-            self.desk.current = i;
-            self.load_layout(l.clone());
         }
     }
     pub fn output_background(&mut self, ctx: &egui::Context) {
@@ -863,10 +857,7 @@ impl Browser {
                 self.desk.hidden = !self.desk.hidden
             }
         } else if m.command && key(Key::Backslash) {
-            let n = self.desk.layouts.len();
-            if n > 0 {
-                self.workspace((self.desk.current + if m.shift { n - 1 } else { 1 }) % n)
-            }
+            self.cycle_view(m.shift);
         } else if m.command && key(Key::ArrowUp) {
             if let Some(p) = self.nav.folder.parent() {
                 self.open(p.to_owned());

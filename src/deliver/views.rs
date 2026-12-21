@@ -12,6 +12,8 @@ pub(crate) const NAMES: &[&str] = &[
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {
+    #[serde(default)]
+    pub panels: Panels,
     pub pages: bool,
     pub compact: bool,
     pub reuse: bool,
@@ -29,10 +31,23 @@ pub(super) struct Settings {
     pub seconds: u32,
     pub repeat: bool,
 }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Panels {
+    pub left: bool, pub right: bool,
+    pub source: u16, pub settings: u16,
+    pub phone: bool, pub guides: bool,
+}
+impl Default for Panels {
+    fn default() -> Self {
+        Self { left:true,right:true,source:300,settings:266,phone:false,guides:false }
+    }
+}
 fn factory(base: usize) -> Settings {
     let side = if base == 4 { 1 } else { 2 };
     Settings {
-        pages: matches!(base, 1 | 4 | 5),
+        panels: Panels::default(),
+        pages: matches!(base, 1..=4),
         compact: false,
         reuse: false,
         format: 0,
@@ -58,7 +73,9 @@ fn decode(base: usize, options: &str) -> Option<Settings> {
         return Some(factory(base));
     }
     let s: Settings = serde_json::from_str(options).ok()?;
-    (s.format <= 3
+    ((260..=460).contains(&s.panels.source)
+        && (222..=440).contains(&s.panels.settings)
+        && s.format <= 3
         && (5..=100).contains(&s.quality)
         && matches!(s.edge, 1600 | 2400 | 3840)
         && (1..=6).contains(&s.rows)
@@ -70,6 +87,15 @@ fn decode(base: usize, options: &str) -> Option<Settings> {
 }
 pub(crate) fn valid(base: usize, options: &str) -> bool {
     decode(base, options).is_some()
+}
+pub(crate) fn capture(workspace: &super::Workspace) -> String {
+    let mut prefs = workspace.view.prefs;
+    if workspace.view.base == 6 && !prefs.reuse {
+        prefs.edge = workspace.project.edge;
+    }
+    // Export has an explicit override switch. Other views always expose live settings.
+    prefs.reuse |= workspace.view.base != 0;
+    serde_json::to_string(&prefs).unwrap_or_default()
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) struct View {
@@ -117,7 +143,9 @@ pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
         }
         return;
     };
-    ui.checkbox(&mut s.pages, "Open on proof pages");
+    ui.checkbox(&mut s.panels.left, "Show project and order");
+    ui.checkbox(&mut s.panels.right, "Show output settings");
+    if base != 5 { ui.checkbox(&mut s.pages, "Open in layout preview"); }
     ui.checkbox(&mut s.compact, "Compact list · hide private captions");
     ui.checkbox(&mut s.reuse, "Remember output settings with this view");
     if s.reuse {
@@ -190,6 +218,7 @@ pub(crate) fn apply(workspace: &mut super::Workspace, base: usize, options: &str
     };
     if !prefs.reuse {
         prefs = Settings {
+            panels: prefs.panels,
             pages: prefs.pages,
             compact: prefs.compact,
             ..factory(base)
@@ -200,7 +229,8 @@ pub(crate) fn apply(workspace: &mut super::Workspace, base: usize, options: &str
 impl Workspace {
     pub(super) fn activate(&mut self, view: View) {
         self.view = view;
-        self.page = view.prefs.pages.then_some(0);
+        self.page = Some(0);
+        self.drawer = None;
         self.web_mode = view.is_web();
         self.playing = None;
         self.slide = None;
@@ -236,6 +266,29 @@ mod tests {
         }
         assert!(!valid(7, ""));
         assert!(!valid(3, "bad json"));
+    }
+    #[test]
+    fn capture_matches_live_controls_without_private_data() {
+        let mut w = Workspace::default();
+        w.project.include(vec!["private/photo.jpg".into()], false);
+        w.destination = Some("private/output".into());
+        w.project.edge = 3840;
+        for base in 0..NAMES.len() {
+            apply(&mut w, base, "");
+            w.view.prefs.pages = true;
+            w.view.prefs.cols = 3;
+            let data = capture(&w);
+            assert!(!data.contains("private"));
+            let s = decode(base, &data).unwrap();
+            assert!(s.pages);
+            assert_eq!(s.reuse, base != 0);
+            if base == 6 {
+                assert_eq!(s.edge, 3840);
+            }
+            if base == 1 {
+                assert_eq!(s.cols, 3);
+            }
+        }
     }
     #[test]
     fn no_reuse_preserves_project_settings() {

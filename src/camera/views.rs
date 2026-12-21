@@ -87,7 +87,7 @@ const SLIDERS: [Slider; 22] = [
 #[serde(deny_unknown_fields)]
 pub(super) struct View {
     layout: Layout,
-    width: u16,
+    pub(super) width: u16,
     compact: bool,
     filmstrip: bool,
     filenames: bool,
@@ -314,6 +314,31 @@ pub(crate) fn apply(ctx: &egui::Context, base: usize, options: &str) {
     ctx.data_mut(|d| d.insert_temp(id, decode(base, options).unwrap_or_default()));
     ctx.request_repaint();
 }
+/// Serialize a presentation-only snapshot. Never serialize the editor, tool
+/// snapshots, source paths, adjustment values, or any of the legacy layout names.
+pub(crate) fn capture(editor: &super::develop::Editor) -> String {
+    let v = live_view(&editor.state, !editor.roll.hidden, editor.roll.filenames);
+    serde_json::to_string(&v).unwrap_or_default()
+}
+fn live_view(state: &super::State, filmstrip: bool, filenames: bool) -> View {
+    use super::panels::Group::Basic;
+    let mut v = state.view.clone();
+    v.layout = state.layout.current.clone();
+    v.layout.removed[5] = false;
+    v.compact = state.compact;
+    v.filmstrip = filmstrip;
+    v.filenames = filenames;
+    if state.local_section().is_none() {
+        v.compare = state.compare_loupe();
+    }
+    let active = state.current_group();
+    for (i, (group, _)) in GROUPS.iter().enumerate() {
+        let open =
+            active == Some(*group) || (!v.solo && v.expanded[i] && matches!(group, Basic(_)));
+        v.expanded[i] = open && !v.layout.hidden[i];
+    }
+    v
+}
 pub(super) fn consume(editor: &mut super::develop::Editor, ctx: &egui::Context) -> Option<f32> {
     if editor.state.framing.is_some() || ctx.input(|i| i.pointer.primary_down()) {
         return None;
@@ -324,15 +349,15 @@ pub(super) fn consume(editor: &mut super::develop::Editor, ctx: &egui::Context) 
     let width = view.width as f32;
     editor.roll.hidden = !view.filmstrip;
     editor.roll.filenames = view.filenames;
+    install_layout(state, view);
+    Some(width)
+}
+fn install_layout(state: &mut super::State, view: View) {
     state.compact = view.compact;
     state.layout.current = view.layout.clone();
+    state.advanced_ui.eyes.clear();
     state.search.clear();
     state.changed_only = false;
-    state.ruler.clear();
-    state.picker = false;
-    state.sampler = false;
-    state.loupe = view.compare;
-    state.split_loupe = view.compare;
     state.initialized = true;
     let mut opened = view
         .layout
@@ -349,11 +374,27 @@ pub(super) fn consume(editor: &mut super::develop::Editor, ctx: &egui::Context) 
             .find(|&i| matches!(GROUPS[i].0, super::panels::Group::Advanced(_)))
             .or(first)
     };
-    state.show_group(active.map(|i| GROUPS[i].0));
-    state.previous_global = None;
-    state.jump = false;
+    // A view change is neither Done nor Cancel. Preserve the active tool,
+    // component, draft and original snapshot until the user leaves that tool.
+    if state.local_section().is_some() {
+        let next = active.filter(|&i| i < 10).or_else(|| {
+            view.layout
+                .panels
+                .into_iter()
+                .find(|&i| i < 10 && !view.layout.hidden[i])
+        });
+        state.previous_global = next.map(|i| GROUPS[i].0);
+    } else {
+        state.ruler.clear();
+        state.picker = false;
+        state.sampler = false;
+        state.loupe = view.compare;
+        state.split_loupe = view.compare;
+        state.show_group(active.map(|i| GROUPS[i].0));
+        state.previous_global = None;
+        state.jump = false;
+    }
     state.view = view;
-    Some(width)
 }
 impl View {
     fn expand(&mut self, id: usize) {
@@ -476,5 +517,49 @@ mod tests {
         assert!(consume(&first).unwrap().compare);
         assert!(consume(&other).unwrap().proof);
         assert!(consume(&first).is_none());
+    }
+    #[test]
+    fn capture_keeps_live_layout_and_omits_edits() {
+        let mut state = super::super::State::default();
+        install_layout(&mut state, factory(1));
+        state.view.width = 404;
+        state.compact = true;
+        state.layout.current.panels.swap(0, 5);
+        state.layout.current.removed[5] = true;
+        state.view.hidden[2] = true;
+        state.view.order.swap(0, 3);
+        state.search = "private search".into();
+        state.undo.push(Recipe {
+            exposure: 2.4,
+            ..Default::default()
+        });
+        let s = serde_json::to_string(&live_view(&state, false, true)).unwrap();
+        assert!(!s.contains("private search") && !s.contains("exposure"));
+        let v = decode(1, &s).unwrap();
+        assert_eq!(v.width, 404);
+        assert!(v.compact && !v.filmstrip && v.filenames);
+        assert!(v.hidden[2] && !v.layout.removed[5]);
+        assert_eq!(v.order[0], 3);
+        assert_eq!(v.layout.panels, state.layout.current.panels);
+    }
+    #[test]
+    fn layout_change_keeps_local_session_until_explicit_exit() {
+        for (factory_id, section) in [(6, 4), (4, 5)] {
+            let mut state = super::super::State::default();
+            install_layout(&mut state, factory(factory_id));
+            state.local_snapshot = Some(crate::advanced::LocalSnapshot::new(
+                section,
+                &Default::default(),
+            ));
+            install_layout(&mut state, factory(5));
+            assert_eq!(state.local_section(), Some(section));
+            assert!(state.local_snapshot.is_some());
+            state.activate_tool(9);
+            assert!(state.local_section().is_none());
+            assert!(matches!(
+                state.current_group(),
+                Some(super::super::panels::Group::Basic(4))
+            ));
+        }
     }
 }
