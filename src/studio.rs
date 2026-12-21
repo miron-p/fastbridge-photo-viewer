@@ -2,6 +2,7 @@
 use super::*;
 use std::collections::BTreeSet;
 mod layout;
+mod mirror;
 mod views;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +25,7 @@ pub(crate) struct Session {
     follow: bool,
     last: Option<PathBuf>,
     mirror: bool,
+    routing: mirror::Routing,
     linked_zoom: bool,
     root_busy: BTreeSet<PathBuf>,
     profile: colour::ViewportProfile,
@@ -172,6 +174,7 @@ impl Browser {
             ui.close_menu();
         }
         ui.checkbox(&mut self.studio.mirror, "Live preview");
+        self.studio.routing.menu(ui, &mut self.studio.mirror);
         ui.checkbox(&mut self.extra.browse_detached, "Separate Browse window");
         self.layout_menu(ui);
         ui.separator();
@@ -508,18 +511,30 @@ impl Browser {
     pub(super) fn studio_windows(&mut self, ctx: &egui::Context) {
         self.apply_layout(ctx);
         self.detached_browse(ctx);
+        let mut detached_focus = false;
         if self.studio.child.is_some() {
-            self.develop_window(ctx);
+            self.develop_window(ctx, &mut detached_focus);
         }
         if self.studio.mirror {
-            let editor = self.editor.as_ref().or(self.studio.child.as_deref());
-            let editing = editor.is_some();
+            use mirror::Source;
+            let route = self.studio.routing.resolve(
+                self.editor.is_some(),
+                self.studio.child.is_some(),
+                ctx.input(|i| i.focused),
+                detached_focus,
+            );
+            let editor = match route {
+                Source::Main => self.editor.as_ref(),
+                Source::Detached => self.studio.child.as_deref(),
+                _ => None,
+            };
             let source = editor.and_then(develop::Editor::mirror_source);
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("studio-live"),
                 egui::ViewportBuilder::default()
                     .with_title(format!(
-                        "FastBridge · Live preview · {}",
+                        "FastBridge · Live preview · {} · {}",
+                        route.label(),
                         crate::guidance::BUILD
                     ))
                     .with_inner_size([850., 640.]),
@@ -527,7 +542,9 @@ impl Browser {
                     if ctx.input(|i| {
                         i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)
                     }) {
-                        self.studio.mirror = false;
+                        self.studio.close_mirror();
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        return;
                     }
                     fullscreen_key(ctx);
                     egui::CentralPanel::default()
@@ -546,7 +563,9 @@ impl Browser {
                                             .fit_to_exact_size(ui.available_size())
                                             .maintain_aspect_ratio(true),
                                     );
-                                } else if !editing && let Some(photo) = &self.photo {
+                                } else if route == Source::Browse
+                                    && let Some(photo) = &self.photo
+                                {
                                     self.studio.mirror_cache = None;
                                     let t = self
                                         .studio
@@ -559,19 +578,27 @@ impl Browser {
                                             .maintain_aspect_ratio(true),
                                     );
                                 } else {
-                                    ui.weak("Waiting for preview");
+                                    self.studio.preview = None;
+                                    self.studio.mirror_cache = None;
+                                    if matches!(route, Source::NoMain | Source::NoDetached) {
+                                        ui.colored_label(C::LIGHT_GRAY, format!(
+                                            "{}\nOpen that editor or choose Window → Preview source.",
+                                            route.label()
+                                        ));
+                                    } else {
+                                        ui.colored_label(C::LIGHT_GRAY, "Waiting for preview");
+                                    }
                                 }
                             });
                         });
                 },
             );
         } else {
-            self.studio.mirror_cache = None;
-            self.studio.preview = Default::default();
+            self.studio.close_mirror();
         }
     }
 
-    fn develop_window(&mut self, ctx: &egui::Context) {
+    fn develop_window(&mut self, ctx: &egui::Context, detached_focus: &mut bool) {
         let Some(child) = self.studio.child.take() else {
             return;
         };
@@ -590,6 +617,7 @@ impl Browser {
                 .with_inner_size([1152., 780.])
                 .with_min_inner_size([860., 530.]),
             |ctx, _| {
+                *detached_focus = ctx.input(|i| i.focused);
                 let (_restore, changed) = self.studio.profile.enter(ctx);
                 let editor = self.editor.as_mut().unwrap();
                 if changed || std::mem::take(&mut self.studio.refresh_profile) {
@@ -639,6 +667,7 @@ impl Browser {
                             self.studio.last = None;
                         }
                         ui.checkbox(&mut self.studio.mirror, "Live preview");
+                        self.studio.routing.menu(ui, &mut self.studio.mirror);
                         if ui
                             .add_enabled(
                                 root.is_none() && self.studio.page == Page::Browse,

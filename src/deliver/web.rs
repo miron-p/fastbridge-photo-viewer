@@ -537,19 +537,21 @@ impl Workspace {
         ui.separator();
         ui.strong("Local output");
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(if proof {
+            let folder = ui.button(if proof {
                     "Proof folder…"
                 } else {
                     "Gallery folder…"
-                })
-                .clicked()
+                });
+            crate::guidance::anchor(ui.ctx(), "Site folder", folder.rect.intersect(ui.clip_rect()));
+            if folder.clicked()
                 && let Some(dir) = rfd::FileDialog::new().pick_folder()
             {
                 self.web_destination = Some(dir)
             }
-            if proof
-                && ui.button("Import favourites…").clicked()
+            let import = proof.then(|| ui.button("Import favourites…"));
+            if let Some(reply) = import {
+                crate::guidance::anchor(ui.ctx(), "Import favourites", reply.rect.intersect(ui.clip_rect()));
+                if reply.clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Client favourites", &["json"])
                     .pick_file()
@@ -562,6 +564,7 @@ impl Workspace {
                         );
                     }
                     Err(e) => self.note = e,
+                }
                 }
             }
         });

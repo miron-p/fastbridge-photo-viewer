@@ -49,7 +49,29 @@ pub(super) fn coverage(m: &Mask, d: Vec2, r: Vec2, c: [f32; 3], soft: f32) -> f3
 pub(super) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
     ui.toggle_value(&mut s.drawing, "Edit on photo");
     if m.kind == Kind::Eye {
-        ui.small("Click an iris to fit it. Drag from the centre for a manual ellipse. Move the pins to refine.");
+        if !s.drawing || m.count < 2 {
+            s.refit_eye = None;
+        }
+        if m.count == 2 {
+            let armed = s.refit_eye == Some(s.mask_id);
+            if ui
+                .selectable_label(armed, if armed { "Cancel refit" } else { "Refit iris" })
+                .clicked()
+            {
+                s.refit_eye = (!armed).then_some(s.mask_id);
+                s.fit_note.clear();
+                s.drawing = true;
+            }
+        }
+        if m.count < 2 || s.refit_eye == Some(s.mask_id) {
+            ui.small(
+                "Click inside the iris to fit it, or drag from its centre for a manual ellipse.",
+            );
+        } else {
+            ui.small(
+                "Drag a pin to refine this iris. Choose Add then Eye Assist for the other eye.",
+            );
+        }
         ui.checkbox(&mut m.portrait.include_glints, "Include catchlights");
         slider(ui, "Upper lid", &mut m.portrait.upper, 0..=100, 0);
         slider(ui, "Lower lid", &mut m.portrait.lower, 0..=100, 0);
@@ -184,6 +206,12 @@ pub(super) fn handle(
 ) -> bool {
     let dim = dimensions(src);
     if m.kind == Kind::Eye && click {
+        // A tap on an established pin (including a small hand tremor) must
+        // never run the detector or overwrite a carefully adjusted ellipse.
+        if m.count == 2 && s.refit_eye != Some(s.mask_id) {
+            return true;
+        }
+        s.refit_eye = None;
         let max = (dim.min_elem() * 0.018).clamp(5., 100.);
         let fit = iris(src, end, max);
         s.fit_note = if fit.is_some() {

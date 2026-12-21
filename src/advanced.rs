@@ -859,6 +859,7 @@ pub struct Controls {
     mask_clip: bool,
     bins: [u32; 32],
     face_mode: usize,
+    refit_eye: Option<u64>,
     fit_note: String,
     guide: usize,
     loupe: bool,
@@ -932,6 +933,7 @@ impl Controls {
         true
     }
     pub fn cancel_drag(&mut self) {
+        self.refit_eye = None;
         self.mask_press = None;
         self.gradient = None;
         self.redraw_gradient = None;
@@ -948,6 +950,8 @@ impl Controls {
         self.dust && self.section == 5
     }
     pub fn stop(&mut self) {
+        self.refit_eye = None;
+        self.fit_note.clear();
         self.mask_press = None;
         self.matte = None;
         self.mask_base = None;
@@ -1924,6 +1928,7 @@ pub fn ui(
                             m.kind = kind;
                             s.fit_note.clear();
                             s.face_mode = 0;
+                            s.refit_eye = None;
                             m.portrait = Default::default();
                             m.axis = 100;
                             s.guide = 0;
@@ -2684,7 +2689,9 @@ pub fn canvas(
                 let id = r.advanced.layer_refs().nth(s.mask).unwrap().0;
                 let (drag, active, _) = s.gradient.get_or_insert_with(|| {
                     (
-                        if gradient && s.redraw_gradient.take() == Some(s.mask_id) {
+                        if (gradient && s.redraw_gradient.take() == Some(s.mask_id))
+                            || (m.kind == Kind::Eye && s.refit_eye == Some(s.mask_id))
+                        {
                             handles::Drag::New(sensor(start))
                         } else {
                             handles::Drag::begin(
@@ -2699,7 +2706,13 @@ pub fn canvas(
                         Box::new(*m),
                     )
                 });
-                if id == *active && (!gradient || response.dragged() || released) {
+                if id == *active
+                    && ((!gradient && m.kind != Kind::Eye) || response.dragged() || released)
+                {
+                    if m.kind == Kind::Eye && !matches!(*drag, handles::Drag::Miss) {
+                        s.refit_eye = None;
+                        s.fit_note.clear();
+                    }
                     drag.update(
                         m,
                         if gradient { sensor(end) } else { point(p) },

@@ -17,8 +17,21 @@ pub(crate) const TITLE: &str = concat!(
 );
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const KEY: &str = "guidance-v1";
-const TARGETS: [&str; 7] = [
-    "Browse", "Develop", "Deliver", "Workflow", "Windows", "Gradient", "Gallery",
+const TARGETS: [&str; 14] = [
+    "Browse",
+    "Develop",
+    "Deliver",
+    "Workflow",
+    "Windows",
+    "Gradient",
+    "Gallery",
+    "Web Gallery",
+    "Client Proofing",
+    "Site settings",
+    "Phone preview",
+    "Site folder",
+    "Build site",
+    "Import favourites",
 ];
 fn index(name: &str) -> Option<usize> {
     TARGETS.iter().position(|v| *v == name)
@@ -52,6 +65,8 @@ enum Tour {
     Welcome,
     Changes,
     Gradient,
+    Web,
+    Proof,
     Gallery,
     Workflow,
     Windows,
@@ -62,7 +77,9 @@ impl Tour {
             Self::Welcome => "Welcome to FastBridge",
             Self::Changes => "What's New",
             Self::Gradient => "Linear gradient",
-            Self::Gallery => "Client proofs",
+            Self::Web => "Web Gallery",
+            Self::Proof => "Client Proofing",
+            Self::Gallery => "Standalone gallery",
             Self::Workflow => "Workflow",
             Self::Windows => "Multiple screens",
         }
@@ -140,11 +157,70 @@ impl Tour {
                     "Adjust the mask exposure. Press O to inspect coverage. Closing this guide leaves any edits you made in place.",
                 ),
             ],
+            Self::Web => &[
+                (
+                    "Web Gallery",
+                    "Start a portfolio",
+                    "In Deliver → Web Gallery, open Project and use your Browse selection. Drag photos in the filmstrip to arrange them.",
+                ),
+                (
+                    "Phone preview",
+                    "Check the layout",
+                    "Choose Gallery in the centre. In Settings, try Phone layout preview. Your title is public. Project captions stay private.",
+                ),
+                (
+                    "Site folder",
+                    "Keep originals private",
+                    "In Settings choose Gallery folder and pick an empty folder away from originals. The site includes unwatermarked previews up to 1600 px.",
+                ),
+                (
+                    "Build site",
+                    "Review before sharing",
+                    "Build local gallery creates files on this computer. Open index.html to review the site. Save your project outside the site folder.",
+                ),
+                (
+                    "Web Gallery",
+                    "Update the gallery",
+                    "Reopen the saved project and choose the same folder to reuse unchanged images. Previous image files remain. Choose a new empty folder for a clean copy.",
+                ),
+            ],
+            Self::Proof => &[
+                (
+                    "Client Proofing",
+                    "Prepare a selection",
+                    "In Deliver → Client Proofing, open Project and add your Browse selection. Photo numbers stay with the images when you reorder them.",
+                ),
+                (
+                    "Phone preview",
+                    "Review the client view",
+                    "Choose Gallery in the centre. In Settings, check Phone layout preview and the public title. Private project captions stay out of the site.",
+                ),
+                (
+                    "Site folder",
+                    "Choose a private destination",
+                    "Choose Proof folder in Settings. Use a separate empty folder for this client. Anyone with the site files can see unwatermarked previews.",
+                ),
+                (
+                    "Build site",
+                    "Check before sharing",
+                    "Build local proof creates the site locally. Check index.html. Save the project outside the proof folder so you can match replies to photo numbers.",
+                ),
+                (
+                    "Import favourites",
+                    "Bring choices back",
+                    "Ask the client to return their saved JSON file. In Settings choose Import favourites. Hover over a chosen photo to read its private note. Save the project again.",
+                ),
+                (
+                    "Client Proofing",
+                    "Refresh a proof",
+                    "Choose the same folder to reuse unchanged previews and keep favourites. Old image files remain. Use a fresh folder to exclude earlier images.",
+                ),
+            ],
             Self::Gallery => &[
                 (
                     "Gallery",
                     "Choose the audience",
-                    "In Deliver, add photos and open Portfolio / client proof. Choose Client proofs to collect choices or Final downloads for delivery.",
+                    "In Deliver, add working edits and choose Standalone gallery in Web Gallery settings. Choose Client proofs to collect choices or Final downloads for delivery.",
                 ),
                 (
                     "Gallery",
@@ -193,6 +269,8 @@ impl Tour {
             Self::Welcome => "welcome",
             Self::Changes => "changes",
             Self::Gradient => "gradient",
+            Self::Web => "web-gallery",
+            Self::Proof => "client-proofing",
             Self::Gallery => "gallery",
             Self::Workflow => "workflow",
             Self::Windows => "windows",
@@ -247,7 +325,7 @@ struct Card {
 #[derive(Default, Clone)]
 struct State {
     about: bool,
-    anchors: [Option<Rect>; 7],
+    anchors: [Option<Rect>; TARGETS.len()],
     active: Option<usize>,
     prefs: Preferences,
     loaded: bool,
@@ -315,7 +393,7 @@ impl State {
                 let next = match c.step {
                     1 => Tour::Windows,
                     2 => Tour::Gradient,
-                    3 => Tour::Gallery,
+                    3 => Tour::Proof,
                     4 => Tour::Workflow,
                     _ => Tour::Welcome,
                 };
@@ -333,6 +411,30 @@ impl State {
         }
         self.card = Some(c);
     }
+    fn visible(&self, tour: Tour) -> bool {
+        match tour {
+            Tour::Workflow => self.active == index("Workflow"),
+            Tour::Welcome | Tour::Changes => self.active == index("Browse"),
+            Tour::Web | Tour::Proof if self.target("Gallery").is_some() => false,
+            _ => self.target(tour.steps()[0].0).is_some(),
+        }
+    }
+    fn target(&self, label: &str) -> Option<Rect> {
+        index(label).and_then(|i| self.anchors[i])
+    }
+    fn step_target(&self, tour: Tour, label: &str) -> Option<Rect> {
+        if matches!(tour, Tour::Web | Tour::Proof) {
+            if !self.visible(tour) {
+                return self.target("Deliver");
+            }
+            return self.target(label).or_else(|| self.target("Site settings"));
+        }
+        self.target(label).or_else(|| match tour {
+            Tour::Gradient => self.target("Develop"),
+            Tour::Gallery => self.target("Deliver"),
+            _ => None,
+        })
+    }
     fn automatic(&mut self) {
         if self.card.is_some() {
             return;
@@ -347,12 +449,15 @@ impl State {
         if !self.prefs.tips {
             return;
         }
-        for (t, i) in [(Tour::Gradient, 5), (Tour::Gallery, 6), (Tour::Workflow, 3)] {
-            if (if i == 3 {
-                self.active == Some(i)
-            } else {
-                self.anchors[i].is_some()
-            }) && !self.postponed.contains(&t)
+        for t in [
+            Tour::Gradient,
+            Tour::Gallery,
+            Tour::Web,
+            Tour::Proof,
+            Tour::Workflow,
+        ] {
+            if self.visible(t)
+                && !self.postponed.contains(&t)
                 && !self.prefs.seen.iter().any(|s| s == t.key())
             {
                 self.open(t, true);
@@ -364,7 +469,7 @@ impl State {
 pub(crate) fn begin(ctx: &Context) {
     let (shown, manual) = ctx.data_mut(|d| {
         let s = d.get_temp_mut_or_default::<State>(id());
-        s.anchors = [None; 7];
+        s.anchors = [None; TARGETS.len()];
         s.active = None;
         (
             std::mem::take(&mut s.shown),
@@ -422,6 +527,8 @@ pub(crate) fn help(ui: &mut Ui) {
         for t in [
             Tour::Welcome,
             Tour::Gradient,
+            Tour::Web,
+            Tour::Proof,
             Tour::Gallery,
             Tour::Workflow,
             Tour::Windows,
@@ -573,7 +680,7 @@ pub(crate) fn show(ctx: &Context) {
     ctx.data_mut(|d| d.insert_temp(id(), s));
 }
 fn draw(ctx: &Context, s: &mut State) {
-    if s.active.is_none() && s.anchors[6].is_none() {
+    if s.active.is_none() && s.target("Gallery").is_none() {
         return;
     }
     if ctx.memory(|m| m.any_popup_open())
@@ -589,15 +696,7 @@ fn draw(ctx: &Context, s: &mut State) {
         return;
     }
     s.load();
-    if s.card.is_some_and(|c| {
-        c.invitation
-            && match c.tour {
-                Tour::Gradient => s.anchors[5].is_none(),
-                Tour::Gallery => s.anchors[6].is_none(),
-                Tour::Workflow => s.active != Some(3),
-                _ => s.active != Some(0),
-            }
-    }) {
+    if s.card.is_some_and(|c| c.invitation && !s.visible(c.tour)) {
         s.action(Action::Later);
     }
     s.automatic();
@@ -608,13 +707,8 @@ fn draw(ctx: &Context, s: &mut State) {
     if screen.width() < 220. || screen.height() < 156. {
         return;
     }
-    let target = index(label)
-        .and_then(|i| s.anchors[i])
-        .or_else(|| match c.tour {
-            Tour::Gradient => s.anchors[1],
-            Tour::Gallery => s.anchors[2],
-            _ => None,
-        })
+    let target = s
+        .step_target(c.tour, label)
         .map(|r| r.intersect(screen))
         .filter(Rect::is_positive);
     let width = screen.width().min(318.);
@@ -726,6 +820,60 @@ fn draw(ctx: &Context, s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deliver_tours_follow_the_real_panel_bar_and_fall_back_to_hidden_settings() {
+        let ctx = Context::default();
+        let mut workspace = crate::deliver::Workspace::default();
+        for (base, tour, width) in [(2, Tour::Web, 1200.), (3, Tour::Proof, 540.)] {
+            crate::deliver::views::apply(&mut workspace, base, "");
+            let _ = ctx.run(Default::default(), |ctx| {
+                begin(ctx);
+                active(ctx, "Deliver");
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    workspace.panel_bar(ui, width);
+                });
+            });
+            let mut s = ctx.data(|d| d.get_temp::<State>(id()).unwrap());
+            s.prefs.acknowledge(Tour::Gallery);
+            s.automatic();
+            let card = s.card.unwrap();
+            assert!(card.invitation && card.tour == tour);
+            let settings = s.target("Site settings").unwrap();
+            assert_eq!(s.step_target(tour, "Site folder"), Some(settings));
+            let folder = Rect::from_min_size(egui::pos2(16., 80.), vec2(120., 20.));
+            s.anchors[index("Site folder").unwrap()] = Some(folder);
+            assert_eq!(s.step_target(tour, "Site folder"), Some(folder));
+            s.action(Action::Start);
+            for (step, (label, _, _)) in tour.steps().iter().enumerate() {
+                assert!(index(label).is_some());
+                assert_eq!(s.card.unwrap().step, step);
+                s.action(Action::Next);
+            }
+            s.automatic();
+            assert!(s.card.is_none());
+            assert_eq!(s.prefs.seen, vec!["gallery", tour.key()]);
+        }
+    }
+
+    #[test]
+    fn standalone_gallery_takes_precedence_and_whats_new_explains_managed_proofs() {
+        let mut s = State::default();
+        for label in ["Gallery", "Client Proofing"] {
+            s.anchors[index(label).unwrap()] = Some(Rect::EVERYTHING);
+        }
+        s.automatic();
+        assert_eq!(s.card.unwrap().tour, Tour::Gallery);
+        s.action(Action::Finish);
+        s.automatic();
+        assert!(s.card.is_none());
+        s.open(Tour::Changes, false);
+        for _ in 0..3 {
+            s.action(Action::Next);
+        }
+        s.action(Action::Show);
+        assert_eq!(s.card.unwrap().tour, Tour::Proof);
+    }
+
     #[test]
     fn escape_dismisses_visible_tour_without_reaching_the_editor() {
         let ctx = Context::default();

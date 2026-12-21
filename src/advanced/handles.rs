@@ -107,7 +107,7 @@ fn grips(m: &Mask, [mut a, mut b, mut c, mut h]: Pins) -> Pins {
         a -= n * 30.;
         b += n * 30.;
         h = c + n * 65.;
-    } else if m.kind == Kind::Radial {
+    } else if matches!(m.kind, Kind::Radial | Kind::Eye) {
         // Keep the centre available even on a tiny or very thin ellipse.
         // Tethers in paint() still point to the true projected handles.
         let major = if b == a {
@@ -251,7 +251,7 @@ impl Drag {
                 Self::Feather(a - (b - a) * (1. - m.feather as f32 * 0.01) - origin)
             }
             (Some(_), _) => Self::Shift { origin, a, b },
-            (None, Kind::Linear | Kind::Radial) if m.count == 2 => Self::Miss,
+            (None, Kind::Linear | Kind::Radial | Kind::Eye) if m.count == 2 => Self::Miss,
             _ => Self::New(origin),
         }
     }
@@ -463,6 +463,88 @@ mod tests {
         assert_eq!(m.feather, 50);
         let h = handles(&m, &projection, image).unwrap()[3];
         assert!(h.distance(pos2(150., 250.)) < 0.1);
+    }
+    #[test]
+    fn eye_taps_require_an_explicit_refit_and_preserve_adjustments() {
+        let ctx = egui::Context::default();
+        let mut r = Recipe::default();
+        r.advanced.masks[0].kind = Kind::Eye;
+        r.advanced.masks[0].portrait.upper = 23;
+        let source = Linear::new(400, 400);
+        let mut c = Controls {
+            drawing: true,
+            section: 4,
+            overlay: 2,
+            mask_id: 1,
+            ..Default::default()
+        };
+        let image = Rect::from_min_size(pos2(150., 100.), vec2(400., 400.));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let frame = |events: Vec<egui::Event>, r: &mut Recipe, c: &mut Controls| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(700., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (_, response) = ui.allocate_exact_size(
+                            ui.available_size(),
+                            egui::Sense::click_and_drag(),
+                        );
+                        canvas(ui, &response, image, r, c, [400, 400], Some(&source));
+                    });
+                },
+            );
+        };
+
+        let tap = |p, r: &mut Recipe, c: &mut Controls| {
+            frame(vec![egui::Event::PointerMoved(p)], r, c);
+            frame(vec![button(p, true)], r, c);
+            frame(
+                vec![
+                    egui::Event::PointerMoved(p + vec2(1., 0.)),
+                    button(p + vec2(1., 0.), false),
+                ],
+                r,
+                c,
+            );
+        };
+        let centre = pos2(350., 300.);
+        tap(centre, &mut r, &mut c);
+        let before = r.advanced.masks[0];
+        assert_eq!(before.count, 2);
+        let pins = handles(
+            &before,
+            &Projection::new(Recipe::default(), [400, 400]),
+            image,
+        )
+        .unwrap();
+        for (i, p) in grips(&before, pins).into_iter().take(3).enumerate() {
+            assert_eq!(hit(&before, pins, p, true), Some(i));
+            tap(p, &mut r, &mut c);
+            assert_eq!(r.advanced.masks[0], before);
+        }
+        let other = pos2(440., 330.);
+        tap(other, &mut r, &mut c);
+        assert_eq!(r.advanced.masks[0], before);
+        c.refit_eye = Some(c.mask_id);
+        tap(other, &mut r, &mut c);
+        let after = r.advanced.masks[0];
+        assert_ne!(before.points[0], after.points[0]);
+        assert_eq!(after.portrait.upper, 23);
+        assert!(c.refit_eye.is_none());
+        tap(centre, &mut r, &mut c);
+        assert_eq!(r.advanced.masks[0], after);
+        c.refit_eye = Some(c.mask_id);
+        c.stop();
+        assert!(c.refit_eye.is_none());
     }
     fn simulate(kind: Kind, quick: bool, cancel: bool) -> Mask {
         let ctx = egui::Context::default();

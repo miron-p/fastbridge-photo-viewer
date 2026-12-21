@@ -187,15 +187,21 @@ impl Workspace {
         )
         .fill(style.bg_fill)
         .min_size(vec2(ui.available_width(), 34.));
-        if ui
+        let primary = ui
             .add_enabled(enabled, button)
             .on_disabled_hover_text(if n == 0 {
                 "Select photos in Browse first."
             } else {
                 "Choose working edits for every photo first."
-            })
-            .clicked()
-        {
+            });
+        if self.web_mode && n > 0 && enabled {
+            crate::guidance::anchor(
+                ui.ctx(),
+                "Build site",
+                primary.rect.intersect(ui.clip_rect()),
+            );
+        }
+        if primary.clicked() {
             if n == 0 {
                 self.include(selection.ordered(), false);
                 self.drawer = None;
@@ -239,7 +245,15 @@ impl Workspace {
         let p = &mut self.view.prefs.panels;
         let c = layout(width, *p, self.drawer);
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(c.left > 0., "Project").clicked() {
+            let project = ui.selectable_label(c.left > 0., "Project");
+            if self.web_mode && self.web_job.is_none() && self.job.is_none() {
+                crate::guidance::first_use(
+                    ui.ctx(),
+                    views::NAMES[self.view.base],
+                    project.rect.intersect(ui.clip_rect()),
+                );
+            }
+            if project.clicked() {
                 if width >= 920. {
                     p.left = !p.left;
                 } else {
@@ -256,7 +270,15 @@ impl Workspace {
                     p.right = false;
                 }
             }
-            if ui.selectable_label(c.right > 0., "Settings").clicked() {
+            let settings = ui.selectable_label(c.right > 0., "Settings");
+            if self.web_mode {
+                crate::guidance::anchor(
+                    ui.ctx(),
+                    "Site settings",
+                    settings.rect.intersect(ui.clip_rect()),
+                );
+            }
+            if settings.clicked() {
                 if width >= 920. {
                     p.right = !p.right;
                 } else {
@@ -341,7 +363,12 @@ impl Workspace {
             );
         }
         if self.web_mode {
-            ui.checkbox(&mut self.view.prefs.panels.phone, "Phone layout preview");
+            let phone = ui.checkbox(&mut self.view.prefs.panels.phone, "Phone layout preview");
+            crate::guidance::anchor(
+                ui.ctx(),
+                "Phone preview",
+                phone.rect.intersect(ui.clip_rect()),
+            );
         }
         if count == 0 {
             return None;
