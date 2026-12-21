@@ -2,6 +2,18 @@
 
 The starting point is the 1.9.1 laptop and close-button patch over 11a3e6a. Keep [the existing roadmap](ROADMAP-2.0.md) for smart tools and its release tests. This plan adds the four workspaces and multi-screen design. Checkpoints below describe work to verify, not shipped capabilities.
 
+## Next milestone — navigation and named views
+
+This design supersedes automatic detachment and the old Camera Raw entry point. Keep the application menu at the top, then the four permanent module tabs, then a smaller, hideable view bar scoped to the current module. Keep folder tabs separate. Use the same Develop name for RAW and rendered formats. Retain external Adobe references where needed for compatibility.
+
+* Browse selects on click, previews on Space and develops on double-click, D, Ctrl+R, the Develop tab or the context menu. Pass the ordered selection to the filmstrip. Return to the same folder, scroll position, selection and updated preview. Normal module changes stay in the same window. Protect drafts and surface save failures. Detach explicitly from the Window or context menu. Retain separate display layouts.
+* Give each module factory views, multiple named custom views and per-window active choices. Provide New, Save As, Update, Duplicate, Rename, Reset, Delete, Pin, Set Default, import and export. Keep the bar usable on narrow screens with overflow and a way to restore it. Preview changes before saving and remember visibility, order, sizing, expanded sections and optional compact or solo mode. Hidden controls retain edits and indicate active hidden adjustments.
+* Browse starts with Essentials, Filmstrip, Metadata, Keywords, Compare, Light Table and Review. Remember pane arrangement and thumbnail presentation. Make filter and zoom recall optional.
+* Develop offers Essentials, Full Editing, Minimal, Colour, Retouching, Detail, Masking, Before & After and Soft Proofing as the tools become available. Allow individual controls and groups to be hidden and reordered. Keep History, Reset and Undo accessible. Preserve local operation confirmation for crop, correction and mask gestures.
+* Deliver treats Export, Contact Sheet, Web Gallery, Client Proofing, Print, Slideshow and Publishing as views. Allow several custom views per method, with optional reusable output settings. Projects own photographs, captions, order, private client data and publication history. Never include these in view files. Loading a view never writes an output or publishes.
+* Workflow has Essentials, Recipe Builder, Batch Processing, Queue and History. Allow an optional recipe per custom view. Selecting a view never starts a job. Keep busy tasks safe when changing modules.
+* Test keyboard and mouse entry, small-screen overflow, navigation with unsaved edits, two independently configured windows, naming collisions, restart, defaults, old layout migration, invalid imports, hidden controls and privacy. Switch views repeatedly on one photo and check for redundant decoding, allocations and latency. Re-run the Browse benchmark against the prior build. Keep the soft 400 MB target and prioritise responsiveness.
+
 ## Architecture from day one
 
 One process owns the session, renderer, file services, job budget, thumbnail and preview caches. Give each native window an identity and its own workspace, panel layout, focus, shortcuts, zoom, pan and current tool. Separate document state keyed by file and virtual copy from viewport state. Same-version views share changes and undo. Different documents edit independently. Protect pending changes on navigation, close, offline disks and conflicting writes. Keep the existing disk-first browser, drive tree, tabs, second Content panel, layouts and local metadata. No catalogue setup or archive-wide scan.
