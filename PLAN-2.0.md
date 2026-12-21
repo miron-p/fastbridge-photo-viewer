@@ -2,7 +2,21 @@
 
 The starting point is the 1.9.1 laptop and close-button patch over 11a3e6a. Keep [the existing roadmap](ROADMAP-2.0.md) for smart tools and its release tests. This plan adds the four workspaces and multi-screen design. Checkpoints below describe work to verify, not shipped capabilities.
 
-## Next milestone — navigation and named views
+## Development checklist
+
+These are development checkpoints. Hardware checks and release gates below remain open.
+
+- [x] Add compact module navigation, named views, version identification and the optional Deliver filmstrip. Exercise the Book cover, page spread and drag order on a laptop-sized window.
+- [x] Enable RAW and JPEG pairing by default. Check the original JPEG, saved RAW adjustment, reopened folder and original checksums.
+- [x] Implement carousel and Survey, reversible shortlisting, two movable loupes and linked pan. Test key and pointer events at 910 × 512, 1366 × 768 and 1920 × 1080 with simulated input.
+- [x] Preserve final gesture positions and the starting point of a foreground box. Keep the requested output module across a multi-frame save. Stage proof derivatives before publication and test a 12-of-800 update.
+- [ ] Check the carousel on a physical display with a large mixed selection and native-resolution loupes. Include pointer, pen, touch, degraded files, multi-screen focus and removal of the last candidate on a Survey page.
+- [ ] Verify desktop handoff from Develop through Workflow and Deliver with virtual copies, mixed aspect ratios, local edits, interrupted writes and a disconnected destination. Add stable version identity across rename, web change previews, local proof branches and opt-in post-import dry runs.
+- [ ] Finish independent second Browse layouts, version-aware shared document state and linked edit review, non-Windows display recovery, reversible view previews and optional filter and zoom recall.
+- [ ] Improve mask tree access and overlay reuse, then measure gesture latency, selection quality, colour accuracy, export consistency and inactive resource use.
+- [ ] Run the complete release evidence matrix below. Keep browsing performance first, track the 400 MB soft target and avoid adding any AI or background image analysis.
+
+## Navigation and named views
 
 This design supersedes automatic detachment and the old Camera Raw entry point. Keep the application menu at the top left. Centre the four permanent module tabs independently of surrounding controls. Left-align the smaller, hideable view bar below them. In Browse place the Bridge-style path bar underneath, with back, forward, parent, root, collapsed ancestors, the current folder and Alt+D to edit. Place a single folder tab beside the path and expand into a dedicated tab strip when another folder opens. Keep the menu at the top left and centre modules on the same row when there is room. Move them to a separate row if the menu would overlap. Use the same Develop name for RAW and rendered formats. Retain external Adobe references where needed for compatibility.
 
