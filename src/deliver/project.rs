@@ -31,8 +31,32 @@ pub(super) struct Item {
     pub id: u64,
     pub path: PathBuf,
     pub version: Option<String>,
+    // The version book is keyed by editable names. A saved name alone cannot
+    // distinguish a renamed/deleted copy from another created under that name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_hash: Option<u64>,
     pub caption: String,
     pub published: Vec<Publication>,
+}
+pub(crate) fn verified_copy(
+    name: &str,
+    expected: Option<u64>,
+    mut copies: std::collections::BTreeMap<String, develop::Recipe>,
+) -> Result<develop::Recipe> {
+    let recipe = copies.remove(name).ok_or_else(|| {
+        format!("Copy “{name}” missing or renamed. Choose it again in Project → Copy.")
+    })?;
+    let Some(expected) = expected else {
+        return Err(format!(
+            "Confirm legacy copy “{name}” in Project → Copy before output."
+        ));
+    };
+    if copy_hash(&recipe)? != expected {
+        return Err(format!(
+            "Copy “{name}” changed. Review it in Project → Copy before output."
+        ));
+    }
+    Ok(recipe)
 }
 impl Item {
     pub fn file(&self, dir: &Path) -> PathBuf {
@@ -49,9 +73,11 @@ impl Item {
     pub fn current(&self, edge: u32) -> Result<(Revision, develop::Recipe)> {
         let meta = fs::metadata(&self.path).map_err(err)?;
         let recipe = match &self.version {
-            Some(v) => develop::versions::delivery_versions(&self.path)?
-                .remove(v)
-                .ok_or("Virtual copy missing")?,
+            Some(v) => verified_copy(
+                v,
+                self.copy_hash,
+                develop::versions::delivery_versions(&self.path)?,
+            )?,
             None => develop::saved_recipe(&self.path)?,
         };
         Ok((
@@ -63,7 +89,7 @@ impl Item {
                     .duration_since(UNIX_EPOCH)
                     .map_err(err)?
                     .as_nanos(),
-                recipe: hash(&serde_json::to_vec(&recipe).map_err(err)?),
+                recipe: copy_hash(&recipe)?,
                 version: self.version.clone(),
                 edge,
             },
@@ -113,6 +139,15 @@ impl Project {
             .filter_map(|item| Some((item.path.clone(), item.version.clone()?)))
             .collect()
     }
+    pub fn copy_hashes(&self) -> std::collections::BTreeMap<PathBuf, u64> {
+        self.items
+            .iter()
+            .filter_map(|item| {
+                item.version.as_ref()?;
+                Some((item.path.clone(), item.copy_hash?))
+            })
+            .collect()
+    }
     pub fn include(&mut self, paths: Vec<PathBuf>, replace: bool) {
         // Preserve client IDs and notes even if the new selection is reordered.
         let mut old = if replace {
@@ -133,6 +168,7 @@ impl Project {
                         id,
                         path,
                         version: None,
+                        copy_hash: None,
                         caption: String::new(),
                         published: vec![],
                     }

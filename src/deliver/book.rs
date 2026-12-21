@@ -269,6 +269,7 @@ mod tests {
             &output,
             &files,
             &w.project.workflow_versions(),
+            &w.project.copy_hashes(),
             &Default::default(),
             |i| {
                 visited.push(i);
@@ -300,6 +301,7 @@ mod tests {
                 &target,
                 &files,
                 &w.project.workflow_versions(),
+                &w.project.copy_hashes(),
                 &Default::default(),
                 |_| Ok(())
             )

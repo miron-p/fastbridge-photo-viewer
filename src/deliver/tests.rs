@@ -21,6 +21,53 @@ impl Drop for Lab {
     }
 }
 #[test]
+fn legacy_copy_requires_review_and_relinked_recipe_survives_reopen() {
+    let lab = Lab::new();
+    let path = lab.0.join("original.nef");
+    let file = lab.0.join("legacy.fbdelivery");
+    let mut p = Project::default();
+    p.include(vec![path.clone()], false);
+    p.items[0].version = Some("Print".into());
+    let h = p.save(&file, None).unwrap();
+    assert!(!fs::read_to_string(&file).unwrap().contains("copy_hash"));
+    let (mut reopened, _) = Project::load(&file).unwrap();
+    let recipe = develop::Recipe::default();
+    let versions = [("Print".to_owned(), recipe.clone())]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert!(verified_copy("Print", reopened.items[0].copy_hash, versions.clone()).is_err());
+    assert!(reopened.copy_hashes().is_empty());
+    let digest = copy_hash(&recipe).unwrap();
+    reopened.items[0].copy_hash = Some(digest);
+    reopened.save(&file, Some(h)).unwrap();
+    let (confirmed, _) = Project::load(&file).unwrap();
+    assert_eq!(confirmed.copy_hashes()[&path], digest);
+    assert!(verified_copy("Print", confirmed.items[0].copy_hash, versions).unwrap() == recipe);
+}
+
+#[test]
+fn renamed_removed_and_recreated_copies_never_substitute_a_different_recipe() {
+    let recipe = develop::Recipe::default();
+    let digest = Some(copy_hash(&recipe).unwrap());
+    let replacement = develop::Recipe {
+        exposure: 1.5,
+        ..Default::default()
+    };
+    assert!(verified_copy("Print", digest, Default::default()).is_err());
+    let renamed = [(String::from("New"), recipe.clone())];
+    assert!(verified_copy("Print", digest, renamed.clone().into()).is_err());
+    assert!(verified_copy("New", digest, renamed.into()).unwrap() == recipe);
+    assert!(
+        verified_copy(
+            "Print",
+            digest,
+            [("Print".into(), replacement), ("New".into(), recipe)].into()
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn seven_finalists_reordered_and_reopened() {
     let lab = Lab::new();
     let paths = (1..=8)

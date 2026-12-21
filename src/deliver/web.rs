@@ -415,6 +415,7 @@ impl Workspace {
         }
         let prefs = self.view.output(&Default::default())?;
         let versions = self.project.workflow_versions();
+        let expected = self.project.copy_hashes();
         let files = self
             .project
             .items
@@ -433,7 +434,7 @@ impl Workspace {
         self.note.clear();
         std::thread::spawn(move || {
             speed::background_io();
-            let result = render_pdf(&prefs, &path, &files, &versions, &token, |i| {
+            let result = render_pdf(&prefs, &path, &files, &versions, &expected, &token, |i| {
                 progress.store(i + 1, Ordering::Relaxed);
                 Ok(())
             });
@@ -835,6 +836,7 @@ pub(super) fn render_pdf(
     path: &Path,
     files: &[PathBuf],
     versions: &BTreeMap<PathBuf, String>,
+    expected: &BTreeMap<PathBuf, u64>,
     token: &speed::Cancel,
     progress: impl FnMut(usize) -> Result<()>,
 ) -> Result<()> {
@@ -849,12 +851,12 @@ pub(super) fn render_pdf(
         |i| {
             let file = &files[i];
             match versions.get(file) {
-                Some(version) => develop::versions::delivery_versions(file)?
-                    .remove(version)
-                    .ok_or_else(|| {
-                        let page=i+1;
-                        format!("Missing virtual copy on page {page}. Check the project before saving again.")
-                    }),
+                Some(version) => verified_copy(
+                    version,
+                    expected.get(file).copied(),
+                    develop::versions::delivery_versions(file)?,
+                )
+                .map_err(|why| format!("Page {} · {why}", i + 1)),
                 None => develop::saved_recipe(file),
             }
         },

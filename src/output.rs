@@ -648,6 +648,7 @@ impl Drop for Running {
     }
 }
 struct Batch {
+    placement: Option<studio::PlacementGuard>,
     // All saved-edit branches share one immutable review snapshot, including retries.
     copies: Option<Arc<BTreeMap<PathBuf, Recipe>>>,
     sync: Option<(develop::batch::GlobalFields, Arc<Recipe>)>,
@@ -777,6 +778,7 @@ impl Batch {
     #[cfg(test)]
     fn benchmark_fixture(folder: PathBuf, path: PathBuf, recipe: Recipe) -> Self {
         Self {
+            placement: None,
             copies: None,
             sync: None,
             adjust: Default::default(),
@@ -846,11 +848,17 @@ impl Batch {
         edits: &Result<Recipe>,
         before_photo: impl FnMut(usize) -> Result<()>,
     ) -> Result<PathBuf> {
+        if let Some(guard) = &self.placement {
+            guard.check(self, i)?;
+        }
         if let Some(pdf) = &self.pdf {
             self.prefs.sheet.make_with_edits(
                 pdf,
                 &self.files,
                 |index| {
+                    if let Some(guard) = &self.placement {
+                        guard.check_file(self, index)?;
+                    }
                     if index == 0 {
                         edits.clone()
                     } else {
@@ -1442,6 +1450,7 @@ pub struct Dialog {
     imported_sources: bool,
     pub(crate) project_unrated: bool,
     pub(crate) project_versions: BTreeMap<PathBuf, String>,
+    pub(crate) project_copy_hashes: BTreeMap<PathBuf, u64>,
     local: Option<Arc<Vec<PathBuf>>>,
     scanning: Option<mpsc::Receiver<Result<Vec<PathBuf>>>>,
     workflows: workflows::Workflows,
@@ -1518,6 +1527,7 @@ impl Dialog {
         self.imported_sources = false;
         self.project_unrated = false;
         self.project_versions.clear();
+        self.project_copy_hashes.clear();
         self.local = None;
         self.scanning = None;
         self.workflows = Default::default();
@@ -2333,6 +2343,7 @@ impl Dialog {
                 let first_job = if let Some(mut jobs) = workflow {
                     for prefs in jobs.drain(1..) {
                         next.push(Batch {
+                            placement: None,
                             copies: None,
                             sync: None,
                             adjust: Default::default(),
@@ -2351,6 +2362,7 @@ impl Dialog {
                     self.settings.clone()
                 };
                 let batch = Batch {
+                    placement: None,
                     copies: None,
                     sync: None,
                     adjust: Default::default(),
@@ -2400,6 +2412,7 @@ impl Dialog {
     }
     fn release_inputs(&mut self) {
         self.project_versions.clear();
+        self.project_copy_hashes.clear();
         self.retry = None;
         self.failures.clear();
         self.plan = None;
@@ -2582,6 +2595,7 @@ mod tests {
         let token = speed::Cancel::default();
         for format in [Format::Jpeg, Format::Webp, Format::Png, Format::Tiff] {
             let mut batch = Batch {
+                placement: None,
                 copies: None,
                 sync: None,
                 adjust: Default::default(),
@@ -2640,6 +2654,7 @@ mod tests {
         let other = dir.join("other.jpg");
         fs::copy(&file, &other).unwrap();
         let batch = Batch {
+            placement: None,
             copies: None,
             sync: None,
             adjust: Default::default(),

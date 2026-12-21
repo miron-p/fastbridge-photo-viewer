@@ -6,6 +6,7 @@ use std::collections::{HashSet, VecDeque};
 mod flow;
 mod placement;
 pub(super) use flow::Adjust;
+pub(super) use placement::PlacementGuard;
 
 const KEY: &str = "workflow-branches-2";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +82,7 @@ pub(super) struct Studio {
     plan: Option<Plan>,
 }
 struct Pending {
+    launching: bool,
     rx: mpsc::Receiver<Result<Plan>>,
     stop: speed::Cancel,
 }
@@ -212,6 +214,7 @@ fn portable(branches: &mut [Branch]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn inspect(
     inputs: Vec<Input>,
     branches: Vec<Branch>,
@@ -220,6 +223,26 @@ fn inspect(
     recipe: Recipe,
     stop: &speed::Cancel,
 ) -> Result<Plan> {
+    inspect_project(
+        inputs,
+        branches,
+        folder,
+        active,
+        recipe,
+        stop,
+        &BTreeMap::new(),
+    )
+}
+
+fn inspect_project(
+    inputs: Vec<Input>,
+    branches: Vec<Branch>,
+    folder: PathBuf,
+    active: PathBuf,
+    recipe: Recipe,
+    stop: &speed::Cancel,
+    hashes: &BTreeMap<PathBuf, u64>,
+) -> Result<Plan> {
     inspect_with(
         inputs,
         branches,
@@ -227,12 +250,17 @@ fn inspect(
         active,
         recipe,
         stop,
-        |path, version| {
-            develop::versions::delivery_versions(path)?
-                .remove(version)
-                .ok_or_else(|| "Virtual copy missing".to_string())
-        },
+        project_resolver(hashes, develop::versions::delivery_versions),
     )
+}
+
+fn project_resolver<'a>(
+    hashes: &'a BTreeMap<PathBuf, u64>,
+    mut versions: impl FnMut(&Path) -> Result<BTreeMap<String, Recipe>> + 'a,
+) -> impl FnMut(&Path, &str) -> Result<Recipe> + 'a {
+    move |path, version| {
+        crate::deliver::verified_copy(version, hashes.get(path).copied(), versions(path)?)
+    }
 }
 
 fn inspect_with(
@@ -445,13 +473,19 @@ fn inspect_with(
                 target.display()
             ));
         }
+        let mut placement = None;
         let (first, same) = match b.edits {
             flow::Edits::Saved | flow::Edits::Selective => {
                 ((files[0] == active).then(|| recipe.clone()), false)
             }
             flow::Edits::Global => (Some(develop::batch::global_only(&recipe)), true),
             flow::Edits::Active => {
-                if develop::batch::global_only(&recipe) != recipe {
+                if develop::batch::global_only(&recipe) != recipe
+                    && files.iter().any(|p| *p != active)
+                {
+                    if plan.conflicts.is_empty() {
+                        placement = Some(PlacementGuard::capture(&active, &files, canonical)?);
+                    }
                     for (i, p) in files.iter().enumerate() {
                         if *p != active {
                             if recipe.advanced.uses_depth() {
@@ -470,6 +504,7 @@ fn inspect_with(
             (b.sync_fields, Arc::clone(source))
         });
         plan.batches.push_back(Batch {
+            placement,
             sync,
             copies: None,
             adjust: b.adjust,
@@ -869,6 +904,24 @@ impl Studio {
 }
 
 impl Dialog {
+    fn start_reviewed(&mut self, ctx: &egui::Context, mut plan: Plan) {
+        if self.busy() || !plan.conflicts.is_empty() || !plan.placement.ready() {
+            self.notice = "Queue or review changed. Repeat the dry run.".into();
+            return;
+        }
+        let Some(first) = plan.batches.pop_front() else {
+            return;
+        };
+        match first.start(ctx.clone()) {
+            Ok(job) => {
+                self.running = Some(job);
+                self.queue.extend(plan.batches);
+                self.notice.clear();
+            }
+            Err(e) => self.notice = e,
+        }
+    }
+
     pub(crate) fn flowchart_active(&self) -> bool {
         self.view.base == views::FLOW
     }
@@ -1199,7 +1252,11 @@ impl Dialog {
         if let Some(pending) = s.pending.as_ref() {
             match pending.rx.try_recv() {
                 Ok(Ok(plan)) => {
-                    s.plan = Some(plan);
+                    if pending.launching {
+                        self.start_reviewed(&ctx, plan);
+                    } else {
+                        s.plan = Some(plan);
+                    }
                     s.pending = None;
                 }
                 Ok(Err(e)) => {
@@ -1218,9 +1275,10 @@ impl Dialog {
         ui.horizontal_wrapped(|ui| {
             if self.busy() {
                 ui.weak("Dry run available when the current queue finishes.");
-            } else if s.pending.is_some() {
+            } else if let Some(pending) = &s.pending {
                 ui.spinner();
-                if ui.button("Cancel preview").clicked() {
+                let action = if pending.launching { "Cancel placement checks" } else { "Cancel preview" };
+                if ui.button(action).clicked() {
                     s.invalidate();
                 }
             } else if (!org.ready || self.imported_sources || self.project_unrated)
@@ -1248,6 +1306,7 @@ impl Dialog {
                         }
                     })
                     .collect();
+                let hashes = self.project_copy_hashes.clone();
                 let branches = s.branches.clone();
                 let folder = self.folder.clone();
                 let active = file.to_path_buf();
@@ -1259,10 +1318,10 @@ impl Dialog {
                     .name("workflow-review".into())
                     .spawn(move || {
                         speed::background_io();
-                        let _ = tx.send(inspect(inputs, branches, folder, active, recipe, &worker));
+                        let _ = tx.send(inspect_project(inputs, branches, folder, active, recipe, &worker, &hashes));
                         wake.request_repaint();
                     }) {
-                    Ok(_) => s.pending = Some(Pending { stop, rx }),
+                    Ok(_) => s.pending = Some(Pending { stop, rx, launching:false }),
                     Err(e) => self.notice = err(e),
                 }
             }
@@ -1279,15 +1338,25 @@ impl Dialog {
                     )
                     .clicked()
                 {
-                    let mut jobs = s.plan.take().unwrap().batches;
-                    let first = jobs.pop_front().unwrap();
-                    match first.start(ctx.clone()) {
-                        Ok(job) => {
-                            self.running = Some(job);
-                            self.queue.extend(jobs);
-                            self.notice.clear();
+                    let plan = s.plan.take().unwrap();
+                    if plan.placement.required() {
+                        // Check the entire reviewed set before writing even the first output.
+                        // Slow removable media must never block the UI during this scan.
+                        let stop = speed::Cancel::default();
+                        let token = stop.clone();
+                        let wake = ctx.clone();
+                        let (tx,rx) = mpsc::channel();
+                        match std::thread::Builder::new().name("workflow-placement-check".into()).spawn(move || {
+                            speed::background_io();
+                            let checked = placement::verify(&plan.batches, &token);
+                            let _ = tx.send(checked.map(|_| plan));
+                            wake.request_repaint();
+                        }) {
+                            Ok(_) => s.pending = Some(Pending { stop,rx,launching:true }),
+                            Err(e) => self.notice = err(e),
                         }
-                        Err(e) => self.notice = e,
+                    } else {
+                        self.start_reviewed(&ctx, plan);
                     }
                 }
             }
@@ -1660,4 +1729,45 @@ mod tests {
         assert!(portable(&mut list).is_err());
         assert!(portable(&mut []).is_err());
     }
+}
+
+#[test]
+fn workflow_dry_run_requires_confirmed_project_copy_before_snapshot() {
+    let active = PathBuf::from("Cargo.toml");
+    let target = PathBuf::from("Cargo.lock");
+    let recipe = Recipe {
+        exposure: 1.,
+        ..Default::default()
+    };
+    let confirmed = crate::deliver::copy_hash(&recipe).unwrap();
+    let review = |digest: Option<u64>| {
+        let hashes = digest.map(|h| (target.clone(), h)).into_iter().collect();
+        let inputs = [&active, &target]
+            .into_iter()
+            .map(|path| Input {
+                path: path.clone(),
+                version: Some("Print".into()),
+                stars: 0,
+                label: String::new(),
+            })
+            .collect();
+        let mut branch = Branch::proof();
+        branch.pdf = Some(format!("copy-review-{}", std::process::id()));
+        inspect_with(
+            inputs,
+            vec![branch],
+            std::env::temp_dir(),
+            active.clone(),
+            Recipe::default(),
+            &Default::default(),
+            project_resolver(&hashes, |p| {
+                assert_eq!(p, target.as_path());
+                Ok(BTreeMap::from([("Print".into(), recipe.clone())]))
+            }),
+        )
+    };
+    assert!(review(None).is_err());
+    assert!(review(Some(confirmed ^ 1)).is_err());
+    let plan = review(Some(confirmed)).unwrap();
+    assert_eq!(plan.batches[0].recipe_for(1).unwrap(), recipe);
 }

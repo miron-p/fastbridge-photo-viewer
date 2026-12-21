@@ -19,8 +19,12 @@ mod tests;
 pub(crate) mod views;
 mod web;
 mod welcome;
+pub(crate) use project::verified_copy;
 use project::*;
 use publish::{Job, Status};
+pub(crate) fn copy_hash(recipe: &develop::Recipe) -> Result<u64> {
+    Ok(hash(&serde_json::to_vec(recipe).map_err(err)?))
+}
 #[derive(Default)]
 pub(crate) struct Workspace {
     view: views::View,
@@ -43,7 +47,7 @@ pub(crate) struct Workspace {
     web_destination: Option<PathBuf>,
     web_mode: bool,
     destination: Option<PathBuf>,
-    copies: Option<(u64, Vec<String>)>,
+    copies: Option<(u64, Vec<(String, u64)>)>,
 }
 enum Confirm {
     Replace(Vec<PathBuf>),
@@ -89,6 +93,7 @@ fn move_button(ui: &mut egui::Ui, enabled: bool, earlier: bool) -> bool {
 }
 impl Workspace {
     pub(crate) fn leave_view(&mut self) {
+        self.copies = None;
         self.proxies = None;
         self.strip = Default::default();
         self.playing = None;
@@ -340,6 +345,7 @@ impl Workspace {
         }
     }
     fn rows(&mut self, ui: &mut egui::Ui, tiles: &mut crate::library::Thumbs) {
+        let mut menu_open = false;
         let count = self.project.items.len();
         if count == 0 {
             return;
@@ -475,13 +481,15 @@ impl Workspace {
                                             "Copy"
                                         },
                                         |ui| {
+                                            menu_open = true;
                                             if self.copies.as_ref().map(|c| c.0) != Some(item.id) {
                                                 match develop::versions::delivery_versions(
                                                     &item.path,
-                                                ) {
+                                                ).and_then(|versions| versions.into_iter()
+                                                    .map(|(name, recipe)| Ok((name, copy_hash(&recipe)?)))
+                                                    .collect::<Result<Vec<_>>>()) {
                                                     Ok(v) => {
-                                                        self.copies =
-                                                            Some((item.id, v.into_keys().collect()))
+                                                        self.copies = Some((item.id, v))
                                                     }
                                                     Err(e) => {
                                                         ui.label(e);
@@ -493,19 +501,30 @@ impl Workspace {
                                                 if versions.is_empty() {
                                                     ui.weak("No named copies");
                                                 }
-                                                for choice in std::iter::once(None)
-                                                    .chain(versions.iter().cloned().map(Some))
+                                                if let Some(selected) = &item.version
+                                                    && !versions.iter().any(|(name, hash)| name == selected && Some(*hash) == item.copy_hash) {
+                                                    ui.label(format!("Review “{selected}” and choose a copy to confirm it."));
+                                                }
+                                                for (choice, digest) in std::iter::once((None, None))
+                                                    .chain(versions.iter().map(|(name, digest)| (Some(name.clone()), Some(*digest))))
                                                 {
+                                                    let label = match choice.as_deref() {
+                                                        None => "Working edit".to_owned(),
+                                                        Some(name) if choice != item.version && digest == item.copy_hash => format!("{name} · matching edits"),
+                                                        Some(name) => name.to_owned(),
+                                                    };
                                                     if ui
                                                         .selectable_label(
-                                                            choice == item.version,
-                                                            choice
-                                                                .as_deref()
-                                                                .unwrap_or("Working edit"),
+                                                            choice == item.version && digest == item.copy_hash,
+                                                            label,
                                                         )
                                                         .clicked()
                                                     {
                                                         item.version = choice;
+                                                        item.copy_hash = digest;
+                                                        self.proxies = None;
+                                                        self.slide = None;
+                                                        self.playing = None;
                                                         self.dirty = true;
                                                         self.status.remove(&item.id);
                                                         ui.close_menu();
@@ -550,6 +569,9 @@ impl Workspace {
                 }
             }
         });
+        if !menu_open {
+            self.copies = None;
+        }
         if let Some(path) = request {
             tiles.request(ui.ctx(), path, None);
         }
@@ -614,6 +636,7 @@ impl Browser {
                             self.desk.export_dialog.project_unrated = project_unrated;
                             self.desk.export_dialog.project_versions =
                                 d.project.workflow_versions();
+                            self.desk.export_dialog.project_copy_hashes = d.project.copy_hashes();
                             d.leave_view();
                             self.studio.project_flow();
                             ui.ctx().request_repaint();
