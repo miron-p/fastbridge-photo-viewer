@@ -634,11 +634,17 @@ impl eframe::App for Browser {
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(70));
         }
-        self.custom_key(ctx);
         theme::apply(ctx, self.desk.appearance_preview(self.settings));
-        if !self.smoke && self.bench.is_none() && ctx.input(|i| i.viewport().close_requested()) {
-            self.remember_tabs();
+        if !self.smoke && self.bench.is_none() {
+            if let Some(editor) = &mut self.editor {
+                if editor.guard_window_close(ctx) {
+                    return;
+                }
+            } else if ctx.input(|i| i.viewport().close_requested()) {
+                self.remember_tabs();
+            }
         }
+        self.custom_key(ctx);
         // Keep the configured cache as an upper bound. Only trim idle previews
         // under sustained pressure and resume speculative reads after recovery.
         #[cfg(any(windows, target_os = "linux"))]
@@ -681,6 +687,7 @@ impl eframe::App for Browser {
             }
             if done || editor.saved && !editor.finishing {
                 let saved = editor.saved;
+                let quit = editor.quit_after_close();
                 let target = editor.file.clone();
                 let changed = editor.changed_paths();
                 let editor_edge = editor.dimensions.into_iter().max().unwrap_or(1);
@@ -688,6 +695,9 @@ impl eframe::App for Browser {
                 let prime = editor.browser_preview(self.store.edge);
                 self.copied = editor.copied.take();
                 self.editor = None;
+                if quit {
+                    self.close_window(ctx);
+                }
                 if saved {
                     self.update_saved(&changed);
                     self.nav.tiles.invalidate(&changed);

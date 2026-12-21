@@ -5,6 +5,10 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
+## FastBridge 1.9.1
+
+Camera Raw reserves room for scrollbars and makes the ends of the tone curve easier to grab on small displays. Use the window close button to choose between returning to the browser and keeping your edit open. **Quit FastBridge…** asks for a second choice. Finish an active crop or virtual copy first. The browser still closes normally.
+
 ## FastBridge 1.9.0
 
 **[Web galleries and client proofs](GALLERIES-1.9.md)** turn selected photos into a standalone website. Import client notes and choices, then deliver individual JPEGs or ZIP archives. Publish the output yourself. Private links and live submissions are a separate proposed milestone.

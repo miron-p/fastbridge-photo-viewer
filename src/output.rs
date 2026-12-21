@@ -1947,6 +1947,7 @@ impl Dialog {
         }
         self.poll(ctx, status);
         let modal = egui::Modal::new("grainstride-output".into()).show(ctx, |ui| {
+            crate::camera::reserve_scrollbar(ui);
             ui.set_width((ctx.screen_rect().width() - 60.).clamp(220., 735.));
             ui.horizontal_wrapped(|ui| {
                 ui.heading("Save Options");

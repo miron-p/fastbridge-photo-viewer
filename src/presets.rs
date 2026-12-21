@@ -118,6 +118,7 @@ impl Editor {
         if amount < 100 {
             ui.small("Partial strength blends basic numeric controls only. Curves, effects and processing switches stay unchanged.");
         }
+        crate::camera::reserve_scrollbar(ui);
         egui::ScrollArea::vertical()
             .max_height(190.)
             .show(ui, |ui| {

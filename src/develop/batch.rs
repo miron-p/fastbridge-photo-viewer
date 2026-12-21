@@ -510,6 +510,7 @@ impl Browser {
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut commit = false;
         egui::CentralPanel::default().show(ctx, |ui| {
+            crate::camera::reserve_scrollbar(ui);
             ui.vertical_centered(|ui| {
                 ui.set_max_width(660.);
                 ui.heading(if p.undo {

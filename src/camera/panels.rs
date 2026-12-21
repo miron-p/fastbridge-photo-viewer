@@ -506,6 +506,35 @@ impl develop::Editor {
             self.state.tab = 0;
         }
         ui.spacing_mut().item_spacing = vec2(5., 3.);
+        super::reserve_scrollbar(ui);
+        // Keep the entire header reachable on short displays and with touch sizing.
+        let short = ui.available_height() < 490.
+            || (ui.spacing().interact_size.y >= 30. && ui.available_height() < 620.);
+        if !short {
+            self.edit_header(ui, ready, automatic);
+        }
+        let tab = if self.state.tab == 3 {
+            0
+        } else {
+            self.state.tab
+        };
+        egui::ScrollArea::vertical()
+            .id_salt(("camera_tab", tab, short))
+            .animated(!short)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if short {
+                    self.edit_header(ui, ready, automatic);
+                }
+                ui.add_enabled_ui(ready, |ui| match self.state.tab {
+                    1 => self.history_panel(ui),
+                    2 => self.sync_panel(ui),
+                    _ => self.group_list(ui, raw),
+                });
+            });
+    }
+    fn edit_header(&mut self, ui: &mut Ui, ready: bool, automatic: &mut bool) {
         self.clipping_buttons(ui);
         ui.horizontal(|ui| {
             ui.small(decode::extension(&self.file).to_uppercase());
@@ -675,6 +704,7 @@ impl develop::Editor {
                 );
                 if std::mem::take(&mut self.state.find_tool) {
                     field.request_focus();
+                    field.scroll_to_me(Some(Align::Center));
                 }
                 if field.changed() {
                     self.state.show_group(None);
@@ -705,22 +735,131 @@ impl develop::Editor {
                 }
             });
         }
-        egui::ScrollArea::vertical()
-            .id_salt((
-                "camera_tab",
-                if self.state.tab == 3 {
-                    0
-                } else {
-                    self.state.tab
-                },
-            ))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.add_enabled_ui(ready, |ui| match self.state.tab {
-                    1 => self.history_panel(ui),
-                    2 => self.sync_panel(ui),
-                    _ => self.group_list(ui, raw),
-                });
-            });
+    }
+}
+
+#[cfg(test)]
+mod laptop {
+    use super::*;
+    use egui::{Event, PointerButton, Pos2, RawInput};
+    fn run(
+        ctx: &egui::Context,
+        size: Vec2,
+        touch: bool,
+        events: Vec<Event>,
+        mut draw: impl FnMut(&mut Ui),
+    ) -> egui::FullOutput {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::right("edit-test")
+                    .exact_width(285.)
+                    .frame(egui::Frame::NONE.inner_margin(10.))
+                    .show(ctx, |ui| {
+                        if touch {
+                            ui.spacing_mut().interact_size.y = 34.;
+                            ui.spacing_mut().scroll.bar_width = 16.;
+                            ui.spacing_mut().button_padding.y = 6.;
+                        }
+                        ui.spacing_mut().item_spacing = vec2(5., 3.);
+                        reserve_scrollbar(ui);
+                        egui::ScrollArea::vertical()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                draw(ui);
+                                ui.add_space(900.);
+                            });
+                    });
+            },
+        )
+    }
+    #[test]
+    fn narrow_panel_groups_fit_beside_scrollbar() {
+        let mut failures = Vec::new();
+        for (size, touch) in [
+            (vec2(960., 600.), false),
+            (vec2(1024., 640.), true),
+            (vec2(1366., 768.), false),
+        ] {
+            let ctx = egui::Context::default();
+            for (group, name) in GROUPS {
+                let mut s = State::default();
+                s.show_group(Some(group));
+                let mut recipe = Recipe::default();
+                let mut extra = 0.;
+                for _ in 0..3 {
+                    run(&ctx, size, touch, vec![], |ui| {
+                        let width = ui.available_width();
+                        match group {
+                            Basic(i) => adjustments(ui, &mut recipe, i, &mut s),
+                            Advanced(_) => crate::advanced::ui(
+                                ui,
+                                &mut recipe,
+                                &mut s.advanced_ui,
+                                &Default::default(),
+                                std::path::Path::new("sample.NEF"),
+                            ),
+                        }
+                        extra = ui.min_rect().width() - width;
+                    });
+                }
+                if extra > 1. {
+                    failures.push((size, touch, name, extra));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "Horizontal overflow: {failures:?}");
+    }
+    #[test]
+    fn endpoint_drag_uses_padded_area_not_scroll_track() {
+        for touch in [false, true] {
+            let ctx = egui::Context::default();
+            let mut s = State::default();
+            let mut r = Recipe::default();
+            let mut frame = |events| {
+                run(&ctx, vec2(960., 600.), touch, events, |ui| {
+                    crate::advanced::ui(
+                        ui,
+                        &mut r,
+                        &mut s.advanced_ui,
+                        &Default::default(),
+                        std::path::Path::new("sample.NEF"),
+                    );
+                })
+            };
+            frame(vec![]);
+            let out = frame(vec![]);
+            let white = out
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(c) if c.radius == 4.5 => Some(c.center),
+                    _ => None,
+                })
+                .max_by(|a, b| a.x.total_cmp(&b.x))
+                .unwrap();
+            assert!(white.x < 960. - 10. - if touch { 26. } else { 18. });
+            let start = white + vec2(6., -3.);
+            let end = start + vec2(0., 50.);
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            frame(vec![Event::PointerMoved(start), button(start, true)]);
+            frame(vec![Event::PointerMoved(end)]);
+            frame(vec![button(end, false)]);
+            let result = serde_json::to_value(&r.advanced).unwrap();
+            assert!(result["curves"][0][8].as_i64().unwrap() < -40);
+            assert_eq!(result["curves"][0][7], 0);
+        }
     }
 }

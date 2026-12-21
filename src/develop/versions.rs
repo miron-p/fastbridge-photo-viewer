@@ -265,6 +265,7 @@ impl Editor {
                 }
                 let texture = reference.image.get();
                 let fit = ui.available_size() / texture.size_vec2();
+                crate::camera::reserve_scrollbar(ui);
                 egui::ScrollArea::both().show(ui, |ui| {
                     ui.image((
                         texture.id(),

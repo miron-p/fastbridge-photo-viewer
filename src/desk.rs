@@ -871,7 +871,7 @@ impl Browser {
             }
         }
     }
-    fn close_window(&mut self, ctx: &egui::Context) {
+    pub(crate) fn close_window(&mut self, ctx: &egui::Context) {
         if self.desk.export_dialog.busy() || self.org.pending > 0 {
             self.desk.message =
                 "Finish active exports and pending catalog writes before closing".into();

@@ -969,10 +969,18 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
     });
     let others = a.curves;
     let c = &mut a.curves[s.channel];
-    let (r, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), ui.available_width().min(245.)),
+    let width = ui.available_width().max(24.);
+    let height = (ui.ctx().screen_rect().height() * 0.32).clamp(168., 245.);
+    let (hit, response) = ui.allocate_exact_size(
+        vec2(width, width.min(height)),
         egui::Sense::click_and_drag(),
     );
+    // The full padded rectangle accepts drags, even outside the endpoint circles.
+    let r = hit.shrink(if ui.spacing().interact_size.y >= 30. {
+        11.
+    } else {
+        9.
+    });
     let pos = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.bottom() - y * r.height());
     let accent = line_color(s.channel);
     let painter = ui.painter();
@@ -1053,12 +1061,17 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
     painter.add(egui::Shape::line(path, (1.6_f32, accent)));
     for k in 0..=8 {
         let x = k as f32 / 8.;
-        painter.circle_filled(pos(x, curve(c, x)), 3., accent);
+        painter.circle_filled(
+            pos(x, curve(c, x)),
+            if k == 0 || k == 8 { 4.5 } else { 3.5 },
+            accent,
+        );
         if s.sampled == Some(k) {
             painter.circle_stroke(pos(x, curve(c, x)), 6., (1.5, crate::fg()));
         }
     }
-    response.on_hover_text("Drag vertically to adjust a point. Double-click to reset it.");
+    response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    ui.small("Drag vertically · Double-click a point to reset");
     ui.horizontal_wrapped(|ui| {
         ui.small("Point Curve");
         let choices = [
@@ -1081,7 +1094,7 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
     });
     let i = s.sampled.unwrap_or(4);
     let base = i as i16 * 32;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Input");
         egui::ComboBox::from_id_salt("curve-knot")
             .width(52.)
@@ -1115,7 +1128,7 @@ fn wheel(ui: &mut Ui, h: &mut i16, sat: &mut i16, size: f32) -> bool {
     let (rect, res) = ui.allocate_exact_size(Vec2::splat(width), egui::Sense::click_and_drag());
     let mut mesh = egui::Mesh::default();
     let center = rect.center();
-    let radius = width * 0.47;
+    let radius = (width * 0.5 - 8.).max(1.);
     mesh.colored_vertex(center, C::from_gray(128));
     for i in 0..=90 {
         let hue = i as f32 * 4.;
@@ -1256,6 +1269,7 @@ fn split_band(ui: &mut Ui, title: &str, pair: &mut [i16; 2]) {
         vec2(ui.available_width(), 17.),
         egui::Sense::click_and_drag(),
     );
+    let bar = bar.shrink2(vec2(5., 0.));
     for i in 0..120 {
         let [r, g, b] = rgb(i as f32 * 3., 1., 0.5).map(|k| (255. * k).round() as u8);
         let rect = Rect::from_min_size(
@@ -1517,12 +1531,14 @@ pub fn ui(
                                     egui::Slider::new(&mut a.lightness[index], -100..=100)
                                         .show_value(false),
                                 )
-                                .on_hover_text(format!(
-                                    "{label} luminance   {}",
-                                    a.lightness[index]
-                                ))
                             })
                             .inner;
+                        if !slider.is_pointer_button_down_on() {
+                            slider.clone().on_hover_text(format!(
+                                "{label} luminance   {}",
+                                a.lightness[index]
+                            ));
+                        }
                         if slider.dragged() || slider.clicked() {
                             s.tone = index;
                         }
@@ -1558,6 +1574,7 @@ pub fn ui(
                 vec2(ui.available_width(), 18.),
                 egui::Sense::click_and_drag(),
             );
+            let rect = rect.shrink2(vec2(5., 0.));
             for i in 0..90 {
                 let [r, g, b] = rgb(i as f32 * 4., 1., 0.5).map(|k| (k * 255.) as u8);
                 let x = rect.left() + i as f32 * rect.width() / 90.;

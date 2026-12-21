@@ -43,8 +43,10 @@ pub(super) fn edit(ui: &mut Ui, area: Rect, r: &mut Recipe) {
             painter.rect_filled(b.expand(3.), 3., C::from_black_alpha(195));
             painter.galley(b.min, label, C::WHITE);
         }
-        hit.on_hover_text(format!(
-            "{name} · Drag horizontally, Shift for fine adjustments. Double-click to reset."
-        ));
+        if !hit.is_pointer_button_down_on() {
+            hit.on_hover_text(format!(
+                "{name} · Drag horizontally, Shift for fine adjustments. Double-click to reset."
+            ));
+        }
     }
 }

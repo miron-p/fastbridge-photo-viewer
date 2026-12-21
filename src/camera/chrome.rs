@@ -313,9 +313,18 @@ impl Editor {
         let ready = self.texture.is_some() && !self.exporting && !self.output.visible();
         egui::SidePanel::right("raw-tools")
             .resizable(false)
-            .exact_width(40.)
+            .exact_width(
+                if ctx.available_rect().height() < 490.
+                    || ctx.style().spacing.interact_size.y >= 30.
+                {
+                    64.
+                } else {
+                    40.
+                },
+            )
             .frame(egui::Frame::NONE.fill(panel()).inner_margin(4.))
             .show(ctx, |ui| {
+                super::reserve_scrollbar(ui);
                 let h = ((ui.available_height() - 44.) / 12.).clamp(23., 34.);
                 ui.spacing_mut().item_spacing.y = 2.;
                 egui::ScrollArea::vertical()

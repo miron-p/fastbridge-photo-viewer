@@ -1,5 +1,13 @@
+/// Keep pointer and touch targets outside the scrollbar, including nested lists.
+pub(crate) fn reserve_scrollbar(ui: &mut egui::Ui) {
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.floating = false;
+    scroll.bar_inner_margin = 6.;
+    scroll.bar_outer_margin = 0.;
+}
 mod calibrate;
 mod chrome;
+mod closing;
 mod histogram;
 mod panels;
 use super::*;
@@ -21,6 +29,7 @@ use egui::{Align, Key, Layout, Rect, Sense, Ui, Vec2, vec2};
 
 #[derive(Default)]
 pub struct State {
+    close_prompt: closing::Prompt,
     quick: quick::Quick,
     pub(crate) proof: crate::colour::proof::Proof,
     layout: panels::Layouts,
@@ -571,7 +580,9 @@ fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f
         } else {
             "Double-click to reset"
         };
-        response.clone().on_hover_text(help);
+        if !response.is_pointer_button_down_on() {
+            response.clone().on_hover_text(help);
+        }
         response
             .widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), label));
 
@@ -692,7 +703,7 @@ fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
             {
                 state.toggle_ruler();
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Rotate left").clicked() {
                     r.turns = (r.turns + 3) % 4;
                 }

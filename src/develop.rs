@@ -1671,9 +1671,6 @@ impl Editor {
                 .is_some_and(|q| q.recipe == self.current() && q.edge == self.settled)
     }
     pub fn tick(&mut self, ctx: &egui::Context) -> bool {
-        if self.exporting && ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
         while !self.failed {
             match self.rx.try_recv() {
                 Ok(Reply::Ready(g, src, white)) => {
