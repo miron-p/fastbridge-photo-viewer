@@ -14,6 +14,7 @@ mod develop;
 mod disk;
 mod dock;
 mod endurance;
+mod external;
 mod files;
 mod gallery;
 mod hotkeys;
@@ -27,7 +28,6 @@ mod order;
 mod organize;
 mod output;
 mod packed;
-mod photoshop;
 mod places;
 mod portable;
 mod precision;
@@ -43,6 +43,7 @@ mod scaled;
 #[cfg(target_os = "linux")]
 #[path = "scaled_linux.rs"]
 mod scaled;
+mod sequences;
 mod speed;
 mod touch;
 mod tree;

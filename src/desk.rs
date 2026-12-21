@@ -172,6 +172,7 @@ struct Prefs {
     appearance: theme::Appearance,
     camera: CameraPrefs,
     layout: Layout,
+    external: Option<PathBuf>,
     pairs: bool,
     ram: usize,
     ahead: usize,
@@ -192,6 +193,7 @@ impl Default for Prefs {
             appearance: Default::default(),
             camera: Default::default(),
             layout: Layout::default(),
+            external: None,
             pairs: false,
             ram: speed::DEFAULT_MIB,
             ahead: 2,
@@ -247,6 +249,8 @@ pub struct Desk {
     pub details: bool,
     pub captions: Captions,
     pairs: bool,
+    pub external: Option<PathBuf>,
+    pub sequences: crate::sequences::Dialog,
     pub manual: Vec<Vec<PathBuf>>,
     pub groups: HashMap<PathBuf, Arc<Vec<PathBuf>>>,
     pub expanded: HashSet<PathBuf>,
@@ -325,6 +329,7 @@ impl Desk {
         self.appearance
     }
     pub fn clear_folder(&mut self) {
+        self.sequences = Default::default();
         self.playing = None;
         self.popup = Default::default();
         self.multi.clear();
@@ -349,36 +354,18 @@ impl Desk {
             }
         }
     }
-    pub fn regroup(&mut self, paths: &mut Vec<PathBuf>) {
+    pub fn regroup(&mut self, paths: &mut Vec<PathBuf>) -> crate::speed::Pairs {
         self.groups.clear();
         if !self.grouped() {
-            return;
+            return Default::default();
         }
         let mut hidden = HashSet::new();
-        let mut add = |group: Vec<PathBuf>| {
-            if group.len() < 2 {
-                return;
-            }
-            let g = Arc::new(group);
-            for (i, p) in g.iter().enumerate() {
-                if i > 0 && !self.expanded.contains(p) {
-                    hidden.insert(p.clone());
-                }
-                self.groups.insert(p.clone(), g.clone());
-            }
-        };
-        let mut used = HashSet::new();
-        for g in &self.manual {
-            used.extend(g.iter());
-            add(g
-                .iter()
-                .filter(|p| paths.binary_search(p).is_ok())
-                .cloned()
-                .collect());
-        }
+        let mut pairs = HashMap::new();
+        let mut previews = HashMap::new();
+        let manual: HashSet<_> = self.manual.iter().flatten().collect();
         if self.pairs {
             let mut stems = HashMap::<_, Vec<_>>::new();
-            for p in paths.iter().filter(|p| !used.contains(p)) {
+            for p in paths.iter() {
                 if decode::raw(p) || jpeg(p) {
                     stems
                         .entry((
@@ -392,11 +379,49 @@ impl Desk {
             for g in stems.values() {
                 if g.len() == 2 && jpeg(g[0]) != jpeg(g[1]) {
                     let i = usize::from(jpeg(g[0]));
-                    add(vec![g[i].clone(), g[1 - i].clone()]);
+                    let (raw, jpg) = (g[i], g[1 - i]);
+                    if !manual.contains(jpg) {
+                        pairs.insert(raw.clone(), jpg.clone());
+                    }
                 }
             }
         }
+        let mut add = |group: Vec<PathBuf>| {
+            if group.len() < 2 {
+                return;
+            }
+            let open = group.iter().any(|p| self.expanded.contains(p));
+            let g = Arc::new(group);
+            for (i, p) in g.iter().enumerate() {
+                if !open && i > 0 {
+                    hidden.insert(p.clone());
+                }
+                if !open
+                    && i == 0
+                    && let Some(jpeg) = pairs.get(p)
+                {
+                    previews.insert(p.clone(), jpeg.clone());
+                }
+                self.groups.insert(p.clone(), g.clone());
+            }
+        };
+        for g in &self.manual {
+            let mut members = Vec::new();
+            for p in g.iter().filter(|p| paths.binary_search(p).is_ok()) {
+                members.push(p.clone());
+                if let Some(jpg) = pairs.get(p) {
+                    members.push(jpg.clone());
+                }
+            }
+            add(members);
+        }
+        for (raw, jpg) in &pairs {
+            if !manual.contains(raw) {
+                add(vec![raw.clone(), jpg.clone()]);
+            }
+        }
         paths.retain(|p| !hidden.contains(p));
+        Arc::new(previews)
     }
 }
 pub fn jpeg(p: &Path) -> bool {
@@ -484,6 +509,7 @@ impl Browser {
         self.ahead.depth = p.ahead.min(6);
         self.desk.maintenance.enabled = p.disk && std::env::var_os("GRAINSTRIDE_NO_DISK").is_none();
         self.apply_folder_cache();
+        self.desk.external = p.external;
         if self.desk.pairs != p.pairs {
             self.desk.pairs = p.pairs;
             self.org.dirty = true;
@@ -898,11 +924,16 @@ impl Browser {
                         if command(ui, "Open in Camera Raw…", "Ctrl+R") {
                             self.raw_editor(ctx);
                         }
-                        if let Some(app) = crate::photoshop::installed()
-                            && command(ui, "Open originals in Photoshop…", "")
-                            && let Err(e) = crate::photoshop::open(app, self.selection())
-                        {
-                            self.desk.message = e;
+                        if command(
+                            ui,
+                            if self.desk.external.is_some() {
+                                "Open originals in external editor…"
+                            } else {
+                                "Choose external editor…"
+                            },
+                            "",
+                        ) {
+                            self.launch_external();
                         }
                         if ui
                             .add_enabled(
@@ -1047,6 +1078,12 @@ impl Browser {
                     });
                     ui.menu_button("Stacks", |ui| {
                         self.scrub_menu(ui);
+                        if command(ui, "Auto-stack by capture time…", "") {
+                            self.begin_sequences();
+                        }
+                        if command(ui, "Stack selected panorama segments", "") {
+                            self.stack(false);
+                        }
                         if command(ui, "Group", "Ctrl+G") {
                             self.stack(false);
                             ui.close_menu();
@@ -1089,6 +1126,13 @@ impl Browser {
                             .changed()
                         {
                             self.org.dirty = true;
+                            if let Err(e) = db().and_then(|c| {
+                                let mut prefs: Prefs = get(&c, "prefs")?;
+                                prefs.pairs = self.desk.pairs;
+                                put(&c, "prefs", &prefs)
+                            }) {
+                                self.desk.message = e;
+                            }
                         }
                     });
 
@@ -1304,6 +1348,14 @@ impl Browser {
                         self.desk.hidden = true;
                     }
                 }
+                if self.desk.multi.len() > 1
+                    && ui
+                        .button(format!("Stack {} photos", self.desk.multi.len()))
+                        .on_hover_text("Group selected photos · Ctrl+G")
+                        .clicked()
+                {
+                    self.stack(false);
+                }
                 ui.menu_button("Workspace", |ui| {
                     self.standard_workspaces(ui);
                     ui.separator();
@@ -1384,13 +1436,23 @@ impl Browser {
                 if i == self.selected || self.desk.multi.contains(p) {
                     ui.painter().rect_filled(r, 3., accent());
                 }
-                if let Some(tile) = self.nav.tiles.get(p) {
+                let stack = crate::browser_ui::StackFace::new(
+                    &self.desk,
+                    p,
+                    self.store.pairs.contains_key(p),
+                );
+                let pic = egui::Rect::from_center_size(r.center() - vec2(0., 8.), vec2(90., 55.));
+                let tile = self.nav.tiles.get(p);
+                let front = stack.frame(
+                    ui.painter(),
+                    pic,
+                    tile.and_then(|t| t.as_ref().ok()).map(|t| t.size_vec2()),
+                );
+                if let Some(tile) = tile {
                     if let Ok(t) = tile {
-                        let size = t.size_vec2();
-                        let sz = size * (90. / size.x).min(55. / size.y);
                         ui.painter().image(
                             t.id(),
-                            egui::Rect::from_center_size(r.center() - vec2(0., 8.), sz),
+                            front,
                             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                             C::WHITE,
                         );
@@ -1423,7 +1485,11 @@ impl Browser {
                 if self.is_edited(p) {
                     edited_badge(ui.painter(), r);
                 }
-                if b.secondary_clicked() {
+                if stack.badge(ui.painter(), pic, &b) {
+                    self.desk.toggle_group(p);
+                    self.org.dirty = true;
+                    ui.ctx().request_repaint();
+                } else if b.secondary_clicked() {
                     self.image_context(i, b.interact_pointer_pos().unwrap_or(r.center()));
                 } else if b.on_hover_text(p.display().to_string()).clicked() {
                     self.choose(i, ui.input(|s| s.modifiers));
@@ -1495,7 +1561,13 @@ const KEYS: &[(&str, &str)] = &[
     ),
 ];
 impl Browser {
+    pub fn general_settings(&mut self) {
+        self.desk.section = 8;
+        self.desk.search.clear();
+        self.settings = true;
+    }
     pub fn dialogs(&mut self, ctx: &egui::Context) {
+        self.sequence_dialog(ctx);
         self.rename_dialog(ctx);
         if !self.settings {
             self.desk.draft = None;
@@ -1511,6 +1583,7 @@ impl Browser {
             appearance: self.desk.appearance,
             camera: self.desk.camera.clone(),
             layout: self.layout(),
+            external: self.desk.external.clone(),
             pairs: self.desk.pairs,
             ram: self.budget,
             ahead: self.ahead.depth,
@@ -1535,6 +1608,12 @@ impl Browser {
             let row = |ui: &mut Ui| {
                 ui.vertical(|ui| {
                     ui.set_width(124.);
+                    if ui
+                        .selectable_value(&mut self.desk.section, 8, "General")
+                        .clicked()
+                    {
+                        self.desk.search.clear();
+                    }
                     for (i, s) in [
                         "Appearance",
                         "Performance",
@@ -1573,6 +1652,16 @@ impl Browser {
                         .auto_shrink([false, false])
                         .max_height((height - 115.).max(220.));
                     let content = |ui: &mut Ui| {
+                        if show(
+                            8,
+                            "general stacks pair raw jpeg jpg preview external editor application",
+                        ) {
+                            ui.heading("Photo stacks");
+                            ui.checkbox(&mut p.pairs, "Stack matching RAW + JPEG files");
+                            ui.label("Match one RAW and one JPEG with the same name in the same folder. Preview the JPEG until the RAW is edited. Open the RAW in Camera Raw or your external editor. Expand to work on either file.");
+                            ui.separator();
+                            crate::external::settings(ui, &mut p.external);
+                        }
                         if show(
                             7,
                             "import camera card dcim duplicate destination backup copy folders prefix",
@@ -1640,7 +1729,7 @@ impl Browser {
                             ui.checkbox(&mut p.layout.details, "Use Details for folder contents");
                             ui.checkbox(&mut p.layout.film, "Show filmstrip in Review");
                             ui.checkbox(&mut p.layout.hidden, "Hide side panels");
-                            ui.checkbox(&mut p.pairs, "Pair RAW + JPEG");
+
                             ui.add(
                                 egui::Slider::new(&mut p.layout.edge, 130.0..=300.)
                                     .text("Thumbnail size"),
@@ -1850,13 +1939,16 @@ impl Browser {
                                     let captions = p.layout.captions.clone();
                                     p.layout = defaults.layout;
                                     p.layout.captions = captions;
-                                    p.pairs = false
                                 }
                                 1 => {
                                     p.ram = defaults.ram;
                                     p.disk = true;
                                     p.disk_gib = defaults.disk_gib;
                                     p.ahead = defaults.ahead
+                                }
+                                8 => {
+                                    p.pairs = false;
+                                    p.external = None;
                                 }
                                 4 => p.camera = defaults.camera,
                                 5 => p.layout.captions = defaults.layout.captions,
@@ -2159,18 +2251,26 @@ mod tests {
         .collect();
         paths.sort();
         let all = paths.clone();
-        d.regroup(&mut paths);
+        let previews = d.regroup(&mut paths);
+        assert_eq!(previews.len(), 1);
+        assert_eq!(previews[Path::new("a.ARW")], Path::new("a.jpg"));
         assert_eq!(paths.len(), 6);
         assert!(paths.contains(&"a.ARW".into()));
         d.toggle_group(Path::new("a.ARW"));
         paths = all.clone();
-        d.regroup(&mut paths);
+        assert!(d.regroup(&mut paths).is_empty());
         assert_eq!(paths, all);
         d.expanded.clear();
         d.manual.push(vec!["b.jpg".into(), "a.ARW".into()]);
         d.regroup(&mut paths);
         assert!(paths.contains(&"b.jpg".into()));
         assert!(!paths.contains(&"a.ARW".into()));
+        // A collapsed sequence also hides each RAW's matching JPEG.
+        assert!(!paths.contains(&"a.jpg".into()));
+        assert_eq!(d.groups[Path::new("a.jpg")].len(), 3);
+        d.pairs = false;
+        paths = all;
+        assert!(d.regroup(&mut paths).is_empty());
         assert!(paths.contains(&"a.jpg".into()));
     }
     #[test]
@@ -2180,9 +2280,11 @@ mod tests {
             .unwrap();
         let defaults: Prefs = get(&c, "prefs").unwrap();
         assert!(defaults.xmp);
+        assert!(!defaults.pairs && defaults.external.is_none());
         assert_eq!(defaults.ram, 64);
         let mut p = Prefs {
             ram: 32,
+            external: Some("My editor.exe".into()),
             pairs: true,
             ..Default::default()
         };
@@ -2204,6 +2306,7 @@ mod tests {
         put(&c, "prefs", &p).unwrap();
         let restored: Prefs = get(&c, "prefs").unwrap();
         assert!(restored.layout.film && restored.layout.details && restored.pairs);
+        assert_eq!(restored.external, p.external);
         assert_eq!(restored.appearance, p.appearance);
         assert_eq!(restored.ram, 32);
         assert!(restored.camera.clipping && !restored.camera.gpu && !restored.camera.adaptive);

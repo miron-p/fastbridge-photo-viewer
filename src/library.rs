@@ -62,15 +62,18 @@ pub fn scan(path: PathBuf, ctx: egui::Context, recursive: bool) -> Receiver<Page
             for entry in entries {
                 match entry.and_then(|e| {
                     let ty = e.file_type()?;
+                    if ty.is_dir() && !visible_folder(&e) {
+                        return Ok(None);
+                    }
                     let p = e.path();
                     if ty.is_file()
                         && let Some(s) = e.metadata().ok().and_then(crate::index::stamp)
                     {
                         page.stamps.insert(p.clone(), s);
                     }
-                    Ok((ty, p))
+                    Ok(Some((ty, p)))
                 }) {
-                    Ok((ty, p)) if ty.is_dir() => {
+                    Ok(Some((ty, p))) if ty.is_dir() => {
                         if recursive && !is_link(&p) {
                             stack.push(p.clone());
                         }
@@ -78,8 +81,10 @@ pub fn scan(path: PathBuf, ctx: egui::Context, recursive: bool) -> Receiver<Page
                             page.folders.push(p);
                         }
                     }
-                    Ok((ty, p)) if ty.is_file() && decode::supported(&p) => page.files.push(p),
-                    Ok((ty, p)) if ty.is_file() && decode::extension(&p) == "xmp" => {
+                    Ok(Some((ty, p))) if ty.is_file() && decode::supported(&p) => {
+                        page.files.push(p)
+                    }
+                    Ok(Some((ty, p))) if ty.is_file() && decode::extension(&p) == "xmp" => {
                         page.sidecars.push(p)
                     }
                     Err(_) => page.skipped += 1,
@@ -107,6 +112,20 @@ pub fn scan(path: PathBuf, ctx: egui::Context, recursive: bool) -> Receiver<Page
     rx
 }
 
+// Use the attributes returned by directory enumeration, without probing each path.
+#[cfg(windows)]
+pub fn visible_folder(entry: &std::fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
+    entry
+        .metadata()
+        .is_ok_and(|m| m.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == 0)
+}
+#[cfg(not(windows))]
+pub fn visible_folder(entry: &std::fs::DirEntry) -> bool {
+    !entry.file_name().as_encoded_bytes().starts_with(b".")
+}
+
 #[cfg(windows)]
 pub fn is_link(path: &Path) -> bool {
     use std::os::windows::fs::MetadataExt;
@@ -127,6 +146,7 @@ struct Entry {
 type Delivery = (PathBuf, Result<egui::ColorImage, String>);
 #[derive(Default)]
 pub struct Thumbs {
+    pub pairs: crate::speed::Pairs,
     pub edits: crate::develop::Edits,
     entries: HashMap<PathBuf, Entry>,
     used: usize,
@@ -232,38 +252,46 @@ impl Thumbs {
         self.discard = false;
         self.busy = Some(rx);
         let edits = self.edits.clone();
+        let pair = self.pairs.get(&path).cloned();
         std::thread::spawn(move || {
-            let edit = edits.get(&path);
-            let key = cache
-                .as_ref()
-                .and_then(|_| crate::disk::Cache::key(&path))
-                .map(|k| k.edited(edit.as_ref()));
-            if let (Some(cache), Some(k)) = (&cache, &key)
-                && let Some((img, _, _)) = cache.read(k, true)
-            {
-                let _ = tx.send((path, Ok(tile(&img))));
-                ctx.request_repaint();
-                return;
-            }
-            let img = if let Some(r) = edit {
-                crate::develop::edited_pixels(&path, r, 224, &Default::default())
-                    .map(|i| crate::small_preview(&i))
-            } else {
-                decode::browse(&path, 224, &Default::default(), &mut None)
-                    .map(|p| p.0)
-                    .or_else(|e| {
-                        if decode::raw(&path) {
-                            decode::load(&path, false)
-                        } else {
-                            Err(e)
-                        }
-                    })
-                    .map(|i| i.thumbnail(224, 168).into_rgba8())
+            let load = |path: &Path| {
+                let edit = edits.get(&path);
+                let key = cache
+                    .as_ref()
+                    .and_then(|_| crate::disk::Cache::key(&path))
+                    .map(|k| k.edited(edit.as_ref()));
+                if let (Some(cache), Some(k)) = (&cache, &key)
+                    && let Some((img, _, _)) = cache.read(k, true)
+                {
+                    return Ok(tile(&img));
+                }
+                let img = if let Some(r) = edit {
+                    crate::develop::edited_pixels(&path, r, 224, &Default::default())
+                        .map(|i| crate::small_preview(&i))
+                } else {
+                    decode::browse(&path, 224, &Default::default(), &mut None)
+                        .map(|p| p.0)
+                        .or_else(|e| {
+                            if decode::raw(&path) {
+                                decode::load(&path, false)
+                            } else {
+                                Err(e)
+                            }
+                        })
+                        .map(|i| i.thumbnail(224, 168).into_rgba8())
+                };
+                if let (Some(cache), Some(k), Ok(img)) = (&cache, &key, &img) {
+                    cache.write(k, true, img, "", "");
+                }
+                img.as_ref().map(tile).map_err(Clone::clone)
             };
-            if let (Some(cache), Some(k), Ok(img)) = (&cache, &key, &img) {
-                cache.write(k, true, img, "", "");
-            }
-            let img = img.as_ref().map(tile).map_err(Clone::clone);
+            let img = if let Some(jpeg) = pair
+                && edits.get(&path).is_none()
+            {
+                load(&jpeg).or_else(|_| load(&path))
+            } else {
+                load(&path)
+            };
             let _ = tx.send((path, img));
             ctx.request_repaint();
         });

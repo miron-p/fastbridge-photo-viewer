@@ -105,8 +105,10 @@ fn reserve_write(queued: &AtomicUsize, bytes: usize) -> bool {
         })
         .is_ok()
 }
+pub type Pairs = Arc<std::collections::HashMap<PathBuf, PathBuf>>;
 #[derive(Clone)]
 pub struct Store {
+    pub pairs: Pairs,
     pub edits: crate::develop::Edits,
     pub disk: Option<Cache>,
     pub enabled: bool,
@@ -157,6 +159,7 @@ impl Store {
         }
         Self {
             disk,
+            pairs: Default::default(),
             edits: Default::default(),
             edge: 1024,
             enabled: std::env::var_os("GRAINSTRIDE_NO_DISK").is_none(),
@@ -214,6 +217,25 @@ impl Store {
         self.memory.lock().unwrap().put(key, photo);
     }
     pub fn read(
+        &self,
+        path: &Path,
+        develop: bool,
+        tile: bool,
+        token: &Cancel,
+    ) -> Result<Photo, String> {
+        if !develop
+            && !self.pairs.is_empty()
+            && let Some(jpeg) = self.pairs.get(path)
+            && self.edits.get(path).is_none()
+        {
+            let result = self.read_source(jpeg, false, tile, token);
+            if result.is_ok() || cancelled(token) {
+                return result;
+            }
+        }
+        self.read_source(path, develop, tile, token)
+    }
+    fn read_source(
         &self,
         path: &Path,
         develop: bool,

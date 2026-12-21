@@ -4,6 +4,7 @@ mod drafts;
 mod track;
 use crate::{catalog, desk, egui, map, metadata};
 use std::path::{Path, PathBuf};
+pub(crate) use track::epoch;
 type Result<T> = std::result::Result<T, String>;
 type Point = (f64, f64);
 fn err(e: impl ToString) -> String {

@@ -95,6 +95,9 @@ pub(crate) fn shift(stamp: &str, seconds: i32) -> Result<String> {
     ))
 }
 pub(super) fn embedded(path: &Path) -> Option<String> {
+    capture(path).map(|(stamp, _)| stamp)
+}
+pub(crate) fn capture(path: &Path) -> Option<(String, String)> {
     let info = exif::Reader::new()
         .read_from_container(&mut std::io::BufReader::new(fs::File::open(path).ok()?))
         .ok()?;
@@ -114,7 +117,13 @@ pub(super) fn embedded(path: &Path) -> Option<String> {
     if let Some(offset) = text(exif::Tag::OffsetTimeOriginal) {
         value.push_str(&offset);
     }
-    shift(&value, 0).ok()
+    let camera = format!(
+        "{}|{}|{}",
+        text(exif::Tag::Make).unwrap_or_default(),
+        text(exif::Tag::Model).unwrap_or_default(),
+        text(exif::Tag::BodySerialNumber).unwrap_or_default()
+    );
+    Some((shift(&value, 0).ok()?, camera))
 }
 #[cfg(test)]
 mod tests {

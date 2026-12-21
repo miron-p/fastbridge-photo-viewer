@@ -404,6 +404,53 @@ use index::Indexed;
 type EditMap = std::collections::HashMap<Vec<u8>, (Stamp, Indexed)>;
 #[derive(Clone, Default, PartialEq)]
 pub struct Edits(Arc<EditMap>);
+#[test]
+fn paired_preview_prefers_jpeg_until_raw_is_edited() {
+    let raw = PathBuf::from("samples/Nikon D40X.NEF");
+    if !raw.is_file() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("fastbridge-preview-pair-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let jpeg = dir.join("Nikon D40X.JPG");
+    image::RgbImage::new(32, 16).save(&jpeg).unwrap();
+    let mut store = speed::Store::new();
+    store.enabled = false;
+    store.pairs = Arc::new([(raw.clone(), jpeg.clone())].into());
+    let token = Default::default();
+    let preview = store.read(&raw, false, true, &token).unwrap();
+    assert_eq!(preview.img.dimensions(), (32, 16));
+    assert!(preview.thumb.is_some());
+    let recipe = Recipe {
+        exposure: 1.,
+        ..Default::default()
+    };
+    store.edits = Edits(Arc::new(
+        [(
+            catalog::key(&raw).to_vec(),
+            (stamp(&raw).unwrap(), recipe.into()),
+        )]
+        .into(),
+    ));
+    assert!(
+        store
+            .read(&raw, false, false, &token)
+            .unwrap()
+            .detail
+            .starts_with("ADJUSTED")
+    );
+    store.edits = Default::default();
+    std::fs::remove_file(jpeg).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert_ne!(
+        store
+            .read(&raw, false, false, &token)
+            .unwrap()
+            .img
+            .dimensions(),
+        (32, 16)
+    );
+}
 impl Edits {
     pub(crate) fn new() -> Result<Self> {
         let c = desk::db()?;

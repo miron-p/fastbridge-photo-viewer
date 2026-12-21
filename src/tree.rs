@@ -23,7 +23,10 @@ fn list(path: &Path) -> Listing {
         .map_err(|e| e.to_string())?
         .flatten()
     {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) && !library::is_link(&entry.path()) {
+        if entry.file_type().is_ok_and(|t| t.is_dir())
+            && library::visible_folder(&entry)
+            && !library::is_link(&entry.path())
+        {
             dirs.push(entry.path());
         }
     }
@@ -305,6 +308,36 @@ mod tests {
         t.rebuild(&ctx, &[]);
         assert!(!t.rows.iter().any(|r| r.path == p));
     }
+    #[test]
+    fn hidden_folders_are_excluded_from_tree_and_recursive_scan() {
+        let root = std::env::temp_dir().join(format!("fastbridge-hidden-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let photos = root.join("Photos");
+        std::fs::create_dir(&photos).unwrap();
+        for name in [".hidden", ".system"] {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("private.jpg"), []).unwrap();
+            #[cfg(windows)]
+            assert!(
+                std::process::Command::new("attrib.exe")
+                    .arg(if name == ".hidden" { "+H" } else { "+S" })
+                    .arg(&dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let listing = list(&root).unwrap();
+        let pages: Vec<_> = library::scan(root.clone(), Default::default(), true)
+            .iter()
+            .collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(listing, [photos]);
+        assert!(pages.iter().all(|p| p.files.is_empty()));
+        assert!(pages.into_iter().flat_map(|p| p.folders).eq(listing));
+    }
+
     #[test]
     fn missing_folder_is_reported() {
         assert!(

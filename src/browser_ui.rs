@@ -92,6 +92,8 @@ impl Browser {
         self.desk.restore = None;
         self.desk.scroll = 0.;
         self.desk.clear_folder();
+        self.store.pairs = Default::default();
+        self.nav.tiles.pairs = self.store.pairs.clone();
         self.org.reset();
         let n = &mut self.nav;
         speed::stop(&n.fact_cancel);
@@ -802,13 +804,19 @@ impl Browser {
                             )
                         };
 
-                        match self.nav.tiles.get(path) {
+                        let stack =
+                            StackFace::new(&self.desk, path, self.store.pairs.contains_key(path));
+                        let tile = self.nav.tiles.get(path);
+                        let image_area = stack.frame(
+                            painter,
+                            pic,
+                            tile.and_then(|t| t.as_ref().ok()).map(|t| t.size_vec2()),
+                        );
+                        match tile {
                             Some(Ok(tex)) => {
-                                let s = tex.size_vec2();
-                                let factor = (pic.width() / s.x).min(pic.height() / s.y);
                                 painter.image(
                                     tex.id(),
-                                    Rect::from_center_size(pic.center(), s * factor),
+                                    image_area,
                                     Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                                     C::WHITE,
                                 );
@@ -847,38 +855,11 @@ impl Browser {
                         if (details || captions.badges) && self.is_edited(path) {
                             edited_badge(painter, pic);
                         }
-                        if let Some(group) = self.desk.groups.get(path) {
-                            let badge = Rect::from_min_size(
-                                r.left_bottom()
-                                    + vec2(8., if details { -30. } else { -35. - caption_height }),
-                                vec2(54., 24.),
-                            );
-                            painter.rect_filled(badge, 4., bg());
-                            painter.text(
-                                badge.center(),
-                                Align2::CENTER_CENTER,
-                                format!(
-                                    "{} {}",
-                                    if self.desk.expanded.contains(path) {
-                                        "−"
-                                    } else {
-                                        "+"
-                                    },
-                                    group.len()
-                                ),
-                                FontId::proportional(14.),
-                                accent(),
-                            );
-                            if response.clicked()
-                                && response
-                                    .interact_pointer_pos()
-                                    .is_some_and(|p| badge.contains(p))
-                            {
-                                clicked = None;
-                                self.desk.toggle_group(path);
-                                self.org.dirty = true;
-                                ui.ctx().request_repaint();
-                            }
+                        if !painting && stack.badge(painter, pic, &response) {
+                            clicked = None;
+                            self.desk.toggle_group(path);
+                            self.org.dirty = true;
+                            ui.ctx().request_repaint();
                         }
                         if details {
                             let text_width = (w - if w > 340. { 248. } else { 106. }).max(20.);
@@ -1163,5 +1144,152 @@ impl Browser {
         self.desk.popup = Default::default();
         self.image_context(start, egui::pos2(360., 220.));
         println!("Secondary click and selection checks passed");
+    }
+}
+
+/// Reuse the cover texture. The sheets behind it never schedule image decodes.
+#[derive(Default, Copy, Clone)]
+pub(crate) struct StackFace {
+    count: usize,
+    position: Option<usize>,
+    pair: bool,
+}
+impl StackFace {
+    pub fn new(d: &desk::Desk, p: &Path, paired: bool) -> Self {
+        let Some(g) = d.groups.get(p) else {
+            return Self::default();
+        };
+        Self {
+            count: g.len(),
+            position: if d.expanded.contains(p) {
+                g.iter().position(|q| q == p)
+            } else {
+                None
+            },
+            pair: paired && g.len() == 2,
+        }
+    }
+    fn layout(self, r: Rect, size: Option<egui::Vec2>) -> (Rect, usize, egui::Vec2) {
+        let layers = if self.position.is_some() {
+            0
+        } else {
+            self.count.saturating_sub(1).min(2)
+        };
+        let gap = (r.height().min(r.width()) * 0.055).clamp(0., 5.);
+        let step = vec2(gap, -gap);
+        let offset = step * layers as f32;
+        let area = Rect::from_min_max(r.min + vec2(0., -offset.y), r.max - vec2(offset.x, 0.));
+        let image = if let Some(s) = size {
+            Rect::from_center_size(
+                area.center(),
+                s * (area.width() / s.x).min(area.height() / s.y),
+            )
+        } else {
+            area
+        };
+        (image, layers, step)
+    }
+    pub fn frame(self, p: &egui::Painter, r: Rect, size: Option<egui::Vec2>) -> Rect {
+        let (front, layers, step) = self.layout(r, size);
+        if self.position.is_some() {
+            p.rect_stroke(r.expand(1.), 2., (1., accent()), StrokeKind::Inside);
+        }
+        for i in (1..=layers).rev() {
+            let back = front.translate(step * i as f32);
+            p.rect_filled(
+                back,
+                2.,
+                panel().lerp_to_gamma(fg(), if i == 1 { 0.38 } else { 0.22 }),
+            );
+            p.rect_stroke(back, 2., (1., muted()), StrokeKind::Inside);
+        }
+        if layers > 0 {
+            p.rect_filled(front.expand(1.), 1., bg());
+        }
+        front
+    }
+    pub fn badge(self, p: &egui::Painter, r: Rect, response: &egui::Response) -> bool {
+        if self.count < 2 {
+            return false;
+        }
+        let expanded = self.position.is_some();
+        let label = if let Some(i) = self.position {
+            format!("{} / {}", i + 1, self.count)
+        } else if self.pair && r.width() >= 116. {
+            "2   RAW + JPEG".into()
+        } else {
+            self.count.to_string()
+        };
+        let font = FontId::proportional(if r.height() < 65. { 11. } else { 13. });
+        let text = p.layout_no_wrap(label, font, fg());
+        let size = vec2(
+            (text.size().x + 27.).min(r.width()),
+            if r.height() < 65. { 19. } else { 24. },
+        );
+        let badge = Rect::from_min_size(r.left_bottom() - vec2(0., size.y), size);
+        let hover = response.hovered() && response.hover_pos().is_some_and(|pt| badge.contains(pt));
+        p.rect_filled(badge, 4., if hover { raised() } else { bg() });
+        p.rect_stroke(
+            badge,
+            4.,
+            (1., if hover || expanded { accent() } else { muted() }),
+            StrokeKind::Inside,
+        );
+        let c = badge.left_center() + vec2(10., 0.);
+        let direction = if expanded {
+            [vec2(-4., -2.), vec2(0., 2.), vec2(4., -2.)]
+        } else {
+            [vec2(-2., -4.), vec2(2., 0.), vec2(-2., 4.)]
+        };
+        p.line_segment([c + direction[0], c + direction[1]], (1.5, accent()));
+        p.line_segment([c + direction[1], c + direction[2]], (1.5, accent()));
+        let at = badge.left_center() + vec2(19., -text.size().y / 2.);
+        p.with_clip_rect(badge).galley(at, text, fg());
+        if hover {
+            response
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if expanded {
+                    "Collapse stack · Ctrl+Left"
+                } else if self.pair {
+                    "Expand RAW + JPEG · Ctrl+Right"
+                } else {
+                    "Expand stack · Ctrl+Right"
+                });
+        }
+        response.clicked()
+            && response
+                .interact_pointer_pos()
+                .is_some_and(|pt| badge.contains(pt))
+    }
+}
+#[test]
+fn stack_faces_keep_layers_inside_the_tile() {
+    for size in [vec2(90., 55.), vec2(140., 120.), vec2(84., 46.)] {
+        let r = Rect::from_min_size(egui::pos2(10., 10.), size);
+        for count in [1, 2, 3, 200] {
+            let face = StackFace {
+                count,
+                ..Default::default()
+            };
+            for s in [vec2(600., 400.), vec2(400., 600.)] {
+                let (front, n, step) = face.layout(r, Some(s));
+                assert_eq!(n, (count - 1).min(2));
+                assert!(r.expand(0.01).contains_rect(front));
+                assert!(
+                    r.expand(0.01)
+                        .contains_rect(front.translate(step * n as f32))
+                );
+                assert_eq!(
+                    StackFace {
+                        position: Some(0),
+                        ..face
+                    }
+                    .layout(r, Some(s))
+                    .1,
+                    0
+                );
+            }
+        }
     }
 }

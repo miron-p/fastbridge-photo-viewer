@@ -123,11 +123,17 @@ impl Browser {
         if action(ui, true, "Open in Camera Raw…", "Ctrl+R") {
             self.raw_editor(ui.ctx());
         }
-        if let Some(app) = crate::photoshop::installed()
-            && action(ui, true, "Open originals in Photoshop…", "")
-            && let Err(e) = crate::photoshop::open(app, self.selection())
-        {
-            self.desk.message = e;
+        if action(
+            ui,
+            true,
+            if self.desk.external.is_some() {
+                "Open originals in external editor…"
+            } else {
+                "Choose external editor…"
+            },
+            "",
+        ) {
+            self.launch_external();
         }
         if action(ui, true, "Export…", "Ctrl+S") {
             self.start_output();
@@ -216,6 +222,12 @@ impl Browser {
             }
             if action(ui, n > 1, "Group as Stack", "Ctrl+G") {
                 self.stack(false);
+            }
+            if action(ui, n > 1, "Stack selected panorama segments", "") {
+                self.stack(false);
+            }
+            if action(ui, true, "Auto-stack by capture time…", "") {
+                self.begin_sequences();
             }
             if action(
                 ui,

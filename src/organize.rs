@@ -565,7 +565,16 @@ impl Browser {
         if let Some(path) = self.desk.scrub.take() {
             selected = Some(path);
         }
-        self.desk.regroup(&mut self.paths);
+        let pairs = self.desk.regroup(&mut self.paths);
+        let source_changed = selected
+            .as_ref()
+            .is_some_and(|p| self.store.pairs.get(p) != pairs.get(p));
+        if self.store.pairs != pairs {
+            self.nav.tiles.clear();
+            self.review.clear_tiles();
+            self.nav.tiles.pairs = pairs.clone();
+            self.store.pairs = pairs;
+        }
         order.sort(&mut self.paths, o, &self.nav.facts);
         if let Some(p) = &selected
             && let Some(group) = self.desk.groups.get(p)
@@ -594,6 +603,7 @@ impl Browser {
         if selected.is_some()
             && self.paths.get(index) == selected.as_ref()
             && had_selection
+            && !source_changed
             && selected == original
         {
             self.selected = index;

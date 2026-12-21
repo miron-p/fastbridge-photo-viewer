@@ -3,7 +3,7 @@ type Fix = (i64, Point);
 #[derive(Default)]
 pub(super) struct Track(Vec<Vec<Fix>>);
 
-pub(super) fn epoch(stamp: &str, fallback: i32) -> Option<i64> {
+pub(crate) fn epoch(stamp: &str, fallback: i32) -> Option<i64> {
     let s = metadata::time::shift(stamp, 0).ok()?;
     let num = |a: usize, b: usize| s[a..b].parse::<i64>().ok();
     let y = num(0, 4)?;

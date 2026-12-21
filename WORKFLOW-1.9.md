@@ -1,5 +1,21 @@
 # FastBridge 1.9 · Editing across a shoot
 
+## RAW + JPEG and external editing
+
+Open **Preferences → General** (Ctrl+K) and enable **Stack matching RAW + JPEG files**. This starts off. FastBridge pairs one visible RAW and one visible JPG or JPEG with the same base name in the same folder. Ambiguous groups stay separate. The **Stacks** menu changes the same saved preference.
+
+Collapsed pairs keep the RAW selected. The thumbnail and browsing preview use the JPEG until the RAW has saved adjustments. If the JPEG cannot be decoded, FastBridge tries the RAW. Click the stack count to expand it and choose a particular file. Ctrl+Right and Ctrl+Left open and close a stack.
+
+Use **Choose application…** in General to select your editor. **File → Open originals in external editor…** and the photo context menu send the original files, including the RAW for a collapsed pair. Export a rendered copy first if you need FastBridge adjustments in another program.
+
+## Bursts and panoramas
+
+Select multiple files to reveal **Stack photos** in the toolbar, or press Ctrl+G. A pair has one offset sheet behind the thumbnail. Larger stacks have two. Click the count in the grid or filmstrip to reveal the members and their positions. The full RAW + JPEG label appears when the thumbnail is wide enough.
+
+Select two or more photos to limit the scope, or leave one selected to consider all visible photos. Choose **Stacks → Auto-stack by capture time…**. Existing manual stacks stay intact. The scan uses embedded capture timestamps, including fractional seconds when available, and separates folders and recorded camera identities. Photos without readable capture times are skipped.
+
+Start with **Burst** (1 second) or **Panorama** (10 seconds). The maximum gap applies between consecutive frames. Moving the slider rebuilds the proposed groups and resets their checkboxes. Review the filenames, uncheck unwanted groups and click **Create stacks**. Timing alone cannot verify visual overlap. To group known segments directly, select them and choose **Stack selected panorama segments**. This organizes the frames without stitching them. Use **Ctrl+Shift+G** to ungroup.
+
 ## Copy once, paste to a selection
 
 1. Right-click a photo with saved edits in the browser and choose **Copy editing settings**. To copy an unsaved edit, right-click the photo in Camera Raw with the normal pan tool active. For a virtual copy, open **Versions** and right-click its name or use **More → Copy Develop Settings**. Copying a version leaves the working photo alone.
