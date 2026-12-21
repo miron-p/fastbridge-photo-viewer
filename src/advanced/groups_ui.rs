@@ -192,6 +192,67 @@ fn select(s: &mut Controls, row: &Row) {
     s.drawing = row.1.kind != Kind::Off && !row.1.hidden;
 }
 
+// Host the same tree in exactly one place. The controls and the visible
+// thumbnail requests stay with the editor even when the hierarchy floats.
+fn tree_host(ui: &mut Ui, mut floating: bool, draw: impl FnOnce(&mut Ui, bool)) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .small_button(if floating {
+                "Dock masks"
+            } else {
+                "Float masks"
+            })
+            .on_hover_text("Move the layer list over the photo or back into the adjustment panel")
+            .clicked()
+        {
+            floating = !floating;
+        }
+        ui.small("Shift ↑ ↓ Select layer");
+    });
+    if floating {
+        let ctx = ui.ctx();
+        let screen = ctx.screen_rect();
+        let width = (screen.width() - 36.).clamp(170., 284.);
+        egui::Window::new("Mask layers")
+            .id(egui::Id::new(("mask-tree", ctx.viewport_id())))
+            .open(&mut floating)
+            .enabled(ui.is_enabled())
+            .default_pos(screen.min + egui::vec2(16., 105.))
+            .constrain_to(screen)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(width)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                draw(ui, true);
+            });
+    } else {
+        draw(ui, false);
+    }
+    floating
+}
+
+// Plain arrows remain available for refining connected selection boundaries.
+fn step_layer(ui: &Ui, visible: &[usize], current: usize) -> Option<usize> {
+    if !ui.is_enabled() || ui.ctx().wants_keyboard_input() {
+        return None;
+    }
+    let at = visible.iter().position(|&slot| slot == current)?;
+    ui.input_mut(|input| {
+        if input.pointer.any_down() || input.modifiers != egui::Modifiers::SHIFT {
+            return None;
+        }
+        let next = if input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp) {
+            at.checked_sub(1)?
+        } else if input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowDown) {
+            at + 1
+        } else {
+            return None;
+        };
+        visible.get(next).copied()
+    })
+}
+
 pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
     let mut rows = a.layers();
     let slots = visible(&rows);
@@ -208,168 +269,182 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
     ui.scope(|ui| {
         let h = ui.spacing().interact_size.y.max(25.);
         ui.spacing_mut().interact_size.y = h;
-        ui.horizontal_wrapped(|ui| {
-            for (op, label, hint) in [
-                (
-                    Action::New,
-                    "+ Mask",
-                    "Start a new adjustment below this group",
-                ),
-                (
-                    Action::Add,
-                    "Add",
-                    "Add a shape sharing this mask's adjustment",
-                ),
-                (
-                    Action::Subtract,
-                    "Subtract",
-                    "Exclude a shape from this adjustment",
-                ),
-                (
-                    Action::Intersect,
-                    "Intersect",
-                    "Keep only the overlap with a new shape or range",
-                ),
-            ] {
-                if ui
-                    .add_enabled(allowed(&shown, i, op), egui::Button::new(label))
-                    .on_hover_text(hint)
-                    .clicked()
-                {
-                    action = Some(op);
+        let floating = tree_host(ui, s.floating_masks, |ui, detached| {
+            ui.horizontal_wrapped(|ui| {
+                for (op, label, hint) in [
+                    (
+                        Action::New,
+                        "+ Mask",
+                        "Start a new adjustment below this group",
+                    ),
+                    (
+                        Action::Add,
+                        "Add",
+                        "Add a shape sharing this mask's adjustment",
+                    ),
+                    (
+                        Action::Subtract,
+                        "Subtract",
+                        "Exclude a shape from this adjustment",
+                    ),
+                    (
+                        Action::Intersect,
+                        "Intersect",
+                        "Keep only the overlap with a new shape or range",
+                    ),
+                ] {
+                    if ui
+                        .add_enabled(allowed(&shown, i, op), egui::Button::new(label))
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
+                        action = Some(op);
+                    }
                 }
+            });
+            if let Some(op) = action.take() {
+                i = apply(&mut shown, i, op, || a.new_id());
+                select(s, &shown[i]);
+                changed = true;
+                reveal = true;
             }
-        });
-        if let Some(op) = action.take() {
-            i = apply(&mut shown, i, op, || a.new_id());
-            select(s, &shown[i]);
-            changed = true;
-            reveal = true;
-        }
-        let pitch = h + ui.spacing().item_spacing.y;
-        let root_id = shown[group(&shown, i).start].0;
-        if reveal {
-            s.folded.remove(&root_id);
-        }
-        let mut expanded = true;
-        let visible: Vec<_> = shown
-            .iter()
-            .enumerate()
-            .filter_map(|(j, (id, m))| {
-                if m.operation == 0 {
-                    expanded = !s.folded.contains(id);
-                }
-                (expanded || m.operation == 0).then_some(j)
-            })
-            .collect();
-        let mut area = egui::ScrollArea::vertical()
-            .id_salt("mask-groups")
-            .max_height(5. * pitch)
-            .auto_shrink([false, true]);
-        if reveal {
-            area = area.vertical_scroll_offset(
-                visible
-                    .iter()
-                    .position(|&j| j == i)
-                    .unwrap_or(0)
-                    .saturating_sub(3) as f32
-                    * pitch,
-            );
-        }
-        area.show_rows(ui, h, visible.len(), |ui, range| {
-            for &j in &visible[range] {
-                let (id, mask) = &shown[j];
-                let child = mask.operation != 0;
-                let name = mask_name(mask);
-                let label = if child {
-                    format!(
-                        "{} · {}",
-                        OPS[mask.operation as usize],
-                        if name.is_empty() { kind(mask) } else { name }
-                    )
-                } else if name.is_empty() {
-                    format!(
-                        "Mask {} · {}",
-                        shown[..=j].iter().filter(|(_, r)| r.operation == 0).count(),
-                        kind(mask)
-                    )
+            let h = ui.spacing().interact_size.y.max(25.);
+            ui.spacing_mut().interact_size.y = h;
+            let pitch = h + ui.spacing().item_spacing.y;
+            let root_id = shown[group(&shown, i).start].0;
+            if reveal {
+                s.folded.remove(&root_id);
+            }
+            let mut expanded = true;
+            let visible: Vec<_> = shown
+                .iter()
+                .enumerate()
+                .filter_map(|(j, (id, m))| {
+                    if m.operation == 0 {
+                        expanded = !s.folded.contains(id);
+                    }
+                    (expanded || m.operation == 0).then_some(j)
+                })
+                .collect();
+            let next = step_layer(ui, &visible, i);
+            if let Some(slot) = next {
+                i = slot;
+                select(s, &shown[i]);
+            }
+            let mut area = egui::ScrollArea::vertical()
+                .id_salt("mask-groups")
+                .max_height(if detached {
+                    (ui.ctx().screen_rect().height() - 165.).clamp(pitch, 5. * pitch)
                 } else {
-                    name.to_string()
-                };
-                let label = if mask.hidden {
-                    format!("{label} (hidden)")
-                } else {
-                    label
-                };
-                ui.push_id(*id, |ui| {
-                    ui.horizontal(|ui| {
-                        if child {
-                            ui.add_space(20.);
-                        } else if group(&shown, j).len() > 1 {
-                            let folded = s.folded.contains(id);
-                            if ui
-                                .small_button(if folded { "▸" } else { "▾" })
-                                .on_hover_text("Show or hide components")
-                                .clicked()
-                            {
-                                if folded {
-                                    s.folded.remove(id);
-                                } else {
-                                    s.folded.insert(*id);
-                                    if *id == root_id && j != i {
-                                        i = j;
-                                        select(s, &shown[j]);
+                    5. * pitch
+                })
+                .auto_shrink([false, true]);
+            if reveal || next.is_some() || s.floating_masks != detached {
+                area = area.vertical_scroll_offset(
+                    visible
+                        .iter()
+                        .position(|&j| j == i)
+                        .unwrap_or(0)
+                        .saturating_sub(3) as f32
+                        * pitch,
+                );
+            }
+            area.show_rows(ui, h, visible.len(), |ui, range| {
+                for &j in &visible[range] {
+                    let (id, mask) = &shown[j];
+                    let child = mask.operation != 0;
+                    let name = mask_name(mask);
+                    let label = if child {
+                        format!(
+                            "{} · {}",
+                            OPS[mask.operation as usize],
+                            if name.is_empty() { kind(mask) } else { name }
+                        )
+                    } else if name.is_empty() {
+                        format!(
+                            "Mask {} · {}",
+                            shown[..=j].iter().filter(|(_, r)| r.operation == 0).count(),
+                            kind(mask)
+                        )
+                    } else {
+                        name.to_string()
+                    };
+                    let label = if mask.hidden {
+                        format!("{label} (hidden)")
+                    } else {
+                        label
+                    };
+                    ui.push_id(*id, |ui| {
+                        ui.horizontal(|ui| {
+                            if child {
+                                ui.add_space(20.);
+                            } else if group(&shown, j).len() > 1 {
+                                let folded = s.folded.contains(id);
+                                if ui
+                                    .small_button(if folded { "▸" } else { "▾" })
+                                    .on_hover_text("Show or hide components")
+                                    .clicked()
+                                {
+                                    if folded {
+                                        s.folded.remove(id);
+                                    } else {
+                                        s.folded.insert(*id);
+                                        if *id == root_id && j != i {
+                                            i = j;
+                                            select(s, &shown[j]);
+                                        }
                                     }
                                 }
+                            } else {
+                                ui.add_space(12.);
                             }
-                        } else {
-                            ui.add_space(12.);
-                        }
-                        s.thumbs.requested.push(*id);
-                        if let Some(texture) = s.thumbs.images.get(id) {
-                            let img = egui::Image::new((texture.id(), egui::vec2(30., 20.)))
-                                .sense(egui::Sense::click());
+                            s.thumbs.requested.push(*id);
+                            if let Some(texture) = s.thumbs.images.get(id) {
+                                let img = egui::Image::new((texture.id(), egui::vec2(30., 20.)))
+                                    .sense(egui::Sense::click());
+                                if ui
+                                    .add(img)
+                                    .on_hover_text(
+                                        "Approximate coverage · white areas receive the adjustment",
+                                    )
+                                    .clicked()
+                                {
+                                    i = j;
+                                    select(s, &shown[j]);
+                                }
+                            } else {
+                                ui.add_space(30.);
+                            }
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                            s.eyes.button(
+                                ui,
+                                crate::camera::eyes::Target::Local(
+                                    *id,
+                                    crate::camera::eyes::Part::Layer,
+                                ),
+                                !mask.hidden && mask.kind != Kind::Off,
+                                false,
+                            );
+                            let text = egui::RichText::new(&label);
+                            let text = if child { text } else { text.strong() };
+                            let text = if mask.hidden { text.weak() } else { text };
                             if ui
-                                .add(img)
-                                .on_hover_text(
-                                    "Approximate coverage · white areas receive the adjustment",
+                                .add_sized(
+                                    [ui.available_width(), h],
+                                    egui::SelectableLabel::new(i == j, text),
                                 )
+                                .on_hover_text(label)
                                 .clicked()
                             {
                                 i = j;
                                 select(s, &shown[j]);
                             }
-                        } else {
-                            ui.add_space(30.);
-                        }
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        s.eyes.button(
-                            ui,
-                            crate::camera::eyes::Target::Local(
-                                *id,
-                                crate::camera::eyes::Part::Layer,
-                            ),
-                            !mask.hidden && mask.kind != Kind::Off,
-                            false,
-                        );
-                        let text = egui::RichText::new(&label);
-                        let text = if child { text } else { text.strong() };
-                        let text = if mask.hidden { text.weak() } else { text };
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), h],
-                                egui::SelectableLabel::new(i == j, text),
-                            )
-                            .on_hover_text(label)
-                            .clicked()
-                        {
-                            i = j;
-                            select(s, &shown[j]);
-                        }
+                        });
                     });
-                });
-            }
+                }
+            });
         });
+        s.floating_masks = floating;
         let g = group(&shown, i);
         let scope = mask_name(&shown[g.start].1);
         let scope = if scope.is_empty() {
@@ -527,6 +602,68 @@ mod tests {
         rows.iter().map(|r| r.0).collect()
     }
 
+    #[test]
+    fn floating_and_docked_trees_share_selection_without_editing() {
+        let ctx = egui::Context::default();
+        let mut a = Advanced::default();
+        a.replace_layers(vec![row(7, 0), row(8, 1), row(9, 2), row(10, 0)]);
+        let original = a.layers();
+        let mut s = Controls {
+            section: 4,
+            mask_id: 7,
+            ..Default::default()
+        };
+        s.folded.insert(7);
+        let mut frame = |s: &mut Controls, key: Option<egui::Key>, modifiers| {
+            let events = key
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                })
+                .collect();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(760., 460.),
+                    )),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::SidePanel::right("mask-controls")
+                        .exact_width(290.)
+                        .show(ctx, |ui| {
+                            mask_list(ui, &mut a, s);
+                        });
+                },
+            );
+        };
+        let shift = egui::Modifiers::SHIFT;
+        frame(&mut s, None, shift);
+        frame(&mut s, Some(egui::Key::ArrowDown), shift);
+        assert_eq!((s.mask_id, s.mask), (10, 3));
+        s.floating_masks = true;
+        frame(&mut s, None, shift);
+        frame(&mut s, None, shift);
+        assert_eq!(s.thumbs.requested, vec![7, 10]);
+        assert_eq!(s.mask_id, 10);
+        frame(&mut s, Some(egui::Key::ArrowUp), egui::Modifiers::NONE);
+        assert_eq!(s.mask_id, 10);
+        s.folded.clear();
+        frame(&mut s, Some(egui::Key::ArrowUp), shift);
+        assert_eq!((s.mask_id, s.mask), (9, 2));
+        s.floating_masks = false;
+        frame(&mut s, None, shift);
+        assert_eq!((s.mask_id, s.mask), (9, 2));
+        assert_eq!(s.thumbs.requested, vec![7, 8, 9, 10]);
+        assert_eq!(a.layers(), original);
+    }
     #[test]
     fn reorder_whole_groups_and_constrain_components() {
         let mut rows = vec![row(7, 0), row(8, 1), row(9, 2), row(10, 0), row(11, 3)];

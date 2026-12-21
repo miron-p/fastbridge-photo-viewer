@@ -853,6 +853,7 @@ pub struct Controls {
     last_overlay: usize,
     brushes: picker::Brushes,
     folded: std::collections::BTreeSet<u64>,
+    floating_masks: bool,
     thumbs: thumbnails::Strip,
     component_only: bool,
     mask_hist: bool,
