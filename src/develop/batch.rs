@@ -48,7 +48,14 @@ impl Fields {
         r
     }
 }
-struct Preview {
+/// Build an output recipe without copying any source-specific geometry.
+pub(crate) fn global_only(source: &Recipe) -> Recipe {
+    let mut fields = Fields::default();
+    fields.pick.fill(true);
+    fields.pick[9..12].fill(false);
+    fields.merge(source, &Recipe::default())
+}
+pub(crate) struct Preview {
     cancel: speed::Cancel,
     rx: mpsc::Receiver<Result<egui::ColorImage>>,
     image: Option<colour::Preview>,
@@ -60,7 +67,7 @@ impl Drop for Preview {
     }
 }
 impl Preview {
-    fn new(path: PathBuf, r: Recipe, ctx: egui::Context) -> Self {
+    pub(crate) fn new(path: PathBuf, r: Recipe, ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = speed::Cancel::default();
         let token = cancel.clone();
@@ -81,7 +88,7 @@ impl Preview {
             error: String::new(),
         }
     }
-    fn show(&mut self, ui: &mut egui::Ui) -> bool {
+    pub(crate) fn show(&mut self, ui: &mut egui::Ui) -> bool {
         if let Ok(r) = self.rx.try_recv() {
             match r {
                 Ok(img) => {

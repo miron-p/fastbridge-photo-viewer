@@ -8,23 +8,26 @@ pub(super) enum Edits {
     #[default]
     Saved,
     Active,
+    Global,
     Neutral,
 }
 impl Edits {
     pub(super) fn title(self) -> &'static str {
         match self {
             Self::Saved => "Each photo’s saved edits",
-            Self::Active => "Active edits on all copies",
+            Self::Active => "All active edits including local tools",
+            Self::Global => "Active global edits only",
             Self::Neutral => "Default development",
         }
     }
     pub(super) fn ui(&mut self, ui: &mut Ui) {
-        for choice in [Self::Saved, Self::Active, Self::Neutral] {
+        for choice in [Self::Saved, Self::Global, Self::Active, Self::Neutral] {
             ui.radio_value(self, choice, choice.title());
         }
         ui.small(match self {
             Self::Saved => "The active edit is captured now. Named copies are captured during review. Other working edits load at render time.",
-            Self::Active => "Copies all settings, including crop and masks, from the active photo even when it is filtered out.",
+            Self::Global => "Use active global settings on every output. Omit crop, geometry, masks and repairs. Target edits are ignored.",
+            Self::Active => "Use the active settings even if the source is filtered out. Review local placement on each other photo before running.",
             Self::Neutral => "Starts from the default RAW or image rendering, ignoring saved edits.",
         });
     }
@@ -580,7 +583,7 @@ impl Studio {
                 }
             });
             ui.menu_button("Develop", |ui| {
-                for value in [Edits::Saved, Edits::Neutral, Edits::Active] {
+                for value in [Edits::Saved, Edits::Global, Edits::Neutral, Edits::Active] {
                     if ui
                         .selectable_value(&mut b.edits, value, value.title())
                         .clicked()

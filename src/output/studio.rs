@@ -4,6 +4,7 @@
 use super::*;
 use std::collections::{HashSet, VecDeque};
 mod flow;
+mod placement;
 pub(super) use flow::Adjust;
 
 const KEY: &str = "workflow-branches-2";
@@ -88,6 +89,7 @@ impl Drop for Pending {
     }
 }
 struct Plan {
+    placement: placement::Review,
     batches: VecDeque<Batch>,
     rows: Vec<String>,
     conflicts: Vec<Conflict>,
@@ -245,6 +247,7 @@ fn inspect_with(
         .and_then(|i| i.version.as_deref());
     let mut names = HashSet::new();
     let mut plan = Plan {
+        placement: Default::default(),
         batches: VecDeque::new(),
         rows: vec![],
         conflicts: vec![],
@@ -316,7 +319,7 @@ fn inspect_with(
                         }
                     }
                 }
-                flow::Edits::Active => {
+                flow::Edits::Active | flow::Edits::Global => {
                     if let Some(version) = active_version {
                         display.push_str(&format!("  [active copy: {version}]"));
                     }
@@ -426,7 +429,20 @@ fn inspect_with(
         }
         let (first, same) = match b.edits {
             flow::Edits::Saved => ((files[0] == active).then(|| recipe.clone()), false),
-            flow::Edits::Active => (Some(recipe.clone()), true),
+            flow::Edits::Global => (Some(develop::batch::global_only(&recipe)), true),
+            flow::Edits::Active => {
+                if develop::batch::global_only(&recipe) != recipe {
+                    for (i, p) in files.iter().enumerate() {
+                        if *p != active {
+                            if recipe.advanced.uses_depth() {
+                                return Err("Depth masks belong to the source file. Choose active global edits only or each photo’s saved edits.".into());
+                            }
+                            plan.placement.add(plan.batches.len(), i);
+                        }
+                    }
+                }
+                (Some(recipe.clone()), true)
+            }
             flow::Edits::Neutral => (Some(Recipe::default()), true),
         };
         plan.batches.push_back(Batch {
@@ -1233,7 +1249,7 @@ impl Dialog {
                 }
                 if ui
                     .add_enabled(
-                        !self.busy() && n > 0 && plan.conflicts.is_empty(),
+                        !self.busy() && n > 0 && plan.conflicts.is_empty() && plan.placement.ready(),
                         egui::Button::new("Run workflow"),
                     )
                     .clicked()
@@ -1251,6 +1267,11 @@ impl Dialog {
                 }
             }
         });
+        if let Some(plan) = &mut s.plan
+            && plan.conflicts.is_empty()
+        {
+            plan.placement.ui(ui, &plan.batches);
+        }
         if let Some(plan) = &s.plan {
             let count = if plan.only_conflicts {
                 plan.conflicts.len()
