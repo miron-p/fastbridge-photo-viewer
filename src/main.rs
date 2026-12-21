@@ -179,6 +179,7 @@ struct Browser {
     settings: bool,
     budget: usize,
     pressure: bool,
+    throttle: bool,
     latency: f64,
     selected: usize,
     develop: bool,
@@ -251,6 +252,7 @@ impl Browser {
             settings: false,
             budget: speed::DEFAULT_MIB,
             pressure: false,
+            throttle: false,
             latency: 0.,
             nav: browser_ui::Navigation::new(cc.egui_ctx.clone()),
             selected: 0,
@@ -417,6 +419,8 @@ impl Browser {
                     },
                     run.started.unwrap().elapsed().as_secs_f64() * 1000.,
                 );
+                run.trimmed += usize::from(self.pressure);
+                run.throttled += usize::from(self.throttle);
                 run.step += 1;
                 if run.step.is_multiple_of(32) || run.step == count {
                     let [ram, disk, rendered] = self
@@ -510,6 +514,9 @@ impl Browser {
         {
             self.pending = false;
             self.cancel = token;
+            if let Some(run) = &mut self.bench {
+                run.promotions += 1;
+            }
         }
         if let Some((generation, rx)) = &self.busy {
             match rx.try_recv() {
@@ -574,6 +581,9 @@ impl Browser {
                 && let Some((token, rx)) = self.ahead.take(&self.paths[self.selected])
             {
                 self.cancel = token;
+                if let Some(run) = &mut self.bench {
+                    run.promotions += 1;
+                }
                 self.busy = Some((self.generation, rx));
                 ctx.request_repaint();
                 return;
@@ -685,9 +695,13 @@ impl Browser {
             && let Some(mb) = bench::working_set()
         {
             let pressure = preview_pressure(self.pressure, mb);
-            if pressure && !self.pressure && !self.nav.focus {
+            // Evict old previews first. Keep one directional reader until
+            // there is too little headroom for another foreground decode.
+            let throttle = preview_throttle(self.throttle, mb);
+            if throttle && !self.throttle && !self.nav.focus {
                 self.ahead.cancel();
             }
+            self.throttle = throttle;
             if pressure != self.pressure {
                 self.pressure = pressure;
                 self.store.resize(self.preview_budget());
@@ -695,11 +709,16 @@ impl Browser {
         }
         // On DX12, rapid full-screen or comparison redraws can accumulate large outstanding
         // presentation resources. Drain before rendering another full frame.
-        if (self.pressure || self.fullscreen || self.desk.compare.active() || self.editor.is_some())
+        if (self.throttle || self.fullscreen || self.desk.compare.active() || self.editor.is_some())
             && let Some(rs) = frame.wgpu_render_state()
             && compact_dx12(&rs.adapter)
         {
+            let start = self.bench.as_ref().map(|_| Instant::now());
             let _ = rs.device.poll(wgpu::Maintain::Wait);
+            if let (Some(t), Some(run)) = (start, &mut self.bench) {
+                run.waits += 1;
+                run.longest_wait_ms = run.longest_wait_ms.max(t.elapsed().as_secs_f64() * 1000.);
+            }
         }
         if self.editor.is_some() {
             self.edit_film(ctx);
@@ -1046,7 +1065,7 @@ impl Browser {
         }
         if (self.photo.is_some() || self.busy.is_some())
             && self.budget > 0
-            && (!self.pressure || self.nav.focus)
+            && (!self.throttle || self.nav.focus)
             && n > 1
             && !self.develop
             && !self.desk.compare.native()
@@ -1188,6 +1207,10 @@ fn compact_dx12(adapter: &wgpu::Adapter) -> bool {
 #[cfg(any(windows, target_os = "linux"))]
 fn preview_pressure(previous: bool, working_mb: f64) -> bool {
     working_mb > 320. || (previous && working_mb >= 270.)
+}
+#[cfg(any(windows, target_os = "linux"))]
+fn preview_throttle(previous: bool, working_mb: f64) -> bool {
+    working_mb >= 380. || (previous && working_mb >= 355.)
 }
 impl Browser {
     fn preview_budget(&self) -> usize {
@@ -1343,6 +1366,26 @@ mod tests {
         assert!(preview_pressure(false, 321.));
         assert!(preview_pressure(true, 310.));
         assert!(!preview_pressure(true, 269.));
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn trim_old_previews_before_stalling_the_gpu_and_prefetcher() {
+        let mut trim = false;
+        let mut stop = false;
+        for (mb, expected) in [
+            (300., (false, false)),
+            (321., (true, false)),
+            (355., (true, false)),
+            (360., (true, false)),
+            (380., (true, true)),
+            (358., (true, true)),
+            (324., (true, false)),
+            (269., (false, false)),
+        ] {
+            trim = preview_pressure(trim, mb);
+            stop = preview_throttle(stop, mb);
+            assert_eq!((trim, stop), expected);
+        }
     }
     #[test]
     fn exposure_identity_and_clipping() {

@@ -11,6 +11,11 @@ pub struct Run {
     pub slider: Option<Instant>,
     pub ready_ms: Vec<f64>,
     pub redisplays: usize,
+    pub trimmed: usize,
+    pub throttled: usize,
+    pub waits: usize,
+    pub longest_wait_ms: f64,
+    pub promotions: usize,
 }
 
 impl Run {
@@ -27,6 +32,10 @@ impl Run {
     }
     pub fn report_ready(&mut self) {
         println!("REDISPLAYS,{}", self.redisplays);
+        println!(
+            "PRESSURE,{},{},{},{:.3},{}",
+            self.trimmed, self.throttled, self.waits, self.longest_wait_ms, self.promotions
+        );
         let n = self.ready_ms.len();
         if n == 0 {
             return;

@@ -34,6 +34,10 @@ pub(super) struct Settings {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Panels {
+    #[serde(default = "strip_default")]
+    pub strip: bool,
+    #[serde(default = "strip_height")]
+    pub strip_height: u16,
     pub left: bool,
     pub right: bool,
     pub source: u16,
@@ -41,9 +45,17 @@ pub(super) struct Panels {
     pub phone: bool,
     pub guides: bool,
 }
+fn strip_default() -> bool {
+    true
+}
+fn strip_height() -> u16 {
+    94
+}
 impl Default for Panels {
     fn default() -> Self {
         Self {
+            strip: strip_default(),
+            strip_height: strip_height(),
             left: true,
             right: true,
             source: 300,
@@ -85,6 +97,7 @@ fn decode(base: usize, options: &str) -> Option<Settings> {
     let s: Settings = serde_json::from_str(options).ok()?;
     ((260..=460).contains(&s.panels.source)
         && (222..=440).contains(&s.panels.settings)
+        && (56..=170).contains(&s.panels.strip_height)
         && s.format <= 3
         && (5..=100).contains(&s.quality)
         && matches!(s.edge, 1600 | 2400 | 3840)
@@ -155,6 +168,16 @@ pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
     };
     ui.checkbox(&mut s.panels.left, "Show project and order");
     ui.checkbox(&mut s.panels.right, "Show output settings");
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut s.panels.strip, "Show filmstrip");
+        if s.panels.strip {
+            ui.add(
+                egui::DragValue::new(&mut s.panels.strip_height)
+                    .range(56..=170)
+                    .prefix("Height "),
+            );
+        }
+    });
     if base != 5 {
         ui.checkbox(&mut s.pages, "Open in layout preview");
     }
@@ -241,7 +264,12 @@ pub(crate) fn apply(workspace: &mut super::Workspace, base: usize, options: &str
 impl Workspace {
     pub(super) fn activate(&mut self, view: View) {
         self.view = view;
-        self.page = Some(0);
+        self.page = Some(
+            self.page
+                .unwrap_or(0)
+                .min(self.project.items.len().saturating_sub(1)),
+        );
+        self.reveal = self.page;
         self.drawer = None;
         self.web_mode = view.is_web();
         self.leave_view();

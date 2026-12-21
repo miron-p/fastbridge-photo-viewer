@@ -636,6 +636,8 @@ impl Drop for Running {
     }
 }
 struct Batch {
+    // All saved-edit branches share one immutable review snapshot, including retries.
+    copies: Option<Arc<BTreeMap<PathBuf, Recipe>>>,
     adjust: studio::Adjust,
     // A contact sheet commits as one file. Retry it as one operation too.
     pdf: Option<PathBuf>,
@@ -762,6 +764,7 @@ impl Batch {
     #[cfg(test)]
     fn benchmark_fixture(folder: PathBuf, path: PathBuf, recipe: Recipe) -> Self {
         Self {
+            copies: None,
             adjust: Default::default(),
             pdf: None,
             folder,
@@ -781,7 +784,10 @@ impl Batch {
             .cloned()
         {
             Some(r) => Ok(self.adjust.apply(r)),
-            None => develop::saved_recipe(&self.files[i]).map(|r| self.adjust.apply(r)),
+            None => match self.copies.as_ref().and_then(|c| c.get(&self.files[i])) {
+                Some(r) => Ok(self.adjust.apply(r.clone())),
+                None => develop::saved_recipe(&self.files[i]).map(|r| self.adjust.apply(r)),
+            },
         }
     }
     fn parallel_key(&self, i: usize, recipe: &Recipe) -> Option<String> {
@@ -1419,6 +1425,7 @@ pub struct Dialog {
     resumed_sources: bool,
     imported_sources: bool,
     pub(crate) project_unrated: bool,
+    pub(crate) project_versions: BTreeMap<PathBuf, String>,
     local: Option<Arc<Vec<PathBuf>>>,
     scanning: Option<mpsc::Receiver<Result<Vec<PathBuf>>>>,
     workflows: workflows::Workflows,
@@ -1494,6 +1501,7 @@ impl Dialog {
         self.resumed_sources = false;
         self.imported_sources = false;
         self.project_unrated = false;
+        self.project_versions.clear();
         self.local = None;
         self.scanning = None;
         self.workflows = Default::default();
@@ -2081,13 +2089,14 @@ impl Dialog {
                         job.pause
                             .store(!paused, std::sync::atomic::Ordering::Relaxed);
                     }
-                    if ui
-                        .button(if self.configuring {
-                            "Hide options"
-                        } else {
-                            "Add export job…"
-                        })
-                        .clicked()
+                    if self.project_versions.is_empty()
+                        && ui
+                            .button(if self.configuring {
+                                "Hide options"
+                            } else {
+                                "Add export job…"
+                            })
+                            .clicked()
                     {
                         self.configuring = !self.configuring;
                     }
@@ -2122,7 +2131,11 @@ impl Dialog {
                     return;
                 }
             }
-            if !self.sources_ui(ui) {
+            // The background queue can reopen in Save Options while browsing.
+            // Keep retry controls, but never start a fresh direct export that
+            // would silently replace the reviewed copies with working edits.
+            let project_queue = !self.project_versions.is_empty();
+            if !project_queue && !self.sources_ui(ui) {
                 return;
             }
             let active_file = file;
@@ -2135,7 +2148,13 @@ impl Dialog {
             let mut close = false;
             let mut workflow = None;
             let mut form = |ui: &mut egui::Ui, dialog: &mut Self| {
-                dialog.presets(ui);
+                if project_queue {
+                    ui.label(
+                        "Virtual copy results. Open the project in Workflow for another export.",
+                    );
+                } else {
+                    dialog.presets(ui);
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("save-options-form")
                     .max_height(
@@ -2150,9 +2169,16 @@ impl Dialog {
                         .clamp(100., 900.),
                     )
                     .show(ui, |ui| {
-                        workflow = dialog.workflow_ui(ui, file, others);
-                        dialog.options(ui, file, others);
-                        dialog.sheet_options(ui, file, others, local.is_none().then_some(&recipe));
+                        if !project_queue {
+                            workflow = dialog.workflow_ui(ui, file, others);
+                            dialog.options(ui, file, others);
+                            dialog.sheet_options(
+                                ui,
+                                file,
+                                others,
+                                local.is_none().then_some(&recipe),
+                            );
+                        }
                         if !dialog.history.is_empty() {
                             ui.collapsing("Queue history", |ui| {
                                 for row in &dialog.history {
@@ -2225,7 +2251,8 @@ impl Dialog {
                 };
                 save = ui
                     .add_enabled(
-                        dialog.preview(file).is_ok()
+                        !project_queue
+                            && dialog.preview(file).is_ok()
                             && dialog.sheet_job.is_none()
                             && dialog.queue.len() < 32,
                         egui::Button::new(Text::new(title).strong().color(bg()))
@@ -2290,6 +2317,7 @@ impl Dialog {
                 let first_job = if let Some(mut jobs) = workflow {
                     for prefs in jobs.drain(1..) {
                         next.push(Batch {
+                            copies: None,
                             adjust: Default::default(),
                             pdf: None,
                             files: files.clone(),
@@ -2306,6 +2334,7 @@ impl Dialog {
                     self.settings.clone()
                 };
                 let batch = Batch {
+                    copies: None,
                     adjust: Default::default(),
                     pdf: None,
                     files,
@@ -2352,6 +2381,7 @@ impl Dialog {
         }
     }
     fn release_inputs(&mut self) {
+        self.project_versions.clear();
         self.retry = None;
         self.failures.clear();
         self.plan = None;
@@ -2534,6 +2564,7 @@ mod tests {
         let token = speed::Cancel::default();
         for format in [Format::Jpeg, Format::Webp, Format::Png, Format::Tiff] {
             let mut batch = Batch {
+                copies: None,
                 adjust: Default::default(),
                 pdf: None,
                 files: vec![file.clone()].into(),
@@ -2590,6 +2621,7 @@ mod tests {
         let other = dir.join("other.jpg");
         fs::copy(&file, &other).unwrap();
         let batch = Batch {
+            copies: None,
             adjust: Default::default(),
             pdf: None,
             files: vec![file.clone(), dir.join("missing.jpg"), other.clone()].into(),

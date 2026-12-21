@@ -105,10 +105,13 @@ impl Project {
             .items
             .first()
             .ok_or("Add photos before starting Workflow.")?;
-        if self.items.iter().any(|i| i.version.is_some()) {
-            return Err("Workflow requires working edits for every photo.".into());
-        }
         first.current(self.edge).map(|(_, recipe)| recipe)
+    }
+    pub fn workflow_versions(&self) -> std::collections::BTreeMap<PathBuf, String> {
+        self.items
+            .iter()
+            .filter_map(|item| Some((item.path.clone(), item.version.clone()?)))
+            .collect()
     }
     pub fn include(&mut self, paths: Vec<PathBuf>, replace: bool) {
         // Preserve client IDs and notes even if the new selection is reordered.

@@ -30,6 +30,7 @@ pub(crate) struct Session {
     refresh_profile: bool,
     preview: Option<Box<colour::ViewportTexture>>,
     mirror_cache: Option<Box<Mirror>>,
+    fits: [Option<layout::PendingFit>; 4],
     pending_layout: Option<(layout::Layout, u8)>,
     detach_requested: bool,
 }
@@ -165,9 +166,19 @@ impl Browser {
     pub(crate) fn open_develop_window(&mut self, ctx: &egui::Context) {
         self.detach_editor(ctx);
     }
-    fn module_menu(&mut self, ctx: &egui::Context, current: Page, target: &mut Page) {
+    fn module_menu(
+        &mut self,
+        ctx: &egui::Context,
+        current: Page,
+        target: &mut Page,
+        detach: &mut bool,
+        blocked: Option<&str>,
+        inline: &mut bool,
+    ) {
         if current == Page::Browse {
-            self.menu_bar(ctx);
+            self.menu_bar(ctx, |ui| {
+                *inline = module_tabs(ui, current, target, detach, blocked, true)
+            });
             return;
         }
         egui::TopBottomPanel::top("menus")
@@ -191,6 +202,18 @@ impl Browser {
                     let window = ui.menu_button("Window", |ui| self.studio_menu(ui));
                     guidance::anchor(ctx, "Windows", window.response.rect);
                     ui.menu_button("Help", |ui| guidance::help(ui));
+                    *inline = module_tabs(ui, current, target, detach, blocked, true);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.menu_button("Displays", |ui| self.studio_menu(ui));
+                        if current == Page::Develop
+                            && ui
+                                .add_enabled(blocked.is_none(), egui::Button::new("Detach"))
+                                .on_hover_text("Move Develop to a separate window")
+                                .clicked()
+                        {
+                            *detach = true;
+                        }
+                    });
                 });
             });
     }
@@ -253,11 +276,6 @@ impl Browser {
         let mut target = current;
         let mut detach = false;
         self.ensure_views();
-        self.module_menu(ctx, current, &mut target);
-        if current == Page::Browse && self.editor.is_some() {
-            ctx.request_repaint();
-            return true;
-        }
         let mut blocked = None;
         if let Some(e) = &self.editor {
             blocked = if e.output.visible() || e.exporting || e.finishing {
@@ -272,54 +290,25 @@ impl Browser {
                 None
             };
         }
-        egui::TopBottomPanel::top("studio-navigation")
-            .frame(
-                egui::Frame::NONE
-                    .fill(bg())
-                    .inner_margin(egui::Margin::symmetric(4, 3)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let gap = 5.;
-                    let width = ((ui.available_width() - 3. * gap) / 4.).clamp(72., 112.);
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.add_space(((ui.available_width() - 4. * width - 3. * gap) / 2.).max(0.));
-                    for page in [Page::Browse, Page::Develop, Page::Deliver, Page::Workflow] {
-                        let r = ui
-                            .add_enabled_ui(blocked.is_none() || current == page, |ui| {
-                                ui.add_sized(
-                                    [width, 25.],
-                                    egui::Button::new(Text::new(page.title()).strong().size(15.))
-                                        .selected(page == current)
-                                        .frame(page == current),
-                                )
-                            })
-                            .inner
-                            .on_disabled_hover_text(blocked.unwrap_or_default());
-                        guidance::anchor(ctx, page.title(), r.rect);
-                        if page == current {
-                            guidance::active(ctx, page.title());
-                            ui.painter().hline(
-                                r.rect.x_range(),
-                                r.rect.bottom() + 1.,
-                                egui::Stroke::new(2_f32, accent()),
-                            );
-                        }
-                        if r.clicked() {
-                            target = page;
-                        }
-                        if page == Page::Develop {
-                            r.on_hover_text("Develop selected photos   D / Ctrl+R")
-                                .context_menu(|ui| {
-                                    if ui.button("Develop in New Window").clicked() {
-                                        detach = true;
-                                        ui.close_menu()
-                                    }
-                                });
-                        }
-                    }
+        let mut inline = false;
+        self.module_menu(ctx, current, &mut target, &mut detach, blocked, &mut inline);
+        if current == Page::Browse && self.editor.is_some() {
+            ctx.request_repaint();
+            return true;
+        }
+        if !inline {
+            egui::TopBottomPanel::top("studio-navigation")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(bg())
+                        .inner_margin(egui::Margin::symmetric(4, 3)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        module_tabs(ui, current, &mut target, &mut detach, blocked, false);
+                    });
                 });
-            });
+        }
         detach |= std::mem::take(&mut self.studio.detach_requested);
         if blocked.is_none() && !self.studio.views.editing(false) && (target != current || detach) {
             if detach && self.studio.child.is_some() {
@@ -708,4 +697,88 @@ fn fullscreen_key(ctx: &egui::Context) {
             !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)),
         ));
     }
+}
+
+// Keep the modules stationary when the menus or the selection change.
+// Reserve matching gutters on both sides. A large font can force a second row.
+fn tab_geometry(total: f32, menu_end: f32, inline: bool) -> Option<(f32, f32)> {
+    let gutter = if !inline {
+        0.
+    } else if total >= 1220. {
+        420.
+    } else {
+        309.
+    };
+    let width = ((total - 2. * gutter - 15.) / 4.).min(112.);
+    let start = (total - 4. * width - 15.) * 0.5;
+    if inline && (width < 78. || menu_end + 2. > start) {
+        return None;
+    }
+    Some((start, width.max(72.)))
+}
+fn module_tabs(
+    ui: &mut egui::Ui,
+    current: Page,
+    target: &mut Page,
+    detach: &mut bool,
+    blocked: Option<&str>,
+    inline: bool,
+) -> bool {
+    let ctx = &ui.ctx().clone();
+    let bounds = ui.max_rect();
+    let used = ui.next_widget_position().x - bounds.left();
+    let Some((start, width)) = tab_geometry(bounds.width(), used, inline) else {
+        return false;
+    };
+    ui.add_space((start - used).max(0.));
+    let old = ui.spacing().item_spacing.x;
+    ui.spacing_mut().item_spacing.x = 5.;
+    for page in [Page::Browse, Page::Develop, Page::Deliver, Page::Workflow] {
+        let r = ui
+            .add_enabled_ui(blocked.is_none() || current == page, |ui| {
+                ui.add_sized(
+                    [width, 25.],
+                    egui::Button::new(Text::new(page.title()).strong().size(15.))
+                        .selected(page == current)
+                        .frame(page == current),
+                )
+            })
+            .inner
+            .on_disabled_hover_text(blocked.unwrap_or_default());
+        guidance::anchor(ctx, page.title(), r.rect);
+        if page == current {
+            guidance::active(ctx, page.title());
+            ui.painter().hline(
+                r.rect.x_range(),
+                r.rect.bottom() + 1.,
+                egui::Stroke::new(2_f32, accent()),
+            );
+        }
+        if r.clicked() {
+            *target = page;
+        }
+        if page == Page::Develop {
+            r.on_hover_text("Develop selected photos   D / Ctrl+R")
+                .context_menu(|ui| {
+                    if ui.button("Develop in New Window").clicked() {
+                        *detach = true;
+                        ui.close_menu()
+                    }
+                });
+        }
+    }
+
+    ui.spacing_mut().item_spacing.x = old;
+    true
+}
+#[test]
+fn modules_have_equal_gutters_and_never_overlap_long_menus() {
+    for size in [950., 1010., 1200., 1280., 1440., 1920.] {
+        let menu = if size < 1220. { 294. } else { 410. };
+        let (start, width) = tab_geometry(size, menu, true).unwrap();
+        assert!(start > menu && width >= 78.);
+        assert_eq!(2. * start + 4. * width + 15., size);
+    }
+    assert!(tab_geometry(950., 410., true).is_none());
+    assert!(tab_geometry(950., 0., false).is_some());
 }

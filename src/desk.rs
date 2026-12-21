@@ -930,12 +930,16 @@ impl Browser {
         self.desk.section = 3;
         self.desk.search.clear();
     }
-    pub fn menu_bar(&mut self, ctx: &egui::Context) {
+    pub fn menu_bar(&mut self, ctx: &egui::Context, modules: impl FnOnce(&mut Ui)) {
         egui::TopBottomPanel::top("menus")
             .frame(egui::Frame::NONE.fill(bg()).inner_margin(5.))
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
-                    ui.colored_label(accent(), Text::new("FastBridge").strong().size(16.));
+                    if ui.available_width() >= 1220. {
+                        ui.colored_label(accent(), Text::new("FastBridge").strong().size(16.));
+                    } else {
+                        ui.spacing_mut().item_spacing.x = 3.;
+                    }
                     ui.menu_button("File", |ui| {
                         if command(
                             ui,
@@ -1269,6 +1273,7 @@ impl Browser {
                         ));
                         ui.label(env!("CARGO_PKG_DESCRIPTION"));
                     });
+                    modules(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let search = ui.add(
                             egui::TextEdit::singleline(&mut self.org.filter.text)
@@ -1299,92 +1304,109 @@ impl Browser {
         if self.fullscreen {
             return;
         }
-        egui::TopBottomPanel::top("desk").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.set_min_height(28.);
-                for i in 0..self.desk.tabs.len() {
-                    let active = i == self.desk.tab;
-                    let p = if active {
-                        &self.nav.folder
-                    } else {
-                        &self.desk.tabs[i].folder
-                    };
-                    let n = if name(p).is_empty() {
-                        p.display().to_string()
-                    } else {
-                        name(p)
-                    };
-                    let res = ui
-                        .add(
-                            egui::Button::new(
-                                Text::new(if n.chars().count() > 20 {
-                                    format!("{}…", n.chars().take(19).collect::<String>())
-                                } else {
-                                    n
-                                })
-                                .strong(),
-                            )
-                            .selected(active)
-                            .frame(active),
-                        )
-                        .on_hover_text(p.display().to_string());
-                    if active {
-                        ui.painter().hline(
-                            res.rect.x_range(),
-                            res.rect.bottom() + 2.,
-                            egui::Stroke::new(2_f32, accent()),
-                        );
-                    }
-                    if self.tab_menu(&res, i, active) {
-                        break;
-                    }
-                    if res.clicked() && !active {
-                        self.tab(i, false);
-                    }
+        if self.desk.tabs.len() != 1 || !self.desk.message.is_empty() {
+            egui::TopBottomPanel::top("desk").show(ctx, |ui| {
+                if self.desk.tabs.len() != 1 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.set_min_height(28.);
+                        self.folder_tabs(ui);
+                    });
                 }
-                if self.desk.tabs.len() > 1
-                    && ui
-                        .small_button("×")
-                        .on_hover_text(format!(
-                            "Close tab   {}",
-                            self.desk.keys.tab_hint(TabAction::Close)
-                        ))
-                        .clicked()
-                {
-                    self.tab(self.desk.tab, true);
-                }
-                if ui
-                    .button("+")
-                    .on_hover_text(format!(
-                        "New tab   {}",
-                        self.desk.keys.tab_hint(TabAction::New)
-                    ))
-                    .clicked()
-                {
-                    self.tab(self.desk.tabs.len(), false);
-                }
-                ui.separator();
-                if self.desk.multi.len() > 1
-                    && ui
-                        .button(format!("Stack {} photos", self.desk.multi.len()))
-                        .on_hover_text("Group selected photos · Ctrl+G")
-                        .clicked()
-                {
-                    self.stack(false);
-                }
-                if !self.desk.multi.is_empty() {
-                    ui.colored_label(accent(), format!("{} selected", self.desk.multi.len()));
+                if !self.desk.message.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(accent(), &self.desk.message);
+                        if ui.small_button("Dismiss").clicked() {
+                            self.desk.message.clear();
+                        }
+                    });
                 }
             });
-            if !self.desk.message.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.colored_label(accent(), &self.desk.message);
-                    if ui.small_button("Dismiss").clicked() {
-                        self.desk.message.clear();
-                    }
-                });
+        }
+        self.browse_film(ctx);
+    }
+    pub(crate) fn single_folder_tab(&mut self, ui: &mut Ui) {
+        if self.desk.tabs.len() == 1 {
+            self.folder_tabs(ui);
+        }
+    }
+    fn folder_tabs(&mut self, ui: &mut Ui) {
+        for i in 0..self.desk.tabs.len() {
+            let active = i == self.desk.tab;
+            let p = if active {
+                &self.nav.folder
+            } else {
+                &self.desk.tabs[i].folder
+            };
+            let n = if name(p).is_empty() {
+                p.display().to_string()
+            } else {
+                name(p)
+            };
+            let res = ui
+                .add(
+                    egui::Button::new(
+                        Text::new(if n.chars().count() > 20 {
+                            format!("{}…", n.chars().take(19).collect::<String>())
+                        } else {
+                            n
+                        })
+                        .strong(),
+                    )
+                    .selected(active)
+                    .frame(active),
+                )
+                .on_hover_text(p.display().to_string());
+            if active {
+                ui.painter().hline(
+                    res.rect.x_range(),
+                    res.rect.bottom() + 2.,
+                    egui::Stroke::new(2_f32, accent()),
+                );
             }
-        });
+            if self.tab_menu(&res, i, active) {
+                break;
+            }
+            if res.clicked() && !active {
+                self.tab(i, false);
+            }
+        }
+        if self.desk.tabs.len() > 1
+            && ui
+                .small_button("×")
+                .on_hover_text(format!(
+                    "Close tab   {}",
+                    self.desk.keys.tab_hint(TabAction::Close)
+                ))
+                .clicked()
+        {
+            self.tab(self.desk.tab, true);
+        }
+        if ui
+            .button("+")
+            .on_hover_text(format!(
+                "New tab   {}",
+                self.desk.keys.tab_hint(TabAction::New)
+            ))
+            .clicked()
+        {
+            self.tab(self.desk.tabs.len(), false);
+        }
+        ui.separator();
+    }
+    pub(crate) fn selection_actions(&mut self, ui: &mut Ui) {
+        if self.desk.multi.len() > 1
+            && ui
+                .button(format!("Stack {} photos", self.desk.multi.len()))
+                .on_hover_text("Group selected photos · Ctrl+G")
+                .clicked()
+        {
+            self.stack(false);
+        }
+        if !self.desk.multi.is_empty() {
+            ui.colored_label(accent(), format!("{} selected", self.desk.multi.len()));
+        }
+    }
+    fn browse_film(&mut self, ctx: &egui::Context) {
         if self.nav.focus && self.desk.film && !self.desk.hidden {
             egui::TopBottomPanel::bottom("film").show(ctx, |ui| self.strip(ui));
         }

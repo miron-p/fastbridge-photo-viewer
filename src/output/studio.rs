@@ -93,6 +93,7 @@ struct Plan {
     conflicts: usize,
 }
 struct Input {
+    version: Option<String>,
     path: PathBuf,
     stars: u8,
     label: String,
@@ -163,6 +164,35 @@ fn inspect(
     recipe: Recipe,
     stop: &speed::Cancel,
 ) -> Result<Plan> {
+    inspect_with(
+        inputs,
+        branches,
+        folder,
+        active,
+        recipe,
+        stop,
+        |path, version| {
+            develop::versions::delivery_versions(path)?
+                .remove(version)
+                .ok_or_else(|| "Virtual copy missing".to_string())
+        },
+    )
+}
+
+fn inspect_with(
+    inputs: Vec<Input>,
+    branches: Vec<Branch>,
+    folder: PathBuf,
+    active: PathBuf,
+    recipe: Recipe,
+    stop: &speed::Cancel,
+    mut resolve: impl FnMut(&Path, &str) -> Result<Recipe>,
+) -> Result<Plan> {
+    let mut copies = BTreeMap::new();
+    let active_version = inputs
+        .iter()
+        .find(|i| i.path == active)
+        .and_then(|i| i.version.as_deref());
     let mut names = HashSet::new();
     let mut plan = Plan {
         batches: VecDeque::new(),
@@ -220,6 +250,28 @@ fn inspect(
             ) {
                 continue;
             }
+            let mut display = name(&input.path).to_owned();
+            match b.edits {
+                flow::Edits::Saved => {
+                    if let Some(version) = &input.version {
+                        display.push_str(&format!("  [{version}]"));
+                        // The active version was captured when leaving Deliver.
+                        // Resolve others once on this dry-run worker, after filters.
+                        if input.path != active && !copies.contains_key(&input.path) {
+                            let snapshot = resolve(&input.path, version).map_err(|why| {
+                                format!("{display} - {why}. Check the version in Deliver.")
+                            })?;
+                            copies.insert(input.path.clone(), snapshot);
+                        }
+                    }
+                }
+                flow::Edits::Active => {
+                    if let Some(version) = active_version {
+                        display.push_str(&format!("  [active copy: {version}]"));
+                    }
+                }
+                flow::Edits::Neutral => {}
+            }
             if pdf.is_some() {
                 let caption = b.output.sheet.preview_caption(&input.path, files.len())?;
                 let missing = !input.path.is_file();
@@ -230,7 +282,7 @@ fn inspect(
                     "{}    #{}   {}    {}{}",
                     b.title,
                     files.len() + 1,
-                    name(&input.path),
+                    display,
                     caption,
                     if missing { "    Source missing" } else { "" }
                 ));
@@ -275,7 +327,7 @@ fn inspect(
             plan.rows.push(format!(
                 "{}    {}   ->   {}   {details}",
                 b.title,
-                name(&input.path),
+                display,
                 target.display()
             ));
             files.push(input.path.clone());
@@ -314,6 +366,7 @@ fn inspect(
             flow::Edits::Neutral => (Some(Recipe::default()), true),
         };
         plan.batches.push_back(Batch {
+            copies: None,
             adjust: b.adjust,
             pdf,
             files: files.into(),
@@ -324,6 +377,14 @@ fn inspect(
             source: None,
             prefs: b.output,
         });
+    }
+    if !copies.is_empty() {
+        let shared = Arc::new(copies);
+        for batch in &mut plan.batches {
+            if !batch.same {
+                batch.copies = Some(shared.clone());
+            }
+        }
     }
     Ok(plan)
 }
@@ -980,6 +1041,15 @@ impl Dialog {
         if self.imported_sources {
             ui.weak("Newly copied photos only. Open their folder in Browse before using rating or label filters.");
         }
+        if !self.project_versions.is_empty() {
+            let active_version = self
+                .project_versions
+                .get(file)
+                .map(String::as_str)
+                .unwrap_or("Working edit");
+            ui.add(egui::Label::new(format!("{} virtual copies · Active: {active_version}",self.project_versions.len())).truncate())
+                .on_hover_text("Saved edits uses project versions. The active edit is fixed on entering Workflow. Other named copies are captured during the dry run and kept for retries.");
+        }
         if self.resumed_sources {
             ui.weak("Resumed the previous export selection. Finish the queue and return to Browse before starting a new selection.");
         }
@@ -1046,6 +1116,7 @@ impl Dialog {
                     .map(|p| {
                         let mark = org.mark(p);
                         Input {
+                            version: self.project_versions.get(p).cloned(),
                             path: p.to_owned(),
                             stars: mark.map_or(0, |m| m.stars),
                             label: mark.map_or_else(String::new, |m| m.label.clone()),
@@ -1218,6 +1289,7 @@ mod tests {
             .unwrap();
         let original = fs::read(&src).unwrap();
         let input = || Input {
+            version: None,
             path: src.clone(),
             stars: 4,
             label: String::new(),
@@ -1292,6 +1364,7 @@ mod tests {
         let inspect_both = || {
             inspect(
                 vec![Input {
+                    version: None,
                     path: file.clone(),
                     stars: 0,
                     label: String::new(),
@@ -1342,11 +1415,13 @@ mod tests {
         let active = PathBuf::from("Cargo.toml");
         let inputs = vec![
             Input {
+                version: None,
                 path: active.clone(),
                 stars: 1,
                 label: String::new(),
             },
             Input {
+                version: None,
                 path: PathBuf::from("Cargo.lock"),
                 stars: 4,
                 label: String::new(),

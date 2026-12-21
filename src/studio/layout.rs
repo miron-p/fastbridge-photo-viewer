@@ -9,6 +9,8 @@ struct Bounds {
     // from logical dimensions so display scaling does not move the window.
     origin: [f32; 2],
     size: [f32; 2],
+    #[serde(default)]
+    maximized: bool,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct Layout {
@@ -85,15 +87,17 @@ fn ids() -> [ViewportId; 4] {
 }
 const NAMES: [&str; 4] = ["Main", "Develop", "Live preview", "Browse 2"];
 fn bounds(ctx: &egui::Context, id: ViewportId) -> Option<Bounds> {
+    let zoom = ctx.zoom_factor();
     ctx.input(|i| {
         let v = i.raw.viewports.get(&id)?;
         if v.minimized == Some(true) || v.fullscreen == Some(true) {
             return None;
         }
-        let origin = v.outer_rect?.min.to_vec2() * v.native_pixels_per_point.unwrap_or(1.);
+        let origin = v.outer_rect?.min.to_vec2() * v.native_pixels_per_point.unwrap_or(1.) * zoom;
         Some(Bounds {
             origin: origin.into(),
             size: v.inner_rect?.size().into(),
+            maximized: v.maximized.unwrap_or(false),
         })
     })
 }
@@ -102,9 +106,19 @@ type Screen = [i32; 4];
 fn screens() -> Vec<Screen> {
     use std::ffi::c_void;
     type Handle = *mut c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Info {
+        size: u32,
+        bounds: Screen,
+        work: Screen,
+        flags: u32,
+        device: [u16; 32],
+    }
     type Callback = unsafe extern "system" fn(Handle, Handle, *const Screen, isize) -> i32;
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn GetMonitorInfoW(m: Handle, info: *mut Info) -> i32;
         fn EnumDisplayMonitors(
             dc: Handle,
             clip: *const Screen,
@@ -112,17 +126,32 @@ fn screens() -> Vec<Screen> {
             data: isize,
         ) -> i32;
     }
-    unsafe extern "system" fn visit(_: Handle, _: Handle, rect: *const Screen, data: isize) -> i32 {
+    unsafe extern "system" fn visit(
+        monitor: Handle,
+        _: Handle,
+        rect: *const Screen,
+        data: isize,
+    ) -> i32 {
         if !rect.is_null() {
             // SAFETY: EnumDisplayMonitors calls synchronously with a RECT valid
             // for the callback. The sole writer is this callback.
             unsafe {
-                (&mut *(data as *mut Vec<Screen>)).push(*rect);
+                let mut info = Info {
+                    size: std::mem::size_of::<Info>() as u32,
+                    ..Default::default()
+                };
+                // MONITORINFOEXW supplies the usable desktop excluding taskbars.
+                let area = if GetMonitorInfoW(monitor, &mut info) != 0 {
+                    info.work
+                } else {
+                    *rect
+                };
+                (&mut *(data as *mut Vec<(bool, Screen)>)).push(((&*rect)[..2] != [0, 0], area));
             }
         }
         1
     }
-    let mut list = Vec::<Screen>::with_capacity(4);
+    let mut list = Vec::<(bool, Screen)>::with_capacity(4);
     // SAFETY: null DC/clip requests all monitors and list outlives the call.
     unsafe {
         EnumDisplayMonitors(
@@ -132,8 +161,8 @@ fn screens() -> Vec<Screen> {
             &mut list as *mut _ as isize,
         );
     }
-    list.sort_by_key(|r| (r[0] != 0 || r[1] != 0, r[0], r[1]));
-    list
+    list.sort_by_key(|&(secondary, r)| (secondary, r[0], r[1]));
+    list.into_iter().map(|(_, area)| area).collect()
 }
 #[cfg(not(windows))]
 fn screens() -> Vec<Screen> {
@@ -181,6 +210,25 @@ fn reachable(window: Bounds, scale: f32, displays: &[Screen]) -> bool {
                 && y + 30. < b as f32
         })
 }
+// Position first, then measure the actual target DPI and title bar. Sending the
+// size and maximisation in the same pass can use the previous monitor's scale.
+#[derive(Clone, Copy)]
+pub(super) struct PendingFit {
+    target: Screen,
+    requested: Bounds,
+    due: std::time::Instant,
+}
+fn fit(mut requested: Bounds, target: Screen, scale: f32, chrome: [f32; 2]) -> Bounds {
+    for axis in 0..2 {
+        let start = target[axis] as f32;
+        let end = target[axis + 2] as f32;
+        let available = (end - start - chrome[axis] * scale).max(1.);
+        requested.size[axis] = requested.size[axis].min((available / scale).floor().max(1.));
+        let extent = ((requested.size[axis] + chrome[axis]) * scale).ceil();
+        requested.origin[axis] = requested.origin[axis].clamp(start, (end - extent).max(start));
+    }
+    requested
+}
 fn move_to(ctx: &egui::Context, id: ViewportId, [x, y]: [f32; 2]) {
     let scale = ctx.input(|i| {
         i.raw
@@ -189,10 +237,83 @@ fn move_to(ctx: &egui::Context, id: ViewportId, [x, y]: [f32; 2]) {
             .and_then(|v| v.native_pixels_per_point)
             .unwrap_or(1.)
     });
+    let scale = scale * ctx.zoom_factor();
     ctx.send_viewport_cmd_to(id, Cmd::Maximized(false));
     ctx.send_viewport_cmd_to(id, Cmd::OuterPosition(egui::pos2(x / scale, y / scale)));
 }
 impl Browser {
+    fn place_window(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        requested: Bounds,
+        displays: &[Screen],
+    ) {
+        let id = ids()[index];
+        let [x, y] = requested.origin;
+        self.studio.fits[index] = None;
+        let target = displays
+            .iter()
+            .find(|&&[l, t, r, b]| {
+                x + 12. >= l as f32
+                    && x + 12. < r as f32
+                    && y + 12. >= t as f32
+                    && y + 12. < b as f32
+            })
+            .or_else(|| {
+                displays
+                    .iter()
+                    .find(|area| visible(requested.origin, std::slice::from_ref(*area)))
+            })
+            .or_else(|| displays.first());
+        move_to(ctx, id, requested.origin);
+        if let Some(&target) = target {
+            let wait = std::time::Duration::from_millis(120);
+            self.studio.fits[index] = Some(PendingFit {
+                requested,
+                target,
+                due: std::time::Instant::now() + wait,
+            });
+            ctx.request_repaint_after(wait);
+        } else {
+            ctx.send_viewport_cmd_to(id, Cmd::InnerSize(requested.size.into()));
+            if requested.maximized {
+                ctx.send_viewport_cmd_to(id, Cmd::Maximized(true));
+            }
+        }
+    }
+
+    fn finish_moves(&mut self, ctx: &egui::Context) {
+        for (index, pending) in self.studio.fits.iter_mut().enumerate() {
+            let Some(job) = pending.take() else { continue };
+            if let Some(wait) = job.due.checked_duration_since(std::time::Instant::now()) {
+                ctx.request_repaint_after(wait);
+                *pending = Some(job);
+                continue;
+            }
+            let id = ids()[index];
+            let zoom = ctx.zoom_factor();
+            let Some((scale, chrome)) = ctx.input(|i| {
+                let v = i.raw.viewports.get(&id)?;
+                if v.minimized == Some(true) || v.fullscreen == Some(true) || i.pointer.any_down() {
+                    return None;
+                }
+                let chrome = (v.outer_rect?.size() - v.inner_rect?.size()).max(egui::Vec2::ZERO);
+                Some((
+                    v.native_pixels_per_point.unwrap_or(1.) * zoom,
+                    chrome.into(),
+                ))
+            }) else {
+                continue;
+            };
+            let fitted = fit(job.requested, job.target, scale, chrome);
+            move_to(ctx, id, fitted.origin);
+            ctx.send_viewport_cmd_to(id, Cmd::InnerSize(fitted.size.into()));
+            if fitted.maximized {
+                ctx.send_viewport_cmd_to(id, Cmd::Maximized(true));
+            }
+        }
+    }
     #[cfg(windows)]
     fn recover_windows(&mut self, ctx: &egui::Context) {
         if self.studio.child.is_none() && !self.studio.mirror && !self.extra.browse_detached {
@@ -215,7 +336,8 @@ impl Browser {
             return;
         }
         for (index, id) in ids().into_iter().enumerate() {
-            if let Some(window) = bounds(ctx, id)
+            if self.studio.fits[index].is_none()
+                && let Some(window) = bounds(ctx, id)
                 && !reachable(
                     window,
                     ctx.input(|i| {
@@ -224,12 +346,12 @@ impl Browser {
                             .get(&id)
                             .and_then(|v| v.native_pixels_per_point)
                             .unwrap_or(1.)
-                    }),
+                    }) * ctx.zoom_factor(),
                     &displays,
                 )
                 && let Some(origin) = fallback(index, &displays)
             {
-                move_to(ctx, id, origin);
+                self.place_window(ctx, index, Bounds { origin, ..window }, &displays);
                 self.desk.message = format!("Moved {} onto a connected display", NAMES[index]);
             }
         }
@@ -360,14 +482,24 @@ impl Browser {
         ui.menu_button("Window layouts", |ui| self.layout_library(ui));
         let displays = display_list(&ctx);
         for (index, id) in ids().into_iter().enumerate() {
-            if displays.len() > 1 && bounds(&ctx, id).is_some() {
+            if displays.len() > 1
+                && let Some(window) = bounds(&ctx, id)
+            {
                 ui.menu_button(format!("Move {} to", NAMES[index]), |ui| {
                     for (n, &[l, t, r, b]) in displays.iter().enumerate() {
                         if ui
                             .button(format!("Display {}   {} × {}", n + 1, r - l, b - t))
                             .clicked()
                         {
-                            move_to(&ctx, id, [l as f32 + 24., t as f32 + 32.]);
+                            self.place_window(
+                                &ctx,
+                                index,
+                                Bounds {
+                                    origin: [l as f32 + 24., t as f32 + 32.],
+                                    ..window
+                                },
+                                &displays,
+                            );
                             ui.close_menu();
                         }
                     }
@@ -377,14 +509,25 @@ impl Browser {
         if ui.button("Bring windows here").clicked() {
             let origin = bounds(&ctx, ViewportId::ROOT).unwrap_or_default().origin;
             for (i, id) in ids().into_iter().enumerate().skip(1) {
-                if bounds(&ctx, id).is_some() {
-                    move_to(&ctx, id, origin.map(|x| x + 24. * i as f32));
+                if let Some(window) = bounds(&ctx, id) {
+                    self.place_window(
+                        &ctx,
+                        i,
+                        Bounds {
+                            origin: origin.map(|x| x + 24. * i as f32),
+                            ..window
+                        },
+                        &displays,
+                    );
                 }
             }
             ui.close_menu();
         }
     }
     pub(super) fn apply_layout(&mut self, ctx: &egui::Context) {
+        if self.studio.fits.iter().any(Option::is_some) {
+            self.finish_moves(ctx);
+        }
         let Some((mut layout, remaining)) = self.studio.pending_layout.take() else {
             #[cfg(windows)]
             self.recover_windows(ctx);
@@ -405,22 +548,35 @@ impl Browser {
             let Some(saved) = layout.windows[index] else {
                 continue;
             };
-            if bounds(ctx, id).is_none() {
+            let Some(window) = bounds(ctx, id) else {
                 continue;
-            }
+            };
             let [w, h] = saved.size;
             if saved.origin.iter().all(|v| v.is_finite())
                 && w.is_finite()
                 && h.is_finite()
                 && visible(saved.origin, &displays)
             {
-                move_to(ctx, id, saved.origin);
-                ctx.send_viewport_cmd_to(
-                    id,
-                    Cmd::InnerSize(egui::vec2(w.clamp(380., 16384.), h.clamp(320., 16384.))),
+                self.place_window(
+                    ctx,
+                    index,
+                    Bounds {
+                        size: [w.clamp(380., 16384.), h.clamp(320., 16384.)],
+                        ..saved
+                    },
+                    &displays,
                 );
             } else if let Some(origin) = fallback(index, &displays) {
-                move_to(ctx, id, origin);
+                self.place_window(
+                    ctx,
+                    index,
+                    Bounds {
+                        origin,
+                        maximized: saved.maximized,
+                        ..window
+                    },
+                    &displays,
+                );
             }
             layout.windows[index] = None;
         }
@@ -440,6 +596,7 @@ fn negative_monitor_coordinates_and_unplugged_displays() {
     let window = Bounds {
         origin: [-1210., 0.],
         size: [800., 600.],
+        maximized: false,
     };
     assert!(reachable(window, 1., &screens));
     assert!(!reachable(window, 1., &screens[..1]));
@@ -462,6 +619,7 @@ fn named_layouts_migrate_and_remember_views_without_resurrecting_deleted_entries
     let mut library = Library::read(&db).unwrap();
     let first = &library.0[0].1;
     assert_eq!(first.windows[0].unwrap().origin, [-1600., 0.]);
+    assert!(!first.windows[0].unwrap().maximized);
     assert!(first.follow && !first.linked && first.views.is_none());
     assert!(!library.accepts("  saved LAYOUT "));
     assert!(!library.accepts("   "));
@@ -479,4 +637,33 @@ fn named_layouts_migrate_and_remember_views_without_resurrecting_deleted_entries
     assert_eq!(saved.0[1].1.views.as_ref(), Some(&views));
     desk::put(&db, LIBRARY, &Library::default()).unwrap();
     assert!(Library::read(&db).unwrap().0.is_empty());
+}
+
+#[test]
+fn fits_large_editor_after_laptop_undocks_at_new_scale() {
+    let saved = Bounds {
+        origin: [1960., 48.],
+        size: [1800., 1080.],
+        maximized: true,
+    };
+    let fitted = fit(saved, [0, 0, 1920, 1020], 1.5, [16., 40.]);
+    assert_eq!(fitted.size, [1264., 640.]);
+    assert_eq!(fitted.origin, [0., 0.]);
+    assert!(fitted.maximized);
+}
+
+#[test]
+fn negative_monitor_with_left_taskbar_retains_size_and_fits_position() {
+    let saved = Bounds {
+        origin: [-1912., 387.],
+        size: [960., 600.],
+        maximized: false,
+    };
+    let fitted = fit(saved, [-1860, -200, 0, 880], 1.25, [16., 40.]);
+    assert_eq!(fitted.size, saved.size);
+    assert_eq!(fitted.origin, [-1860., 80.]);
+    assert_eq!(
+        fit(fitted, [-1860, -200, 0, 880], 1.25, [16., 40.]).origin,
+        fitted.origin
+    );
 }

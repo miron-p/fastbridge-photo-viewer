@@ -13,20 +13,20 @@ impl Drop for Pending {
     }
 }
 // Only named copies and large single-cell layouts need a different proxy from
-// the normal Browse thumbnails. Keep one worker and at most one page of textures.
+// the normal Browse thumbnails. Share a worker across visible page and strip cells.
 #[derive(Default)]
 pub(super) struct Proxies {
     ready: HashMap<ProxyKey, Proxy>,
+    visible: HashSet<ProxyKey>,
     pending: Option<Pending>,
 }
 impl Proxies {
-    fn prepare(&mut self, ctx: &egui::Context, visible: &[Item], edge: u32) {
-        let visible_key = |(id, version, size): &ProxyKey| {
-            *size == edge && visible.iter().any(|i| i.id == *id && i.version == *version)
-        };
-        self.ready.retain(|key, _| visible_key(key));
+    pub(super) fn prepare(&mut self, ctx: &egui::Context) {
+        // The layout and filmstrip mark the keys they actually use each frame.
+        // Share one worker and evict keys unused during the preceding frame.
+        self.ready.retain(|key, _| self.visible.contains(key));
         if let Some(job) = self.pending.take() {
-            if !visible_key(&job.key) {
+            if !self.visible.contains(&job.key) {
                 speed::stop(&job.cancel);
             }
             match job.rx.try_recv() {
@@ -48,9 +48,11 @@ impl Proxies {
                 _ => {}
             }
         }
+        self.visible.clear();
     }
-    fn get(&mut self, ctx: &egui::Context, item: &Item, edge: u32) -> Option<&Proxy> {
+    pub(super) fn get(&mut self, ctx: &egui::Context, item: &Item, edge: u32) -> Option<&Proxy> {
         let key = (item.id, item.version.clone(), edge);
+        self.visible.insert(key.clone());
         if self.pending.is_none() && !self.ready.contains_key(&key) {
             let item = item.clone();
             let ctx = ctx.clone();
@@ -198,7 +200,7 @@ impl Workspace {
         let items = &self.project.items[start..(start + per_page).min(self.project.items.len())];
         let edge = if per_page == 1 { 1024 } else { 224 };
         let proxies = self.proxies.get_or_insert_with(Default::default);
-        proxies.prepare(ui.ctx(), items, edge);
+
         for (seat, item) in items.iter().enumerate() {
             let pos =
                 origin + egui::vec2((seat % cols) as f32 * tile.x, (seat / cols) as f32 * tile.y);

@@ -259,6 +259,9 @@ impl Workspace {
                     }
                 }
             }
+            ui.toggle_value(&mut p.strip, "Filmstrip").on_hover_text(
+                "Show or hide the project filmstrip. Drag its top edge to resize it.",
+            );
             ui.separator();
             ui.strong(views::NAMES[self.view.base]);
             if self.dirty {
@@ -330,9 +333,8 @@ impl Workspace {
         }
         ui.separator();
         ui.strong(format!("{count} photos"));
-        if ui.add_enabled(working, egui::Button::new("Open in Workflow…"))
+        if ui.button("Open in Workflow…")
             .on_hover_text("Use this project order and the first photo as the active edit. Review the flowchart before running.")
-            .on_disabled_hover_text("Workflow requires working edits for every photo.")
             .clicked()
         {
             action = Some(Action::Workflow);
@@ -355,7 +357,7 @@ impl Workspace {
             }
         }
         if !working {
-            ui.weak("Named copies work in publishing, web projects and slideshows. Use working edits for standalone exports and PDFs.");
+            ui.weak("Use Open in Workflow for images and PDF sheets with named copies. Direct export and standalone PDF require working edits.");
         }
         if base == 6 {
             for kind in [
@@ -411,11 +413,15 @@ impl Workspace {
             });
         }
         let busy = self.job.is_some() || self.web_job.is_some();
-        let area = ui.available_rect_before_wrap();
+        let mut area = ui.available_rect_before_wrap();
         if area.height() < 30. || width < 50. {
             return None;
         }
         let c = layout(width, self.view.prefs.panels, self.drawer);
+        let strip = self.strip_area(&mut area);
+        if let Some(proxies) = self.proxies.as_mut() {
+            proxies.prepare(ui.ctx());
+        }
         let mut middle = area;
         if c.left > 0. {
             let mut r = area;
@@ -491,6 +497,9 @@ impl Workspace {
             }
         }
         if c.solo {
+            if let Some(r) = strip {
+                self.filmstrip(ui, r, tiles, busy);
+            }
             self.playing = None;
             return action;
         }
@@ -502,6 +511,9 @@ impl Workspace {
             action = self.welcome(&mut center, selection, tiles);
         } else {
             self.preview(&mut center, tiles);
+        }
+        if let Some(r) = strip {
+            self.filmstrip(ui, r, tiles, busy);
         }
         action
     }
@@ -545,9 +557,7 @@ impl Workspace {
             self.reveal = Some(index);
         }
         self.page = Some(index);
-        if !*pages {
-            self.proxies = None;
-        }
+
         if *pages {
             self.slide = None;
             self.playing = None;

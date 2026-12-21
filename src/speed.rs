@@ -64,16 +64,26 @@ impl Hot {
         self.entries.push_front(hit);
         Some(p)
     }
-    fn put(&mut self, k: Key, mut p: Photo) {
+    fn put(&mut self, k: Key, p: &Photo) {
         if p.img.len() > self.limit {
             return;
         }
-        p.thumb = None;
         if self.get(&k).is_some() {
             return;
         }
         self.bytes += p.img.len();
-        self.entries.push_front((k, p));
+        // The tile is for the foreground only. Cloning the full Photo here
+        // would duplicate up to 147 KiB before immediately dropping it.
+        self.entries.push_front((
+            k,
+            Photo {
+                img: p.img.clone(),
+                detail: p.detail.clone(),
+                metadata: p.metadata.clone(),
+                dims: p.dims.clone(),
+                thumb: None,
+            },
+        ));
         self.trim()
     }
     fn trim(&mut self) {
@@ -90,6 +100,7 @@ impl Hot {
 struct Write {
     key: Key,
     img: Arc<RgbaImage>,
+    thumb: Option<RgbaImage>,
     meta: String,
     dimensions: String,
     epoch: u64,
@@ -97,6 +108,20 @@ struct Write {
 // Absorb short bursts without retaining multiple full-size Review images.
 // The old single waiting slot already allowed one 2560×2560 RGBA buffer.
 const WAITING_BYTES: usize = 2560 * 2560 * 4;
+
+impl Write {
+    fn bytes(&self) -> usize {
+        self.img.len() + self.thumb.as_ref().map_or(0, |t| t.len())
+    }
+}
+
+// Keep the original straight-alpha sRGB pixels for disk, before egui
+// premultiplies the tile and before any display profile is applied.
+fn make_tile(photo: &mut Photo) -> RgbaImage {
+    let thumb = crate::small_preview(&photo.img);
+    photo.thumb = Some(crate::library::tile(&thumb));
+    thumb
+}
 
 fn reserve_write(queued: &AtomicUsize, bytes: usize) -> bool {
     queued
@@ -144,14 +169,15 @@ impl Store {
                     }
                 }
                 for w in rx {
-                    waiting.fetch_sub(w.img.len(), Ordering::Relaxed);
+                    waiting.fetch_sub(w.bytes(), Ordering::Relaxed);
                     if w.epoch == guard.load(Ordering::Acquire) {
                         cache.write(&w.key, false, &w.img, &w.meta, &w.dimensions);
                         let thumb_key = w.key.at(2560);
                         if w.epoch == guard.load(Ordering::Acquire)
                             && cache.read_payload(&thumb_key, true).is_none()
                         {
-                            cache.write(&thumb_key, true, &crate::small_preview(&w.img), "", "");
+                            let thumb = w.thumb.unwrap_or_else(|| crate::small_preview(&w.img));
+                            cache.write(&thumb_key, true, &thumb, "", "");
                         }
                     }
                 }
@@ -174,8 +200,12 @@ impl Store {
             overlap: Default::default(),
         }
     }
-    fn enqueue(&self, job: Write) {
-        let bytes = job.img.len();
+    fn enqueue(&self, mut job: Write) {
+        // Keep the full-size Review case admissible even for square frames.
+        if job.bytes() > WAITING_BYTES {
+            job.thumb = None;
+        }
+        let bytes = job.bytes();
         if reserve_write(&self.queued, bytes) && self.writer.try_send(job).is_err() {
             self.queued.fetch_sub(bytes, Ordering::Relaxed);
         }
@@ -209,12 +239,13 @@ impl Store {
             self.enqueue(Write {
                 key: key.clone(),
                 img: photo.img.clone(),
+                thumb: None,
                 meta: photo.metadata.clone(),
                 dimensions: format!("ADJUSTED|{}", photo.dims),
                 epoch: self.epoch.load(Ordering::Acquire),
             });
         }
-        self.memory.lock().unwrap().put(key, photo);
+        self.memory.lock().unwrap().put(key, &photo);
     }
     pub fn read(
         &self,
@@ -273,12 +304,13 @@ impl Store {
             )
         } else {
             let photo = if let Some(r) = edit {
-                crate::develop::edited_photo(path, r, self.edge, tile, token)?
+                crate::develop::edited_photo(path, r, self.edge, false, token)?
             } else {
-                crate::render_at(path, false, tile, token, self.edge)?
+                crate::render_at(path, false, false, token, self.edge)?
             };
             (photo, 2)
         };
+        let thumb = (source == 2 && tile && !cancelled(token)).then(|| make_tile(&mut photo));
         if cancelled(token) || epoch != self.epoch.load(Ordering::Acquire) {
             return Err("Superseded".into());
         }
@@ -293,6 +325,7 @@ impl Store {
                 self.enqueue(Write {
                     key: key.clone(),
                     img: photo.img.clone(),
+                    thumb,
                     meta: photo.metadata.clone(),
                     dimensions: format!(
                         "{}|{}",
@@ -304,7 +337,7 @@ impl Store {
             }
             let mut m = self.memory.lock().unwrap();
             if self.epoch.load(Ordering::Acquire) == epoch {
-                m.put(key, photo.clone());
+                m.put(key, &photo);
             }
         }
         self.counts[source].fetch_add(1, Ordering::Relaxed);
@@ -569,6 +602,45 @@ mod tests {
         assert!(!reserve_write(&queued, 1));
     }
     #[test]
+    fn shared_thumbnail_keeps_straight_alpha_and_is_charged_only_to_writer() {
+        let key = Cache::key(Path::new("Cargo.toml")).unwrap();
+        let mut photo = Photo {
+            img: Arc::new(RgbaImage::from_pixel(
+                448,
+                336,
+                image::Rgba([189, 79, 45, 93]),
+            )),
+            metadata: String::new(),
+            detail: String::new(),
+            dims: String::new(),
+            thumb: None,
+        };
+        let thumb = make_tile(&mut photo);
+        assert_eq!(thumb.dimensions(), (224, 168));
+        assert_eq!(thumb.get_pixel(0, 0).0, [189, 79, 45, 93]);
+        assert_eq!(
+            photo.thumb.as_ref().unwrap().pixels,
+            crate::library::tile(&thumb).pixels
+        );
+        let write = Write {
+            key: key.clone(),
+            img: photo.img.clone(),
+            thumb: Some(thumb),
+            meta: String::new(),
+            dimensions: String::new(),
+            epoch: 0,
+        };
+        assert_eq!(write.bytes(), photo.img.len() + 224 * 168 * 4);
+        let mut hot = Hot {
+            limit: photo.img.len(),
+            ..Default::default()
+        };
+        hot.put(key.clone(), &photo);
+        assert!(hot.get(&key).unwrap().thumb.is_none());
+        assert!(photo.thumb.is_some());
+        assert_eq!(hot.bytes, photo.img.len());
+    }
+    #[test]
     fn hot_lru_counts_pixels_and_evicts_the_oldest() {
         let keys =
             ["Cargo.toml", "Cargo.lock", "src/main.rs"].map(|p| Cache::key(Path::new(p)).unwrap());
@@ -583,10 +655,10 @@ mod tests {
             dims: String::new(),
             thumb: None,
         };
-        hot.put(keys[0].clone(), p.clone());
-        hot.put(keys[1].clone(), p.clone());
+        hot.put(keys[0].clone(), &p);
+        hot.put(keys[1].clone(), &p);
         assert!(Arc::ptr_eq(&hot.get(&keys[0]).unwrap().img, &p.img));
-        hot.put(keys[2].clone(), p);
+        hot.put(keys[2].clone(), &p);
         assert!(hot.get(&keys[1]).is_none());
         assert_eq!(hot.bytes, 32);
         hot.limit = 0;

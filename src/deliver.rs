@@ -7,6 +7,7 @@ use std::{
     sync::mpsc,
 };
 
+mod filmstrip;
 mod panels;
 mod project;
 mod proof;
@@ -26,6 +27,7 @@ pub(crate) struct Workspace {
     playing: Option<std::time::Instant>,
     slide: Option<Box<slides::Slide>>,
     proxies: Option<Box<proof::Proxies>>,
+    strip: filmstrip::Strip,
     project: Project,
     file: Option<(PathBuf, u64)>,
     dirty: bool,
@@ -87,6 +89,7 @@ fn move_button(ui: &mut egui::Ui, enabled: bool, earlier: bool) -> bool {
 impl Workspace {
     pub(crate) fn leave_view(&mut self) {
         self.proxies = None;
+        self.strip = Default::default();
         self.playing = None;
         self.slide = None;
     }
@@ -557,14 +560,16 @@ impl Workspace {
         if let Some(i) = remove {
             let item = self.project.items.remove(i);
             self.status.remove(&item.id);
+            let page = self.page.unwrap_or(0);
+            self.page = Some(
+                (page - usize::from(i < page)).min(self.project.items.len().saturating_sub(1)),
+            );
+            self.reveal = self.page;
+            self.playing = None;
             self.dirty = true;
         }
         if let Some((i, j)) = reorder {
-            let moving = self.project.items.remove(i);
-            self.project.items.insert(j, moving);
-            self.page = Some(j);
-            self.reveal = Some(j);
-            self.dirty = true;
+            self.move_frame(i, j);
         }
     }
 }
@@ -611,6 +616,8 @@ impl Browser {
                                 .export_dialog
                                 .open_browser(&self.desk.output_defaults);
                             self.desk.export_dialog.project_unrated = project_unrated;
+                            self.desk.export_dialog.project_versions =
+                                d.project.workflow_versions();
                             d.leave_view();
                             self.studio.project_flow();
                             ui.ctx().request_repaint();

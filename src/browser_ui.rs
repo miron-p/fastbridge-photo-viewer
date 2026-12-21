@@ -648,6 +648,7 @@ impl Browser {
             .frame(egui::Frame::NONE.fill(raised()).inner_margin(6.))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    self.single_folder_tab(ui);
                     if ui
                         .add_enabled(!self.nav.back.is_empty(), egui::Button::new(" < "))
                         .on_hover_text("Back")
@@ -682,7 +683,12 @@ impl Browser {
                     {
                         self.edit_address();
                     }
-                    ui.allocate_ui(vec2((ui.available_width() - 168.).max(76.), 24.), |ui| {
+                    let reserve = match self.desk.multi.len() {
+                        0 => 168.,
+                        1 => 258.,
+                        _ => 412.,
+                    };
+                    ui.allocate_ui(vec2((ui.available_width() - reserve).max(76.), 24.), |ui| {
                         self.folder_bar(ui)
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -703,6 +709,7 @@ impl Browser {
                         {
                             self.edit_address();
                         }
+                        self.selection_actions(ui);
                     });
                 });
             });

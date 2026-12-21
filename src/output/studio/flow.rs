@@ -23,7 +23,7 @@ impl Edits {
             ui.radio_value(self, choice, choice.title());
         }
         ui.small(match self {
-            Self::Saved => "The active edit is captured now. Other photos use their own saved settings at render time.",
+            Self::Saved => "The active edit is captured now. Named copies are captured during review. Other working edits load at render time.",
             Self::Active => "Copies all settings, including crop and masks, from the active photo even when it is filtered out.",
             Self::Neutral => "Starts from the default RAW or image rendering, ignoring saved edits.",
         });
@@ -846,6 +846,98 @@ mod tests {
     }
 
     #[test]
+    fn named_copies_are_pinned_for_matching_outputs_and_retries() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastbridge-version-flow-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let paths = ["first.png", "second.png"].map(|p| dir.join(p));
+        for path in &paths {
+            image::RgbImage::from_pixel(32, 32, image::Rgb([65, 80, 100]))
+                .save(path)
+                .unwrap();
+        }
+        let inputs = || {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Input {
+                    path: p.clone(),
+                    version: Some(format!("V{i}")),
+                    stars: i as u8,
+                    label: String::new(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut active = Branch::proof();
+        active.pdf = Some("Reference".to_owned());
+        active.edits = Edits::Active;
+        active.stars = 1;
+        let mut saved = Branch::proof();
+        saved.stars = 1;
+        let mut calls = 0;
+        let mut plan = inspect_with(
+            inputs(),
+            vec![Branch::default(), saved, active],
+            dir.clone(),
+            paths[0].clone(),
+            Recipe {
+                exposure: 1.,
+                ..Default::default()
+            },
+            &Default::default(),
+            |p, v| {
+                calls += 1;
+                assert_eq!(p, paths[1].as_path());
+                assert_eq!(v, "V1");
+                Ok(Recipe {
+                    exposure: -1.,
+                    ..Default::default()
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert!(plan.rows.iter().any(|r| r.contains("[V1]")));
+        assert!(plan.rows.iter().any(|r| r.contains("[active copy: V0]")));
+        assert_eq!(plan.conflicts, 0);
+        let images = Arc::new(plan.batches.pop_front().unwrap());
+        let sheet = plan.batches.pop_front().unwrap();
+        let reference = plan.batches.pop_front().unwrap();
+        assert_eq!(images.recipe_for(0).unwrap().exposure, 1.);
+        assert_eq!(images.recipe_for(1).unwrap().exposure, -1.);
+        assert_eq!(sheet.recipe_for(0).unwrap().exposure, -1.);
+        assert_eq!(reference.recipe_for(0).unwrap().exposure, 1.);
+        assert!(Arc::ptr_eq(
+            images.copies.as_ref().unwrap(),
+            sheet.copies.as_ref().unwrap()
+        ));
+        assert!(sheet.one(0, &Default::default()).unwrap().is_file());
+        let original = fs::read(&paths[1]).unwrap();
+        let missing = dir.join("moved.png");
+        fs::rename(&paths[1], &missing).unwrap();
+        assert!(images.one(1, &Default::default()).is_err());
+        fs::rename(&missing, &paths[1]).unwrap();
+        let retry = images.clone();
+        assert_eq!(retry.recipe_for(1).unwrap().exposure, -1.);
+        assert!(retry.one(1, &Default::default()).unwrap().is_file());
+        assert_eq!(fs::read(&paths[1]).unwrap(), original);
+        let fail = inspect_with(
+            inputs(),
+            vec![Branch::default()],
+            dir.clone(),
+            paths[0].clone(),
+            Recipe::default(),
+            &Default::default(),
+            |_, _| Err("missing version".into()),
+        );
+        assert!(fail.err().unwrap().contains("[V1]"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn flow_order_disconnections_and_edits_reach_images_and_pdf() {
         let dir = std::env::temp_dir().join(format!(
             "fastbridge-flow-{}-{:?}",
@@ -893,6 +985,7 @@ mod tests {
         let inputs = paths
             .iter()
             .map(|p| Input {
+                version: None,
                 path: p.clone(),
                 stars: 3,
                 label: String::new(),

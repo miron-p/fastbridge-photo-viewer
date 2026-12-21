@@ -13,7 +13,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 FIELDS = ("round", "build", "cache", "sha256", "files", "visits", "scan_ms",
           "ready_p50_ms", "ready_p95_ms", "visit_p50_ms", "visit_p95_ms",
-          "peak_MB", "max_private_or_anon_MB", "ram", "disk", "rendered")
+          "peak_MB", "max_private_or_anon_MB", "ram", "disk", "rendered",
+          "trim_visits", "throttle_visits", "gpu_waits", "max_gpu_wait_ms",
+          "prefetch_promotions", "redisplays")
 
 
 def populate(folder):
@@ -50,6 +52,10 @@ def trial(binary, folder, count, home):
     ready = next(r for r in rows if r[0] == "READY")
     scan = next(r[2] for r in rows if r[:2] == ["METRIC", "scan"])
     cache = next(r[2:] for r in rows if r[:2] == ["CACHE", str(count)])
+    pressure = next((r[1:] for r in rows if r[0] == "PRESSURE"), [""] * 5)
+    redisplays = next((r[1] for r in rows if r[0] == "REDISPLAYS"), "")
+    if len(pressure) != 5:
+        raise ValueError("Unexpected pressure diagnostics")
     visits = [r for r in rows if r[:2] == ["METRIC", "visit"]]
     if len(visits) != count or int(ready[1]) != count or int(signature[1]) != 2048:
         raise ValueError(f"Incomplete run. {len(visits)} visits, {ready[1]} deliveries")
@@ -58,7 +64,7 @@ def trial(binary, folder, count, home):
     if not peak:
         raise ValueError("Missing memory metrics")
     return signature, (scan, ready[3], ready[4], round(statistics.median(times), 4),
-                       times[math.ceil(0.95 * count) - 1], peak, private, *cache)
+                       times[math.ceil(0.95 * count) - 1], peak, private, *cache, *pressure, redisplays)
 
 
 def main():
