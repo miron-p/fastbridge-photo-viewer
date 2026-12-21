@@ -855,7 +855,7 @@ mod tests {
             exposure: -0.5,
             temperature: -10.,
             sharpening: 12.,
-            crop: [0.1, 0.1, 0.9, 0.9],
+            crop: [0.125; 4],
             advanced: serde_json::from_value(serde_json::json!({
                 "masks":[{"kind":"Luminance","center":45,"exposure":40},{}]
             }))
@@ -913,7 +913,7 @@ mod tests {
         );
         let out = batch.one(1, &Default::default()).unwrap();
         let (w, h) = image::image_dimensions(out).unwrap();
-        assert!(w < h && w < 96 && h < 192);
+        assert_eq!((w, h), (72, 144));
         for (path, bytes) in paths.iter().zip(originals) {
             assert_eq!(fs::read(path).unwrap(), bytes);
         }

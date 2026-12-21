@@ -31,6 +31,20 @@ The in-app clipboard holds one recipe in memory until replaced or the app closes
 
 Open several selected photos, then open **Sync** on the active image. Choose **Current photo** or **Use copied settings** to freeze the clipboard as source. Review targets and use **Done**. The active photo and its drafts save normally. When a target already has an unsaved filmstrip draft, save the draft first and review again. Changing the selection, source or transfer fields requires a fresh review. Switching active photos starts a fresh plan. Clear the transfer fields if you want to save only your current edits.
 
+## Workflow in the 2.0 development build
+
+In **Workflow → Flowchart**, select the **Develop** step of a branch. Each branch can choose its own treatment. Start with **Each photo’s saved edits** to export the selection as edited. Choose **Sync selected settings** to match just the checked groups to the active photo. Light and Colour start checked. If the goal is matching exposure while preserving different white balances, leave only Light checked. Each target keeps its crop, masks and repairs. Any branch offsets apply after the transfer.
+
+| Choice | What happens in the output |
+| --- | --- |
+| Each photo’s saved edits | Use the active edit and the other photos’ own edits or named versions. |
+| Sync selected settings | Merge checked groups into each target’s settings, including a named version if selected. |
+| Active global edits only | Use the active global treatment alone, dropping local edits and cropping from the output. |
+| All active edits including local tools | Check the active crop, masks and repairs on each other photo in the dry run. Source-specific depth masks cannot transfer. |
+| Default development | Render from defaults. |
+
+Use **Dry run workflow** to check the source, settings and destinations. A filter may exclude the active photo from the output while it still supplies the settings. Workflow captures named versions at review time. It reads other working edits at render time. Changes affect exported copies only. Use Develop’s Sync if you want to update the saved edits themselves.
+
 ## Review and shortcuts
 
 - Select two or more photos and press **Ctrl+B** or choose **View → Review Mode**. Click a side photo, drag horizontally or use Left and Right to turn the carousel. Press **G** to switch between Carousel and Survey. **View → Survey selection** starts in the grid, with up to nine photos on each page. Left and Right continue across pages.
