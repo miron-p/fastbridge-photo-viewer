@@ -305,7 +305,7 @@ impl Workspace {
             } else if base != 0 || self.view.prefs.reuse {
                 views::controls(ui, base, &mut self.view.prefs);
             }
-            ui.weak("Choose photos to enable output.");
+            ui.weak("Use the Browse selection to start a delivery project.");
         }
         if matches!(base, 1 | 4) {
             let s = self.view.prefs;

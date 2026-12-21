@@ -366,6 +366,9 @@ impl Browser {
                 egui::CentralPanel::default().show(ctx, |ui| self.deliver_ui(ui));
             }
             Page::Workflow => {
+                if self.desk.export_dialog.flowchart_active() && self.desk.export_job.is_some() {
+                    self.flow_inputs(ctx);
+                }
                 egui::CentralPanel::default().show(ctx, |ui| {
                     if let Some((path, others, recipe)) = &self.desk.export_job {
                         self.desk.export_dialog.workflow_workspace(
@@ -389,6 +392,89 @@ impl Browser {
         true
     }
 
+    fn flow_inputs(&mut self, ctx: &egui::Context) {
+        let Some((first, rest, _)) = &self.desk.export_job else {
+            return;
+        };
+        let count = 1 + rest.len();
+        self.nav.tiles.poll(ctx);
+        let tiles = &mut self.nav.tiles;
+        let compact = ctx.screen_rect().height() < 680.;
+        let mut pending = None;
+        egui::TopBottomPanel::bottom("flow-inputs")
+            .frame(egui::Frame::NONE.fill(panel()).inner_margin(5.))
+            .show(ctx, |ui| {
+                let id = ui.id().with("filmstrip");
+                let mut shown = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(!compact);
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(shown, format!("Inputs ({count})"))
+                        .on_hover_text("Show or hide the workflow filmstrip")
+                        .clicked()
+                    {
+                        shown = !shown;
+                        ui.data_mut(|d| d.insert_temp(id, shown));
+                    }
+                    if ui.button("Change in Browse").clicked() {
+                        self.desk.export_dialog.leave_workflow();
+                        self.studio.page = Page::Browse;
+                        ctx.request_repaint();
+                    }
+                    ui.add(egui::Label::new(format!("Active photo · {}", name(first))).truncate());
+                });
+                if !shown {
+                    return;
+                }
+                let width = if compact { 71. } else { 98. };
+                let height = width * 0.65;
+                egui::ScrollArea::horizontal()
+                    .id_salt(("workflow-strip", first))
+                    .show_viewport(ui, |ui, visible| {
+                        let origin = ui.min_rect().min;
+                        ui.set_min_size(egui::vec2(width * count as f32, height));
+                        let start = (visible.left() / width).floor().max(0.) as usize;
+                        let end = ((visible.right() / width).ceil() as usize).min(count);
+                        for i in start..end {
+                            let path = if i == 0 { first } else { &rest[i - 1] };
+                            let r = egui::Rect::from_min_size(
+                                origin + egui::vec2(i as f32 * width, 0.),
+                                egui::vec2(width, height),
+                            )
+                            .shrink(2.);
+                            let paint = ui.painter();
+                            paint.rect_filled(r, 2., raised());
+                            if i == 0 {
+                                paint.rect_stroke(r, 2., (1.5, accent()), egui::StrokeKind::Inside);
+                            }
+                            match tiles.get(path) {
+                                Some(Ok(t)) => {
+                                    let size = t.size_vec2();
+                                    let fit =
+                                        ((r.width() - 4.) / size.x).min((r.height() - 4.) / size.y);
+                                    paint.image(
+                                        t.id(),
+                                        egui::Rect::from_center_size(r.center(), size * fit),
+                                        egui::Rect::from_min_max(
+                                            egui::Pos2::ZERO,
+                                            egui::pos2(1., 1.),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                }
+                                None if pending.is_none() => pending = Some(path),
+                                _ => {}
+                            }
+                            ui.interact(r, id.with(i), egui::Sense::hover())
+                                .on_hover_text(name(path));
+                        }
+                    });
+            });
+        if !tiles.busy()
+            && let Some(path) = pending
+        {
+            tiles.request(ctx, path.clone(), self.store.disk.clone());
+        }
+    }
     pub(super) fn studio_windows(&mut self, ctx: &egui::Context) {
         self.apply_layout(ctx);
         self.detached_browse(ctx);

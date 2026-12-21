@@ -77,6 +77,33 @@ impl Default for Dock {
 }
 
 impl Dock {
+    pub(crate) fn valid_layout(&self) -> bool {
+        // Keep negative monitor origins valid. Reject impossible viewport requests
+        // before they can reach the platform window manager.
+        const LIMIT: f32 = 65536.;
+        let unique = |items: &[Panel]| {
+            items.len() <= Panel::ALL.len()
+                && items
+                    .iter()
+                    .enumerate()
+                    .all(|(i, p)| !items[..i].contains(p))
+        };
+        self.widths.iter().all(|w| (170.0..=LIMIT).contains(w))
+            && self.splits.iter().all(|s| (0.15..=0.85).contains(s))
+            && self.groups.iter().map(Vec::len).sum::<usize>() <= Panel::ALL.len()
+            && unique(&self.groups.concat())
+            && unique(&self.hidden)
+            && self.floating.len() <= Panel::ALL.len()
+            && self.floating.iter().enumerate().all(|(i, (p, rect))| {
+                !self.floating[..i].iter().any(|(q, _)| p == q)
+                    && rect.is_none_or(|[x, y, w, h]| {
+                        x.abs() <= LIMIT
+                            && y.abs() <= LIMIT
+                            && (1.0..=LIMIT).contains(&w)
+                            && (1.0..=LIMIT).contains(&h)
+                    })
+            })
+    }
     fn active(&self, slot: usize) -> Option<Panel> {
         let panes = &self.groups[slot];
         let current = self.selected[slot];

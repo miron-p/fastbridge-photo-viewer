@@ -3,11 +3,16 @@
 //! edit is captured here. Other edits are loaded by the normal export worker.
 use super::*;
 use std::collections::{HashSet, VecDeque};
+mod flow;
+pub(super) use flow::Adjust;
 
 const KEY: &str = "workflow-branches-2";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Branch {
+    disconnected: bool,
+    edits: flow::Edits,
+    adjust: Adjust,
     // None keeps the original per-image recipe format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pdf: Option<String>,
@@ -68,6 +73,8 @@ pub(super) struct Studio {
     title: String,
     branches: Vec<Branch>,
     selected: usize,
+    node: flow::Node,
+    reveal: bool,
     pending: Option<Pending>,
     plan: Option<Plan>,
 }
@@ -135,7 +142,8 @@ fn portable(branches: &mut [Branch]) -> Result<()> {
         let mut value = serde_json::to_value(&o.watermark).map_err(err)?;
         value["path"] = serde_json::json!("");
         o.watermark = serde_json::from_value(value).map_err(err)?;
-        if branch.stars > 5
+        if !branch.adjust.valid()
+            || branch.stars > 5
             || !(1..=100).contains(&o.quality)
             || !(32..=32000).contains(&o.edge)
             || !(1..=2400).contains(&o.ppi)
@@ -163,6 +171,20 @@ fn inspect(
     };
     let mut cameras = vec![None; inputs.len()];
     for b in branches {
+        if b.disconnected {
+            plan.rows
+                .push(format!("{}    Disconnected · skipped", b.title));
+            continue;
+        }
+        if !b.adjust.valid() {
+            return Err(format!("Invalid adjustment settings for {}", b.title));
+        }
+        plan.rows.push(format!(
+            "{}    {}    {}",
+            b.title,
+            b.edits.title(),
+            b.adjust.summary()
+        ));
         let dir = b.folder.clone().unwrap_or_else(|| folder.clone());
         if !dir.is_dir() {
             return Err(format!("Choose an available destination for {}", b.title));
@@ -286,13 +308,18 @@ fn inspect(
                 issue
             ));
         }
-        let first = (files[0] == active).then(|| recipe.clone());
+        let (first, same) = match b.edits {
+            flow::Edits::Saved => ((files[0] == active).then(|| recipe.clone()), false),
+            flow::Edits::Active => (Some(recipe.clone()), true),
+            flow::Edits::Neutral => (Some(Recipe::default()), true),
+        };
         plan.batches.push_back(Batch {
+            adjust: b.adjust,
             pdf,
             files: files.into(),
             folder: dir,
             recipe: first,
-            same: false,
+            same,
             custom: String::new(),
             source: None,
             prefs: b.output,
@@ -309,6 +336,8 @@ impl Studio {
         self.title = title;
         self.branches = branches;
         self.selected = 0;
+        self.node = Default::default();
+        self.reveal = true;
         self.invalidate();
     }
     fn library_ui(&mut self, ui: &mut egui::Ui, defaults: &Defaults, notice: &mut String) {
@@ -447,9 +476,7 @@ impl Studio {
     }
     fn cards(&mut self, ui: &mut egui::Ui, defaults: &Defaults) {
         ui.strong("Output branches");
-        ui.small(
-            "Every output uses the original with its own saved edits. Drag a grip to reorder.",
-        );
+        ui.small("Each output starts with the original. Drag a grip to reorder.");
         let mut action = None;
         for (i, b) in self.branches.iter().enumerate() {
             ui.push_id(i, |ui| {
@@ -476,6 +503,11 @@ impl Studio {
                                 action = Some((i, i + 1));
                             }
                         });
+                        if b.disconnected {
+                            ui.weak("Disconnected · skipped");
+                        } else {
+                            ui.small(format!("{}   ·   {}", b.edits.title(), b.adjust.summary()));
+                        }
                         if let Some(stem) = &b.pdf {
                             ui.label(format!(
                                 "PDF  ·  {} photos per page  ·  {}",
@@ -510,6 +542,10 @@ impl Studio {
             self.selected = to;
             self.invalidate();
         }
+        self.branch_actions(ui, defaults);
+    }
+
+    fn branch_actions(&mut self, ui: &mut egui::Ui, defaults: &Defaults) {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(self.branches.len() < 32, egui::Button::new("+ Output"))
@@ -561,10 +597,12 @@ impl Studio {
             }
         });
     }
-    fn inspector(&mut self, ui: &mut egui::Ui, base: &Path, file: &Path) {
-        let b = &mut self.branches[self.selected];
-        let before = b.clone();
+    fn destination(ui: &mut egui::Ui, b: &mut Branch, base: &Path) {
         ui.strong("Branch settings");
+        let mut connected = !b.disconnected;
+        if ui.checkbox(&mut connected, "Connected to source").changed() {
+            b.disconnected = !connected;
+        }
         ui.add(egui::TextEdit::singleline(&mut b.title).char_limit(64));
         ui.horizontal_wrapped(|ui| {
             if ui.button("Destination…").clicked()
@@ -577,7 +615,8 @@ impl Studio {
             }
         });
         ui.label(b.folder.as_deref().unwrap_or(base).display().to_string());
-        ui.separator();
+    }
+    fn filters(ui: &mut egui::Ui, b: &mut Branch) {
         ui.strong("Include matching photos");
         ui.horizontal_wrapped(|ui| {
             ui.label("Minimum stars");
@@ -604,7 +643,8 @@ impl Studio {
             );
         });
         ui.small("All conditions apply. Empty fields match everything.");
-        ui.separator();
+    }
+    fn pdf_settings(ui: &mut egui::Ui, b: &mut Branch, base: &Path, file: &Path) {
         if let Some(stem) = &mut b.pdf {
             ui.strong("Contact sheet PDF");
             ui.horizontal_wrapped(|ui| {
@@ -620,13 +660,9 @@ impl Studio {
             }
             b.output.sheet.controls(ui, file);
             ui.small("144 ppi. No watermark or EXIF. Numbered captions keep source filenames private. Dry run shows captions and page count.");
-            if before != *b {
-                self.invalidate();
-            }
-            return;
         }
-        ui.strong("Export settings");
-        b.output.ui(ui);
+    }
+    fn credits(ui: &mut egui::Ui, b: &mut Branch) {
         if b.output.keep != Keep::None {
             ui.add(
                 egui::TextEdit::singleline(&mut b.output.override_credits[0])
@@ -641,6 +677,25 @@ impl Studio {
                 );
             }
         }
+    }
+    fn inspector(&mut self, ui: &mut egui::Ui, base: &Path, file: &Path) {
+        let b = &mut self.branches[self.selected];
+        let before = b.clone();
+        Self::destination(ui, b, base);
+        ui.separator();
+        Self::filters(ui, b);
+        ui.collapsing("Develop and adjustments", |ui| {
+            b.edits.ui(ui);
+            b.adjust.ui(ui);
+        });
+        ui.separator();
+        if b.pdf.is_some() {
+            Self::pdf_settings(ui, b, base, file);
+        } else {
+            ui.strong("Export settings");
+            b.output.ui(ui);
+            Self::credits(ui, b);
+        }
         if before != *b {
             self.invalidate();
         }
@@ -648,6 +703,10 @@ impl Studio {
 }
 
 impl Dialog {
+    pub(crate) fn flowchart_active(&self) -> bool {
+        self.view.base == views::FLOW
+    }
+
     pub(crate) fn workflow_names() -> Result<Vec<String>> {
         let library: Library = desk::get(&desk::db()?, KEY)?;
         Ok(library.into_keys().collect())
@@ -860,7 +919,7 @@ impl Dialog {
             s.tag_revision = org.tag_revision;
             if s.branches
                 .iter()
-                .any(|b| b.stars > 0 || !b.label.is_empty())
+                .any(|b| !b.disconnected && (b.stars > 0 || !b.label.is_empty()))
             {
                 s.invalidate();
             }
@@ -972,7 +1031,7 @@ impl Dialog {
             } else if (!org.ready || self.imported_sources)
                 && s.branches
                     .iter()
-                    .any(|b| b.stars > 0 || !b.label.is_empty())
+                    .any(|b| !b.disconnected && (b.stars > 0 || !b.label.is_empty()))
             {
                 ui.weak(
                     "Ratings and labels are unavailable. Wait for Browse to finish loading them.",
@@ -1044,13 +1103,20 @@ impl Dialog {
                 });
         }
         let order = self.view.inspector_first();
-        if view == 2 {
+        if view == views::FLOW {
+            s.flowchart(ui, &self.folder, file, others, &self.settings, &self.view);
+        } else if view == 2 {
             egui::ScrollArea::vertical()
                 .id_salt("batch-overview")
                 .show(ui, |ui| {
                     ui.strong("Batch outputs");
                     for b in &s.branches {
                         ui.separator();
+                        if b.disconnected {
+                            ui.weak(format!("{} · Disconnected · skipped", b.title));
+                            continue;
+                        }
+                        ui.small(format!("{}   ·   {}", b.edits.title(), b.adjust.summary()));
                         ui.label(format!(
                             "{}   ·   {}",
                             b.title,

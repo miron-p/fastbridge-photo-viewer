@@ -1266,6 +1266,45 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
     });
 }
 
+pub(crate) fn reset_wheel(a: &mut Advanced, index: usize) {
+    if index == 3 {
+        a.global = [0; 2];
+    } else {
+        a.grade[index] = [0; 2];
+    }
+    a.lightness[index] = 0;
+}
+fn wheel_eye(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, index: usize) {
+    let pair = if index == 3 { a.global } else { a.grade[index] };
+    let changed = pair != [0; 2] || a.lightness[index] != 0;
+    if s.eyes
+        .button(ui, crate::camera::eyes::Target::Wheel(index), changed, true)
+    {
+        reset_wheel(a, index);
+    }
+}
+#[test]
+fn comparing_one_wheel_retains_all_other_tones_and_blending() {
+    let mut recipe = Recipe::default();
+    recipe.advanced.grade = [[110, 21], [70, 32], [245, 12]];
+    recipe.advanced.global = [50, 34];
+    recipe.advanced.lightness = [5, -3, 13, -21];
+    recipe.advanced.balance = 42;
+    recipe.advanced.blend_offset = -20;
+    let original = recipe.clone();
+    for index in 0..4 {
+        let preview = crate::camera::eyes::Target::Wheel(index).preview(&recipe);
+        let mut expected = original.clone();
+        if index == 3 {
+            expected.advanced.global = [0, 0];
+        } else {
+            expected.advanced.grade[index] = [0, 0];
+        }
+        expected.advanced.lightness[index] = 0;
+        assert_eq!(preview, expected);
+        assert_eq!(recipe, original);
+    }
+}
 fn wheel(ui: &mut Ui, h: &mut i16, sat: &mut i16, size: f32) -> bool {
     let width = ui.available_width().min(size).max(1.);
     let (rect, res) = ui.allocate_exact_size(Vec2::splat(width), egui::Sense::click_and_drag());
@@ -1731,8 +1770,8 @@ pub fn ui(
                 let width =
                     ((ui.available_width() - ui.spacing().item_spacing.x) / 2.).clamp(64., 134.);
                 let mut band = |ui: &mut Ui, index: usize, label: &str| {
-                    let [h, sat] = &mut a.grade[index];
                     ui.vertical_centered(|ui| {
+                        let [h, sat] = &mut a.grade[index];
                         let selected = ui.selectable_label(s.tone == index, label).clicked();
                         if wheel(ui, h, sat, width) || selected {
                             s.tone = index;
@@ -1765,6 +1804,7 @@ pub fn ui(
                         {
                             a.lightness[index] = 0;
                         }
+                        wheel_eye(ui, a, s, index);
                     });
                 };
                 band(ui, 1, "Midtones");
@@ -1775,16 +1815,23 @@ pub fn ui(
                 ui.separator();
                 ui.strong(["Shadows", "Midtones", "Highlights"][s.tone]);
             }
-            let [h, sat] = if s.tone == 3 {
-                &mut a.global
-            } else {
-                &mut a.grade[s.tone]
-            };
+            let tone = s.tone;
             if s.single_wheel {
                 ui.vertical_centered(|ui| {
+                    let [h, sat] = if tone == 3 {
+                        &mut a.global
+                    } else {
+                        &mut a.grade[tone]
+                    };
                     wheel(ui, h, sat, 215.);
+                    wheel_eye(ui, a, s, tone);
                 });
             }
+            let [h, sat] = if tone == 3 {
+                &mut a.global
+            } else {
+                &mut a.grade[tone]
+            };
             let (rect, res) = ui.allocate_exact_size(
                 vec2(ui.available_width(), 18.),
                 egui::Sense::click_and_drag(),
@@ -1820,12 +1867,7 @@ pub fn ui(
             slider(ui, "Balance", &mut a.balance, -100..=100, 0);
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Reset tone").clicked() {
-                    if s.tone == 3 {
-                        a.global = [0; 2]
-                    } else {
-                        a.grade[s.tone] = [0; 2]
-                    }
-                    a.lightness[s.tone] = 0;
+                    reset_wheel(a, s.tone);
                 }
                 if ui.button("Reset grading").clicked() {
                     reset(a, 2);

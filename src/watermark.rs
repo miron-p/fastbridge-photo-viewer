@@ -3,7 +3,7 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Watermark {
-    enabled: bool,
+    pub(super) enabled: bool,
     pub(super) picture: bool,
     path: PathBuf,
     text: String,

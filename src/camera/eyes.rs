@@ -14,6 +14,7 @@ pub(crate) enum Part {
 pub(crate) enum Target {
     Basic(usize),
     Advanced(usize),
+    Wheel(usize),
     Local(u64, Part),
 }
 impl Target {
@@ -32,6 +33,7 @@ impl Target {
                 r.display_chroma = source.display_chroma;
             }
             Self::Advanced(i) => crate::advanced::reset(&mut r.advanced, i),
+            Self::Wheel(i) => crate::advanced::reset_wheel(&mut r.advanced, i),
             Self::Local(id, part) => crate::advanced::bypass_local(&mut r.advanced, id, part),
         }
         r
@@ -48,6 +50,12 @@ impl Target {
                 7 => "Split Toning",
                 _ => "Corrections",
             },
+            Self::Wheel(i) => [
+                "Shadows grading",
+                "Midtones grading",
+                "Highlights grading",
+                "Global grading",
+            ][i],
             Self::Local(_, part) => match part {
                 Part::Layer => "Mask or component",
                 Part::Tone => "Local tone",

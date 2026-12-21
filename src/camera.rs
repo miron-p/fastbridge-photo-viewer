@@ -11,6 +11,7 @@ mod closing;
 pub(crate) mod eyes;
 mod histogram;
 mod panels;
+pub(crate) mod scope;
 pub(crate) mod views;
 use super::*;
 use crate::auto::{Axis, Diagnostic};
@@ -36,6 +37,7 @@ pub struct State {
     pub(crate) proof: crate::colour::proof::Proof,
     layout: panels::Layouts,
     view: views::View,
+    pub(crate) scope: Option<egui::TextureHandle>,
     local_snapshot: Option<crate::advanced::LocalSnapshot>,
     sample_rect: Option<Rect>,
     canvas_bounds: Option<Rect>,

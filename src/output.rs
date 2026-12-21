@@ -269,6 +269,15 @@ impl Defaults {
         });
     }
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.format_controls(ui);
+        self.resize_controls(ui);
+        self.sequence_controls(ui);
+        self.profile_controls(ui);
+        self.sharpening(ui);
+        self.metadata_controls(ui);
+        ui.collapsing("Watermark", |ui| self.watermark.ui(ui));
+    }
+    fn format_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Format");
             for (f, n) in [
@@ -289,6 +298,8 @@ impl Defaults {
                 "Lossless • 8 bits per channel"
             });
         }
+    }
+    fn resize_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.resize, "Limit long edge");
             ui.add_enabled(
@@ -302,7 +313,8 @@ impl Defaults {
                 ui.small("No enlargement");
             }
         });
-        self.sequence_controls(ui);
+    }
+    fn profile_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Profile");
             for s in [colour::Space::Srgb, colour::Space::P3, colour::Space::Adobe] {
@@ -310,7 +322,6 @@ impl Defaults {
             }
         });
         ui.small("sRGB working space • Output profile embedded");
-        self.sharpening(ui);
         ui.horizontal_wrapped(|ui| {
             if matches!(self.format, Format::Tiff | Format::Jpeg) {
                 ui.add(
@@ -320,6 +331,8 @@ impl Defaults {
                 );
             }
         });
+    }
+    fn metadata_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label("EXIF");
             for (m, label) in [
@@ -339,7 +352,6 @@ impl Defaults {
             });
         }
         ui.small("Available ASCII credits and camera fields • GPS and place tags always excluded");
-        ui.collapsing("Watermark", |ui| self.watermark.ui(ui));
     }
     fn target(&self, src: &Path, folder: &Path, custom: &str, index: usize) -> Result<PathBuf> {
         let serial = u64::from(self.start)
@@ -624,6 +636,7 @@ impl Drop for Running {
     }
 }
 struct Batch {
+    adjust: studio::Adjust,
     // A contact sheet commits as one file. Retry it as one operation too.
     pdf: Option<PathBuf>,
     files: Arc<[PathBuf]>,
@@ -749,6 +762,7 @@ impl Batch {
     #[cfg(test)]
     fn benchmark_fixture(folder: PathBuf, path: PathBuf, recipe: Recipe) -> Self {
         Self {
+            adjust: Default::default(),
             pdf: None,
             folder,
             files: vec![path].into(),
@@ -766,8 +780,8 @@ impl Batch {
             .filter(|_| i == 0 || self.same)
             .cloned()
         {
-            Some(r) => Ok(r),
-            None => develop::saved_recipe(&self.files[i]),
+            Some(r) => Ok(self.adjust.apply(r)),
+            None => develop::saved_recipe(&self.files[i]).map(|r| self.adjust.apply(r)),
         }
     }
     fn parallel_key(&self, i: usize, recipe: &Recipe) -> Option<String> {
@@ -811,11 +825,16 @@ impl Batch {
         before_photo: impl FnMut(usize) -> Result<()>,
     ) -> Result<PathBuf> {
         if let Some(pdf) = &self.pdf {
-            let first = edits.as_ref().map_err(Clone::clone)?.clone();
-            self.prefs.sheet.make_with_progress(
+            self.prefs.sheet.make_with_edits(
                 pdf,
                 &self.files,
-                Some(first),
+                |index| {
+                    if index == 0 {
+                        edits.clone()
+                    } else {
+                        self.recipe_for(index)
+                    }
+                },
                 token,
                 before_photo,
             )?;
@@ -2269,6 +2288,7 @@ impl Dialog {
                 let first_job = if let Some(mut jobs) = workflow {
                     for prefs in jobs.drain(1..) {
                         next.push(Batch {
+                            adjust: Default::default(),
                             pdf: None,
                             files: files.clone(),
                             recipe: recipe.clone(),
@@ -2284,6 +2304,7 @@ impl Dialog {
                     self.settings.clone()
                 };
                 let batch = Batch {
+                    adjust: Default::default(),
                     pdf: None,
                     files,
                     recipe,
@@ -2511,6 +2532,7 @@ mod tests {
         let token = speed::Cancel::default();
         for format in [Format::Jpeg, Format::Webp, Format::Png, Format::Tiff] {
             let mut batch = Batch {
+                adjust: Default::default(),
                 pdf: None,
                 files: vec![file.clone()].into(),
                 recipe: Some(Recipe::default()),
@@ -2566,6 +2588,7 @@ mod tests {
         let other = dir.join("other.jpg");
         fs::copy(&file, &other).unwrap();
         let batch = Batch {
+            adjust: Default::default(),
             pdf: None,
             files: vec![file.clone(), dir.join("missing.jpg"), other.clone()].into(),
             recipe: Some(Recipe {

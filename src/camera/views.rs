@@ -92,6 +92,10 @@ pub(super) struct View {
     filmstrip: bool,
     filenames: bool,
     pub(super) histogram: bool,
+    #[serde(default)]
+    pub(super) scope: super::scope::Mode,
+    #[serde(default)]
+    pub(super) skin: bool,
     pub(super) solo: bool,
     pub(super) expanded: [bool; 12],
     order: [usize; 22],
@@ -112,6 +116,8 @@ fn factory(base: usize) -> View {
         filmstrip: true,
         filenames: false,
         histogram: true,
+        scope: Default::default(),
+        skin: false,
         solo: true,
         expanded: [false; 12],
         order: std::array::from_fn(|i| i),
@@ -213,7 +219,7 @@ pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
     let before = serde_json::to_string(&v).unwrap_or_default();
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut v.compact, "Compact");
-        ui.checkbox(&mut v.histogram, "Histogram");
+        ui.checkbox(&mut v.histogram, "Show charts");
         if ui
             .checkbox(&mut v.solo, "Solo mode")
             .on_hover_text("Off keeps basic panels open alongside the active advanced tool")
@@ -232,6 +238,17 @@ pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
         ui.checkbox(&mut v.compare, "Before / after loupe");
         ui.checkbox(&mut v.proof, "Pin proof controls");
     });
+    if v.histogram {
+        use super::scope::Mode;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut v.scope, Mode::Histogram, "Histogram");
+            ui.selectable_value(&mut v.scope, Mode::Scope, "Scope");
+            ui.selectable_value(&mut v.scope, Mode::Both, "Both");
+            if v.scope != Mode::Histogram {
+                ui.checkbox(&mut v.skin, "Skin hue reference");
+            }
+        });
+    }
     ui.add(egui::Slider::new(&mut v.width, 285..=475).text("Panel width"));
     ui.menu_button("Use an earlier editor layout", |ui| {
         let mut old = Layouts::default();
@@ -561,5 +578,24 @@ mod tests {
                 Some(super::super::panels::Group::Basic(4))
             ));
         }
+    }
+    #[test]
+    fn scope_is_opt_in_and_old_views_default_to_histogram() {
+        use super::super::scope::Mode;
+        for i in 0..NAMES.len() {
+            assert!(factory(i).scope == Mode::Histogram);
+        }
+        let mut v = factory(0);
+        v.scope = Mode::Both;
+        v.skin = true;
+        let mut encoded = serde_json::to_value(v).unwrap();
+        let restored = decode(0, &encoded.to_string()).unwrap();
+        assert!(restored.scope == Mode::Both && restored.skin);
+        encoded["scope"] = "unexpected".into();
+        assert!(!valid(0, &encoded.to_string()));
+        encoded.as_object_mut().unwrap().remove("scope");
+        encoded.as_object_mut().unwrap().remove("skin");
+        let old = decode(0, &encoded.to_string()).unwrap();
+        assert!(old.scope == Mode::Histogram && !old.skin);
     }
 }

@@ -1698,6 +1698,13 @@ impl Editor {
             self.texture = None;
         }
     }
+    pub(crate) fn scope_texture(&self, ctx: &egui::Context) -> Option<egui::TextureHandle> {
+        Some(camera::scope::texture(
+            ctx,
+            self.displayed.as_deref()?,
+            self.clean.as_ref(),
+        ))
+    }
     pub(crate) fn mirror_source(&self) -> Option<Arc<egui::ColorImage>> {
         self.displayed.clone()
     }
@@ -1794,6 +1801,7 @@ impl Editor {
                     {
                         continue;
                     }
+                    self.state.scope = None;
                     self.clean = clean;
                     self.last = Some(q.clone());
                     self.hist = *h;

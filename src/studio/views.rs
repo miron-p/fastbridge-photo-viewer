@@ -41,7 +41,9 @@ impl Page {
             return true;
         }
         match self {
-            Self::Browse => serde_json::from_str::<desk::Layout>(&v.options).is_ok(),
+            Self::Browse => {
+                serde_json::from_str::<desk::Layout>(&v.options).is_ok_and(|l| l.valid())
+            }
             Self::Develop => camera::views::valid(v.base, &v.options),
             Self::Deliver => deliver::views::valid(v.base, &v.options),
             Self::Workflow => output::views::validate(v.base, &v.options),
@@ -76,7 +78,15 @@ impl Portable {
         {
             return Err(format!("Choose a compatible {} view", page.title()));
         }
-        Ok(self.view)
+        // Rebuild portable Browse data from known settings so unknown fields
+        // cannot hitch a ride on a subsequent export.
+        let mut view = self.view;
+        if page == Page::Browse && !view.options.is_empty() {
+            view.options = serde_json::from_str::<desk::Layout>(&view.options)
+                .and_then(|layout| serde_json::to_string(&layout))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(view)
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -687,6 +697,40 @@ fn view_names_and_deletion_keep_defaults() {
     assert_eq!(b.default, 0);
     assert!(b.unpinned.is_empty());
 }
+#[test]
+fn browse_import_checks_geometry_columns_and_private_fields() {
+    let import = |options: &str| {
+        Portable {
+            module: "Browse".into(),
+            method: "Essentials".into(),
+            view: View {
+                name: "Travel".into(),
+                base: 0,
+                options: options.into(),
+            },
+        }
+        .unpack(Page::Browse)
+    };
+    for data in [
+        r#"{"edge":-5}"#,
+        r#"{"captions":{"columns":[10]}}"#,
+        r#"{"captions":{"columns":[0,0]}}"#,
+        r#"{"captions":{"order":{"field":9,"reverse":false}}}"#,
+        r#"{"dock":{"widths":[1e100,250]}}"#,
+        r#"{"dock":{"splits":[0,0.5]}}"#,
+        r#"{"dock":{"groups":[["Preview"],[],["Preview"],[]]}}"#,
+        r#"{"dock":{"floating":[["Preview",[0,0,-1,300]]]}}"#,
+    ] {
+        assert!(import(data).is_err(), "{data}");
+    }
+    let view =
+        import(r#"{"dock":{"floating":[["Preview",[-1920,0,500,450]]]},"private":"secret"}"#)
+            .unwrap();
+    assert!(!view.options.contains("secret"));
+    assert!(view.options.contains("-1920"));
+    assert!(import(&view.options).is_ok());
+}
+
 #[test]
 fn incompatible_views_do_not_apply() {
     let p = Page::Browse;

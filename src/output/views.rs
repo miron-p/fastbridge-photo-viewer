@@ -7,7 +7,9 @@ pub(crate) const NAMES: &[&str] = &[
     "Batch Processing",
     "Queue",
     "History",
+    "Flowchart",
 ];
+pub(super) const FLOW: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -25,7 +27,11 @@ impl Options {
         Self {
             compact: base == 2,
             inspector_first: false,
-            inspector_width: if base == 1 { 60 } else { 50 },
+            inspector_width: match base {
+                1 => 60,
+                FLOW => 35,
+                _ => 50,
+            },
             show_library: true,
             show_history: base == 3,
             preview_height: if base == 2 { 62 } else { 28 },
@@ -106,7 +112,7 @@ pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
     let mut p = Options::parse(base, options).unwrap_or_else(|| Options::factory(base));
     let original = p.clone();
     ui.checkbox(&mut p.compact, "Compact spacing");
-    if base < 3 {
+    if base < 3 || base == FLOW {
         ui.checkbox(&mut p.show_library, "Show recipe toolbar");
         if base != 2 {
             ui.checkbox(&mut p.inspector_first, "Settings before branches");
@@ -164,16 +170,19 @@ pub(crate) fn apply(dialog: &mut super::Dialog, base: usize, options: &str) {
         dialog.notice = "Invalid Workflow view. The current view is unchanged.".into();
         return;
     };
-    let pending_recipe = prefs.recipe.filter(|_| base < 3).and_then(|key| {
-        let name = Dialog::workflow_names()
-            .ok()
-            .and_then(|names| resolve(key, names));
-        if name.is_none() {
-            dialog.notice =
-                "Linked recipe not found in this profile. Choose a saved recipe.".into();
-        }
-        name
-    });
+    let pending_recipe = prefs
+        .recipe
+        .filter(|_| base < 3 || base == FLOW)
+        .and_then(|key| {
+            let name = Dialog::workflow_names()
+                .ok()
+                .and_then(|names| resolve(key, names));
+            if name.is_none() {
+                dialog.notice =
+                    "Linked recipe not found in this profile. Choose a saved recipe.".into();
+            }
+            name
+        });
     dialog.view = View {
         base,
         options: prefs,
@@ -207,8 +216,8 @@ mod tests {
             assert!(dialog.running.is_none() && dialog.queue.is_empty() && dialog.studio.is_none());
         }
         apply(&mut dialog, 0, r#"{"photos":["private.jpg"]}"#);
-        assert_eq!(dialog.view.base, 4);
-        assert!(!validate(5, ""));
+        assert_eq!(dialog.view.base, FLOW);
+        assert!(!validate(NAMES.len(), ""));
         let mut p = Options::factory(0);
         p.preview_height = 99;
         assert!(!validate(0, &serde_json::to_string(&p).unwrap()));

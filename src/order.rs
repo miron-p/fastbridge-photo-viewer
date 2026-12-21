@@ -213,6 +213,14 @@ pub fn columns_ui(ui: &mut egui::Ui, cols: &mut Vec<usize>) {
     });
 }
 impl Order {
+    pub(crate) fn valid_layout(self, columns: &[usize]) -> bool {
+        self.field <= 8
+            && columns.len() <= COLS.len()
+            && columns
+                .iter()
+                .enumerate()
+                .all(|(i, k)| *k < COLS.len() && !columns[..i].contains(k))
+    }
     pub fn manual(self) -> bool {
         self.field == 8
     }

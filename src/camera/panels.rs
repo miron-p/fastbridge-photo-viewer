@@ -292,6 +292,7 @@ impl State {
 
     fn panel_menu(&mut self, ui: &mut Ui) {
         self.layout.menu(ui);
+        ui.checkbox(&mut self.view.histogram, "Show histogram / scope");
         ui.checkbox(&mut self.compact, "Compact sliders")
             .on_hover_text("Short windows use compact sliders automatically");
         if ui.button("Collapse all").clicked() {
@@ -601,9 +602,7 @@ impl develop::Editor {
         let height = ui.available_height();
         let short = height < 550. || (ui.spacing().interact_size.y >= 30. && height < 690.);
         // Keep the working scope and tool switcher independent of both scroll areas.
-        if height >= 225. && self.state.view.histogram {
-            self.clipping_buttons(ui);
-        }
+        self.charts(ui);
         let local = self.state.local_section();
         let mut activate = None;
         ui.horizontal(|ui| {

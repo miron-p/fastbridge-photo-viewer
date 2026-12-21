@@ -84,7 +84,7 @@ impl Sheet {
         &self,
         paths: &[PathBuf],
         offset: usize,
-        mut first: Option<Recipe>,
+        edits: &mut impl FnMut(usize) -> Result<Recipe>,
         cancel: &speed::Cancel,
         before_photo: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<u8>> {
@@ -100,10 +100,7 @@ impl Sheet {
             if speed::cancelled(cancel) {
                 return Err("Stopped".into());
             }
-            let recipe = match first.take() {
-                Some(r) => r,
-                None => develop::saved_recipe(path)?,
-            };
+            let recipe = edits(offset + i)?;
             let photo = develop::edited_photo(path, recipe, cw.max(ch), false, cancel)?;
             let img = image::DynamicImage::ImageRgba8((*photo.img).clone())
                 .thumbnail(cw - 10, ih)
@@ -145,6 +142,25 @@ impl Sheet {
         path: &Path,
         files: &[PathBuf],
         mut recipe: Option<Recipe>,
+        cancel: &speed::Cancel,
+        before_photo: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        self.make_with_edits(
+            path,
+            files,
+            |index| match recipe.take() {
+                Some(r) => Ok(r),
+                None => develop::saved_recipe(&files[index]),
+            },
+            cancel,
+            before_photo,
+        )
+    }
+    pub(super) fn make_with_edits(
+        &self,
+        path: &Path,
+        files: &[PathBuf],
+        mut edits: impl FnMut(usize) -> Result<Recipe>,
         cancel: &speed::Cancel,
         mut before_photo: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
@@ -193,7 +209,7 @@ impl Sheet {
                 let bytes = self.page(
                     chunk,
                     i * self.capacity(),
-                    recipe.take(),
+                    &mut edits,
                     cancel,
                     &mut before_photo,
                 )?;

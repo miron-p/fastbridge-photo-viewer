@@ -44,6 +44,13 @@ pub(crate) struct Layout {
     hidden: bool,
     edge: f32,
 }
+impl Layout {
+    pub(crate) fn valid(&self) -> bool {
+        (130.0..=300.0).contains(&self.edge)
+            && self.captions.order.valid_layout(&self.captions.columns)
+            && self.dock.valid_layout()
+    }
+}
 impl Default for Layout {
     fn default() -> Self {
         Self {
