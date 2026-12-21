@@ -2,7 +2,9 @@
 use super::*;
 impl Workspace {
     pub(super) fn proof(&mut self, ui: &mut egui::Ui, tiles: &mut crate::library::Thumbs) {
-        let pages = self.project.items.len().div_ceil(4);
+        let (cols, rows) = self.view.shape();
+        let per_page = cols * rows;
+        let pages = self.project.items.len().div_ceil(per_page);
         let mut page = self.page.unwrap_or(0).min(pages.saturating_sub(1));
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -18,18 +20,45 @@ impl Workspace {
             {
                 page += 1;
             }
-            ui.weak("Order preview · Click a photo to arrange it. PDF layout is set in Export.");
+            ui.weak("Order preview · Click a photo to arrange it.");
         });
         self.page = Some(page);
         let mut request = None;
         let size = ui.available_size();
-        let tile = egui::vec2((size.x / 2. - 8.).max(40.), (size.y / 2. - 8.).max(40.));
-        let origin = ui.cursor().min;
-        for (seat, item) in self.project.items.iter().skip(4 * page).take(4).enumerate() {
+        let mut paper = ui.available_rect_before_wrap();
+        let sheet = matches!(self.view.base, 1 | 4);
+        if sheet {
+            let s = self.view.prefs;
+            let mut dim = if s.letter {
+                egui::vec2(612., 792.)
+            } else {
+                egui::vec2(595., 842.)
+            };
+            if s.landscape {
+                dim = egui::vec2(dim.y, dim.x);
+            }
+            let scale = (size.x / dim.x).min(size.y / dim.y).max(0.);
+            paper = egui::Rect::from_center_size(paper.center(), dim * scale);
+            ui.painter().rect_filled(paper, 0., egui::Color32::WHITE);
+            paper = paper.shrink(s.margin as f32 * scale);
+        }
+        let tile = egui::vec2(
+            (paper.width() / cols as f32 - 4.).max(1.),
+            (paper.height() / rows as f32 - 4.).max(1.),
+        );
+        let origin = paper.min;
+        for (seat, item) in self
+            .project
+            .items
+            .iter()
+            .skip(per_page * page)
+            .take(per_page)
+            .enumerate()
+        {
             let pos = origin
                 + egui::vec2(
-                    (seat % 2) as f32 * (tile.x + 6.),
-                    (seat / 2) as f32 * (tile.y + 6.),
+                    (seat % cols) as f32 * (tile.x + 4.),
+                    (seat / cols) as f32 * (tile.y + 4.),
                 );
             let rect = egui::Rect::from_min_size(pos, tile);
             if ui
@@ -38,19 +67,31 @@ impl Workspace {
                 .clicked()
             {
                 self.page = None;
-                self.reveal = Some(4 * page + seat);
+                self.reveal = Some(per_page * page + seat);
             }
             let p = ui.painter_at(rect);
             p.rect_filled(rect, 3., egui::Color32::WHITE);
-            p.text(
-                rect.center_bottom() - egui::vec2(0., 6.),
-                egui::Align2::CENTER_BOTTOM,
-                format!("#{:05}", item.id),
-                egui::FontId::proportional(13.),
-                egui::Color32::BLACK,
-            );
-            let mut area = rect.shrink(6.);
-            area.max.y -= 22.;
+            let number = (!sheet || self.view.prefs.numbers) && tile.y > 34.;
+            if number {
+                p.text(
+                    rect.center_bottom() - egui::vec2(0., 6.),
+                    egui::Align2::CENTER_BOTTOM,
+                    if sheet {
+                        format!("{:03}", per_page * page + seat + 1)
+                    } else {
+                        format!("#{:05}", item.id)
+                    },
+                    egui::FontId::proportional(13.),
+                    egui::Color32::BLACK,
+                );
+            }
+            let mut area = rect.shrink(2.);
+            if number {
+                area.max.y -= 22.;
+            }
+            if !area.is_positive() {
+                continue;
+            }
             if let Some(copy) = &item.version {
                 p.text(
                     area.center(),

@@ -8,6 +8,9 @@ const KEY: &str = "workflow-branches-2";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Branch {
+    // None keeps the original per-image recipe format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pdf: Option<String>,
     title: String,
     extension: String,
     stars: u8,
@@ -19,6 +22,18 @@ struct Branch {
     folder: Option<PathBuf>,
 }
 impl Branch {
+    fn proof() -> Self {
+        Self {
+            title: "Contact sheet".into(),
+            pdf: Some("Proof".into()),
+            output: Defaults {
+                sheet: sheet::Sheet::proof(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
     fn matches(&self, path: &Path, stars: u8, label: &str, camera: &str) -> bool {
         stars >= self.stars
             && (self.label.trim().is_empty()
@@ -77,12 +92,39 @@ struct Input {
 }
 struct Drag(usize);
 
+fn pdf_target(dir: &Path, stem: &str) -> Result<PathBuf> {
+    let stem = stem.trim();
+    let stem = if stem.to_ascii_lowercase().ends_with(".pdf") {
+        &stem[..stem.len() - 4]
+    } else {
+        stem
+    };
+    if stem.is_empty() || stem.chars().count() > 128 {
+        return Err("Use a PDF name of 1 to 128 characters".into());
+    }
+    // Reuse the image exporter's separator, device-name and control checks.
+    let prefs = Defaults {
+        suffix: String::new(),
+        ..Default::default()
+    };
+    Ok(prefs
+        .target(Path::new("example.raw"), dir, stem, 0)?
+        .with_extension("pdf"))
+}
+
 fn portable(branches: &mut [Branch]) -> Result<()> {
     if !(1..=32).contains(&branches.len()) {
         return Err("Use 1–32 outputs".into());
     }
     for branch in branches {
         branch.folder = None;
+        if let Some(stem) = &branch.pdf {
+            pdf_target(Path::new("."), stem)?;
+            branch
+                .output
+                .sheet
+                .preview_caption(Path::new("example.raw"), 0)?;
+        }
         let o = &mut branch.output;
         if o.watermark.picture {
             return Err(
@@ -126,6 +168,11 @@ fn inspect(
             return Err(format!("Choose an available destination for {}", b.title));
         }
         let canonical = dir.canonicalize().map_err(err)?;
+        let pdf = b
+            .pdf
+            .as_deref()
+            .map(|stem| pdf_target(&dir, stem))
+            .transpose()?;
         let mut files = vec![];
         for (i, input) in inputs.iter().enumerate() {
             if speed::cancelled(stop) {
@@ -149,6 +196,23 @@ fn inspect(
                 &input.label,
                 cameras[i].as_deref().unwrap_or_default(),
             ) {
+                continue;
+            }
+            if pdf.is_some() {
+                let caption = b.output.sheet.preview_caption(&input.path, files.len())?;
+                let missing = !input.path.is_file();
+                if missing {
+                    plan.conflicts += 1;
+                }
+                plan.rows.push(format!(
+                    "{}    #{}   {}    {}{}",
+                    b.title,
+                    files.len() + 1,
+                    name(&input.path),
+                    caption,
+                    if missing { "    Source missing" } else { "" }
+                ));
+                files.push(input.path.clone());
                 continue;
             }
             let target = b.output.target(&input.path, &dir, "", files.len())?;
@@ -198,8 +262,33 @@ fn inspect(
             plan.rows.push(format!("{}    No matching photos", b.title));
             continue;
         }
+        if let Some(target) = &pdf {
+            let identity = canonical
+                .join(target.file_name().ok_or("Missing PDF name")?)
+                .to_string_lossy()
+                .to_lowercase();
+            let issue = if !names.insert(identity) {
+                "Duplicate output"
+            } else if target.try_exists().map_err(err)? {
+                "Already exists"
+            } else {
+                ""
+            };
+            if !issue.is_empty() {
+                plan.conflicts += 1;
+            }
+            plan.rows.push(format!(
+                "{}    {} photos, {} pages   ->   {}    {}",
+                b.title,
+                files.len(),
+                files.len().div_ceil(b.output.sheet.capacity()),
+                target.display(),
+                issue
+            ));
+        }
         let first = (files[0] == active).then(|| recipe.clone());
         plan.batches.push_back(Batch {
+            pdf,
             files: files.into(),
             folder: dir,
             recipe: first,
@@ -387,7 +476,15 @@ impl Studio {
                                 action = Some((i, i + 1));
                             }
                         });
-                        ui.label(b.output.summary());
+                        if let Some(stem) = &b.pdf {
+                            ui.label(format!(
+                                "PDF  ·  {} photos per page  ·  {}",
+                                b.output.sheet.capacity(),
+                                stem
+                            ));
+                        } else {
+                            ui.label(b.output.summary());
+                        }
                         if b.stars > 0
                             || !b.extension.is_empty()
                             || !b.label.is_empty()
@@ -425,13 +522,31 @@ impl Studio {
             if ui
                 .add_enabled(
                     self.branches.len() < 32,
+                    egui::Button::new("+ Contact sheet PDF"),
+                )
+                .clicked()
+            {
+                self.branches.push(Branch::proof());
+                self.selected = self.branches.len() - 1;
+                self.invalidate();
+            }
+            if ui
+                .add_enabled(
+                    self.branches.len() < 32,
                     egui::Button::new("Duplicate branch"),
                 )
                 .clicked()
             {
                 let mut b = self.branches[self.selected].clone();
                 b.title.push_str(" copy");
-                b.output.suffix.push_str("-copy");
+                if let Some(stem) = &mut b.pdf {
+                    if stem.to_ascii_lowercase().ends_with(".pdf") {
+                        stem.truncate(stem.len() - 4);
+                    }
+                    stem.push_str("-copy");
+                } else {
+                    b.output.suffix.push_str("-copy");
+                }
                 self.selected += 1;
                 self.branches.insert(self.selected, b);
                 self.invalidate();
@@ -446,7 +561,7 @@ impl Studio {
             }
         });
     }
-    fn inspector(&mut self, ui: &mut egui::Ui, base: &Path) {
+    fn inspector(&mut self, ui: &mut egui::Ui, base: &Path, file: &Path) {
         let b = &mut self.branches[self.selected];
         let before = b.clone();
         ui.strong("Branch settings");
@@ -490,6 +605,26 @@ impl Studio {
         });
         ui.small("All conditions apply. Empty fields match everything.");
         ui.separator();
+        if let Some(stem) = &mut b.pdf {
+            ui.strong("Contact sheet PDF");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("PDF name");
+                ui.add(
+                    egui::TextEdit::singleline(stem)
+                        .desired_width(178.)
+                        .char_limit(128),
+                );
+            });
+            if let Err(e) = pdf_target(base, stem) {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            b.output.sheet.controls(ui, file);
+            ui.small("144 ppi. No watermark or EXIF. Numbered captions keep source filenames private. Dry run shows captions and page count.");
+            if before != *b {
+                self.invalidate();
+            }
+            return;
+        }
         ui.strong("Export settings");
         b.output.ui(ui);
         if b.output.keep != Keep::None {
@@ -553,6 +688,38 @@ impl Dialog {
             self.release_inputs();
         }
     }
+    pub(crate) fn workflow_empty(&mut self, ui: &mut egui::Ui) -> bool {
+        match self.view.base {
+            3 => {
+                ui.heading("Processing queue");
+                ui.label("No active jobs. Select photos in Browse, then prepare a dry run in Batch Processing.");
+            }
+            4 => {
+                ui.heading("Export history");
+                ui.small("Recent jobs in this session, newest first.");
+                self.session_history(ui);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn session_history(&self, ui: &mut egui::Ui) {
+        if self.history.is_empty() && self.issues.is_empty() {
+            ui.label("Completed exports and errors appear here.");
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("workflow-history-full")
+            .show(ui, |ui| {
+                for issue in &self.issues {
+                    ui.colored_label(ui.visuals().error_fg_color, issue);
+                }
+                for line in self.history.iter().rev() {
+                    ui.separator();
+                    ui.label(line);
+                }
+            });
+    }
     pub(crate) fn workflow_workspace(
         &mut self,
         ui: &mut egui::Ui,
@@ -564,6 +731,20 @@ impl Dialog {
     ) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx, status);
+        let view = self.view.base;
+        if self.view.compact() {
+            ui.spacing_mut().item_spacing.y = 2.;
+            ui.spacing_mut().button_padding.y = 2.;
+        }
+        if view == 3 {
+            ui.heading("Processing queue");
+            if self.running.is_none() {
+                ui.label("No active jobs. Prepare a dry run in Batch Processing.");
+            }
+        } else if view == 4 {
+            ui.heading("Export history");
+            ui.small("Recent jobs in this session, newest first.");
+        }
         if self.init {
             self.init = false;
             if self.folder.as_os_str().is_empty() {
@@ -648,17 +829,31 @@ impl Dialog {
             ui.add(egui::Label::new(&self.notice).truncate())
                 .on_hover_text(&self.notice);
         }
+        if view == 4 {
+            self.session_history(ui);
+            return;
+        }
         if !self.history.is_empty() || !self.issues.is_empty() {
-            ui.collapsing("Queue history", |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("prior")
-                    .max_height(90.)
-                    .show(ui, |ui| {
-                        for line in self.history.iter().chain(&self.issues) {
-                            ui.label(line);
-                        }
-                    });
-            });
+            egui::CollapsingHeader::new("Queue history")
+                .id_salt(("results", view, self.view.history()))
+                .default_open(self.view.history())
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("prior")
+                        .max_height(if view == 3 {
+                            ui.available_height()
+                        } else {
+                            90.
+                        })
+                        .show(ui, |ui| {
+                            for line in self.issues.iter().chain(self.history.iter().rev()) {
+                                ui.label(line);
+                            }
+                        });
+                });
+        }
+        if view == 3 {
+            return;
         }
         let mut s = self.studio.take().unwrap_or_default();
         if org.tag_revision != s.tag_revision {
@@ -688,7 +883,41 @@ impl Dialog {
             }
             s.loaded = true;
         }
-        s.library_ui(ui, &self.settings, &mut self.notice);
+        if let Some(title) = self.view.pending().map(str::to_owned) {
+            let fresh = s.title.is_empty()
+                && s.branches == [Branch::new("Export", self.settings.clone())]
+                && s.plan.is_none()
+                && s.pending.is_none();
+            if s.title == title && s.library.get(&title) == Some(&s.branches) {
+                self.view.take_recipe();
+            } else if fresh
+                || ui
+                    .button(format!(
+                        "Replace current draft with linked recipe '{title}'"
+                    ))
+                    .clicked()
+            {
+                if let Some(branches) = s.library.get(&title).cloned() {
+                    s.replace(title, branches);
+                }
+                self.view.take_recipe();
+            }
+        }
+        if self.view.library() {
+            s.library_ui(ui, &self.settings, &mut self.notice);
+        } else {
+            ui.collapsing(
+                format!(
+                    "Recipe  ·  {}",
+                    if s.title.is_empty() {
+                        "Untitled"
+                    } else {
+                        s.title.as_str()
+                    }
+                ),
+                |ui| s.library_ui(ui, &self.settings, &mut self.notice),
+            );
+        }
         if self.imported_sources {
             ui.weak("Newly copied photos only. Open their folder in Browse before using rating or label filters.");
         }
@@ -781,7 +1010,7 @@ impl Dialog {
                 }
             }
             if let Some(plan) = &s.plan {
-                let n = plan.batches.iter().map(|b| b.files.len()).sum::<usize>();
+                let n = plan.batches.iter().map(Batch::task_count).sum::<usize>();
                 ui.label(format!("{n} files   •   {} conflicts", plan.conflicts));
                 if ui
                     .add_enabled(
@@ -806,7 +1035,7 @@ impl Dialog {
         if let Some(plan) = &s.plan {
             egui::ScrollArea::vertical()
                 .id_salt("destinations")
-                .max_height((ui.available_height() * 0.28).min(180.))
+                .max_height((ui.available_height() * self.view.preview_height()).max(24.))
                 .show_rows(ui, 20., plan.rows.len(), |ui, range| {
                     for line in &plan.rows[range] {
                         ui.add(egui::Label::new(line).truncate())
@@ -814,22 +1043,79 @@ impl Dialog {
                     }
                 });
         }
-        if ui.available_width() >= 780. {
-            ui.columns(2, |cols| {
-                egui::ScrollArea::vertical()
-                    .id_salt("outputs")
-                    .show(&mut cols[0], |ui| s.cards(ui, &self.settings));
-                egui::ScrollArea::vertical()
-                    .id_salt("inspector")
-                    .show(&mut cols[1], |ui| s.inspector(ui, &self.folder));
+        let order = self.view.inspector_first();
+        if view == 2 {
+            egui::ScrollArea::vertical()
+                .id_salt("batch-overview")
+                .show(ui, |ui| {
+                    ui.strong("Batch outputs");
+                    for b in &s.branches {
+                        ui.separator();
+                        ui.label(format!(
+                            "{}   ·   {}",
+                            b.title,
+                            if let Some(stem) = &b.pdf {
+                                format!("Contact sheet PDF   {stem}")
+                            } else {
+                                b.output.summary()
+                            }
+                        ));
+                        ui.small(
+                            b.folder
+                                .as_deref()
+                                .unwrap_or(&self.folder)
+                                .display()
+                                .to_string(),
+                        );
+                        if b.stars > 0
+                            || !b.label.is_empty()
+                            || !b.camera.is_empty()
+                            || !b.extension.is_empty()
+                        {
+                            ui.small(format!(
+                                "Filters   {}+ stars   {}   {}   {}",
+                                b.stars, b.label, b.camera, b.extension
+                            ));
+                        }
+                    }
+                    ui.weak("Use Recipe Builder to edit these branches.");
+                });
+        } else if ui.available_width() >= 780. {
+            let width = ui.available_width() - ui.spacing().item_spacing.x;
+            let inspector = (width * self.view.inspector_width()).clamp(355., width - 300.);
+            ui.horizontal_top(|ui| {
+                for show_inspector in [order, !order] {
+                    ui.vertical(|ui| {
+                        ui.set_width(if show_inspector {
+                            inspector
+                        } else {
+                            width - inspector
+                        });
+                        if show_inspector {
+                            egui::ScrollArea::vertical()
+                                .id_salt("inspector")
+                                .show(ui, |ui| s.inspector(ui, &self.folder, file));
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("outputs")
+                                .show(ui, |ui| s.cards(ui, &self.settings));
+                        }
+                    });
+                }
             });
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("studio")
                 .show(ui, |ui| {
-                    s.cards(ui, &self.settings);
-                    ui.separator();
-                    s.inspector(ui, &self.folder);
+                    if order {
+                        s.inspector(ui, &self.folder, file);
+                        ui.separator();
+                        s.cards(ui, &self.settings);
+                    } else {
+                        s.cards(ui, &self.settings);
+                        ui.separator();
+                        s.inspector(ui, &self.folder, file);
+                    }
                 });
         }
         self.studio = Some(s);
@@ -839,6 +1125,78 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workflow_proof_checks_names_and_legacy_recipes() {
+        let legacy: Branch = serde_json::from_str("{}").unwrap();
+        assert!(legacy.pdf.is_none());
+        let dir = Path::new("destination");
+        for bad in ["", "../proof", "NUL.pdf", "/tmp/test", "bad:stream", ".pdf"] {
+            assert!(pdf_target(dir, bad).is_err());
+        }
+        assert_eq!(pdf_target(dir, "Proof.pdf").unwrap(), dir.join("Proof.pdf"));
+    }
+
+    #[test]
+    fn workflow_proof_is_one_atomic_retryable_job() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastbridge-proof-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let src = dir.join("photo.png");
+        image::RgbImage::from_pixel(100, 50, image::Rgb([120, 30, 90]))
+            .save(&src)
+            .unwrap();
+        let original = fs::read(&src).unwrap();
+        let input = || Input {
+            path: src.clone(),
+            stars: 4,
+            label: String::new(),
+        };
+        let review = |branches: Vec<Branch>| {
+            inspect(
+                vec![input()],
+                branches,
+                dir.clone(),
+                src.clone(),
+                Recipe::default(),
+                &Default::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(review(vec![Branch::proof(), Branch::proof()]).conflicts, 1);
+        let mut plan = review(vec![Branch::proof()]);
+        assert_eq!(plan.conflicts, 0);
+        let batch = plan.batches.pop_front().unwrap();
+        let pdf = dir.join("Proof.pdf");
+        assert_eq!(batch.task_count(), 1);
+        let token = speed::Cancel::default();
+        assert!(
+            batch
+                .render_one(0, &token, &batch.recipe_for(0), |_| {
+                    speed::stop(&token);
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!pdf.exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let job = batch.start(egui::Context::default()).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !job.thread.is_finished() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(job.progress.lock().unwrap().done, 1);
+        let proof = fs::read(&pdf).unwrap();
+        assert!(proof.starts_with(b"%PDF-1.4") && proof.ends_with(b"%%EOF\n"));
+        assert_eq!(review(vec![Branch::proof()]).conflicts, 1);
+        assert!(job.batch.one(0, &Default::default()).is_err());
+        assert_eq!(fs::read(&pdf).unwrap(), proof);
+        assert_eq!(fs::read(&src).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn two_branches_render_separately_and_preserve_original() {
         let dir = std::env::temp_dir().join(format!(

@@ -10,6 +10,7 @@ mod chrome;
 mod closing;
 mod histogram;
 mod panels;
+pub(crate) mod views;
 use super::*;
 use crate::auto::{Axis, Diagnostic};
 use develop::Recipe;
@@ -33,6 +34,8 @@ pub struct State {
     quick: quick::Quick,
     pub(crate) proof: crate::colour::proof::Proof,
     layout: panels::Layouts,
+    view: views::View,
+    local_snapshot: Option<crate::advanced::LocalSnapshot>,
     sample_rect: Option<Rect>,
     canvas_bounds: Option<Rect>,
     pub(crate) undo: Vec<Recipe>,
@@ -52,6 +55,7 @@ pub struct State {
     ruler: crate::ruler::Ruler,
     picker: bool,
     picked: Option<crate::precision::Sample>,
+    wb_hover: Option<[u8; 3]>,
     precision: Option<crate::precision::Options>,
     sampler: bool,
     pins_loaded: bool,
@@ -113,6 +117,8 @@ impl State {
     pub(crate) fn inherit_panels(&mut self, old: &mut State) {
         self.proof = std::mem::take(&mut old.proof);
         self.layout = std::mem::take(&mut old.layout);
+        self.view = std::mem::take(&mut old.view);
+        self.loupe = self.view.compare && old.loupe;
         self.initialized = old.initialized;
         self.compact = old.compact;
         self.split_loupe = old.split_loupe;
@@ -120,9 +126,19 @@ impl State {
         self.focus_strength = old.focus_strength;
         self.basic = old.basic;
         self.previous_global = old.previous_global;
+        self.precision = old.precision;
         self.tab = old.tab;
         self.advanced_ui = std::mem::take(&mut old.advanced_ui);
         self.advanced_ui.stop();
+    }
+    fn white_sample(&mut self, sample: crate::precision::Sample, commit: bool, stay: bool) {
+        self.wb_hover = Some(sample.rgb);
+        if commit {
+            self.picked = Some(sample);
+            if sample.balance.is_some() && !stay {
+                self.picker = false;
+            }
+        }
     }
     fn toggle_sampler(&mut self) {
         self.sampler = !self.sampler;
@@ -205,6 +221,7 @@ impl State {
         let pointer_tool =
             self.picker || self.sampler || self.loupe || drawing || self.ruler.active;
         self.hover = None;
+        self.wb_hover = None;
         let (r, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if !r.is_positive() {
             return None;
@@ -325,12 +342,9 @@ impl State {
             if s.picker {
                 if let Some([x, y]) = s.hover {
                     let sample = view.paint(ui, vec2(x, y), true);
-                    if response.clicked() {
-                        s.picked = Some(sample);
-                        if sample.balance.is_some() && !options.stay {
-                            s.picker = false;
-                        }
-                    }
+                    let commit = response.clicked_by(egui::PointerButton::Primary)
+                        || response.drag_stopped_by(egui::PointerButton::Primary);
+                    s.white_sample(sample, commit, options.stay);
                 }
             } else {
                 s.ruler.show(
@@ -631,6 +645,7 @@ fn reset_group(r: Recipe, index: usize) -> Recipe {
 
 fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
     let name = PANELS[index];
+    let show_all = !state.search.is_empty() || state.changed_only;
     let reset = reset_group(r.clone(), index);
     ui.spacing_mut().item_spacing = vec2(5., 2.);
     let compact = state.compact || ui.ctx().screen_rect().height() < 810.;
@@ -639,18 +654,10 @@ fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
     };
     match index {
         0 => {
-            slider(ui, "Exposure", &mut r.exposure, -5., 5., 0.05);
-            slider(ui, "Contrast", &mut r.contrast, -100., 100., 1.);
-            slider(ui, "Highlights", &mut r.highlights, -100., 100., 1.);
-            slider(ui, "Shadows", &mut r.shadows, -100., 100., 1.);
-            slider(ui, "Whites", &mut r.whites, -100., 100., 1.);
-            slider(ui, "Blacks", &mut r.blacks, -100., 100., 1.);
+            state.view.sliders(ui, r, 0..6, compact, show_all);
         }
         1 => {
-            slider(ui, "Temperature", &mut r.temperature, -100., 100., 1.);
-            slider(ui, "Tint", &mut r.tint, -100., 100., 1.);
-            slider(ui, "Vibrance", &mut r.vibrance, -100., 100., 1.);
-            slider(ui, "Saturation", &mut r.saturation, -100., 100., 1.);
+            state.view.sliders(ui, r, 6..10, compact, show_all);
         }
         4 => {
             ui.horizontal(|ui| {
@@ -668,25 +675,17 @@ fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
                     }
                 });
             });
-            slider(ui, "Amount", &mut r.sharpening, 0., 150., 1.);
-            slider(ui, "Radius", &mut r.radius, 0.5, 3., 0.1);
-            slider(ui, "Detail", &mut r.detail, 0., 100., 1.);
-            slider(ui, "Masking", &mut r.masking, 0., 100., 1.);
+            state.view.sliders(ui, r, 10..14, compact, show_all);
             ui.add_space(4.);
             ui.strong("Noise Reduction");
-            slider(ui, "Luminance", &mut r.luminance, 0., 100., 1.);
-            slider(ui, "Color", &mut r.chroma, 0., 100., 1.);
+            state.view.sliders(ui, r, 14..16, compact, show_all);
         }
         3 => {
             ui.strong("Manual lens corrections");
-            slider(ui, "Distortion", &mut r.distortion, -100., 100., 1.);
-            ui.small("Move right for barrel distortion, left for pincushion.");
-            slider(ui, "Vignette", &mut r.vignette, -100., 100., 1.);
-            ui.small("Positive values lighten the corners.");
+            state.view.sliders(ui, r, 16..18, compact, show_all);
             ui.add_space(4.);
             ui.strong("Chromatic Aberration");
-            slider(ui, "Red shift", &mut r.ca_red, -100., 100., 1.);
-            slider(ui, "Blue shift", &mut r.ca_blue, -100., 100., 1.);
+            state.view.sliders(ui, r, 18..20, compact, show_all);
             ui.small("Inspect high-contrast edges near corners at 100%.");
         }
         _ => {
@@ -721,8 +720,7 @@ fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
                 }
             });
             ui.strong("Perspective");
-            slider(ui, "Vertical", &mut r.vertical, -100., 100., 1.);
-            slider(ui, "Horizontal", &mut r.horizontal, -100., 100., 1.);
+            state.view.sliders(ui, r, 20..22, compact, show_all);
             ui.small("Press G for an alignment grid.");
             ui.add_space(4.);
             ui.strong("Crop & Straighten");
@@ -965,12 +963,19 @@ impl develop::Editor {
         self.state.sampler = false;
         self.before = false;
         self.state.picker = !self.state.picker;
+        self.state.wb_hover = None;
+        if self.state.picker {
+            self.state
+                .precision
+                .get_or_insert_with(crate::precision::Options::load);
+        }
         self.state.advanced_ui.stop();
         self.state.loupe = false;
     }
     pub fn ui(&mut self, ctx: &egui::Context) -> bool {
         self.restore_pins();
         self.state.layout.load();
+        let requested_width = views::consume(self, ctx);
         if let Some(workspace) = self.state.framing.as_mut()
             && let Some(src) = self.original.as_ref()
         {
@@ -1108,13 +1113,16 @@ impl develop::Editor {
             automatic = ready;
         }
         self.chrome(ctx);
-        egui::SidePanel::right("raw_edit")
-            .default_width(318.)
-            .width_range(285.0..=475.)
-            .frame(frame)
-            .show(ctx, |ui| {
-                self.edit_panel(ui, ready, raw, &mut automatic);
-            });
+        let panel = egui::SidePanel::right(egui::Id::new(("raw_edit", ctx.viewport_id())))
+            .default_width(318.);
+        let panel = if let Some(width) = requested_width {
+            panel.exact_width(width.min((ctx.screen_rect().width() * 0.5).max(285.)))
+        } else {
+            panel.width_range(285.0..=475.)
+        };
+        panel.frame(frame).show(ctx, |ui| {
+            self.edit_panel(ui, ready, raw, &mut automatic);
+        });
         if automatic {
             self.auto_tone();
         }
@@ -1432,4 +1440,27 @@ mod tests {
         state.record(recipe, false);
         assert!(state.redo.is_empty());
     }
+}
+
+#[test]
+fn white_picker_hover_and_release_honour_auto_dismiss() {
+    let mut state = State {
+        picker: true,
+        ..Default::default()
+    };
+    let mut sample = crate::precision::Sample {
+        balance: None,
+        rgb: [130, 127, 128],
+    };
+    state.white_sample(sample, false, false);
+    assert_eq!(state.wb_hover, Some(sample.rgb));
+    assert!(state.picker && state.picked.is_none());
+    state.white_sample(sample, true, false);
+    assert!(state.picker);
+    sample.balance = Some((1., 2.));
+    state.white_sample(sample, true, true);
+    assert!(state.picker);
+    assert_eq!(state.picked.take().unwrap().balance, sample.balance);
+    state.white_sample(sample, true, false);
+    assert!(!state.picker);
 }

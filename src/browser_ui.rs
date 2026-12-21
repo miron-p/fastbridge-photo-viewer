@@ -9,6 +9,8 @@ struct Paint {
     touched: Vec<PathBuf>,
 }
 pub struct Navigation {
+    crumbs: PathBar,
+    select_address: bool,
     quick: quick::Controls,
     restore_selection: std::collections::BTreeSet<PathBuf>,
     paint: Option<Box<Paint>>,
@@ -38,6 +40,8 @@ impl Navigation {
     pub fn new(ctx: egui::Context) -> Self {
         Self {
             quick: Default::default(),
+            crumbs: Default::default(),
+            select_address: false,
             restore_selection: Default::default(),
             paint: None,
             facts: Default::default(),
@@ -71,6 +75,327 @@ fn display_name(p: &Path) -> String {
         name(p)
     }
 }
+
+// Widths include spacing for the adjacent chevron. Ancestors are never
+// measured again during thumbnail redraws unless the path or font changes.
+#[derive(Default)]
+struct PathBar {
+    folder: PathBuf,
+    font: Option<FontId>,
+    names: Vec<String>,
+    widths: Vec<f32>,
+}
+const CHEVRON: f32 = 26.;
+const OVERFLOW: f32 = 35.;
+#[derive(Debug)]
+struct CrumbFit {
+    root: f32,
+    start: usize,
+    current: f32,
+}
+fn fit_path(widths: &[f32], width: f32) -> CrumbFit {
+    let last = widths.len().saturating_sub(1);
+    let room = (width - CHEVRON).max(0.);
+    if last == 0 {
+        return CrumbFit {
+            root: 0.,
+            start: 0,
+            current: room,
+        };
+    }
+    // Below this width the root itself remains reachable in the overflow menu.
+    if room < 110. {
+        return CrumbFit {
+            root: 0.,
+            start: last,
+            current: (room - OVERFLOW).max(0.),
+        };
+    }
+    let root = widths[0].min(96.).min((room * 0.25).max(36.));
+    let available = (room - root - CHEVRON).max(0.);
+    let all = widths[1..last].iter().sum::<f32>() + (last - 1) as f32 * CHEVRON;
+    if all + widths[last] <= available || last == 1 {
+        return CrumbFit {
+            root,
+            start: 1,
+            current: available - all,
+        };
+    }
+    let mut left = (available - OVERFLOW).max(0.);
+    let mut start = last;
+    while start > 2 && left >= widths[last] + widths[start - 1] + CHEVRON {
+        start -= 1;
+        left -= widths[start] + CHEVRON;
+    }
+    CrumbFit {
+        root,
+        start,
+        current: left,
+    }
+}
+
+fn path_from_input(text: &str) -> Option<PathBuf> {
+    let s = text.trim();
+    let s = s
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .unwrap_or(s);
+    (!s.is_empty() && !s.contains(['\n', '\r', '\0'])).then(|| PathBuf::from(s))
+}
+impl PathBar {
+    fn measure(&mut self, ui: &Ui, folder: &Path) {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        if self.folder == folder && self.font.as_ref() == Some(&font) {
+            return;
+        }
+        folder.clone_into(&mut self.folder);
+        self.names.clear();
+        self.widths.clear();
+        for ancestor in folder.ancestors() {
+            let label = display_name(ancestor);
+            let width = ui
+                .painter()
+                .layout_no_wrap(label.clone(), font.clone(), fg())
+                .size()
+                .x
+                .ceil()
+                + 14.;
+            self.widths.push(if self.widths.is_empty() {
+                width
+            } else {
+                width.min(165.)
+            });
+            self.names.push(label);
+        }
+        self.names.reverse();
+        self.widths.reverse();
+        self.font = Some(font);
+    }
+}
+fn folder_choices<'a>(
+    ui: &mut Ui,
+    current: &Path,
+    n: usize,
+    item: impl Fn(usize) -> &'a Path,
+) -> Option<PathBuf> {
+    let mut picked = None;
+    ui.set_min_width(175.);
+    ui.set_max_width(320.);
+    egui::ScrollArea::vertical()
+        .max_height((ui.ctx().screen_rect().height() * 0.55).min(390.))
+        .show_rows(ui, 23., n, |ui, range| {
+            for i in range {
+                let path = item(i);
+                let r = ui.add_sized(
+                    [ui.available_width(), 23.],
+                    egui::Button::new(display_name(path))
+                        .selected(path == current)
+                        .frame(false)
+                        .truncate(),
+                );
+                if r.on_hover_text(path.display().to_string()).clicked() {
+                    picked = Some(path.to_owned());
+                    ui.close_menu();
+                }
+            }
+        });
+    picked
+}
+impl Browser {
+    fn edit_address(&mut self) {
+        self.nav.address = self.nav.folder.display().to_string();
+        self.nav.edit_path = true;
+        self.nav.select_address = true;
+    }
+    fn folder_bar(&mut self, ui: &mut Ui) {
+        if self.nav.edit_path {
+            let mut field = egui::TextEdit::singleline(&mut self.nav.address)
+                .desired_width(ui.available_width())
+                .hint_text("Type or paste a folder path")
+                .show(ui);
+            let response = field.response;
+            if std::mem::take(&mut self.nav.select_address) {
+                response.request_focus();
+                field
+                    .state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(self.nav.address.chars().count()),
+                    )));
+                field.state.store(ui.ctx(), response.id);
+            }
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                response.surrender_focus();
+                self.nav.edit_path = false;
+                if let Some(path) = path_from_input(&self.nav.address)
+                    && path != self.nav.folder
+                {
+                    self.open(path);
+                }
+            } else if ui.input(|i| i.key_pressed(Key::Escape))
+                || response.clicked_elsewhere()
+                || response.lost_focus()
+            {
+                response.surrender_focus();
+                self.nav.edit_path = false;
+            }
+            return;
+        }
+        let folder = &self.nav.folder;
+        self.nav.crumbs.measure(ui, folder);
+        let crumbs = &self.nav.crumbs;
+        let mut paths: Vec<_> = folder.ancestors().collect();
+        paths.reverse();
+        let last = paths.len() - 1;
+        let fit = fit_path(&crumbs.widths, ui.available_width());
+        let mut pick = None;
+        let mut edit = false;
+        ui.spacing_mut().item_spacing.x = 1.;
+        ui.spacing_mut().button_padding = vec2(4., 2.);
+        let first = usize::from(fit.root > 0.);
+        for i in 0..=last {
+            if i == first && fit.start > first {
+                let menu = ui
+                    .push_id("path-overflow", |ui| {
+                        ui.menu_button("…", |ui| {
+                            pick =
+                                folder_choices(ui, folder, fit.start - first, |j| paths[first + j]);
+                            // If even the parent label was folded away, keep
+                            // neighbouring folders accessible in this menu.
+                            if fit.start == last
+                                && let Some(parent) = folder.parent()
+                            {
+                                let siblings = self.tree.cached_children(parent);
+                                if !siblings.is_empty() {
+                                    ui.separator();
+                                    ui.menu_button("Other folders here", |ui| {
+                                        pick = folder_choices(ui, folder, siblings.len(), |j| {
+                                            siblings[j].as_path()
+                                        });
+                                    });
+                                }
+                            }
+                        })
+                    })
+                    .inner;
+                menu.response.on_hover_text("Show hidden ancestors");
+            }
+            if i >= first && i < fit.start {
+                continue;
+            }
+            let p = paths[i];
+            let current = i == last;
+            let width = if current {
+                fit.current.min(crumbs.widths[i])
+            } else if i == 0 {
+                fit.root
+            } else {
+                crumbs.widths[i]
+            };
+            let text = Text::new(&crumbs.names[i]).color(if current { accent() } else { fg() });
+            let r = ui.add_sized(
+                [(width - 2.).max(1.), 24.],
+                egui::Button::new(text).frame(false).truncate(),
+            );
+            if r.on_hover_text(p.display().to_string()).clicked() {
+                if current {
+                    edit = true;
+                } else {
+                    pick = Some(p.to_owned());
+                }
+            }
+            let children = if current {
+                self.nav.children.as_slice()
+            } else {
+                self.tree.cached_children(p)
+            };
+            let menu = ui
+                .push_id(("path-children", p), |ui| {
+                    ui.menu_button(">", |ui| {
+                        if !children.is_empty() {
+                            pick = folder_choices(
+                                ui,
+                                paths.get(i + 1).copied().unwrap_or(folder),
+                                children.len(),
+                                |j| children[j].as_path(),
+                            );
+                        } else if current {
+                            ui.weak(if self.nav.scan.is_some() {
+                                "Scanning…"
+                            } else {
+                                "No subfolders"
+                            });
+                        } else if ui.button(format!("Open {}", crumbs.names[i])).clicked() {
+                            pick = Some(p.to_owned());
+                            ui.close_menu();
+                        }
+                    })
+                })
+                .inner;
+            menu.response.on_hover_text("Choose a subfolder");
+        }
+        let rest = ui.available_width();
+        if rest > 0.
+            && ui
+                .allocate_response(vec2(rest, 24.), Sense::click())
+                .on_hover_text("Edit path   Alt+D")
+                .clicked()
+        {
+            edit = true;
+        }
+        if let Some(path) = pick {
+            if path != *folder {
+                self.open(path);
+            }
+        } else if edit {
+            self.edit_address();
+        }
+    }
+}
+#[cfg(test)]
+mod breadcrumb_tests {
+    use super::*;
+    #[test]
+    fn hidden_middle_keeps_root_and_current() {
+        let widths = [37., 120., 90., 80., 68., 105.];
+        let fit = fit_path(&widths, 350.);
+        assert_eq!(fit.root, 37.);
+        assert_eq!(fit.start, 4);
+        assert!(fit.current >= 105.);
+        assert_eq!(fit_path(&widths, 900.).start, 1);
+    }
+    #[test]
+    fn constrained_paths_do_not_overrun() {
+        for width in [86., 140., 240., 700., 1510.] {
+            let widths = [97., 158., 114., 33., 72., 455.];
+            let f = fit_path(&widths, width);
+            let mut needed = f.current + CHEVRON;
+            if f.root > 0. {
+                needed += f.root + CHEVRON;
+            }
+            if f.start > usize::from(f.root > 0.) {
+                needed += OVERFLOW;
+            }
+            for w in &widths[f.start..widths.len() - 1] {
+                needed += w + CHEVRON;
+            }
+            assert!(f.current > 0. && needed <= width + 0.01);
+        }
+        assert_eq!(fit_path(&[50.], 140.).start, 0);
+    }
+    #[test]
+    fn quoted_paths_keep_internal_spaces() {
+        assert_eq!(
+            path_from_input(" \"Photos 2026/Summer\" "),
+            Some(PathBuf::from("Photos 2026/Summer"))
+        );
+        for s in [" ", "\"\"", "bad\nname"] {
+            assert_eq!(path_from_input(s), None);
+        }
+    }
+}
+
 impl Browser {
     pub fn open(&mut self, path: PathBuf) {
         if !self.nav.folder.as_os_str().is_empty() && path != self.nav.folder {
@@ -319,7 +644,6 @@ impl Browser {
         if self.fullscreen {
             return;
         }
-        self.menu_bar(ctx);
         egui::TopBottomPanel::top("brand")
             .frame(egui::Frame::NONE.fill(raised()).inner_margin(6.))
             .show(ctx, |ui| {
@@ -343,54 +667,23 @@ impl Browser {
                     {
                         self.open(p.to_path_buf())
                     }
-                    ui.allocate_ui(vec2((ui.available_width() - 288.).max(50.), 24.), |ui| {
-                        if self.nav.edit_path {
-                            let r = ui.add(
-                                egui::TextEdit::singleline(&mut self.nav.address)
-                                    .desired_width(ui.available_width()),
-                            );
-                            r.request_focus();
-                            if ui.input(|i| i.key_pressed(Key::Enter)) {
-                                self.open(PathBuf::from(&self.nav.address));
-                            } else if ui.input(|i| i.key_pressed(Key::Escape))
-                                || r.clicked_elsewhere()
-                            {
-                                self.nav.edit_path = false;
-                            }
-                        } else {
-                            let mut crumbs = self
-                                .nav
-                                .folder
-                                .ancestors()
-                                .take(6)
-                                .map(Path::to_owned)
-                                .collect::<Vec<_>>();
-                            crumbs.reverse();
-                            ui.spacing_mut().item_spacing.x = 6.;
-                            let width =
-                                (ui.available_width() / crumbs.len().max(1) as f32 - 20.).max(18.);
-                            for (i, p) in crumbs.into_iter().enumerate() {
-                                if i != 0 {
-                                    ui.label(Text::new("/").color(muted()));
-                                }
-                                let r = ui
-                                    .add_sized(
-                                        [
-                                            width.min(
-                                                display_name(&p).chars().count() as f32 * 8. + 12.,
-                                            ),
-                                            24.,
-                                        ],
-                                        egui::Label::new(display_name(&p))
-                                            .truncate()
-                                            .sense(Sense::click()),
-                                    )
-                                    .on_hover_text(p.display().to_string());
-                                if r.clicked() {
-                                    self.open(p)
-                                }
-                            }
-                        }
+                    if !self.settings
+                        && !self.desk.popup.is_open()
+                        && !ctx.wants_keyboard_input()
+                        && !self.ingest.visible()
+                        && !self.desk.export_dialog.visible()
+                        && !self.files.visible()
+                        && !self.metadata.visible()
+                        && !self.relink.visible()
+                        && !self.migration.visible
+                        && !self.places.visible
+                        && !self.merge.visible
+                        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::ALT, Key::D))
+                    {
+                        self.edit_address();
+                    }
+                    ui.allocate_ui(vec2((ui.available_width() - 168.).max(76.), 24.), |ui| {
+                        self.folder_bar(ui)
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -405,25 +698,10 @@ impl Browser {
                         }
                         if ui
                             .button("Path")
-                            .on_hover_text("Type or paste a folder path")
+                            .on_hover_text("Type or paste a folder path   Alt+D")
                             .clicked()
                         {
-                            self.nav.edit_path = true;
-                            self.nav.address = self.nav.folder.display().to_string();
-                        }
-                        ui.separator();
-                        if ui
-                            .selectable_value(&mut self.nav.focus, true, "Review")
-                            .clicked()
-                        {
-                            self.desk.compare = Default::default();
-                            self.nav.reveal = true;
-                        }
-                        if ui
-                            .selectable_value(&mut self.nav.focus, false, "Grid")
-                            .clicked()
-                        {
-                            self.nav.reveal = true;
+                            self.edit_address();
                         }
                     });
                 });
@@ -987,10 +1265,8 @@ impl Browser {
                 self.choose(i, ui.input(|s| s.modifiers));
                 self.nav.reveal = false;
             }
-            if focus && ui.input(|s| s.modifiers.command) {
+            if focus {
                 self.raw_editor(ui.ctx());
-            } else if focus {
-                self.nav.focus = true;
             }
             ui.ctx().request_repaint();
         } else if self.busy.is_none()

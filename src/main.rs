@@ -727,6 +727,7 @@ impl Browser {
                 let prime = editor.browser_preview(self.store.edge);
                 self.copied = editor.copied.take();
                 self.editor = None;
+                self.editor_return(ctx, saved);
                 if quit {
                     self.close_window(ctx);
                 }
@@ -736,14 +737,18 @@ impl Browser {
                     self.nav.tiles.invalidate(&changed);
                     self.ahead.cancel();
                     self.desk.compare = Default::default();
-                    self.select(if self.paths.get(self.selected) == Some(&target) {
-                        self.selected
-                    } else {
-                        self.paths
-                            .iter()
-                            .position(|p| p == &target)
-                            .unwrap_or(self.selected)
-                    });
+                    self.select(
+                        if self.desk.multi.len() > 1
+                            || self.paths.get(self.selected) == Some(&target)
+                        {
+                            self.selected
+                        } else {
+                            self.paths
+                                .iter()
+                                .position(|p| p == &target)
+                                .unwrap_or(self.selected)
+                        },
+                    );
                     self.hist_cache = None;
                     if let Some((path, recipe, photo)) = prime
                         && self.store.edits.get(&path) == Some(recipe.clone())

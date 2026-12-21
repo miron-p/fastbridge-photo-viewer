@@ -10,12 +10,18 @@ use std::{
 mod project;
 mod proof;
 mod publish;
+mod slides;
 #[cfg(test)]
 mod tests;
+pub(crate) mod views;
+mod web;
 use project::*;
 use publish::{Job, Status};
 #[derive(Default)]
 pub(crate) struct Workspace {
+    view: views::View,
+    playing: Option<std::time::Instant>,
+    slide: Option<Box<slides::Slide>>,
     project: Project,
     file: Option<(PathBuf, u64)>,
     dirty: bool,
@@ -26,6 +32,9 @@ pub(crate) struct Workspace {
     note: String,
     status: HashMap<u64, Status>,
     job: Option<Job>,
+    web_job: Option<web::Build>,
+    web_destination: Option<PathBuf>,
+    web_mode: bool,
     destination: Option<PathBuf>,
     copies: Option<(u64, Vec<String>)>,
 }
@@ -40,14 +49,24 @@ enum Action {
 }
 struct MovePhoto(u64);
 impl Workspace {
+    pub(crate) fn leave_view(&mut self) {
+        self.playing = None;
+        self.slide = None;
+    }
+    fn new_project(&mut self) {
+        let view = self.view;
+        *self = Self::default();
+        self.activate(view);
+    }
     pub(crate) fn background(&mut self, ctx: &egui::Context) {
+        self.poll_web(ctx);
         if self.job.is_some() {
             self.poll(ctx);
         }
     }
 
     pub(crate) fn request_close(&mut self, ctx: &egui::Context) -> bool {
-        if self.job.is_some() || self.dirty {
+        if self.job.is_some() || self.web_job.is_some() || self.dirty {
             self.closing = true;
             ctx.request_repaint();
         }
@@ -63,7 +82,10 @@ impl Workspace {
         }
         egui::Modal::new(egui::Id::new("delivery-close")).show(ctx,|ui|{
             ui.set_max_width(380.);
-            if let Some(job)=&self.job {
+            if let Some(job)=&self.web_job {
+                ui.heading("Delivery in progress");
+                if ui.button("Cancel remaining work").clicked(){speed::stop(&job.cancel)}
+            } else if let Some(job)=&self.job {
                 ui.heading("Delivery in progress");
                 ui.label("Completed files stay in the destination. Wait for the queue to finish or cancel the remaining items.");
                 if ui.button("Cancel remaining jobs").clicked(){speed::stop(&job.cancel)}
@@ -76,7 +98,7 @@ impl Workspace {
                     if ui.button("Discard project changes").clicked(){self.dirty=false;}
                 });
             }
-            if !self.dirty && self.job.is_none(){
+            if !self.dirty && self.job.is_none() && self.web_job.is_none(){
                 self.closing=false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else if ui.button("Keep open").clicked() || ui.input(|i|i.key_pressed(egui::Key::Escape)) {
@@ -92,11 +114,9 @@ impl Workspace {
         {
             match Project::load(&path) {
                 Ok((project, hash)) => {
-                    *self = Self {
-                        project,
-                        file: Some((path, hash)),
-                        ..Self::default()
-                    }
+                    self.new_project();
+                    self.project = project;
+                    self.file = Some((path, hash));
                 }
                 Err(e) => self.note = e,
             }
@@ -116,6 +136,15 @@ impl Workspace {
             p.set_extension("fbdelivery");
             (p, None)
         };
+        if self
+            .web_destination
+            .as_ref()
+            .is_some_and(|web| path.starts_with(web))
+            || self.project.web.contains_public_path(&path)
+        {
+            self.note = "Save the private project outside your web proof folder.".into();
+            return;
+        }
         match self.project.save(&path, previous) {
             Ok(h) => {
                 self.file = Some((path, h));
@@ -173,7 +202,7 @@ impl Workspace {
                 if self.dirty {
                     self.confirm = Some(Confirm::New)
                 } else {
-                    *self = Self::default()
+                    self.new_project()
                 }
             }
             if ui.button("Open…").clicked() {
@@ -203,7 +232,7 @@ impl Workspace {
                     match &pending {
                         Confirm::Replace(paths) => self.include(paths.clone(), true),
                         Confirm::Open => self.open(),
-                        Confirm::New => *self = Self::default(),
+                        Confirm::New => self.new_project(),
                     }
                     keep = false;
                 }
@@ -236,29 +265,71 @@ impl Workspace {
             });
             ui.separator();
             ui.add_enabled_ui(count > 0 && working, |ui| {
-                if ui.button("Export / PDF contact sheet…").clicked() {
+                if self.view.base == 0 && ui.button("Export options…").clicked() {
                     action = Some(Action::Export)
                 }
-                if ui.button("Portfolio / client proof…").clicked() {
+                if self.web_mode && ui.button("Standalone gallery…").clicked() {
                     action = Some(Action::Gallery)
                 }
             });
         });
         if !working {
             ui.weak(
-                "Named copies use Publish JPEGs below. Export and gallery require working edits.",
+                "Named copies work in Local JPEGs and Web proof. Standalone export and gallery use working edits.",
             );
         }
         action
     }
     fn publishing(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui|{
-            ui.strong("Local JPEGs");
-            let edge=self.project.edge;
-            egui::ComboBox::from_id_salt("deliver-edge").selected_text(format!("{edge} px")).show_ui(ui,|ui|{
-                for n in [1600,2400,3840]{ui.selectable_value(&mut self.project.edge,n,format!("{n} px"));}
+        if self.view.base == 0 {
+            ui.checkbox(
+                &mut self.view.prefs.reuse,
+                "Override export format and long edge",
+            );
+            if self.view.prefs.reuse {
+                views::controls(ui, 0, &mut self.view.prefs)
+            }
+            return;
+        }
+        if matches!(self.view.base, 1 | 4) {
+            views::controls(ui, self.view.base, &mut self.view.prefs);
+            ui.horizontal_wrapped(|ui| {
+                let ready = self.project.items.iter().all(|i| i.version.is_none());
+                if ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(if self.view.base == 4 {
+                            "Save print PDF…"
+                        } else {
+                            "Save contact sheet…"
+                        }),
+                    )
+                    .clicked()
+                {
+                    if let Err(e) = self.start_sheet(ui.ctx().clone()) {
+                        self.note = e;
+                    }
+                }
+                ui.weak("144 ppi · sRGB · Print from a PDF viewer");
             });
-            if self.project.edge!=edge {self.dirty=true;self.status.clear()}
+            return;
+        }
+        if self.view.base == 5 {
+            views::controls(ui, 5, &mut self.view.prefs);
+            return;
+        }
+        if self.web_mode {
+            views::controls(ui, self.view.base, &mut self.view.prefs);
+            self.web_controls(ui);
+            return;
+        }
+        ui.horizontal_wrapped(|ui|{
+            let setting=if self.view.prefs.reuse{&mut self.view.prefs.edge}else{&mut self.project.edge};
+            let edge=*setting;
+            egui::ComboBox::from_id_salt("deliver-edge").selected_text(format!("{edge} px")).show_ui(ui,|ui|{
+                for n in [1600,2400,3840]{ui.selectable_value(setting,n,format!("{n} px"));}
+            });
+            if *setting!=edge {self.dirty|=!self.view.prefs.reuse;self.status.clear()}
             if ui.button("Destination…").clicked() && let Some(dir)=rfd::FileDialog::new().pick_folder(){
                 self.destination=Some(dir);self.status.clear();self.note.clear();
             }
@@ -277,6 +348,10 @@ impl Workspace {
     }
     fn rows(&mut self, ui: &mut egui::Ui, tiles: &mut crate::library::Thumbs) {
         let count = self.project.items.len();
+        if count == 0 || self.page.is_none() || self.view.base != 5 {
+            self.slide = None;
+            self.playing = None;
+        }
         if count == 0 {
             ui.vertical_centered(|ui|{
                 ui.add_space(28.0);
@@ -287,18 +362,23 @@ impl Workspace {
             return;
         }
         if self.page.is_some() {
+            if self.view.base == 5 {
+                self.slideshow(ui);
+                return;
+            }
             self.proof(ui, tiles);
             return;
         }
         let mut remove = None;
         let mut reorder = None;
         let mut request = None;
+        let height = if self.view.prefs.compact { 54. } else { 76. };
         let mut scroll = egui::ScrollArea::vertical().id_salt("deliver-list");
         if let Some(target) = self.reveal.take() {
-            scroll =
-                scroll.vertical_scroll_offset(target as f32 * (76. + ui.spacing().item_spacing.y));
+            scroll = scroll
+                .vertical_scroll_offset(target as f32 * (height + ui.spacing().item_spacing.y));
         }
-        scroll.show_rows(ui, 76., count, |ui, range| {
+        scroll.show_rows(ui, height, count, |ui, range| {
             for index in range {
                 let item = &mut self.project.items[index];
                 let row = ui
@@ -325,8 +405,10 @@ impl Workspace {
                                     reorder = Some((index, index + 1))
                                 }
                             });
-                            let (r, _) =
-                                ui.allocate_exact_size(egui::vec2(88., 70.), egui::Sense::hover());
+                            let (r, _) = ui.allocate_exact_size(
+                                egui::vec2(88., height - 6.),
+                                egui::Sense::hover(),
+                            );
                             if item.version.is_none() {
                                 match tiles.get(&item.path) {
                                     Some(Ok(tile)) => {
@@ -356,17 +438,26 @@ impl Workspace {
                             }
                             ui.vertical(|ui| {
                                 ui.set_width((ui.available_width() - 4.).max(40.));
+                                let pick = self.project.web.picked(item.id);
                                 let label = format!(
                                     "#{:05}   {}    {}",
                                     item.id,
                                     name(&item.path),
-                                    self.status.get(&item.id).map(Status::label).unwrap_or("")
+                                    if self.web_mode {
+                                        if pick.is_some() { "♥ Chosen" } else { "" }
+                                    } else {
+                                        self.status.get(&item.id).map(Status::label).unwrap_or("")
+                                    }
                                 );
                                 ui.add(
                                     egui::Label::new(egui::RichText::new(&label).strong())
                                         .truncate(),
                                 )
-                                .on_hover_text(format!("{label}\n{}", item.path.display()));
+                                .on_hover_text(format!(
+                                    "{label}\n{}\n{}",
+                                    item.path.display(),
+                                    pick.unwrap_or("")
+                                ));
                                 ui.horizontal(|ui| {
                                     if ui
                                         .button("Remove")
@@ -421,14 +512,16 @@ impl Workspace {
                                         },
                                     );
                                 });
-                                self.dirty |= ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut item.caption)
-                                            .hint_text("Private project caption")
-                                            .desired_width(f32::INFINITY)
-                                            .char_limit(500),
-                                    )
-                                    .changed();
+                                if !self.view.prefs.compact {
+                                    self.dirty |= ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut item.caption)
+                                                .hint_text("Private project caption")
+                                                .desired_width(f32::INFINITY)
+                                                .char_limit(500),
+                                        )
+                                        .changed();
+                                }
                             });
                         });
                     })
@@ -471,7 +564,9 @@ impl Browser {
         d.poll(ui.ctx());
         self.nav.tiles.poll(ui.ctx());
         let mut action = None;
-        if let Some(job) = &d.job {
+        if let Some(job) = &d.web_job {
+            job.progress(ui, d.project.items.len());
+        } else if let Some(job) = &d.job {
             ui.horizontal(|ui| {
                 ui.label(format!(
                     "Checking and publishing {} / {}",
@@ -498,12 +593,21 @@ impl Browser {
                     d.page = None;
                 }
                 if ui
-                    .selectable_label(d.page.is_some(), "Proof pages")
+                    .selectable_label(
+                        d.page.is_some(),
+                        if d.view.base == 5 {
+                            "Slideshow"
+                        } else {
+                            "Proof pages"
+                        },
+                    )
                     .clicked()
                 {
                     d.page.get_or_insert(0);
                 }
-                if !d.status.is_empty() {
+                if d.web_mode {
+                    ui.weak(format!("{} client favourites", d.project.web.picks.len()));
+                } else if !d.status.is_empty() {
                     for kind in [
                         Status::Current,
                         Status::New,
@@ -518,9 +622,10 @@ impl Browser {
                 }
             });
         }
-        ui.add_enabled_ui(d.job.is_none() && d.confirm.is_none(), |ui| {
-            d.rows(ui, &mut self.nav.tiles)
-        });
+        ui.add_enabled_ui(
+            d.job.is_none() && d.web_job.is_none() && d.confirm.is_none(),
+            |ui| d.rows(ui, &mut self.nav.tiles),
+        );
         if let Some(action) = action {
             let files = d
                 .project
@@ -544,10 +649,17 @@ impl Browser {
                     match develop::saved_recipe(&first) {
                         Ok(recipe) => {
                             self.desk.export_job = Some((first, paths.collect(), recipe));
-                            self.desk.export_dialog.open_selection(
-                                &self.desk.output_defaults,
-                                d.project.items.len() > 1,
-                            );
+                            let prefs = match d.view.output(&self.desk.output_defaults) {
+                                Ok(prefs) => prefs,
+                                Err(e) => {
+                                    d.note = e;
+                                    self.desk.export_job = None;
+                                    return;
+                                }
+                            };
+                            self.desk
+                                .export_dialog
+                                .open_selection(&prefs, d.project.items.len() > 1);
                         }
                         Err(e) => d.note = e,
                     }

@@ -29,6 +29,20 @@ pub(super) struct Job {
     pub rx: mpsc::Receiver<Result<PathBuf>>,
 }
 impl Sheet {
+    pub(super) fn proof() -> Self {
+        Self {
+            caption_format: "{number}".into(),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn preview_caption(&self, path: &Path, index: usize) -> Result<String> {
+        if self.captions {
+            self.caption(path, index)
+        } else {
+            Ok("No caption".to_owned())
+        }
+    }
     fn dimensions(&self) -> (u32, u32) {
         let size = if self.letter { (612, 792) } else { (595, 842) };
         if self.landscape {
@@ -37,7 +51,7 @@ impl Sheet {
             size
         }
     }
-    fn capacity(&self) -> usize {
+    pub(super) fn capacity(&self) -> usize {
         (self.rows.clamp(1, 10) * self.cols.clamp(1, 10)) as usize
     }
     fn caption(&self, path: &Path, index: usize) -> Result<String> {
@@ -72,6 +86,7 @@ impl Sheet {
         offset: usize,
         mut first: Option<Recipe>,
         cancel: &speed::Cancel,
+        before_photo: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<Vec<u8>> {
         let (w, h) = self.dimensions();
         let mut page = image::RgbImage::from_pixel(w * 2, h * 2, image::Rgb([255; 3]));
@@ -81,6 +96,7 @@ impl Sheet {
         let ch = (h * 2 - 2 * margin) / self.rows.clamp(1, 10);
         let ih = ch - if self.captions { 30 } else { 10 };
         for (i, path) in paths.iter().enumerate() {
+            before_photo(offset + i)?;
             if speed::cancelled(cancel) {
                 return Err("Stopped".into());
             }
@@ -119,8 +135,18 @@ impl Sheet {
         &self,
         path: &Path,
         files: &[PathBuf],
+        recipe: Option<Recipe>,
+        cancel: &speed::Cancel,
+    ) -> Result<()> {
+        self.make_with_progress(path, files, recipe, cancel, |_| Ok(()))
+    }
+    pub(super) fn make_with_progress(
+        &self,
+        path: &Path,
+        files: &[PathBuf],
         mut recipe: Option<Recipe>,
         cancel: &speed::Cancel,
+        mut before_photo: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
         if files.is_empty() {
             return Err("Select photos".into());
@@ -128,7 +154,15 @@ impl Sheet {
         if path.try_exists().map_err(err)? {
             return Err("Choose a new PDF filename".into());
         }
-        let temp = path.with_extension(format!("pdf.{}.tmp", std::process::id()));
+        // A crash must not block a future run with the same process ID.
+        let temp = path.with_extension(format!(
+            "pdf.{}.{}.tmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(err)?
+                .as_nanos()
+        ));
         let mut w = BufWriter::new(fs::File::create_new(&temp).map_err(err)?);
         let result = (|| -> Result<()> {
             let count = files.len().div_ceil(self.capacity());
@@ -156,7 +190,13 @@ impl Sheet {
                 None,
             )?;
             for (i, chunk) in files.chunks(self.capacity()).enumerate() {
-                let bytes = self.page(chunk, i * self.capacity(), recipe.take(), cancel)?;
+                let bytes = self.page(
+                    chunk,
+                    i * self.capacity(),
+                    recipe.take(),
+                    cancel,
+                    &mut before_photo,
+                )?;
                 let id = 3 + i * 3;
                 object(
                     format!(
@@ -203,6 +243,9 @@ impl Sheet {
         })();
         drop(w);
         let result = result.and_then(|_| {
+            if speed::cancelled(cancel) {
+                return Err("Stopped".into());
+            }
             #[cfg(windows)]
             {
                 rename::mv(&temp, path)
@@ -218,6 +261,49 @@ impl Sheet {
         result
     }
 }
+impl Sheet {
+    pub(super) fn controls(&mut self, ui: &mut egui::Ui, file: &Path) -> bool {
+        let s = self;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut s.letter, false, "A4");
+            ui.selectable_value(&mut s.letter, true, "Letter");
+            ui.checkbox(&mut s.landscape, "Landscape");
+            ui.checkbox(&mut s.captions, "Captions");
+        });
+        if s.captions {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut s.caption_format)
+                        .char_limit(128)
+                        .desired_width(194.),
+                );
+                for (label, pattern) in [
+                    ("Name", "{filename}"),
+                    ("Number", "{number}"),
+                    ("Both", "{number}  {stem}"),
+                ] {
+                    if ui.small_button(label).clicked() {
+                        s.caption_format = pattern.into();
+                    }
+                }
+            });
+            ui.small("Use {number}, {filename}, {stem} or your own text.");
+            match s.caption(file, 0) {
+                Ok(line) => {
+                    ui.add(egui::Label::new(line).truncate());
+                }
+                Err(msg) => {
+                    ui.colored_label(ui.visuals().error_fg_color, msg);
+                    return false;
+                }
+            }
+        }
+        ui.add(egui::Slider::new(&mut s.cols, 1..=10).text("Columns"));
+        ui.add(egui::Slider::new(&mut s.rows, 1..=10).text("Rows"));
+        ui.add(egui::Slider::new(&mut s.margin, 4..=54).text("Margin (pt)"));
+        true
+    }
+}
 impl Dialog {
     pub(super) fn sheet_options(
         &mut self,
@@ -231,28 +317,7 @@ impl Dialog {
         }
         ui.collapsing("Contact sheet PDF",|ui|{
 let s=&mut self.settings.sheet;
-ui.horizontal_wrapped(|ui|{
-ui.selectable_value(&mut s.letter,false,"A4");
-ui.selectable_value(&mut s.letter,true,"Letter");
-ui.checkbox(&mut s.landscape,"Landscape");
-ui.checkbox(&mut s.captions,"Captions");
-});
-if s.captions {
-    ui.horizontal_wrapped(|ui|{
-        ui.add(egui::TextEdit::singleline(&mut s.caption_format).char_limit(128).desired_width(194.));
-        for (label,pattern) in [("Name","{filename}"),("Number","{number}"),("Both","{number}  {stem}")]{
-            if ui.small_button(label).clicked(){s.caption_format=pattern.into();}
-        }
-    });
-    ui.small("Use {number}, {filename}, {stem} or your own text.");
-    match s.caption(file,0){
-        Ok(line)=>{ui.add(egui::Label::new(line).truncate());}
-        Err(msg)=>{ui.colored_label(ui.visuals().error_fg_color,msg);return;}
-    }
-}
-ui.add(egui::Slider::new(&mut s.cols,1..=10).text("Columns"));
-ui.add(egui::Slider::new(&mut s.rows,1..=10).text("Rows"));
-ui.add(egui::Slider::new(&mut s.margin,4..=54).text("Margin (pt)"));
+if !s.controls(ui,file){return;}
 let count=others.len()+1;
 ui.small(format!("{count} photos • {} pages • 144 ppi. All selected files. Uses saved edits except for the original selection’s active draft. No EXIF or watermark.",count.div_ceil(s.capacity())));
 if ui.button("Create PDF…").clicked()&&let Some(path)=rfd::FileDialog::new().set_directory(&self.folder).set_file_name("Contact sheet.pdf").add_filter("PDF",&["pdf"]).save_file(){

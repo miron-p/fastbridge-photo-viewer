@@ -137,8 +137,11 @@ impl Browser {
         };
         ui.add(egui::Label::new(Text::new(title).small().color(accent())).truncate());
         ui.separator();
-        if action(ui, true, "Open in Camera Raw…", "Ctrl+R") {
+        if action(ui, true, "Develop", "Ctrl+R") {
             self.raw_editor(ui.ctx());
+        }
+        if action(ui, true, "Develop in New Window", "") {
+            self.open_develop_window(ui.ctx());
         }
         if action(
             ui,

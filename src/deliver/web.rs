@@ -1,0 +1,558 @@
+//! Project-managed offline proofs. Public files contain only numbered derivatives.
+//! The existing page remains live until every new asset has been verified.
+use super::*;
+use image::ImageEncoder;
+use serde_json::json;
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+pub(super) struct Proof {
+    id: String,
+    title: String,
+    sites: Vec<Site>,
+    pub picks: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Site {
+    dir: PathBuf,
+    #[serde(default)]
+    proof: bool,
+    index: u64,
+    photos: BTreeMap<String, Asset>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Asset {
+    revision: Revision,
+    thumb: u64,
+    preview: u64,
+}
+fn id(number: u64) -> String {
+    format!("P{number:04}")
+}
+fn filename(key: &str, part: &str, digest: u64) -> String {
+    format!("{key}-{part}-{digest:016x}.jpg")
+}
+impl Asset {
+    fn filenames(&self, key: &str) -> [String; 2] {
+        [
+            filename(key, "small", self.thumb),
+            filename(key, "view", self.preview),
+        ]
+    }
+    fn matches(&self, key: &str, dir: &Path) -> bool {
+        self.filenames(key)
+            .iter()
+            .zip([self.thumb, self.preview])
+            .all(|(name, digest)| fingerprint(&dir.join(name)) == Ok(digest))
+    }
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    project: String,
+    revision: u32,
+    picks: BTreeMap<String, String>,
+}
+impl Proof {
+    pub fn contains_public_path(&self, path: &Path) -> bool {
+        self.sites.iter().any(|site| path.starts_with(&site.dir))
+    }
+    pub fn validate(&self) -> Result<()> {
+        if self.title.chars().count() > 128
+            || (!self.id.is_empty()
+                && (self.id.len() != 32 || !self.id.bytes().all(|c| c.is_ascii_hexdigit())))
+            || self.sites.iter().any(|site| {
+                site.photos.keys().any(|k| {
+                    !k.starts_with('P')
+                        || !k[1..].bytes().all(|c| c.is_ascii_digit())
+                        || k.len() > 12
+                })
+            })
+        {
+            return Err("Invalid web proof identity".into());
+        }
+        Ok(())
+    }
+    fn merge(&mut self, bytes: &[u8]) -> Result<usize> {
+        let r: Reply = serde_json::from_slice(bytes).map_err(err)?;
+        if self.id.is_empty()
+            || r.project != self.id
+            || r.revision != 1
+            || r.picks.is_empty()
+            || r.picks.len() > 5000
+            || r.picks.iter().any(|(k, n)| {
+                n.chars().count() > 500 || !self.sites.iter().any(|s| s.photos.contains_key(k))
+            })
+        {
+            return Err("Unrecognised project, proof ID or note".into());
+        }
+        let count = r.picks.len();
+        self.picks.extend(r.picks);
+        Ok(count)
+    }
+    fn import(&mut self, path: &Path) -> Result<usize> {
+        let mut bytes = Vec::new();
+        fs::File::open(path)
+            .map_err(err)?
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(err)?;
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err("Client list is too large".into());
+        }
+        self.merge(&bytes)
+    }
+    pub fn picked(&self, number: u64) -> Option<&str> {
+        self.picks.get(&id(number)).map(String::as_str)
+    }
+    fn html(&self, photos: Vec<serde_json::Value>, view: views::View) -> String {
+        let title = if self.title.trim().is_empty() {
+            "Your photographs"
+        } else {
+            self.title.trim()
+        };
+        let style = format!(
+            "{} {}",
+            ["grid", "story", "sheet"][view.prefs.layout as usize],
+            if view.prefs.dark { "dark" } else { "light" }
+        );
+        let data = json!({"style":style,"logo":false,"title":title,"artist":"","email":"","hero":photos[0]["preview"],"photos":photos,
+            "proof":view.base==3,"project":self.id,"revision":1,"limit":0,"delivery":false,"individual":false,"parts":[]});
+        include_str!("../gallery/page.html").replacen(
+            "GALLERY_DATA",
+            &data.to_string().replace('<', "\\u003c"),
+            1,
+        )
+    }
+}
+fn jpeg(image: &image::DynamicImage, q: u8) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, q);
+    enc.set_icc_profile(crate::colour::Space::Srgb.bytes()?)
+        .map_err(err)?;
+    enc.encode_image(&image.to_rgb8()).map_err(err)?;
+    Ok(bytes)
+}
+fn store_asset(path: &Path, bytes: &[u8]) -> Result<()> {
+    if path.try_exists().map_err(err)? {
+        if fingerprint(path)? != hash(bytes) {
+            return Err("A proof asset was changed externally. Choose a new empty folder.".into());
+        }
+    } else {
+        stage(path, bytes, None)?;
+        if fingerprint(path)? != hash(bytes) {
+            return Err("Proof asset did not verify".into());
+        }
+    }
+    Ok(())
+}
+fn render(
+    item: &Item,
+    dir: &Path,
+    key: &str,
+    old: Option<&Asset>,
+    cancel: &speed::Cancel,
+) -> Result<(Asset, bool)> {
+    let (revision, recipe) = item.current(1600)?;
+    if let Some(previous) = old
+        && previous.revision == revision
+        && previous.matches(key, dir)
+    {
+        return Ok((previous.clone(), true));
+    }
+    let pixels = develop::edited_pixels(&item.path, recipe, 1600, cancel)?;
+    let view = image::DynamicImage::ImageRgba8(pixels);
+    let thumb = jpeg(&view.thumbnail(560, 560), 82)?;
+    let preview = jpeg(&view, 88)?;
+    if speed::cancelled(cancel) || item.current(1600)?.0 != revision {
+        return Err("Cancelled or changed during render".into());
+    }
+    let asset = Asset {
+        revision,
+        thumb: hash(&thumb),
+        preview: hash(&preview),
+    };
+    let [a, b] = asset.filenames(key);
+    store_asset(&dir.join(a), &thumb)?;
+    store_asset(&dir.join(b), &preview)?;
+    Ok((asset, false))
+}
+struct Report {
+    site: Site,
+    reused: usize,
+}
+fn build(
+    p: &Project,
+    dir: &Path,
+    token: &speed::Cancel,
+    progress: &AtomicUsize,
+    view: views::View,
+) -> Result<Report> {
+    if p.items.is_empty() || p.items.len() > 5000 {
+        return Err("Choose 1–5000 photos".into());
+    }
+    if p.web.id.is_empty() {
+        return Err("Missing proof identity".into());
+    }
+    p.web.validate()?;
+    if !dir.is_dir() || crate::library::is_link(dir) {
+        return Err("Choose a local folder without links".into());
+    }
+    let old = p.web.sites.iter().find(|s| s.dir == dir);
+    let index = dir.join("index.html");
+    if let Some(site) = old {
+        if site.proof != (view.base == 3) {
+            return Err("Use separate folders for Web Gallery and Client Proofing.".into());
+        }
+        if fingerprint(&index)? != site.index {
+            return Err("Index changed outside FastBridge. Choose an empty folder.".into());
+        }
+        let keep: HashSet<_> = p.items.iter().map(|i| id(i.id)).collect();
+        if site.photos.keys().any(|k| !keep.contains(k)) {
+            return Err(
+                "Photos left this selection. Choose a fresh folder to exclude the old files."
+                    .into(),
+            );
+        }
+    } else if fs::read_dir(dir).map_err(err)?.next().is_some() {
+        return Err("Choose an empty folder or the original folder of this project.".into());
+    }
+    let mut thumbs = Vec::new();
+    let mut photos = BTreeMap::new();
+    let mut reused = 0;
+    for item in &p.items {
+        if speed::cancelled(token) {
+            return Err("Cancelled · Existing proof unchanged".into());
+        }
+        if !item.path.is_file() {
+            return Err(format!(
+                "Missing {} · Existing proof unchanged",
+                name(&item.path)
+            ));
+        }
+    }
+    for item in &p.items {
+        if speed::cancelled(token) {
+            return Err("Cancelled · Existing proof unchanged".into());
+        }
+        let key = id(item.id);
+        let (asset, hit) = render(item, dir, &key, old.and_then(|s| s.photos.get(&key)), token)
+            .map_err(|e| format!("{key} · {e}"))?;
+        reused += usize::from(hit);
+        let [thumb, preview] = asset.filenames(&key);
+        thumbs.push(json!({"id":key,"thumb":thumb,"preview":preview,"full":""}));
+        photos.insert(key, asset);
+        progress.fetch_add(1, Ordering::Relaxed);
+    }
+    let html = p.web.html(thumbs, view);
+    let digest = hash(html.as_bytes());
+    if speed::cancelled(token) {
+        return Err("Cancelled · Existing proof unchanged".into());
+    }
+    if old.map(|s| s.index) != Some(digest) {
+        stage(&index, html.as_bytes(), old.map(|s| s.index))?;
+    }
+    Ok(Report {
+        site: Site {
+            dir: dir.to_owned(),
+            proof: view.base == 3,
+            index: digest,
+            photos,
+        },
+        reused,
+    })
+}
+enum Finished {
+    Web(Report),
+    Pdf(PathBuf),
+}
+pub(super) struct Build {
+    pub cancel: speed::Cancel,
+    progress: Arc<AtomicUsize>,
+    rx: mpsc::Receiver<Result<Finished>>,
+    label: &'static str,
+}
+impl Drop for Build {
+    fn drop(&mut self) {
+        speed::stop(&self.cancel)
+    }
+}
+impl Build {
+    pub fn progress(&self, ui: &mut egui::Ui, total: usize) {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(format!(
+                "{} · {} / {total}",
+                self.label,
+                self.progress.load(Ordering::Relaxed)
+            ));
+            if ui.button("Cancel").clicked() {
+                speed::stop(&self.cancel)
+            }
+        });
+    }
+}
+impl Workspace {
+    pub(super) fn start_sheet(&mut self, ctx: egui::Context) -> Result<()> {
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_file_name("Proof.pdf")
+            .add_filter("PDF", &["pdf"])
+            .save_file()
+        else {
+            return Ok(());
+        };
+        path.set_extension("pdf");
+        if self.project.web.contains_public_path(&path) {
+            return Err("Save the PDF outside the web gallery folder.".into());
+        }
+        let prefs = self.view.output(&Default::default())?;
+        let files = self
+            .project
+            .items
+            .iter()
+            .map(|i| i.path.clone())
+            .collect::<Vec<_>>();
+        let (tx, rx) = mpsc::channel();
+        let token: speed::Cancel = Default::default();
+        let progress = Arc::new(AtomicUsize::new(0));
+        self.web_job = Some(Build {
+            cancel: token.clone(),
+            progress: progress.clone(),
+            rx,
+            label: "Rendering PDF",
+        });
+        self.note.clear();
+        std::thread::spawn(move || {
+            speed::background_io();
+            let result = crate::output::delivery_sheet(&prefs, &path, &files, &token, |i| {
+                progress.store(i + 1, Ordering::Relaxed);
+                Ok(())
+            });
+            let _ = tx.send(result.map(|_| Finished::Pdf(path)));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+        Ok(())
+    }
+    fn start_web(&mut self, dir: PathBuf, ctx: egui::Context) -> Result<()> {
+        if self
+            .file
+            .as_ref()
+            .is_some_and(|(path, _)| path.starts_with(&dir))
+            || self.project.items.iter().any(|i| i.path.starts_with(&dir))
+        {
+            return Err(
+                "Choose a separate proof folder away from originals and project files.".into(),
+            );
+        }
+        if self.project.web.id.is_empty() {
+            self.project.web.id = rusqlite::Connection::open_in_memory()
+                .map_err(err)?
+                .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+                .map_err(err)?;
+            self.dirty = true;
+        }
+        let p = self.project.clone();
+        let view = self.view;
+        let (tx, rx) = mpsc::channel();
+        let token: speed::Cancel = Default::default();
+        let progress = Arc::new(AtomicUsize::new(0));
+        self.web_job = Some(Build {
+            label: "Building gallery",
+            cancel: token.clone(),
+            progress: progress.clone(),
+            rx,
+        });
+        self.note.clear();
+        std::thread::spawn(move || {
+            speed::background_io();
+            let _ = tx.send(build(&p, &dir, &token, &progress, view).map(Finished::Web));
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        });
+        Ok(())
+    }
+    pub(super) fn poll_web(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.web_job else { return };
+        match job.rx.try_recv() {
+            Ok(Ok(Finished::Pdf(path))) => self.note = format!("Saved {}", path.display()),
+            Ok(Ok(Finished::Web(report))) => {
+                self.project
+                    .web
+                    .sites
+                    .retain(|site| site.dir != report.site.dir);
+                self.note = format!(
+                    "{} rendered · {} reused · Save this project privately. Open {}",
+                    report.site.photos.len() - report.reused,
+                    report.reused,
+                    report.site.dir.join("index.html").display()
+                );
+                self.project.web.sites.push(report.site);
+                self.dirty = true;
+            }
+            Ok(Err(e)) => self.note = e,
+            Err(mpsc::TryRecvError::Disconnected) => self.note = "Web build interrupted".into(),
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+        }
+        self.web_job = None;
+    }
+    pub(super) fn web_controls(&mut self, ui: &mut egui::Ui) {
+        let proof = self.view.base == 3;
+        ui.horizontal_wrapped(|ui| {
+            self.dirty |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.project.web.title)
+                        .hint_text("Public title")
+                        .desired_width(160.)
+                        .char_limit(128),
+                )
+                .changed();
+            if ui
+                .button(if proof {
+                    "Proof folder…"
+                } else {
+                    "Gallery folder…"
+                })
+                .clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                self.web_destination = Some(dir)
+            }
+            if let Some(dir) = &self.web_destination {
+                let update = self.project.web.sites.iter().any(|s| s.dir == *dir);
+                if ui
+                    .button(match (update, proof) {
+                        (true, true) => "Update local proof",
+                        (true, false) => "Update local gallery",
+                        (false, true) => "Build local proof",
+                        (false, false) => "Build local gallery",
+                    })
+                    .clicked()
+                    && let Err(e) = self.start_web(dir.clone(), ui.ctx().clone())
+                {
+                    self.note = e
+                }
+            }
+            if proof
+                && ui.button("Import favourites…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Client favourites", &["json"])
+                    .pick_file()
+            {
+                match self.project.web.import(&path) {
+                    Ok(n) => {
+                        self.dirty = true;
+                        self.note = format!(
+                            "Merged {n} favourites · hover over a chosen photo for its private note"
+                        );
+                    }
+                    Err(e) => self.note = e,
+                }
+            }
+        });
+        if let Some(dir) = &self.web_destination {
+            ui.weak(dir.to_string_lossy());
+        }
+        ui.small("Local only · Unwatermarked previews up to 1600 px. Use a private project file outside the proof folder. Updates keep old image files. Use an empty folder for a clean copy.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refresh_reuses_derivatives_preserves_favourites_and_rejects_missing_sources() {
+        let lab = super::super::tests::Lab::new();
+        let folder = lab.0.join("gallery");
+        fs::create_dir(&folder).unwrap();
+        let mut p = Project::default();
+        p.web.id = "e".repeat(32);
+        p.web.title = "Proof </script> test".into();
+        let paths = (1..=3)
+            .map(|i| lab.0.join(format!("confidential-filename-{i}.jpg")))
+            .collect::<Vec<_>>();
+        for path in &paths {
+            image::RgbImage::from_pixel(100, 50, image::Rgb([20, 140, 100]))
+                .save(path)
+                .unwrap();
+        }
+        p.include(paths.clone(), false);
+        p.items[0].caption = "private caption".into();
+        let mut w = Workspace::default();
+        views::apply(&mut w, 3, "");
+        let run = |p: &Project| {
+            build(
+                p,
+                &folder,
+                &Default::default(),
+                &AtomicUsize::default(),
+                w.view,
+            )
+        };
+        let first = run(&p).unwrap();
+        assert_eq!(first.reused, 0);
+        p.web.sites.push(first.site);
+        let reply =
+            json!({"project":p.web.id,"revision":1,"picks":{"P0002":"private retouch request"}});
+        assert_eq!(
+            p.web.merge(&serde_json::to_vec(&reply).unwrap()).unwrap(),
+            1
+        );
+        let mut invalid = reply.clone();
+        invalid["picks"]["P0333"] = "unknown".into();
+        assert!(p.web.merge(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        p.items.reverse();
+        let project_path = lab.0.join("proof.fbdelivery");
+        p.save(&project_path, None).unwrap();
+        let (mut p, _) = Project::load(&project_path).unwrap();
+        let again = run(&p).unwrap();
+        assert_eq!(again.reused, 3);
+        p.web.sites[0] = again.site;
+        assert_eq!(p.web.picked(2), Some("private retouch request"));
+        let index = folder.join("index.html");
+        let html = fs::read_to_string(&index).unwrap();
+        assert!(html.contains("\"proof\":true"));
+        assert!(html.find("\"id\":\"P0003\"").unwrap() < html.find("\"id\":\"P0001\"").unwrap());
+        for private in [
+            "confidential-filename",
+            "private caption",
+            "private retouch request",
+            "Proof </script>",
+        ] {
+            assert!(!html.contains(private));
+        }
+        image::RgbImage::from_pixel(200, 100, image::Rgb([100, 10, 120]))
+            .save(&paths[0])
+            .unwrap();
+        let third = run(&p).unwrap();
+        assert_eq!(third.reused, 2);
+        p.web.sites[0] = third.site;
+        let intact = fs::read(&index).unwrap();
+        let mut portfolio = w.view;
+        portfolio.base = 2;
+        assert!(
+            build(
+                &p,
+                &folder,
+                &Default::default(),
+                &AtomicUsize::default(),
+                portfolio
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&index).unwrap(), intact);
+        fs::remove_file(&paths[2]).unwrap();
+        assert!(run(&p).is_err());
+        assert_eq!(fs::read(index).unwrap(), intact);
+    }
+}

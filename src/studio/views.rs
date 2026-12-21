@@ -1,0 +1,644 @@
+//! Reusable UI configurations. Documents and delivery projects live elsewhere.
+use super::*;
+use serde::{Deserialize, Serialize};
+const KEY: &str = "module-views-v1";
+const BROWSE: &[&str] = &[
+    "Essentials",
+    "Filmstrip",
+    "Preview",
+    "Metadata",
+    "Keywords",
+    "Collections",
+    "Inspection",
+    "Light Table",
+    "Compare",
+    "Review",
+];
+impl Page {
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::Browse => BROWSE,
+            Self::Develop => camera::views::NAMES,
+            Self::Deliver => deliver::views::NAMES,
+            Self::Workflow => output::views::NAMES,
+        }
+    }
+    pub(super) fn title(self) -> &'static str {
+        ["Browse", "Develop", "Deliver", "Workflow"][self as usize]
+    }
+    fn valid(self, v: &View) -> bool {
+        if !valid_name(&v.name) || v.base >= self.names().len() || v.options.len() > 65536 {
+            return false;
+        }
+        if v.options.is_empty() {
+            return true;
+        }
+        match self {
+            Self::Browse => serde_json::from_str::<desk::Layout>(&v.options).is_ok(),
+            Self::Develop => camera::views::valid(v.base, &v.options),
+            Self::Deliver => deliver::views::valid(v.base, &v.options),
+            Self::Workflow => output::views::validate(v.base, &v.options),
+        }
+    }
+}
+fn valid_name(s: &str) -> bool {
+    !s.trim().is_empty()
+        && s.trim() == s
+        && s.chars().count() <= 48
+        && !s.chars().any(char::is_control)
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct View {
+    name: String,
+    base: usize,
+    options: String,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Portable {
+    module: String,
+    method: String,
+    view: View,
+}
+impl Portable {
+    fn unpack(self, page: Page) -> Result<View, String> {
+        if self.module != page.title()
+            || !page.valid(&self.view)
+            || self.method != page.names()[self.view.base]
+        {
+            return Err(format!("Choose a compatible {} view", page.title()));
+        }
+        Ok(self.view)
+    }
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Library {
+    custom: Vec<View>,
+    default: usize,
+    unpinned: Vec<usize>,
+    hidden: bool,
+}
+impl Library {
+    fn count(&self, p: Page) -> usize {
+        p.names().len() + self.custom.len()
+    }
+    fn name(&self, p: Page, i: usize) -> &str {
+        if let Some(s) = p.names().get(i) {
+            s
+        } else {
+            self.custom
+                .get(i - p.names().len())
+                .map_or(p.names()[0], |v| v.name.as_str())
+        }
+    }
+    fn view(&self, p: Page, i: usize) -> View {
+        if i >= p.names().len()
+            && let Some(v) = self.custom.get(i - p.names().len())
+        {
+            return v.clone();
+        }
+        View {
+            name: self.name(p, i).into(),
+            base: i.min(p.names().len() - 1),
+            options: String::new(),
+        }
+    }
+    fn unique(&self, p: Page, name: &str, except: Option<usize>) -> bool {
+        valid_name(name)
+            && !(0..self.count(p))
+                .any(|i| Some(i) != except && self.name(p, i).eq_ignore_ascii_case(name))
+    }
+    fn suggest(&self, p: Page, name: &str) -> String {
+        let stem: String = name.chars().take(40).collect();
+        for i in 1.. {
+            let s = format!("{stem} {i}");
+            if self.unique(p, &s, None) {
+                return s;
+            }
+        }
+        unreachable!()
+    }
+    fn remove(&mut self, p: Page, i: usize) {
+        self.custom.remove(i - p.names().len());
+        self.unpinned.retain(|x| *x != i);
+        for x in self
+            .unpinned
+            .iter_mut()
+            .chain(std::iter::once(&mut self.default))
+        {
+            *x = after_delete(*x, i)
+        }
+    }
+}
+fn after_delete(i: usize, deleted: usize) -> usize {
+    if i == deleted {
+        0
+    } else if i > deleted {
+        i - 1
+    } else {
+        i
+    }
+}
+#[derive(Default, Serialize, Deserialize)]
+struct Shelf {
+    books: [Library; 4],
+    migrated: bool,
+}
+#[derive(Default)]
+pub(super) struct Manager {
+    shelf: Option<Box<Shelf>>,
+    active: [usize; 5],
+    applied: [bool; 5],
+    edit: Option<Box<Edit>>,
+    notice: String,
+}
+struct Edit {
+    slot: usize,
+    original: Option<usize>,
+    view: View,
+    delete: bool,
+    focus: bool,
+}
+#[derive(Clone, Copy)]
+enum Action {
+    Use(usize),
+    Edit(usize, bool),
+    Delete(usize),
+    Default(usize),
+    Pin(usize),
+    Hide,
+    Import,
+    Export(usize),
+    Reset(usize),
+}
+fn choices(ui: &mut egui::Ui, p: Page, b: &Library, i: usize, action: &mut Option<Action>) {
+    let custom = i >= p.names().len();
+    ui.strong(b.name(p, i));
+    ui.separator();
+    let mut item = |label: &str, a| {
+        if ui.button(label).clicked() {
+            *action = Some(a);
+            ui.close_menu()
+        }
+    };
+    item("Save view as…", Action::Edit(i, true));
+    if custom {
+        item("Edit or rename…", Action::Edit(i, false));
+    }
+    item(
+        if b.unpinned.contains(&i) {
+            "Pin to view bar"
+        } else {
+            "Unpin from view bar"
+        },
+        Action::Pin(i),
+    );
+    item(
+        if b.default == i {
+            "Default view ✓"
+        } else {
+            "Set as default"
+        },
+        Action::Default(i),
+    );
+    item("Reset to original", Action::Reset(i));
+    item("Export view…", Action::Export(i));
+    if custom {
+        item("Delete view…", Action::Delete(i));
+    }
+}
+impl Browser {
+    fn ensure_views(&mut self) {
+        if self.studio.views.shelf.is_some() {
+            return;
+        }
+        let mut s = desk::db()
+            .and_then(|db| desk::get::<Shelf>(&db, KEY))
+            .unwrap_or_default();
+        if !s.migrated {
+            let b = &mut s.books[0];
+            for (name, l) in &self.desk.layouts {
+                let mut name: String = name
+                    .trim()
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(48)
+                    .collect();
+                if !b.unique(Page::Browse, &name, None) {
+                    name = b.suggest(Page::Browse, "Layout")
+                }
+                b.custom.push(View {
+                    name,
+                    base: 0,
+                    options: serde_json::to_string(l).unwrap_or_default(),
+                });
+            }
+            s.migrated = true;
+        }
+        for i in 0..5 {
+            let p = [
+                Page::Browse,
+                Page::Develop,
+                Page::Deliver,
+                Page::Workflow,
+                Page::Develop,
+            ][i];
+            let b = &s.books[p as usize];
+            self.studio.views.active[i] = if b.default < b.count(p) { b.default } else { 0 };
+        }
+        self.studio.views.shelf = Some(Box::new(s));
+    }
+    pub(super) fn view_menu(&mut self, ui: &mut egui::Ui, p: Page) {
+        self.ensure_views();
+        let m = &mut self.studio.views;
+        let b = &mut m.shelf.as_mut().unwrap().books[p as usize];
+        let mut visible = !b.hidden;
+        if ui.checkbox(&mut visible, "Show view bar").changed() {
+            b.hidden = !visible;
+            m.persist()
+        }
+    }
+    pub(super) fn view_bar(&mut self, ctx: &egui::Context, p: Page, child: bool) {
+        self.ensure_views();
+        let slot = if child { 4 } else { p as usize };
+        let m = &mut self.studio.views;
+        let b = &m.shelf.as_ref().unwrap().books[p as usize];
+        let i = m.active[slot];
+        let mut action = None;
+        if !b.hidden {
+            egui::TopBottomPanel::top(egui::Id::new(("module-views", slot)))
+                .frame(
+                    egui::Frame::NONE
+                        .fill(raised())
+                        .inner_margin(egui::Margin::symmetric(10, 3)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        ui.weak("View");
+                        if ui
+                            .button("+")
+                            .on_hover_text("Create a named view from the current layout")
+                            .clicked()
+                        {
+                            action = Some(Action::Edit(i, true))
+                        }
+                        ui.menu_button("Views ▾", |ui| {
+                            choices(ui, p, b, i, &mut action);
+                            ui.separator();
+                            ui.menu_button("All views", |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(280.)
+                                    .show(ui, |ui| {
+                                        for j in 0..b.count(p) {
+                                            if ui.selectable_label(i == j, b.name(p, j)).clicked() {
+                                                action = Some(Action::Use(j));
+                                                ui.close_menu();
+                                            }
+                                        }
+                                    });
+                            });
+                            if ui.button("Import view…").clicked() {
+                                action = Some(Action::Import);
+                                ui.close_menu();
+                            }
+                            if ui.button("Hide view bar").clicked() {
+                                action = Some(Action::Hide);
+                                ui.close_menu();
+                            }
+                        });
+                        ui.separator();
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("pinned", slot))
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for j in 0..b.count(p) {
+                                        if j != i && b.unpinned.contains(&j) {
+                                            continue;
+                                        }
+                                        let r = ui.selectable_label(i == j, b.name(p, j));
+                                        if j == i && !m.applied[slot] {
+                                            r.scroll_to_me(None);
+                                        }
+                                        if r.clicked() {
+                                            action = Some(Action::Use(j));
+                                        }
+                                        r.context_menu(|ui| choices(ui, p, b, j, &mut action));
+                                    }
+                                });
+                            });
+                    });
+                });
+        }
+        if let Some(a) = action {
+            self.view_action(p, slot, a)
+        }
+        self.edit_view(ctx, p, slot);
+        let m = &mut self.studio.views;
+        if !m.notice.is_empty() {
+            egui::TopBottomPanel::top(egui::Id::new(("view-notice", slot))).show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(&m.notice);
+                    if ui.small_button("Dismiss").clicked() {
+                        m.notice.clear()
+                    }
+                });
+            });
+        }
+        if m.applied[slot] {
+            return;
+        }
+        let active = m.active[slot];
+        let v = m.shelf.as_ref().unwrap().books[p as usize].view(p, active);
+        m.applied[slot] = true;
+        if !p.valid(&v) {
+            m.notice = "This view is incompatible. Choose another view.".into();
+            return;
+        }
+        match p {
+            Page::Browse => {
+                if let Ok(layout) = serde_json::from_str::<desk::Layout>(&v.options) {
+                    self.load_layout(layout)
+                } else if v.base == 8 {
+                    if !self.desk.compare.active() {
+                        self.toggle_compare(ctx)
+                    }
+                } else if v.base == 9 {
+                    self.desk.compare = Default::default();
+                    self.nav.focus = true;
+                    self.desk.film = false
+                } else if v.base != 0 || self.studio.explicit_browse {
+                    self.standard_workspace(desk::Workspace::ORDER[v.base])
+                }
+                self.studio.explicit_browse = false;
+            }
+            Page::Develop => camera::views::apply(ctx, v.base, &v.options),
+            Page::Deliver => deliver::views::apply(&mut self.delivery, v.base, &v.options),
+            Page::Workflow => {
+                output::views::apply(&mut self.desk.export_dialog, v.base, &v.options)
+            }
+        }
+        ctx.request_repaint();
+    }
+    fn view_action(&mut self, p: Page, slot: usize, a: Action) {
+        let m = &mut self.studio.views;
+        let b = &mut m.shelf.as_mut().unwrap().books[p as usize];
+        match a {
+            Action::Use(i) => {
+                m.active[slot] = i;
+                m.applied[slot] = false;
+                self.studio.explicit_browse = p == Page::Browse;
+                return;
+            }
+            Action::Edit(i, _) | Action::Delete(i) => {
+                let mut view = b.view(p, i);
+                let copy = matches!(a, Action::Edit(_, true));
+                if copy {
+                    view.name = b.suggest(p, &view.name)
+                }
+                let capture = p == Page::Browse && i == m.active[slot] && copy;
+                m.edit = Some(Box::new(Edit {
+                    slot,
+                    original: (!copy).then_some(i),
+                    view,
+                    delete: matches!(a, Action::Delete(_)),
+                    focus: true,
+                }));
+                if capture {
+                    let l = self.layout();
+                    self.studio.views.edit.as_mut().unwrap().view.options =
+                        serde_json::to_string(&l).unwrap_or_default();
+                }
+                return;
+            }
+            Action::Default(i) => b.default = i,
+            Action::Pin(i) => {
+                if b.unpinned.contains(&i) {
+                    b.unpinned.retain(|x| *x != i)
+                } else {
+                    b.unpinned.push(i)
+                }
+            }
+            Action::Hide => b.hidden = true,
+            Action::Reset(i) => {
+                m.active[slot] = b.view(p, i).base;
+                m.applied[slot] = false;
+                self.studio.explicit_browse = p == Page::Browse;
+                return;
+            }
+            Action::Import => {
+                let Some(file) = rfd::FileDialog::new()
+                    .add_filter("FastBridge view", &["json"])
+                    .pick_file()
+                else {
+                    return;
+                };
+                let result = (|| -> Result<View, String> {
+                    if std::fs::metadata(&file).map_err(|e| e.to_string())?.len() > 262144 {
+                        return Err("View file is too large".into());
+                    }
+                    let v = serde_json::from_slice::<Portable>(
+                        &std::fs::read(file).map_err(|e| e.to_string())?,
+                    )
+                    .map_err(|_| "Invalid FastBridge view")?;
+                    v.unpack(p)
+                })();
+                match result {
+                    Ok(mut view) => {
+                        if !b.unique(p, &view.name, None) {
+                            view.name = b.suggest(p, &view.name)
+                        }
+                        m.edit = Some(Box::new(Edit {
+                            slot,
+                            view,
+                            original: None,
+                            delete: false,
+                            focus: true,
+                        }));
+                    }
+                    Err(e) => m.notice = e,
+                }
+                return;
+            }
+            Action::Export(i) => {
+                let view = b.view(p, i);
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("FastBridge view", &["json"])
+                    .set_file_name("FastBridge-view.json")
+                    .save_file()
+                {
+                    let export = Portable {
+                        module: p.title().into(),
+                        method: p.names()[view.base].into(),
+                        view,
+                    };
+                    let result = serde_json::to_vec_pretty(&export)
+                        .map_err(|e| e.to_string())
+                        .and_then(|data| std::fs::write(file, data).map_err(|e| e.to_string()));
+                    m.notice = result.err().unwrap_or_else(|| "View exported".into());
+                }
+                return;
+            }
+        }
+        m.persist();
+    }
+    fn edit_view(&mut self, ctx: &egui::Context, p: Page, slot: usize) {
+        let m = &mut self.studio.views;
+        if m.edit.as_ref().is_none_or(|e| e.slot != slot) {
+            return;
+        }
+        let mut edit = m.edit.take().unwrap();
+        let b = &mut m.shelf.as_mut().unwrap().books[p as usize];
+        let mut save = false;
+        let mut cancel = false;
+        let response = egui::Modal::new(egui::Id::new(("custom-view", slot))).show(ctx, |ui| {
+            ui.set_width((ctx.screen_rect().width() - 60.).clamp(240., 430.));
+            if edit.delete {
+                ui.heading(format!("Delete “{}”?", edit.view.name));
+                ui.label("Photographs and edits will be kept.");
+            } else {
+                ui.heading(format!("{} view", p.title()));
+                ui.label(format!("Based on {}", p.names()[edit.view.base]));
+                let name = ui.text_edit_singleline(&mut edit.view.name);
+                if std::mem::take(&mut edit.focus) {
+                    name.request_focus()
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.screen_rect().height() - 240.).max(95.))
+                    .show(ui, |ui| {
+                        let v = &mut edit.view;
+                        match p {
+                            Page::Browse => Browser::view_options(ui, &mut v.options),
+                            Page::Develop => camera::views::configure(ui, v.base, &mut v.options),
+                            Page::Deliver => deliver::views::configure(ui, v.base, &mut v.options),
+                            Page::Workflow => output::views::configure(ui, v.base, &mut v.options),
+                        }
+                    });
+            }
+            let ok = edit.delete || b.unique(p, edit.view.name.trim(), edit.original);
+            if !ok {
+                ui.colored_label(
+                    egui::Color32::LIGHT_RED,
+                    "Choose a unique name up to 48 characters.",
+                );
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                save = ui
+                    .add_enabled(
+                        ok,
+                        egui::Button::new(if edit.delete {
+                            "Delete view"
+                        } else {
+                            "Save and use"
+                        }),
+                    )
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if save {
+            edit.view.name = edit.view.name.trim().into();
+            if edit.delete {
+                let i = edit.original.unwrap();
+                b.remove(p, i);
+                for pos in [slot, if slot == 4 { 1 } else { 4 }] {
+                    if pos != slot && p != Page::Develop {
+                        continue;
+                    }
+                    if m.active[pos] == i {
+                        m.applied[pos] = false
+                    }
+                    m.active[pos] = after_delete(m.active[pos], i);
+                }
+            } else {
+                if !p.valid(&edit.view) {
+                    m.notice = "Check the settings for this view.".into();
+                    m.edit = Some(edit);
+                    return;
+                }
+                let index = edit.original.unwrap_or_else(|| b.count(p));
+                if edit.original.is_some() {
+                    b.custom[index - p.names().len()] = edit.view;
+                } else {
+                    b.custom.push(edit.view);
+                }
+                m.active[slot] = index;
+                m.applied[slot] = false;
+            }
+            m.persist();
+            ctx.request_repaint();
+        } else if !cancel && !response.should_close() {
+            m.edit = Some(edit)
+        }
+    }
+}
+impl Manager {
+    fn persist(&mut self) {
+        if let Err(e) = desk::db().and_then(|db| desk::put(&db, KEY, &self.shelf)) {
+            self.notice = format!("View settings could not be saved: {e}")
+        }
+    }
+    pub(super) fn entering(&mut self, p: Page) {
+        self.applied[p as usize] = false
+    }
+    pub(super) fn detach(&mut self) {
+        self.active[4] = self.active[1];
+        self.applied[4] = false
+    }
+    pub(super) fn dock(&mut self) {
+        self.active[1] = self.active[4];
+        self.applied[1] = false
+    }
+    pub(super) fn editing(&self, child: bool) -> bool {
+        self.edit.as_ref().is_some_and(|e| (e.slot == 4) == child)
+    }
+}
+#[test]
+fn view_names_and_deletion_keep_defaults() {
+    let mut b = Library::default();
+    let p = Page::Browse;
+    for name in ["My Studio", "Travel"] {
+        b.custom.push(View {
+            name: name.into(),
+            base: 0,
+            options: String::new(),
+        })
+    }
+    assert!(!b.unique(p, "travel", None));
+    assert!(!b.unique(p, "Essentials", None));
+    assert!(b.unique(p, "Travel", Some(b.count(p) - 1)));
+    b.default = b.count(p) - 1;
+    b.unpinned.push(b.default);
+    b.remove(p, p.names().len());
+    assert_eq!(b.name(p, b.default), "Travel");
+    assert_eq!(b.unpinned, vec![b.default]);
+    b.remove(p, p.names().len());
+    assert_eq!(b.default, 0);
+    assert!(b.unpinned.is_empty());
+}
+#[test]
+fn incompatible_views_do_not_apply() {
+    let p = Page::Browse;
+    for (module, method, base) in [
+        ("Deliver", "Essentials", 0),
+        ("Browse", "Missing", 0),
+        ("Browse", "Essentials", usize::MAX),
+    ] {
+        let file = Portable {
+            module: module.into(),
+            method: method.into(),
+            view: View {
+                name: "test".into(),
+                base,
+                options: String::new(),
+            },
+        };
+        assert!(file.unpack(p).is_err());
+    }
+}

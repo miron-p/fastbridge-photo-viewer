@@ -82,19 +82,19 @@ impl Tour {
                 (
                     "Windows",
                     "Use a second screen",
-                    "The Windows menu lets you keep Browse visible while you edit. Move the detached editor to another display.",
+                    "The Window menu lets you keep Browse visible while you edit. Move the detached editor to another display.",
                 ),
             ],
             Self::Changes => &[
                 (
                     "Browse",
-                    "Four workspaces",
+                    "Four modules",
                     "Browse folders, Develop an edit, Deliver a proof or automate exports in Workflow. The tabs share your selection.",
                 ),
                 (
                     "Windows",
                     "Edit on another screen",
-                    "Detach Develop or open a clean live preview from Windows. Closing a detached editor keeps the browser available.",
+                    "Detach Develop or open a clean live preview from Window. Closing a detached editor keeps the browser available.",
                 ),
                 (
                     "Develop",
@@ -167,7 +167,7 @@ impl Tour {
                 (
                     "Windows",
                     "Detach the editor",
-                    "Choose Windows and detach Develop. Move the editor to the other screen while Browse stays open.",
+                    "Choose Window → Develop in New Window. Move the editor to the other screen while Browse stays open.",
                 ),
                 (
                     "Windows",
@@ -591,7 +591,7 @@ fn draw(ctx: &Context, s: &mut State) {
                 });
                 if c.invitation {
                     ui.label(match c.tour {
-                        Tour::Welcome => "Take a quick tour of the four workspaces.",
+                        Tour::Welcome => "Take a quick tour of the four modules.",
                         Tour::Changes => "See the changes in this version.",
                         _ => title,
                     });

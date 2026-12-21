@@ -22,7 +22,7 @@ const KEYS: [Key; 9] = [
     Key::F12,
 ];
 const BROWSER: [&str; 9] = [
-    "Camera Raw",
+    "Develop",
     "Export",
     "New tab",
     "Review",
@@ -53,7 +53,7 @@ impl Keys {
         ui.small("Assign one additional key per command. Assigning a used key moves it. Standard shortcuts stay available.");
         for (title, names, map) in [
             ("Browser", BROWSER, &mut self.browser),
-            ("Camera Raw", EDITOR, &mut self.editor),
+            ("Develop", EDITOR, &mut self.editor),
         ] {
             ui.collapsing(title, |ui| {
                 for (i, name) in names.iter().enumerate() {
@@ -274,7 +274,7 @@ impl Bindings {
         ui.horizontal(|ui| {
             let scope = self.editor;
             ui.selectable_value(&mut self.editor, false, "Browser");
-            ui.selectable_value(&mut self.editor, true, "Camera Raw");
+            ui.selectable_value(&mut self.editor, true, "Develop");
             if self.editor != scope {
                 self.capture = 0;
                 self.source = None;

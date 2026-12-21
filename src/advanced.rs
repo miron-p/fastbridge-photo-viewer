@@ -6,6 +6,7 @@ mod groups;
 mod groups_ui;
 mod local;
 mod picker;
+mod point_color;
 mod point_curve;
 mod portrait;
 mod thumbnails;
@@ -39,6 +40,8 @@ pub struct Advanced {
     #[serde(skip_serializing_if = "point_curve::Inputs::untouched")]
     curve_inputs: point_curve::Inputs,
     mixer: [[i8; 3]; 8],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    point_color: Option<point_color::PointColor>,
     grade: [[i16; 2]; 3],
     global: [i16; 2],
     lightness: [i8; 4],
@@ -196,7 +199,8 @@ pub fn neutral(a: &Advanced) -> bool {
     *a == Advanced::default()
 }
 pub fn valid(a: &Advanced) -> bool {
-    a.curve_inputs.valid()
+    a.point_color.is_none_or(|p| p.valid())
+        && a.curve_inputs.valid()
         && a.curves.iter().all(|c| {
             c.iter()
                 .enumerate()
@@ -572,6 +576,10 @@ pub fn apply_source(
         vec![]
     };
     let mixed = a.mixer != [[0; 3]; 8];
+    let point = a
+        .point_color
+        .filter(|p| p.active())
+        .map(|p| (p, p.center()));
     let active = |m: &Mask| {
         m.operation == 0
             && !m.hidden
@@ -600,7 +608,14 @@ pub fn apply_source(
     } else {
         Vec::new()
     };
-    if !a.finish.active() && !curves && !mixed && !grade && haze == 0. && masks.is_empty() {
+    if !a.finish.active()
+        && !curves
+        && !mixed
+        && point.is_none()
+        && !grade
+        && haze == 0.
+        && masks.is_empty()
+    {
         return;
     }
     let fields: Vec<_> = masks
@@ -638,6 +653,9 @@ pub fn apply_source(
                 });
                 if mixed {
                     c = mixer(c, &a.mixer)
+                }
+                if let Some((point, center)) = point {
+                    c = point.apply(c, center);
                 }
                 if grade {
                     let y = luma(c);
@@ -814,6 +832,7 @@ pub struct Controls {
     pub(crate) sensitivity: u8,
     target_axis: usize,
     per_colour: bool,
+    point_mode: bool,
     all_axes: bool,
     single_wheel: bool,
     split: bool,
@@ -1435,6 +1454,57 @@ fn split_tone(ui: &mut Ui, a: &mut Advanced) {
         }
     });
 }
+// A reversible local editing session. Do not copy masks for a correction or
+// restore unrelated global edits made while a local tool was selected.
+pub(crate) struct LocalSnapshot {
+    pub(crate) section: usize,
+    data: Box<Advanced>,
+}
+impl LocalSnapshot {
+    pub(crate) fn new(section: usize, source: &Advanced) -> Self {
+        let mut data = Box::<Advanced>::default();
+        Self::copy(&mut data, source, section);
+        Self { section, data }
+    }
+    pub(crate) fn restore(self, target: &mut Advanced) {
+        Self::copy(target, &self.data, self.section)
+    }
+    fn copy(target: &mut Advanced, source: &Advanced, section: usize) {
+        match section {
+            4 => {
+                target.groups = source.groups.clone();
+                target.masks = source.masks;
+                target.more = source.more.clone();
+                target.depth = source.depth.clone();
+            }
+            5 => {
+                target.spots = source.spots;
+                target.finish.hue = source.finish.hue;
+                target.finish.amount = source.finish.amount;
+                target.finish.width = source.finish.width;
+            }
+            _ => {}
+        }
+    }
+}
+#[test]
+fn cancel_one_local_scope_preserves_other_changes() {
+    let mut a = Advanced::default();
+    let masks = LocalSnapshot::new(4, &a);
+    a.masks[0].locked = true;
+    a.finish.amount = 25;
+    a.effects[0] = 10;
+    masks.restore(&mut a);
+    assert_eq!(a.masks, Advanced::default().masks);
+    assert_eq!(a.finish.amount, 25);
+    let repairs = LocalSnapshot::new(5, &a);
+    a.finish.amount = 35;
+    a.masks[0].locked = true;
+    repairs.restore(&mut a);
+    assert_eq!(a.finish.amount, 25);
+    assert_eq!(a.effects[0], 10);
+    assert!(a.masks[0].locked);
+}
 pub fn modified(a: &Advanced, i: usize) -> bool {
     let mut clean = a.clone();
     reset(&mut clean, i);
@@ -1447,7 +1517,10 @@ pub fn reset(a: &mut Advanced, i: usize) {
             a.curves = Default::default();
             a.curve_inputs = Default::default();
         }
-        1 => a.mixer = Default::default(),
+        1 => {
+            a.mixer = Default::default();
+            a.point_color = None;
+        }
         2 => {
             a.grade = Default::default();
             a.global = [0; 2];
@@ -1522,10 +1595,25 @@ pub fn ui(
             const AXES: [&str; 3] = ["Hue", "Saturation", "Luminance"];
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.;
-                ui.selectable_value(&mut s.per_colour, false, "HSL");
-                ui.selectable_value(&mut s.per_colour, true, "Color");
-                ui.toggle_value(&mut s.drawing, "Target on photo");
+                for (i, label) in ["HSL", "Color", "Point Color"].iter().enumerate() {
+                    let active = if s.point_mode {
+                        2
+                    } else {
+                        usize::from(s.per_colour)
+                    };
+                    if ui.selectable_label(active == i, *label).clicked() {
+                        s.point_mode = i == 2;
+                        s.per_colour = i == 1;
+                        s.drawing = s.point_mode && a.point_color.is_none();
+                        s.target_start = None;
+                    }
+                }
             });
+            if s.point_mode {
+                point_color::ui(ui, s, a);
+                return;
+            }
+            ui.toggle_value(&mut s.drawing, "Target on photo");
             if !s.per_colour || s.drawing {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
@@ -1603,7 +1691,7 @@ pub fn ui(
                 }
             }
             if ui.button("Reset mixer").clicked() {
-                a.mixer = Default::default();
+                reset(a, 1);
             }
         }
         2 => {
@@ -2152,7 +2240,21 @@ pub fn canvas(
                 Some([px.x as u32, px.y as u32, 1, 1]),
             );
             let c = sample[(0, 0)].0.map(|v| v as f32 / 65535.);
-            if s.section == 1 {
+            if s.section == 1 && s.point_mode {
+                let a = &mut r.advanced;
+                let master = point_curve::Spline::new(&a.curve_inputs.0[0], &a.curves[0]);
+                let mut color = std::array::from_fn(|i| {
+                    point_curve::Spline::new(&a.curve_inputs.0[i + 1], &a.curves[i + 1])
+                        .sample(master.sample(c[i]))
+                });
+                if a.mixer != [[0; 3]; 8] {
+                    color = mixer(color, &a.mixer);
+                }
+                if hsl(color)[1] > 0.015 {
+                    a.point_color = Some(point_color::PointColor::from_rgb(color));
+                    s.stop();
+                }
+            } else if s.section == 1 {
                 let [h, sat, _] = hsl(c);
                 if sat > 0.015 {
                     s.color = nearest_color(h);
@@ -2827,6 +2929,7 @@ mod tests {
         // Each added vertex needs two coordinates and one signed stroke marker.
         let extra = 4 * ((brush::VERTICES - 14) * 4 + brush::VERTICES + 6 + brush::CAPACITY * 2)
             + std::mem::size_of::<point_curve::Inputs>()
+            + std::mem::size_of::<Option<point_color::PointColor>>()
             + 2 * (412 + brush::CAPACITY * 2) // inlined legacy masks include per-stroke styles
             + 6 * 50
             + 6 * std::mem::size_of::<Option<[[u16; 2]; 12]>>();
@@ -3112,7 +3215,8 @@ impl Advanced {
             self.curve_inputs = src.curve_inputs;
         }
         if p[5] {
-            self.mixer = src.mixer
+            self.mixer = src.mixer;
+            self.point_color = src.point_color;
         }
         if p[6] {
             self.grade = src.grade;

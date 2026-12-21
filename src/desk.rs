@@ -34,7 +34,7 @@ pub fn put(c: &Connection, k: &str, v: &impl Serialize) -> Result<(), String> {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
-struct Layout {
+pub(crate) struct Layout {
     preset: Workspace,
     captions: Captions,
     details: bool,
@@ -258,8 +258,7 @@ pub struct Desk {
     pub expanded: HashSet<PathBuf>,
     tabs: Vec<Tab>,
     tab: usize,
-    layouts: Vec<(String, Layout)>,
-    layout_name: String,
+    pub(crate) layouts: Vec<(String, Layout)>,
     current: usize,
     pub compare: compare::Comparison,
     pub rename: rename::Dialog,
@@ -450,7 +449,7 @@ impl Browser {
             self.desk.message = e;
         }
     }
-    fn layout(&self) -> Layout {
+    pub(crate) fn layout(&self) -> Layout {
         Layout {
             dock: self.dock.clone(),
             preset: self.desk.preset,
@@ -462,7 +461,7 @@ impl Browser {
             film: self.desk.film,
         }
     }
-    fn load_layout(&mut self, l: Layout) {
+    pub(crate) fn load_layout(&mut self, l: Layout) {
         self.desk.maximized = None;
         self.dock = l.dock;
         self.desk.preset = l.preset;
@@ -638,11 +637,23 @@ impl Browser {
         self.load_layout(t.layout);
         self.desk.restore = Some(t.scroll);
     }
-    fn standard_workspace(&mut self, preset: Workspace) {
+    pub(crate) fn standard_workspace(&mut self, preset: Workspace) {
         let mut layout = preset.layout();
         layout.captions = self.desk.captions.clone();
         layout.edge = self.nav.edge;
         self.load_layout(layout);
+    }
+    pub(crate) fn view_options(ui: &mut Ui, options: &mut String) {
+        let mut layout = serde_json::from_str::<Layout>(options).unwrap_or_default();
+        ui.label("The current panel arrangement is included.");
+        ui.checkbox(&mut layout.details, "Show details");
+        ui.checkbox(&mut layout.hidden, "Hide side panels");
+        ui.checkbox(&mut layout.focus, "Large preview");
+        ui.add_enabled_ui(layout.focus, |ui| {
+            ui.checkbox(&mut layout.film, "Show filmstrip");
+        });
+        ui.add(egui::Slider::new(&mut layout.edge, 130.0..=300.0).text("Thumbnail size"));
+        *options = serde_json::to_string(&layout).unwrap_or_default();
     }
     fn standard_workspaces(&mut self, ui: &mut Ui) {
         for (i, preset) in Workspace::ORDER.into_iter().enumerate() {
@@ -757,7 +768,20 @@ impl Browser {
         if self.desk.popup.is_open() || ctx.wants_keyboard_input() {
             return;
         }
-        let m = ctx.input(|i| i.modifiers);
+        let m = ctx.input(|i| {
+            i.events
+                .iter()
+                .find_map(|e| match e {
+                    egui::Event::Key {
+                        key: Key::A,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } => Some(*modifiers),
+                    _ => None,
+                })
+                .unwrap_or(i.modifiers)
+        });
         let key = |k| ctx.input(|i| i.key_pressed(k));
         if let Some(action) = self.desk.keys.bridge_action(ctx) {
             use hotkeys::BridgeAction::*;
@@ -815,6 +839,10 @@ impl Browser {
             return;
         }
         let len = self.desk.tabs.len();
+        if !m.command && !m.shift && key(Key::D) {
+            self.raw_editor(ctx);
+            return;
+        }
         if m.command && key(Key::S) {
             self.start_output();
             return;
@@ -855,7 +883,7 @@ impl Browser {
         } else if m.command && key(Key::R) {
             self.raw_editor(ctx);
         } else if m.command && key(Key::B) {
-            if self.desk.keys.bridge() && self.desk.multi.len()>=2 {
+            if self.desk.keys.bridge() && self.desk.multi.len() >= 2 {
                 self.begin_survey(ctx);
             } else {
                 self.nav.focus = true;
@@ -932,7 +960,7 @@ impl Browser {
                             self.pick_folder();
                         }
                         ui.menu_button("Recent Folders", |ui| self.recent_menu(ui));
-                        if command(ui, "Open in Camera Raw…", "Ctrl+R") {
+                        if command(ui, "Develop", "Ctrl+R") {
                             self.raw_editor(ctx);
                         }
                         if command(
@@ -1020,6 +1048,7 @@ impl Browser {
                         }
                     });
                     ui.menu_button("View", |ui| {
+                        self.browse_view_menu(ui);
                         if command(ui, "Slideshow", "Ctrl+L") {
                             self.start_slides(ctx);
                         }
@@ -1216,18 +1245,20 @@ impl Browser {
                         if command(ui, "Batch Rename…", "Ctrl+Shift+R") {
                             self.start_rename();
                         }
-                        if command(ui, "Open in Camera Raw…", "Ctrl+R") {
+                        if command(ui, "Develop", "Ctrl+R") {
                             self.raw_editor(ctx);
                         }
                     });
-                    ui.menu_button("Window", |ui| {
+                    let window = ui.menu_button("Window", |ui| {
+                        self.studio_menu(ui);
                         ui.checkbox(&mut self.extra.second, "Second Content panel");
                         ui.checkbox(&mut self.extra.detached, "Separate Preview window");
                         ui.separator();
-                        ui.menu_button("Workspace", |ui| self.standard_workspaces(ui));
+                        ui.menu_button("Browse views", |ui| self.standard_workspaces(ui));
                         ui.separator();
                         self.window_menu(ui);
                     });
+                    guidance::anchor(ctx, "Windows", window.response.rect);
                     ui.menu_button("Help", |ui| {
                         guidance::help(ui);
                         if command(ui, "Keyboard Shortcuts", "F1") {
@@ -1335,39 +1366,6 @@ impl Browser {
                     self.tab(self.desk.tabs.len(), false);
                 }
                 ui.separator();
-                for preset in [
-                    Workspace::Essentials,
-                    Workspace::Filmstrip,
-                    Workspace::Metadata,
-                    Workspace::Keywords,
-                ] {
-                    let active = if self.nav.focus {
-                        preset == Workspace::Filmstrip && self.desk.film
-                    } else {
-                        !self.desk.hidden && self.desk.preset == preset
-                    };
-                    if ui.selectable_label(active, preset.title()).clicked() {
-                        self.standard_workspace(preset);
-                    }
-                }
-                if ui
-                    .selectable_label(self.desk.compare.active(), "Compare")
-                    .on_hover_text("Pin A and browse B")
-                    .clicked()
-                {
-                    self.toggle_compare(ctx);
-                }
-                if ui
-                    .selectable_label(self.desk.hidden, "Light Table")
-                    .clicked()
-                {
-                    if self.desk.hidden {
-                        self.desk.hidden = false;
-                    } else {
-                        self.nav.focus = false;
-                        self.desk.hidden = true;
-                    }
-                }
                 if self.desk.multi.len() > 1
                     && ui
                         .button(format!("Stack {} photos", self.desk.multi.len()))
@@ -1375,47 +1373,6 @@ impl Browser {
                         .clicked()
                 {
                     self.stack(false);
-                }
-                ui.menu_button("Workspace", |ui| {
-                    self.standard_workspaces(ui);
-                    ui.separator();
-                    for i in 0..self.desk.layouts.len() {
-                        if ui.button(&self.desk.layouts[i].0).clicked() {
-                            self.workspace(i);
-                            ui.close_menu();
-                        }
-                    }
-                    ui.separator();
-                    ui.label("Save current view as");
-                    ui.text_edit_singleline(&mut self.desk.layout_name);
-                    if ui.button("Save / replace").clicked()
-                        && !self.desk.layout_name.trim().is_empty()
-                    {
-                        let n = self.desk.layout_name.trim().to_owned();
-                        self.desk.layouts.retain(|(k, _)| *k != n);
-                        let l = self.layout();
-                        self.desk.layouts.push((n, l));
-                        self.desk.current = self.desk.layouts.len() - 1;
-                        if let Err(e) = db().and_then(|c| put(&c, "layouts", &self.desk.layouts)) {
-                            self.desk.message = e;
-                        }
-                        ui.close_menu();
-                    }
-                });
-
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        self.paths.get(self.selected).is_some(),
-                        egui::Button::new(Text::new("Camera Raw…").strong().color(accent())),
-                    )
-                    .on_hover_text(format!(
-                        "Open in Camera Raw   {}",
-                        crate::hotkeys::hint(ui.ctx(), false, "Ctrl+R")
-                    ))
-                    .clicked()
-                {
-                    self.raw_editor(ctx);
                 }
                 if !self.desk.multi.is_empty() {
                     ui.colored_label(accent(), format!("{} selected", self.desk.multi.len()));
@@ -1555,7 +1512,7 @@ const KEYS: &[(&str, &str)] = &[
     ("Ctrl+Alt+A", "Clear filters"),
     ("Ctrl+G / Ctrl+Shift+G", "Stack / unstack"),
     ("Alt+click photo", "Select stack members"),
-    ("Ctrl+R", "Open selected image in Camera Raw"),
+    ("D / Ctrl+R", "Develop selected photos"),
     ("Ctrl+S", "Export selected photos"),
     ("Shift+F10 / right-click", "Image actions"),
     ("Ctrl+O / Ctrl+F", "Open folder / search this folder"),
@@ -1639,7 +1596,7 @@ impl Browser {
                         "Performance",
                         "Metadata",
                         "Shortcuts",
-                        "Camera Raw",
+                        "Develop",
                         "Thumbnails",
                         "Export",
                         "Import",
@@ -1678,7 +1635,7 @@ impl Browser {
                         ) {
                             ui.heading("Photo stacks");
                             ui.checkbox(&mut p.pairs, "Stack matching RAW + JPEG files");
-                            ui.label("Match one RAW and one JPEG with the same name in the same folder. Preview the JPEG until the RAW is edited. Open the RAW in Camera Raw or your external editor. Expand to work on either file.");
+                            ui.label("Match one RAW and one JPEG with the same name in the same folder. Preview the JPEG until the RAW is edited. Open the RAW in Develop or your external editor. Expand to work on either file.");
                             ui.separator();
                             crate::external::settings(ui, &mut p.external);
                             ui.separator();
@@ -1836,7 +1793,7 @@ impl Browser {
                             4,
                             "camera raw develop editor gpu acceleration clipping shadow highlight adaptive preview resolution quality slider focus peaking sensitivity pen pressure brush jpeg heic avif tiff loupe alt option whites blacks shadows highlights clipping optics geometry grid detail sharpening noise reduction lens correction",
                         ) {
-                            ui.heading("Camera Raw");
+                            ui.heading("Develop");
                             ui.small(
                                 "Defaults for newly opened photos, including JPEG, HEIF and TIFF.",
                             );
@@ -1904,7 +1861,7 @@ impl Browser {
                             "export presets jpeg webp png tiff quality resize folder suffix copy",
                         ) {
                             ui.heading("Export");
-                            ui.small("Defaults for new exports from the browser and Camera Raw.");
+                            ui.small("Defaults for new exports from the browser and Develop.");
                             p.output_defaults.ui(ui);
                         }
                         if self.desk.section == 3 || !q.is_empty() {
@@ -2087,7 +2044,7 @@ fn command(ui: &mut Ui, title: &str, key: &str) -> bool {
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-enum Workspace {
+pub(crate) enum Workspace {
     #[default]
     Essentials,
     Filmstrip,
@@ -2099,7 +2056,7 @@ enum Workspace {
     LightTable,
 }
 impl Workspace {
-    const ORDER: [Self; 8] = [
+    pub(crate) const ORDER: [Self; 8] = [
         Self::Essentials,
         Self::Filmstrip,
         Self::Preview,

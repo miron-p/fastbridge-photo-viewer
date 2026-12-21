@@ -110,7 +110,10 @@ impl Workspace {
             done: 0,
             written: 0,
         });
-        let p = self.project.clone();
+        let mut p = self.project.clone();
+        if self.view.base == 6 && self.view.prefs.reuse {
+            p.edge = self.view.prefs.edge;
+        }
         let allowed: HashSet<_> = self
             .status
             .iter()

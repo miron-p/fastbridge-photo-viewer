@@ -9,11 +9,12 @@ pub(super) enum Group {
 }
 use Group::{Advanced, Basic};
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct Layout {
-    panels: [usize; 12],
-    tools: [usize; 12],
-    hidden: [bool; 12],
-    removed: [bool; 12],
+#[serde(deny_unknown_fields)]
+pub(super) struct Layout {
+    pub(super) panels: [usize; 12],
+    pub(super) tools: [usize; 12],
+    pub(super) hidden: [bool; 12],
+    pub(super) removed: [bool; 12],
 }
 impl Default for Layout {
     fn default() -> Self {
@@ -27,7 +28,7 @@ impl Default for Layout {
     }
 }
 impl Layout {
-    fn valid(&self) -> bool {
+    pub(super) fn valid(&self) -> bool {
         [self.panels, self.tools].into_iter().all(|mut a| {
             a.sort_unstable();
             a == std::array::from_fn(|i| i)
@@ -36,8 +37,8 @@ impl Layout {
 }
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Layouts {
-    current: Layout,
-    saved: std::collections::BTreeMap<String, Layout>,
+    pub(super) current: Layout,
+    pub(super) saved: std::collections::BTreeMap<String, Layout>,
     name: String,
     #[serde(skip)]
     loaded: bool,
@@ -67,7 +68,7 @@ impl Layouts {
     }
     fn menu(&mut self, ui: &mut Ui) {
         let mut persist = false;
-        ui.menu_button("Editor workspaces", |ui| {
+        ui.menu_button("Legacy panel layouts", |ui| {
             let mut del = None;
             for (name, l) in &self.saved {
                 ui.horizontal(|ui| {
@@ -170,7 +171,7 @@ fn bad_orders_rejected() {
     l.current.panels[1] = 100;
     assert!(!l.current.valid());
 }
-const GROUPS: [(Group, &str); 12] = [
+pub(super) const GROUPS: [(Group, &str); 12] = [
     (Basic(0), "Light"),
     (Basic(1), "Color"),
     (Advanced(3), "Effects"),
@@ -190,7 +191,7 @@ const TERMS: [&str; 12] = [
     "color colour saturation vibrance temperature tint white balance wb kelvin",
     "effects grain texture clarity dehaze vignette",
     "curve curves tone rgb red green blue points",
-    "color colour mixer hsl hue saturation luminance",
+    "color colour mixer hsl hue saturation luminance point color colour sample swatch",
     "color colour grading shadows midtones highlights wheels",
     "split toning balance hue",
     "detail sharpening sharpness radius noise reduction chroma luminance denoise",
@@ -251,11 +252,23 @@ impl State {
             }
         }
     }
-    fn show_group(&mut self, group: Option<Group>) {
+    pub(super) fn show_group(&mut self, group: Option<Group>) {
         if let Some(global) = self.current_group()
             && self.local_section().is_none()
         {
             self.previous_global = Some(global);
+        }
+        if !self.view.solo {
+            if let Some(Basic(i)) = self.current_group()
+                && let Some(n) = GROUPS.iter().position(|(g, _)| *g == Basic(i))
+            {
+                self.view.expanded[n] = group.is_some();
+            }
+            if let Some(Basic(i)) = group
+                && let Some(n) = GROUPS.iter().position(|(g, _)| *g == Basic(i))
+            {
+                self.view.expanded[n] = true;
+            }
         }
         self.advanced_ui.stop();
         match group {
@@ -280,6 +293,7 @@ impl State {
         ui.checkbox(&mut self.compact, "Compact sliders")
             .on_hover_text("Short windows use compact sliders automatically");
         if ui.button("Collapse all").clicked() {
+            self.view.expanded.fill(false);
             self.show_group(None);
             ui.close_menu();
         }
@@ -399,12 +413,34 @@ impl develop::Editor {
                     });
             });
         }
+        if !self.state.changed_only
+            && self.state.search.is_empty()
+            && (self.state.view.changed_hidden(&self.recipe)
+                || GROUPS.iter().enumerate().any(|(i, &(group, _))| {
+                    self.state.layout.current.hidden[i]
+                        && self.state.current_group() != Some(group)
+                        && match group {
+                            Basic(id) => reset_group(self.recipe.clone(), id) != self.recipe,
+                            Advanced(id) => crate::advanced::modified(&self.recipe.advanced, id),
+                        }
+                }))
+            && ui
+                .button(Text::new("Show hidden adjustments").color(crate::accent()))
+                .clicked()
+        {
+            self.state.changed_only = true;
+        }
         let mut switch = None;
         let query = self.state.search.trim().to_lowercase();
         let mut visible = 0;
         for index in self.state.layout.current.panels {
             let (group, label) = GROUPS[index];
-            let open = self.state.current_group() == Some(group);
+            let active = self.state.current_group() == Some(group);
+            let open = active
+                || (!self.state.view.solo
+                    && self.state.view.expanded[index]
+                    && matches!(group, Basic(_))
+                    && !self.state.layout.current.hidden[index]);
             if !matches_tool(index, &query)
                 || (self.state.layout.current.hidden[index]
                     && !open
@@ -469,11 +505,15 @@ impl develop::Editor {
                 );
             }
             if header.clicked() {
-                switch = Some((!open).then_some(group));
+                if open && !active {
+                    self.state.view.expanded[index] = false;
+                } else {
+                    switch = Some((!open).then_some(group));
+                }
             }
             header.context_menu(|ui| self.state.panel_menu(ui));
             if open {
-                if std::mem::take(&mut self.state.jump) {
+                if active && std::mem::take(&mut self.state.jump) {
                     header.scroll_to_me(Some(Align::Min));
                 }
                 ui.push_id(label, |ui| match group {
@@ -541,7 +581,7 @@ impl develop::Editor {
         let height = ui.available_height();
         let short = height < 550. || (ui.spacing().interact_size.y >= 30. && height < 690.);
         // Keep the working scope and tool switcher independent of both scroll areas.
-        if height >= 225. {
+        if height >= 225. && self.state.view.histogram {
             self.clipping_buttons(ui);
         }
         let local = self.state.local_section();
@@ -600,7 +640,69 @@ impl develop::Editor {
                 self.state.activate_tool(id);
             }
         }
+        if self.state.picker {
+            let opts = self
+                .state
+                .precision
+                .get_or_insert_with(crate::precision::Options::load);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.;
+                ui.spacing_mut().button_padding.x = 3.;
+                ui.strong("WB");
+                egui::ComboBox::from_id_salt("picker patch")
+                    .width(59.)
+                    .selected_text(format!("{}×{}", opts.sample, opts.sample))
+                    .show_ui(ui, |ui| {
+                        for size in [1, 3, 5, 11] {
+                            ui.selectable_value(&mut opts.sample, size, format!("{size}×{size}"));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Average this many source pixels");
+                let mut dismiss = !opts.stay;
+                if ui
+                    .checkbox(&mut dismiss, "Auto dismiss")
+                    .on_hover_text("Leave the picker after a successful sample")
+                    .changed()
+                {
+                    opts.stay = !dismiss;
+                }
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Exit white balance picker · Esc")
+                    .clicked()
+                {
+                    self.state.picker = false;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                opts.menu(ui, &mut self.status);
+                if let Some([r, g, b]) = self.state.wb_hover {
+                    let pct = |v: u8| v as f32 * 100. / 255.;
+                    ui.small(format!(
+                        "R {:.1}  G {:.1}  B {:.1} %",
+                        pct(r),
+                        pct(g),
+                        pct(b)
+                    ));
+                } else {
+                    ui.small("Drag to sample · Release to apply");
+                }
+            });
+        }
         if let Some(section) = self.state.local_section() {
+            if ready
+                && self
+                    .state
+                    .local_snapshot
+                    .as_ref()
+                    .is_none_or(|s| s.section != section)
+            {
+                self.state.local_snapshot = Some(crate::advanced::LocalSnapshot::new(
+                    section,
+                    &self.recipe.advanced,
+                ));
+            }
             let scope = self.state.advanced_ui.scope(&self.recipe.advanced);
             ui.horizontal(|ui| {
                 if ui
@@ -614,11 +716,31 @@ impl develop::Editor {
                 {
                     self.state.jump = true;
                 }
+                if ui
+                    .small_button("Done")
+                    .on_hover_text("Keep local adjustments and return to global editing")
+                    .clicked()
+                {
+                    self.state.local_snapshot = None;
+                    self.state.activate_tool(9);
+                }
+                if ui
+                    .add_enabled(ready, egui::Button::new("Cancel").small())
+                    .on_hover_text("Revert this tool's edits since it opened")
+                    .clicked()
+                    && let Some(previous) = self.state.local_snapshot.take()
+                {
+                    previous.restore(&mut self.recipe.advanced);
+                    self.state.activate_tool(9);
+                }
                 ui.add(
                     egui::Label::new(Text::new(&scope).strong().color(crate::accent())).truncate(),
                 )
                 .on_hover_text(scope);
             });
+            if self.state.local_section().is_none() {
+                return;
+            }
             let mut list = egui::ScrollArea::vertical()
                 .id_salt(("local-adjustments", section))
                 .animated(false)
@@ -639,6 +761,15 @@ impl develop::Editor {
                 });
             });
             return;
+        }
+        self.state.local_snapshot = None;
+        if self.state.view.proof {
+            ui.horizontal_wrapped(|ui| {
+                if self.state.proof.ui(ui) {
+                    self.invalidate_display();
+                }
+                ui.small("Printer ICC · preview only");
+            });
         }
         if !short {
             self.edit_header(ui, ready, automatic);
@@ -726,7 +857,7 @@ impl develop::Editor {
             ui.add_enabled_ui(ready, |ui| self.recipe_menu(ui));
             self.state.quick.menu(ui);
             ui.selectable_value(&mut self.state.tab, 1, "Versions");
-            if self.state.proof.ui(ui) {
+            if !self.state.view.proof && self.state.proof.ui(ui) {
                 self.invalidate_display();
             }
             if self.sync_count > 0 {
@@ -751,25 +882,18 @@ impl develop::Editor {
                     });
             }
         });
-        if self.state.picker || self.state.ruler.active {
+        if self.state.ruler.active {
             let opts = self
                 .state
                 .precision
                 .get_or_insert_with(crate::precision::Options::load);
             ui.horizontal_wrapped(|ui| {
                 opts.menu(ui, &mut self.status);
-                if self.state.picker {
-                    ui.small(format!(
-                        "{}×{} neutral sample · Esc exits",
-                        opts.sample, opts.sample
-                    ));
+                ui.small(if opts.fine {
+                    "Drag endpoints · Enter applies"
                 } else {
-                    ui.small(if opts.fine {
-                        "Drag endpoints · Enter applies"
-                    } else {
-                        "Hold either point to magnify"
-                    });
-                }
+                    "Hold either point to magnify"
+                });
             });
         }
         if self.sync_count > 0 && self.sync.active() {

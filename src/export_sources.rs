@@ -126,57 +126,73 @@ impl Dialog {
         if self.queue.is_empty() {
             return;
         }
-        ui.collapsing("Manage waiting jobs", |ui| {
-            let mut action = None;
-            let len = self.queue.len();
-            egui::ScrollArea::vertical()
-                .id_salt("waiting-exports")
-                .max_height(90.)
-                .show(ui, |ui| {
-                    for (i, batch) in self.queue.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            if ui.add_enabled(i > 0, egui::Button::new("↑")).clicked() {
-                                action = Some((i, Some(i - 1)));
-                            }
-                            if ui
-                                .add_enabled(i + 1 < len, egui::Button::new("↓"))
-                                .clicked()
-                            {
-                                action = Some((i, Some(i + 1)));
-                            }
-                            if ui.small_button("Remove").clicked() {
-                                action = Some((i, None));
-                            }
-                            let source = &batch.files[0];
-                            ui.add(
-                                egui::Label::new(format!(
-                                    "{} • {} photos • {} → {}",
-                                    batch.prefs.format.title(),
-                                    batch.files.len(),
-                                    name(source),
-                                    batch.folder.display()
-                                ))
-                                .truncate(),
-                            )
-                            .on_hover_text(format!(
-                                "{}\n{}\n{}",
-                                source.display(),
-                                batch.prefs.summary(),
-                                batch.folder.display()
-                            ));
-                        });
+        let queue_view = self.view.base == 3;
+        egui::CollapsingHeader::new("Manage waiting jobs")
+            .id_salt(("waiting", queue_view))
+            .default_open(queue_view)
+            .show(ui, |ui| {
+                let mut action = None;
+                let len = self.queue.len();
+                egui::ScrollArea::vertical()
+                    .id_salt("waiting-exports")
+                    .max_height(if queue_view {
+                        (ui.available_height() * 0.65).max(90.)
+                    } else {
+                        90.
+                    })
+                    .show(ui, |ui| {
+                        for (i, batch) in self.queue.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                if ui.add_enabled(i > 0, egui::Button::new("Up")).clicked() {
+                                    action = Some((i, Some(i - 1)));
+                                }
+                                if ui
+                                    .add_enabled(i + 1 < len, egui::Button::new("Down"))
+                                    .clicked()
+                                {
+                                    action = Some((i, Some(i + 1)));
+                                }
+                                if ui.small_button("Remove").clicked() {
+                                    action = Some((i, None));
+                                }
+                                let source = &batch.files[0];
+                                ui.add(
+                                    egui::Label::new(format!(
+                                        "{} • {} photos • {} -> {}",
+                                        if batch.pdf.is_some() {
+                                            "PDF"
+                                        } else {
+                                            batch.prefs.format.title()
+                                        },
+                                        batch.files.len(),
+                                        name(source),
+                                        batch.pdf.as_ref().unwrap_or(&batch.folder).display()
+                                    ))
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!(
+                                    "{}\n{}\n{}",
+                                    source.display(),
+                                    if batch.pdf.is_some() {
+                                        "PDF contact sheet".into()
+                                    } else {
+                                        batch.prefs.summary()
+                                    },
+                                    batch.pdf.as_ref().unwrap_or(&batch.folder).display()
+                                ));
+                            });
+                        }
+                    });
+                if let Some((i, to)) = action {
+                    if let Some(j) = to {
+                        self.queue.swap(i, j);
+                    } else {
+                        self.queue.remove(i);
+                        self.plan = None;
+                        self.workflows.preview = None;
                     }
-                });
-            if let Some((i, to)) = action {
-                if let Some(j) = to {
-                    self.queue.swap(i, j);
-                } else {
-                    self.queue.remove(i);
-                    self.plan = None;
-                    self.workflows.preview = None;
                 }
-            }
-        });
+            });
     }
 }
 #[test]

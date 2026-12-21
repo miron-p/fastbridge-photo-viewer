@@ -1,7 +1,7 @@
 //! One active decode, compact per-photo draft history, one transaction on Done.
 use super::*;
 use develop::{Editor, Recipe};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub struct Draft {
     pub stamp: develop::Stamp,
     pub recipe: Recipe,
@@ -22,6 +22,67 @@ pub struct Session {
     pub(crate) draft_history: VecDeque<(PathBuf, usize)>,
     pub pins: Vec<[f32; 2]>,
     pub hidden: bool,
+    pub(crate) film: Option<Film>,
+}
+
+// Keep the opening order even if Browse is sorting or navigating on another screen.
+// The Sync group can be edited without changing either the strip or Browse.
+#[derive(Default)]
+pub(crate) struct Film {
+    selection: Vec<PathBuf>,
+    sync: BTreeSet<PathBuf>,
+    all: bool,
+    position: usize,
+    last_selected: usize,
+}
+
+impl Film {
+    fn open(paths: &[PathBuf], file: &Path, others: &[PathBuf], hint: usize) -> Self {
+        let mut film = Self {
+            position: hint,
+            ..Default::default()
+        };
+        if !others.is_empty() {
+            film.sync.extend(others.iter().cloned());
+            film.sync.insert(file.to_owned());
+            film.selection = paths
+                .iter()
+                .filter(|p| film.sync.contains(*p))
+                .cloned()
+                .collect();
+            if film.selection.len() < 2 || !film.selection.iter().any(|p| p == file) {
+                film.selection = Vec::new();
+            }
+        }
+        film.all = film.selection.is_empty();
+        film
+    }
+
+    fn locate(&mut self, paths: &[PathBuf], file: &Path) -> Option<usize> {
+        let list = if self.all { paths } else { &self.selection };
+        if !list.get(self.position).is_some_and(|p| p == file) {
+            self.position = list.iter().position(|p| p == file)?;
+        }
+        if !self.all {
+            self.last_selected = self.position;
+        }
+        Some(self.position)
+    }
+
+    fn toggle_sync(&mut self, active: &Path, target: PathBuf) {
+        self.sync.insert(active.to_owned());
+        if target != active && !self.sync.remove(&target) {
+            self.sync.insert(target);
+        }
+    }
+
+    fn others(&self, active: &Path) -> Vec<PathBuf> {
+        self.sync
+            .iter()
+            .filter(|p| p.as_path() != active)
+            .cloned()
+            .collect()
+    }
 }
 impl Session {
     // Limit only the history of inactive photos. Never evict unsaved edits or pins.
@@ -58,22 +119,48 @@ impl Browser {
         {
             return;
         }
-        let i = if self.paths.get(self.selected) == Some(&e.file) {
-            self.selected
-        } else {
-            self.paths
-                .iter()
-                .position(|p| p == &e.file)
-                .unwrap_or(self.selected)
-        };
-        let n = self.paths.len();
-        if self.paths.get(i) != Some(&e.file) {
+        let film = e
+            .roll
+            .film
+            .get_or_insert_with(|| Film::open(&self.paths, &e.file, &e.others, self.selected));
+        let Some(i) = film.locate(&self.paths, &e.file).or_else(|| {
+            if film.all && film.selection.contains(&e.file) {
+                film.all = false;
+                film.locate(&self.paths, &e.file)
+            } else {
+                None
+            }
+        }) else {
             e.bars(ctx, 0, 1);
             return;
-        }
+        };
+        let n = if film.all {
+            self.paths.len()
+        } else {
+            film.selection.len()
+        };
         let mut next = i;
         let mut selection = None;
+        let mut toggle_scope = false;
         e.bars(ctx, i, n);
+        let film = e.roll.film.take().unwrap();
+        let paths = if film.all {
+            &self.paths
+        } else {
+            &film.selection
+        };
+        let can_toggle = !film.selection.is_empty();
+        let all = film.all;
+        if !ctx.wants_keyboard_input()
+            && !ctx.memory(|m| m.any_popup_open())
+            && ctx.input(|s| s.focused && !s.pointer.any_down())
+        {
+            if ctx.input_mut(|s| s.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)) {
+                next = i.saturating_sub(1);
+            } else if ctx.input_mut(|s| s.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)) {
+                next = (i + 1).min(n - 1);
+            }
+        }
         self.nav.tiles.poll(ctx);
         egui::TopBottomPanel::bottom("develop-film")
             .frame(
@@ -93,13 +180,13 @@ impl Browser {
                     };
                     ui.horizontal(|ui| {
                         for j in start..(start + count).min(n) {
-                            let path = &self.paths[j];
+                            let path = &paths[j];
                             let (r, b) = ui.allocate_exact_size(
                                 egui::vec2(114., height),
                                 egui::Sense::click(),
                             );
                             let paint = ui.painter_at(r);
-                            let selected = self.desk.multi.contains(path);
+                            let selected = film.sync.contains(path);
                             paint.rect_filled(r, 0., if selected { raised() } else { panel() });
                             if let Some(tile) = self.nav.tiles.get(path) {
                                 if let Ok(t) = tile {
@@ -228,11 +315,31 @@ impl Browser {
                     {
                         e.roll.hidden = !e.roll.hidden;
                     }
-                    if ui.add_enabled(i > 0, egui::Button::new("◀")).clicked() {
+                    if can_toggle {
+                        toggle_scope = ui
+                            .selectable_label(!all, "Selection")
+                            .on_hover_text("Show the original Browse selection")
+                            .clicked()
+                            && all;
+                        toggle_scope |= ui
+                            .selectable_label(all, "All")
+                            .on_hover_text("Show all visible photos in Browse")
+                            .clicked()
+                            && !all;
+                    }
+                    if ui
+                        .add_enabled(i > 0, egui::Button::new("◀"))
+                        .on_hover_text("Previous photo (Page Up)")
+                        .clicked()
+                    {
                         next = i - 1;
                     }
                     ui.label(format!("{} / {}", i + 1, n));
-                    if ui.add_enabled(i + 1 < n, egui::Button::new("▶")).clicked() {
+                    if ui
+                        .add_enabled(i + 1 < n, egui::Button::new("▶"))
+                        .on_hover_text("Next photo (Page Down)")
+                        .clicked()
+                    {
                         next = i + 1;
                     }
                     let mut m = self.org.mark(&e.file).cloned().unwrap_or_default();
@@ -272,31 +379,47 @@ impl Browser {
                             .on_hover_text("Done saves all drafts. Cancel discards them.");
                     }
                     if e.sync_count > 0 {
-                        ui.small(format!("{} selected", e.sync_count + 1));
+                        ui.small(format!("Sync · {}", e.sync_count + 1));
                     }
                     e.compare_controls(ui);
                 });
             });
+        let target = (next != i).then(|| paths[next].clone());
+        let film = e.roll.film.insert(film);
         if let Some(p) = selection {
-            self.desk.multi.insert(e.file.clone());
-            if p != e.file && !self.desk.multi.remove(&p) {
-                self.desk.multi.insert(p);
-            }
-            e.others = self
-                .desk
-                .multi
-                .iter()
-                .filter(|p| **p != e.file)
-                .cloned()
-                .collect();
+            film.toggle_sync(&e.file, p);
+            e.others = film.others(&e.file);
             e.sync_count = e.others.len();
         }
-        if next == i {
-            return;
+        if toggle_scope {
+            let list = if all { &film.selection } else { &self.paths };
+            if list.contains(&e.file) {
+                film.all = !all;
+            } else if let Some(p) = list
+                .get(if all {
+                    film.last_selected
+                } else {
+                    self.selected
+                })
+                .cloned()
+            {
+                self.switch_to_file(ctx, p, !all);
+            }
+        } else if let Some(p) = target {
+            self.switch_to_file(ctx, p, all);
         }
-        self.switch_editor(ctx, next);
     }
     pub(crate) fn switch_editor(&mut self, ctx: &egui::Context, next: usize) {
+        if let Some(p) = self.paths.get(next) {
+            let all = self
+                .editor
+                .as_ref()
+                .and_then(|e| e.roll.film.as_ref())
+                .is_none_or(|f| f.all || !f.selection.contains(p));
+            self.switch_to_file(ctx, p.clone(), all);
+        }
+    }
+    fn switch_to_file(&mut self, ctx: &egui::Context, p: PathBuf, all: bool) {
         let Some(e) = self.editor.as_mut() else {
             return;
         };
@@ -307,23 +430,19 @@ impl Browser {
             || e.state.framing.is_some()
             || e.single_paste.is_some()
             || e.sync.active()
-            || next >= self.paths.len()
-            || self.paths[next] == e.file
+            || p == e.file
         {
             return;
         }
-        let p = self.paths[next].clone();
         if self.studio.reserved(&p) {
             e.status = "Already open in another Develop window".into();
             return;
         }
-        let others = self
-            .desk
-            .multi
-            .iter()
-            .filter(|a| **a != p)
-            .cloned()
-            .collect();
+        let others = e
+            .roll
+            .film
+            .get_or_insert_with(|| Film::open(&self.paths, &e.file, &e.others, self.selected))
+            .others(&p);
         let rs = self
             .engine
             .as_ref()
@@ -380,6 +499,8 @@ impl Browser {
         new.roll.trim_drafts(&e.file, &p, 16 << 20);
         new.roll.hidden = e.roll.hidden;
         new.roll.filenames = e.roll.filenames;
+        new.roll.film = e.roll.film.take();
+        new.roll.film.as_mut().unwrap().all = all;
         new.show_grid = e.show_grid;
         new.alt_preview = e.alt_preview;
         new.clipping = e.clipping;
@@ -423,6 +544,37 @@ impl Editor {
 #[cfg(test)]
 mod history_tests {
     use super::*;
+    #[test]
+    fn selection_is_in_browse_order_and_independent_of_sync_and_folder_changes() {
+        let paths = ["z", "b", "c", "a", "m"].map(PathBuf::from);
+        let others = [paths[3].clone(), paths[0].clone()];
+        let mut film = Film::open(&paths, &paths[2], &others, 2);
+        assert!(!film.all);
+        assert_eq!(film.locate(&paths, &paths[2]), Some(1));
+        assert_eq!(film.selection[0], paths[0]);
+        assert_eq!(film.selection[2], paths[3]);
+        film.toggle_sync(&paths[2], paths[3].clone());
+        assert_eq!(film.others(&paths[2]), vec![paths[0].clone()]);
+        assert_eq!(film.locate(&[], &paths[3]), Some(2));
+        film.all = true;
+        assert_eq!(film.locate(&paths, &paths[3]), Some(3));
+        assert_eq!(film.locate(&paths, &paths[1]), Some(1));
+        assert_eq!(film.selection[film.last_selected], paths[3]);
+        film.all = false;
+        assert_eq!(film.locate(&paths, &paths[1]), None);
+        assert_eq!(film.locate(&paths, &paths[0]), Some(0));
+    }
+
+    #[test]
+    fn single_photo_keeps_folder_navigation_even_after_selecting_for_sync() {
+        let paths = ["a", "b"].map(PathBuf::from);
+        let mut film = Film::open(&paths, &paths[0], &[], 0);
+        film.toggle_sync(&paths[0], paths[1].clone());
+        assert!(film.all && film.selection.is_empty());
+        assert_eq!(film.locate(&paths, &paths[1]), Some(1));
+        assert_eq!(film.others(&paths[1]), vec![paths[0].clone()]);
+        assert_eq!(film.locate(&[], &paths[1]), None);
+    }
     #[test]
     fn retired_drafts_keep_edits_and_pins_when_history_is_evicted() {
         let mut roll = Session::default();

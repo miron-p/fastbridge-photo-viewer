@@ -84,6 +84,8 @@ pub(super) struct Project {
     next: u64,
     pub items: Vec<Item>,
     pub edge: u32,
+    #[serde(default)]
+    pub web: web::Proof,
 }
 impl Default for Project {
     fn default() -> Self {
@@ -92,6 +94,7 @@ impl Default for Project {
             next: 1,
             items: vec![],
             edge: 2400,
+            web: Default::default(),
         }
     }
 }
@@ -143,6 +146,7 @@ impl Project {
     pub fn load(path: &Path) -> Result<(Self, u64)> {
         let bytes = read(path, LIMIT)?;
         let mut p: Self = serde_json::from_slice(&bytes).map_err(err)?;
+        p.web.validate()?;
         if p.format != 1
             || !matches!(p.edge, 1600 | 2400 | 3840)
             || p.next == 0

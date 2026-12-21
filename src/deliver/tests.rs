@@ -1,8 +1,8 @@
 use super::*;
 use std::fs;
-struct Lab(PathBuf);
+pub(super) struct Lab(pub(super) PathBuf);
 impl Lab {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
             "fastbridge-project-{}-{}",
             std::process::id(),

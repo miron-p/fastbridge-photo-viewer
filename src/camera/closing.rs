@@ -38,7 +38,7 @@ impl develop::Editor {
         let previous = self.state.close_prompt;
         let quitting = previous == Prompt::Quit;
         let blocked = if self.output.visible() {
-            Some("Close Save Options before leaving Camera Raw.")
+            Some("Close Save Options before leaving Develop.")
         } else if self.state.framing.is_some() {
             Some("Apply or cancel the current framing tool first.")
         } else if self.named.branch.is_some() {
@@ -75,7 +75,7 @@ impl develop::Editor {
             ui.heading(if quitting {
                 "Quit FastBridge?"
             } else {
-                "Leave Camera Raw?"
+                "Leave Develop?"
             });
             ui.add_space(5.);
             if let Some(message) = blocked {

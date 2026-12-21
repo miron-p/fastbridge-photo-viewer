@@ -9,9 +9,21 @@ mod watermark;
 pub(crate) fn gallery_mark(text: &str, w: u32, h: u32) -> Result<image::RgbaImage> {
     watermark::lettering(text, w, h, false)
 }
+mod studio;
+pub(crate) mod views;
 #[path = "workflows.rs"]
 mod workflows;
-mod studio;
+pub(crate) fn delivery_sheet(
+    prefs: &Defaults,
+    path: &Path,
+    files: &[PathBuf],
+    cancel: &speed::Cancel,
+    progress: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    prefs
+        .sheet
+        .make_with_progress(path, files, None, cancel, progress)
+}
 use crate::develop::{Linear, Recipe};
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
@@ -612,6 +624,8 @@ impl Drop for Running {
     }
 }
 struct Batch {
+    // A contact sheet commits as one file. Retry it as one operation too.
+    pdf: Option<PathBuf>,
     files: Arc<[PathBuf]>,
     // None means every photo, including the first, reads its own saved edits.
     recipe: Option<Recipe>,
@@ -724,9 +738,18 @@ fn modest(path: &Path, recipe: &Recipe) -> bool {
     // Detail filters operate in place with bounded row buffers.
 }
 impl Batch {
+    fn task_count(&self) -> usize {
+        if self.pdf.is_some() {
+            1
+        } else {
+            self.files.len()
+        }
+    }
+
     #[cfg(test)]
     fn benchmark_fixture(folder: PathBuf, path: PathBuf, recipe: Recipe) -> Self {
         Self {
+            pdf: None,
             folder,
             files: vec![path].into(),
             recipe: Some(recipe),
@@ -748,7 +771,8 @@ impl Batch {
         }
     }
     fn parallel_key(&self, i: usize, recipe: &Recipe) -> Option<String> {
-        if self.prefs.watermark.picture
+        if self.pdf.is_some()
+            || self.prefs.watermark.picture
             || self.prefs.format != Format::Jpeg
             || self.prefs.sharpen != Sharpen::Off
             || !modest(&self.files[i], recipe)
@@ -777,14 +801,26 @@ impl Batch {
     }
     #[cfg(test)]
     fn one(&self, i: usize, token: &speed::Cancel) -> Result<PathBuf> {
-        self.render_one(i, token, &self.recipe_for(i))
+        self.render_one(i, token, &self.recipe_for(i), |_| Ok(()))
     }
     fn render_one(
         &self,
         i: usize,
         token: &speed::Cancel,
         edits: &Result<Recipe>,
+        before_photo: impl FnMut(usize) -> Result<()>,
     ) -> Result<PathBuf> {
+        if let Some(pdf) = &self.pdf {
+            let first = edits.as_ref().map_err(Clone::clone)?.clone();
+            self.prefs.sheet.make_with_progress(
+                pdf,
+                &self.files,
+                Some(first),
+                token,
+                before_photo,
+            )?;
+            return Ok(pdf.clone());
+        }
         let path = &self.files[i];
         let dest = self.prefs.target(path, &self.folder, &self.custom, i)?;
         if dest.try_exists().map_err(err)? {
@@ -824,12 +860,12 @@ impl Batch {
         Ok(dest)
     }
     fn start(self, ctx: egui::Context) -> Result<Running> {
-        let tasks = (0..self.files.len()).collect();
+        let tasks = (0..self.task_count()).collect();
         Arc::new(self).run(ctx, tasks)
     }
     fn run(self: Arc<Self>, ctx: egui::Context, tasks: Vec<usize>) -> Result<Running> {
         let batch = self.clone();
-        let mut unfinished = vec![false; self.files.len()];
+        let mut unfinished = vec![false; self.task_count()];
         for i in &tasks {
             unfinished[*i] = true;
         }
@@ -848,10 +884,18 @@ impl Batch {
             .spawn(move || {
                 let process = |(index, edits): &(usize, Result<Recipe>)| {
                     let i = *index;
-                    let p = &self.files[i];
+                    let p = self.pdf.as_ref().unwrap_or(&self.files[i]);
                     shared.lock().unwrap().active = name(p);
                     ctx.request_repaint();
-                    let result = self.render_one(i, &token, edits);
+                    let result = self.render_one(i, &token, edits, |index| {
+                        if !ready(&token, &paused) {
+                            return Err("Stopped".into());
+                        }
+                        shared.lock().unwrap().active =
+                            format!("PDF   {} / {}   {}", index + 1, self.files.len(), name(p));
+                        ctx.request_repaint();
+                        Ok(())
+                    });
                     let mut progress = shared.lock().unwrap();
                     match result {
                         Ok(dest) => {
@@ -1247,7 +1291,7 @@ impl Review {
             .iter()
             .map(|r| r.batch.as_ref())
             .chain(&dialog.queue)
-            .filter(|b| b.folder == key.folder)
+            .filter(|b| b.pdf.is_none() && b.folder == key.folder)
             .map(|b| (b.files.clone(), b.prefs.clone(), b.custom.clone()))
             .collect();
         let (tx, rx) = mpsc::channel();
@@ -1351,6 +1395,7 @@ impl Review {
 type Presets = BTreeMap<String, Defaults>;
 #[derive(Default)]
 pub struct Dialog {
+    view: views::View,
     studio: Option<Box<studio::Studio>>,
     resumed_sources: bool,
     imported_sources: bool,
@@ -1434,7 +1479,9 @@ impl Dialog {
         self.visible = true;
         self.allow_background = false;
         self.configuring = false;
-        self.history.clear();
+        // Keep recent session results for Workflow's History view, without
+        // storing filenames or destinations in a named view.
+        self.history.drain(..self.history.len().saturating_sub(128));
         self.failures.clear();
         self.init = true;
         self.retry = None;
@@ -1913,7 +1960,7 @@ impl Dialog {
                 self.retry = self.failures.pop();
             }
             while let Some(batch) = self.queue.pop_front() {
-                let tasks: Vec<_> = (0..batch.files.len()).collect();
+                let tasks: Vec<_> = (0..batch.task_count()).collect();
                 let batch = Arc::new(batch);
                 match batch.clone().run(ctx.clone(), tasks.clone()) {
                     Ok(job) => {
@@ -2222,6 +2269,7 @@ impl Dialog {
                 let first_job = if let Some(mut jobs) = workflow {
                     for prefs in jobs.drain(1..) {
                         next.push(Batch {
+                            pdf: None,
                             files: files.clone(),
                             recipe: recipe.clone(),
                             same,
@@ -2236,6 +2284,7 @@ impl Dialog {
                     self.settings.clone()
                 };
                 let batch = Batch {
+                    pdf: None,
                     files,
                     recipe,
                     same,
@@ -2462,6 +2511,7 @@ mod tests {
         let token = speed::Cancel::default();
         for format in [Format::Jpeg, Format::Webp, Format::Png, Format::Tiff] {
             let mut batch = Batch {
+                pdf: None,
                 files: vec![file.clone()].into(),
                 recipe: Some(Recipe::default()),
                 same: false,
@@ -2516,6 +2566,7 @@ mod tests {
         let other = dir.join("other.jpg");
         fs::copy(&file, &other).unwrap();
         let batch = Batch {
+            pdf: None,
             files: vec![file.clone(), dir.join("missing.jpg"), other.clone()].into(),
             recipe: Some(Recipe {
                 exposure: 0.15,

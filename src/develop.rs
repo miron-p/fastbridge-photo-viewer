@@ -784,6 +784,7 @@ impl Browser {
         ) {
             Ok(mut e) => {
                 e.copied = self.copied.clone();
+                self.reset_editor_view();
                 self.editor = Some(e)
             }
             Err(e) => self.desk.message = e,

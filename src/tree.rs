@@ -52,6 +52,13 @@ pub struct Tree {
     dirty: bool,
 }
 impl Tree {
+    pub(crate) fn cached_children(&self, p: &Path) -> &[PathBuf] {
+        self.cache
+            .get(p)
+            .and_then(|r| r.as_ref().ok())
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
     pub fn refresh(&mut self) {
         self.roots = drives();
         self.opened.clear();

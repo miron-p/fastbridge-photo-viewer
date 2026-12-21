@@ -231,7 +231,7 @@ impl Editor {
                             ));
                         }
                         ui.menu_button("⚙", |ui| {
-                            ui.strong("Camera Raw");
+                            ui.strong("Develop");
                             ui.checkbox(&mut self.roll.hidden, "Hide filmstrip");
                             ui.checkbox(&mut self.roll.filenames, "Show filenames");
                             ui.checkbox(&mut self.show_grid, "Show grid");

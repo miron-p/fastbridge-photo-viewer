@@ -2,6 +2,7 @@
 use super::*;
 use std::collections::BTreeSet;
 mod layout;
+mod views;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -14,6 +15,10 @@ enum Page {
 #[derive(Default)]
 pub(crate) struct Session {
     page: Page,
+    views: views::Manager,
+    after_editor: Option<Page>,
+    clean_exit: bool,
+    explicit_browse: bool,
     child: Option<Box<develop::Editor>>,
     child_multi: BTreeSet<PathBuf>,
     follow: bool,
@@ -126,6 +131,7 @@ impl Browser {
             self.studio.last = self.paths.get(self.selected).cloned();
             self.studio.follow = true;
             self.studio.child_multi = self.desk.multi.clone();
+            self.studio.views.detach();
             self.studio.child = Some(Box::new(editor));
             self.studio.refresh_profile = true;
             self.studio.page = Page::Browse;
@@ -133,7 +139,89 @@ impl Browser {
         }
     }
 
+    pub(crate) fn reset_editor_view(&mut self) {
+        self.studio.views.entering(Page::Develop)
+    }
+    pub(crate) fn browse_view_menu(&mut self, ui: &mut egui::Ui) {
+        self.view_menu(ui, Page::Browse)
+    }
+    pub(crate) fn studio_menu(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button(if self.studio.child.is_some() {
+                "Show Develop window"
+            } else {
+                "Develop in New Window"
+            })
+            .clicked()
+        {
+            self.studio.detach_requested = true;
+            ui.close_menu();
+        }
+        ui.checkbox(&mut self.studio.mirror, "Live preview");
+        ui.checkbox(&mut self.extra.browse_detached, "Separate Browse window");
+        self.layout_menu(ui);
+        ui.separator();
+    }
+    pub(crate) fn open_develop_window(&mut self, ctx: &egui::Context) {
+        self.detach_editor(ctx);
+    }
+    fn module_menu(&mut self, ctx: &egui::Context, current: Page, target: &mut Page) {
+        if current == Page::Browse {
+            self.menu_bar(ctx);
+            return;
+        }
+        egui::TopBottomPanel::top("menus")
+            .frame(egui::Frame::NONE.fill(bg()).inner_margin(5.))
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.colored_label(accent(), Text::new("FastBridge").strong().size(16.));
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Return to Browse").clicked() {
+                            *target = Page::Browse;
+                            ui.close_menu()
+                        }
+                        if let Some(e) = self.editor.as_mut()
+                            && ui.button("Export…").clicked()
+                        {
+                            e.roll.export = true;
+                            ui.close_menu()
+                        }
+                        if ui.button("Close Window").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            ui.close_menu()
+                        }
+                    });
+                    ui.menu_button("View", |ui| self.view_menu(ui, current));
+                    let window = ui.menu_button("Window", |ui| self.studio_menu(ui));
+                    guidance::anchor(ctx, "Windows", window.response.rect);
+                    ui.menu_button("Help", |ui| guidance::help(ui));
+                });
+            });
+    }
+    fn navigate_module(&mut self, target: Page, ctx: &egui::Context) {
+        self.studio.page = match target {
+            Page::Develop => {
+                self.raw_editor(ctx);
+                Page::Browse
+            }
+            Page::Workflow => {
+                self.start_output();
+                self.studio.views.entering(target);
+                target
+            }
+            page => page,
+        };
+        ctx.request_repaint();
+    }
+    pub(crate) fn editor_return(&mut self, ctx: &egui::Context, saved: bool) {
+        if let Some(next) = self.studio.after_editor.take()
+            && (saved || self.studio.clean_exit)
+        {
+            self.navigate_module(next, ctx)
+        }
+    }
     pub(super) fn workspace_frame(&mut self, ctx: &egui::Context) -> bool {
+        self.studio.after_editor = None;
         if self.smoke || self.fullscreen {
             return false;
         }
@@ -168,100 +256,111 @@ impl Browser {
         }
         let mut target = current;
         let mut detach = false;
+        self.module_menu(ctx, current, &mut target);
+        if current == Page::Browse && self.editor.is_some() {
+            ctx.request_repaint();
+            return true;
+        }
+        let mut blocked = None;
+        if let Some(e) = &self.editor {
+            blocked = if e.output.visible() || e.exporting || e.finishing {
+                Some("Finish the export first")
+            } else if e.state.framing.is_some() {
+                Some("Apply or cancel the crop first")
+            } else if e.named.branch.is_some() {
+                Some("Finish the virtual copy first")
+            } else if e.single_paste.is_some() || e.sync.approved() > 0 {
+                Some("Review the settings and use Done or Cancel first")
+            } else {
+                None
+            };
+        }
         egui::TopBottomPanel::top("studio-navigation")
             .frame(
                 egui::Frame::NONE
                     .fill(bg())
-                    .inner_margin(egui::Margin::symmetric(10, 4)),
+                    .inner_margin(egui::Margin::symmetric(4, 3)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
-                    ui.spacing_mut().button_padding = egui::vec2(12., 4.);
-                    for (page, label) in [
-                        (Page::Browse, "Browse"),
-                        (Page::Develop, "Develop"),
-                        (Page::Deliver, "Deliver"),
-                        (Page::Workflow, "Workflow"),
-                    ] {
-                        let enabled = current != Page::Develop
-                            || page == current
-                            || self.studio.child.is_none();
+                    let gap = 5.;
+                    let width = ((ui.available_width() - 3. * gap) / 4.).clamp(72., 112.);
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.add_space(((ui.available_width() - 4. * width - 3. * gap) / 2.).max(0.));
+                    for page in [Page::Browse, Page::Develop, Page::Deliver, Page::Workflow] {
                         let r = ui
-                            .add_enabled(
-                                enabled,
-                                egui::Button::new(Text::new(label).strong())
-                                    .selected(current == page),
-                            )
-                            .on_disabled_hover_text("Finish one Develop window first");
-                        guidance::anchor(ctx, label, r.rect);
-                        if current == page {
-                            guidance::active(ctx, label);
+                            .add_enabled_ui(blocked.is_none() || current == page, |ui| {
+                                ui.add_sized(
+                                    [width, 25.],
+                                    egui::Button::new(Text::new(page.title()).strong().size(15.))
+                                        .selected(page == current)
+                                        .frame(page == current),
+                                )
+                            })
+                            .inner
+                            .on_disabled_hover_text(blocked.unwrap_or_default());
+                        guidance::anchor(ctx, page.title(), r.rect);
+                        if page == current {
+                            guidance::active(ctx, page.title());
+                            ui.painter().hline(
+                                r.rect.x_range(),
+                                r.rect.bottom() + 1.,
+                                egui::Stroke::new(2_f32, accent()),
+                            );
                         }
                         if r.clicked() {
                             target = page;
                         }
                         if page == Page::Develop {
-                            r.context_menu(|ui| {
-                                if ui.button("Open Develop in a separate window").clicked() {
-                                    detach = true;
-                                    ui.close_menu();
-                                }
-                            });
+                            r.on_hover_text("Develop selected photos   D / Ctrl+R")
+                                .context_menu(|ui| {
+                                    if ui.button("Develop in New Window").clicked() {
+                                        detach = true;
+                                        ui.close_menu()
+                                    }
+                                });
                         }
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let windows = ui.menu_button("Windows", |ui| {
-                            if ui
-                                .button(if self.studio.child.is_some() {
-                                    "Show Develop window"
-                                } else {
-                                    "Detach Develop"
-                                })
-                                .clicked()
-                            {
-                                detach = true;
-                                ui.close_menu();
-                            }
-                            ui.checkbox(&mut self.studio.mirror, "Live preview");
-                            if current == Page::Browse {
-                                ui.checkbox(&mut self.extra.second, "Second content panel");
-                            }
-                            ui.checkbox(&mut self.extra.browse_detached, "Separate Browse window");
-                            self.layout_menu(ui);
-                        });
-                        guidance::anchor(ctx, "Windows", windows.response.rect);
-                        if current == Page::Develop && self.studio.child.is_none() {
-                            ui.weak("Switching keeps edits in a separate window");
-                        } else if current == Page::Browse && !self.paths.is_empty() {
-                            ui.weak(format!("{} selected", self.desk.multi.len().max(1)));
-                        }
-                    });
                 });
             });
         detach |= std::mem::take(&mut self.studio.detach_requested);
-        if target != current || detach {
+        if blocked.is_none() && (target != current || detach) {
+            if detach && self.studio.child.is_some() {
+                ctx.send_viewport_cmd_to(viewport(), egui::ViewportCommand::Focus);
+                return false;
+            }
             if current == Page::Workflow {
                 self.desk.export_dialog.leave_workflow();
             }
-            if current == Page::Develop || detach {
-                self.detach_editor(ctx);
-                if detach {
-                    target = Page::Browse;
-                }
+            if current == Page::Deliver {
+                self.delivery.leave_view()
             }
-            self.studio.page = match target {
-                Page::Develop => {
-                    self.raw_editor(ctx);
-                    Page::Browse
+            if detach {
+                self.studio.page = Page::Browse;
+                self.detach_editor(ctx);
+                ctx.request_repaint();
+                return true;
+            }
+            if let Some(e) = self.editor.as_mut() {
+                let clean =
+                    e.recipe == e.initial && e.roll.drafts.values().all(|d| d.recipe == d.initial);
+                self.studio.clean_exit = clean;
+                self.studio.after_editor = Some(target);
+                if clean {
+                    e.roll.close = true
+                } else if e.texture.is_some() {
+                    e.roll.done = true
+                } else {
+                    e.status = "Wait for the preview before saving changes".into()
                 }
-                Page::Workflow => {
-                    self.start_output();
-                    Page::Workflow
-                }
-                page => page,
-            };
-            ctx.request_repaint();
+            } else {
+                self.navigate_module(target, ctx);
+                return true;
+            }
+        }
+        self.view_bar(ctx, current, false);
+        if self.studio.views.editing(false) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return true;
         }
         match current {
@@ -283,7 +382,7 @@ impl Browser {
                             &mut self.desk.message,
                             &self.org,
                         );
-                    } else {
+                    } else if !self.desk.export_dialog.workflow_empty(ui) {
                         ui.heading("Workflow");
                         ui.label("Select photos in Browse to prepare a workflow.");
                         if ui.button("Return to Browse").clicked() {
@@ -438,6 +537,10 @@ impl Browser {
                         }
                     });
                 });
+                self.view_bar(ctx, Page::Develop, true);
+                if self.studio.views.editing(true) {
+                    return;
+                }
                 if root.is_none()
                     && self.studio.follow
                     && let Some(path) = self.paths.get(self.selected)
@@ -479,6 +582,7 @@ impl Browser {
         self.studio.root_busy.clear();
         std::mem::swap(&mut self.desk.multi, &mut self.studio.child_multi);
         if dock && !closed {
+            self.studio.views.dock();
             self.editor.as_mut().unwrap().invalidate_display();
             self.studio.last = None;
             ctx.request_repaint();

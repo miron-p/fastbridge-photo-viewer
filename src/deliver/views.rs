@@ -1,0 +1,250 @@
+//! Shareable view settings are a strict allowlist. No paths or free text.
+use super::*;
+pub(crate) const NAMES: &[&str] = &[
+    "Export",
+    "Contact Sheet",
+    "Web Gallery",
+    "Client Proofing",
+    "Print",
+    "Slideshow",
+    "Publishing",
+];
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Settings {
+    pub pages: bool,
+    pub compact: bool,
+    pub reuse: bool,
+    pub format: u8,
+    pub quality: u8,
+    pub edge: u32,
+    pub rows: usize,
+    pub cols: usize,
+    pub margin: u32,
+    pub landscape: bool,
+    pub letter: bool,
+    pub numbers: bool,
+    pub dark: bool,
+    pub layout: u8,
+    pub seconds: u32,
+    pub repeat: bool,
+}
+fn factory(base: usize) -> Settings {
+    let side = if base == 4 { 1 } else { 2 };
+    Settings {
+        pages: matches!(base, 1 | 4 | 5),
+        compact: false,
+        reuse: false,
+        format: 0,
+        quality: 90,
+        edge: 2400,
+        rows: side,
+        cols: side,
+        margin: 20,
+        landscape: false,
+        letter: false,
+        numbers: base != 4,
+        dark: true,
+        layout: 0,
+        seconds: 5,
+        repeat: true,
+    }
+}
+fn decode(base: usize, options: &str) -> Option<Settings> {
+    if base >= NAMES.len() {
+        return None;
+    }
+    if options.is_empty() {
+        return Some(factory(base));
+    }
+    let s: Settings = serde_json::from_str(options).ok()?;
+    (s.format <= 3
+        && (5..=100).contains(&s.quality)
+        && matches!(s.edge, 1600 | 2400 | 3840)
+        && (1..=6).contains(&s.rows)
+        && (1..=6).contains(&s.cols)
+        && (4..=54).contains(&s.margin)
+        && s.layout <= 2
+        && (1..=60).contains(&s.seconds))
+    .then_some(s)
+}
+pub(crate) fn valid(base: usize, options: &str) -> bool {
+    decode(base, options).is_some()
+}
+#[derive(Clone, Copy, Debug)]
+pub(super) struct View {
+    pub base: usize,
+    pub prefs: Settings,
+}
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            base: 0,
+            prefs: factory(0),
+        }
+    }
+}
+impl View {
+    pub fn shape(self) -> (usize, usize) {
+        match self.base {
+            5 => (1, 1),
+            1 | 4 => (self.prefs.cols, self.prefs.rows),
+            _ => (2, 2),
+        }
+    }
+    pub fn output(self, defaults: &crate::output::Defaults) -> Result<crate::output::Defaults> {
+        let mut v = serde_json::to_value(defaults).map_err(err)?;
+        let s = self.prefs;
+        if self.base == 0 && s.reuse {
+            v["format"] = serde_json::json!(["Jpeg", "Webp", "Png", "Tiff"][s.format as usize]);
+            v["quality"] = s.quality.into();
+            v["resize"] = true.into();
+            v["edge"] = s.edge.into();
+        }
+        if matches!(self.base, 1 | 4) {
+            v["sheet"] = serde_json::json!({"rows":s.rows,"cols":s.cols,"margin":s.margin,"landscape":s.landscape,"letter":s.letter,"captions":s.numbers,"caption_format":"{number}"});
+        }
+        serde_json::from_value(v).map_err(err)
+    }
+    pub fn is_web(self) -> bool {
+        matches!(self.base, 2 | 3)
+    }
+}
+pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
+    let Some(mut s) = decode(base, options) else {
+        if ui.button("Reset invalid view settings").clicked() {
+            options.clear()
+        }
+        return;
+    };
+    ui.checkbox(&mut s.pages, "Open on proof pages");
+    ui.checkbox(&mut s.compact, "Compact list · hide private captions");
+    ui.checkbox(&mut s.reuse, "Remember output settings with this view");
+    if s.reuse {
+        controls(ui, base, &mut s);
+    }
+    ui.small("Selections, destinations, titles, captions and client notes stay private.");
+    *options = serde_json::to_string(&s).unwrap_or_default();
+}
+pub(super) fn controls(ui: &mut egui::Ui, base: usize, s: &mut Settings) {
+    ui.horizontal_wrapped(|ui| match base {
+        0 | 6 => {
+            if base == 0 {
+                for (n, title) in ["JPEG", "WebP", "PNG", "TIFF"].iter().enumerate() {
+                    ui.selectable_value(&mut s.format, n as u8, *title);
+                }
+                if s.format == 0 {
+                    ui.add(
+                        egui::DragValue::new(&mut s.quality)
+                            .range(5..=100)
+                            .prefix("Quality "),
+                    );
+                }
+            }
+            for n in [1600, 2400, 3840] {
+                ui.selectable_value(&mut s.edge, n, format!("{n} px"));
+            }
+        }
+        1 | 4 => {
+            ui.add(
+                egui::DragValue::new(&mut s.cols)
+                    .range(1..=6)
+                    .prefix("Columns "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut s.rows)
+                    .range(1..=6)
+                    .prefix("Rows "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut s.margin)
+                    .range(4..=54)
+                    .suffix(" pt margin"),
+            );
+            ui.selectable_value(&mut s.letter, false, "A4");
+            ui.selectable_value(&mut s.letter, true, "Letter");
+            ui.checkbox(&mut s.landscape, "Landscape");
+            ui.checkbox(&mut s.numbers, "Number cells");
+        }
+        2 | 3 => {
+            for (n, title) in ["Grid", "Story", "Contact sheet"].iter().enumerate() {
+                ui.selectable_value(&mut s.layout, n as u8, *title);
+            }
+            ui.checkbox(&mut s.dark, "Dark background");
+        }
+        5 => {
+            ui.add(
+                egui::DragValue::new(&mut s.seconds)
+                    .range(1..=60)
+                    .suffix(" seconds"),
+            );
+            ui.checkbox(&mut s.repeat, "Loop");
+            ui.checkbox(&mut s.numbers, "Show numbers");
+        }
+        _ => {}
+    });
+}
+pub(crate) fn apply(workspace: &mut super::Workspace, base: usize, options: &str) {
+    let Some(mut prefs) = decode(base, options) else {
+        return;
+    };
+    if !prefs.reuse {
+        prefs = Settings {
+            pages: prefs.pages,
+            compact: prefs.compact,
+            ..factory(base)
+        };
+    }
+    workspace.activate(View { base, prefs });
+}
+impl Workspace {
+    pub(super) fn activate(&mut self, view: View) {
+        self.view = view;
+        self.page = view.prefs.pages.then_some(0);
+        self.web_mode = view.is_web();
+        self.playing = None;
+        self.slide = None;
+        if self.job.is_none() {
+            self.status.clear();
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn views_isolate_content_and_validate_options() {
+        let mut w = Workspace::default();
+        w.project.include(vec!["private/photo.jpg".into()], false);
+        w.project.items[0].caption = "private text".into();
+        w.destination = Some("private/location".into());
+        for base in 0..NAMES.len() {
+            let mut s = factory(base);
+            s.reuse = true;
+            let data = serde_json::to_string(&s).unwrap();
+            assert!(valid(base, &data));
+            assert!(!data.contains("private"));
+            apply(&mut w, base, &data);
+            assert_eq!(w.view.base, base);
+            assert_eq!(w.project.items[0].caption, "private text");
+            assert!(w.job.is_none() && w.web_job.is_none() && w.playing.is_none());
+            assert!(!w.dirty);
+            assert!(w.view.output(&Default::default()).is_ok());
+            let mut bad = serde_json::to_value(s).unwrap();
+            bad["path"] = "private/gallery".into();
+            assert!(!valid(base, &bad.to_string()));
+        }
+        assert!(!valid(7, ""));
+        assert!(!valid(3, "bad json"));
+    }
+    #[test]
+    fn no_reuse_preserves_project_settings() {
+        let mut w = Workspace::default();
+        w.project.edge = 3840;
+        let mut s = factory(6);
+        s.edge = 1600;
+        apply(&mut w, 6, &serde_json::to_string(&s).unwrap());
+        assert_eq!(w.project.edge, 3840);
+        assert!(!w.view.prefs.reuse);
+    }
+}
