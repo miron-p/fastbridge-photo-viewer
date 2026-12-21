@@ -650,6 +650,7 @@ impl Drop for Running {
 struct Batch {
     // All saved-edit branches share one immutable review snapshot, including retries.
     copies: Option<Arc<BTreeMap<PathBuf, Recipe>>>,
+    sync: Option<(develop::batch::GlobalFields, Arc<Recipe>)>,
     adjust: studio::Adjust,
     // A contact sheet commits as one file. Retry it as one operation too.
     pdf: Option<PathBuf>,
@@ -777,6 +778,7 @@ impl Batch {
     fn benchmark_fixture(folder: PathBuf, path: PathBuf, recipe: Recipe) -> Self {
         Self {
             copies: None,
+            sync: None,
             adjust: Default::default(),
             pdf: None,
             folder,
@@ -789,18 +791,20 @@ impl Batch {
         }
     }
     fn recipe_for(&self, i: usize) -> Result<Recipe> {
-        match self
+        let target = match self
             .recipe
             .as_ref()
             .filter(|_| i == 0 || self.same)
-            .cloned()
+            .or_else(|| self.copies.as_ref().and_then(|c| c.get(&self.files[i])))
         {
-            Some(r) => Ok(self.adjust.apply(r)),
-            None => match self.copies.as_ref().and_then(|c| c.get(&self.files[i])) {
-                Some(r) => Ok(self.adjust.apply(r.clone())),
-                None => develop::saved_recipe(&self.files[i]).map(|r| self.adjust.apply(r)),
-            },
-        }
+            Some(r) => r.clone(),
+            None => develop::saved_recipe(&self.files[i])?,
+        };
+        let merged = match &self.sync {
+            Some((fields, source)) => fields.merge(source, &target),
+            None => target,
+        };
+        Ok(self.adjust.apply(merged))
     }
     fn parallel_key(&self, i: usize, recipe: &Recipe) -> Option<String> {
         if self.pdf.is_some()
@@ -2330,6 +2334,7 @@ impl Dialog {
                     for prefs in jobs.drain(1..) {
                         next.push(Batch {
                             copies: None,
+                            sync: None,
                             adjust: Default::default(),
                             pdf: None,
                             files: files.clone(),
@@ -2347,6 +2352,7 @@ impl Dialog {
                 };
                 let batch = Batch {
                     copies: None,
+                    sync: None,
                     adjust: Default::default(),
                     pdf: None,
                     files,
@@ -2577,6 +2583,7 @@ mod tests {
         for format in [Format::Jpeg, Format::Webp, Format::Png, Format::Tiff] {
             let mut batch = Batch {
                 copies: None,
+                sync: None,
                 adjust: Default::default(),
                 pdf: None,
                 files: vec![file.clone()].into(),
@@ -2634,6 +2641,7 @@ mod tests {
         fs::copy(&file, &other).unwrap();
         let batch = Batch {
             copies: None,
+            sync: None,
             adjust: Default::default(),
             pdf: None,
             files: vec![file.clone(), dir.join("missing.jpg"), other.clone()].into(),

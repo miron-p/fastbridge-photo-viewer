@@ -48,12 +48,59 @@ impl Fields {
         r
     }
 }
-/// Build an output recipe without copying any source-specific geometry.
+/// Workflow transfers never include target-specific geometry, masks or repairs.
+/// Keep the compact preference independent of the full transfer dialog's state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub(crate) struct GlobalFields([bool; 10]);
+impl Default for GlobalFields {
+    fn default() -> Self {
+        Self([
+            true, true, false, false, false, false, false, false, false, false,
+        ])
+    }
+}
+impl GlobalFields {
+    const INDEX: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12];
+    pub(crate) fn empty(self) -> bool {
+        !self.0.contains(&true)
+    }
+    pub(crate) fn summary(self) -> String {
+        Self::INDEX
+            .into_iter()
+            .zip(self.0)
+            .filter_map(|(i, enabled)| enabled.then_some(LABELS[i]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+    pub(crate) fn ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.small_button("All global").clicked() {
+                self.0.fill(true);
+            }
+            if ui.small_button("None").clicked() {
+                self.0.fill(false);
+            }
+        });
+        for (i, pick) in Self::INDEX.into_iter().zip(&mut self.0) {
+            ui.checkbox(pick, LABELS[i]);
+        }
+        if self.empty() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Select a group before the dry run.",
+            );
+        }
+    }
+    pub(crate) fn merge(self, source: &Recipe, target: &Recipe) -> Recipe {
+        let mut fields = Fields::default();
+        for (i, pick) in Self::INDEX.into_iter().zip(self.0) {
+            fields.pick[i] = pick;
+        }
+        fields.merge(source, target)
+    }
+}
 pub(crate) fn global_only(source: &Recipe) -> Recipe {
-    let mut fields = Fields::default();
-    fields.pick.fill(true);
-    fields.pick[9..12].fill(false);
-    fields.merge(source, &Recipe::default())
+    GlobalFields([true; 10]).merge(source, &Recipe::default())
 }
 pub(crate) struct Preview {
     cancel: speed::Cancel,

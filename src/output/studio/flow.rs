@@ -8,6 +8,7 @@ pub(super) enum Edits {
     #[default]
     Saved,
     Active,
+    Selective,
     Global,
     Neutral,
 }
@@ -17,19 +18,30 @@ impl Edits {
             Self::Saved => "Each photo’s saved edits",
             Self::Active => "All active edits including local tools",
             Self::Global => "Active global edits only",
+            Self::Selective => "Sync selected settings",
             Self::Neutral => "Default development",
         }
     }
-    pub(super) fn ui(&mut self, ui: &mut Ui) {
-        for choice in [Self::Saved, Self::Global, Self::Active, Self::Neutral] {
+    pub(super) fn ui(&mut self, ui: &mut Ui, fields: &mut develop::batch::GlobalFields) {
+        for choice in [
+            Self::Saved,
+            Self::Selective,
+            Self::Global,
+            Self::Active,
+            Self::Neutral,
+        ] {
             ui.radio_value(self, choice, choice.title());
         }
         ui.small(match self {
             Self::Saved => "The active edit is captured now. Named copies are captured during review. Other working edits load at render time.",
+            Self::Selective => "Copy the checked groups from the active photo into output copies. Keep each target’s other settings, crop, masks and repairs.",
             Self::Global => "Use active global settings on every output. Omit crop, geometry, masks and repairs. Target edits are ignored.",
             Self::Active => "Use the active settings even if the source is filtered out. Review local placement on each other photo before running.",
             Self::Neutral => "Starts from the default RAW or image rendering, ignoring saved edits.",
         });
+        if *self == Self::Selective {
+            fields.ui(ui);
+        }
     }
 }
 
@@ -525,7 +537,7 @@ impl Studio {
             Node::Source => unreachable!(),
             Node::Branch => Self::destination(ui, b, base),
             Node::Filter => Self::filters(ui, b),
-            Node::Develop => b.edits.ui(ui),
+            Node::Develop => b.edits.ui(ui, &mut b.sync_fields),
             Node::Adjust => b.adjust.ui(ui),
             Node::Resize => {
                 b.output.resize_controls(ui);
@@ -583,7 +595,13 @@ impl Studio {
                 }
             });
             ui.menu_button("Develop", |ui| {
-                for value in [Edits::Saved, Edits::Global, Edits::Neutral, Edits::Active] {
+                for value in [
+                    Edits::Saved,
+                    Edits::Selective,
+                    Edits::Global,
+                    Edits::Neutral,
+                    Edits::Active,
+                ] {
                     if ui
                         .selectable_value(&mut b.edits, value, value.title())
                         .clicked()
@@ -813,6 +831,94 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selective_sync_preserves_target_mask_crop_and_virtual_copy_through_export() {
+        let dir = std::env::temp_dir().join(format!("fastbridge-selective-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let paths = [dir.join("landscape.png"), dir.join("portrait.png")];
+        let mut originals = Vec::new();
+        for (path, (w, h)) in paths.iter().zip([(192, 96), (96, 192)]) {
+            image::RgbImage::from_pixel(w, h, image::Rgb([80, 100, 120]))
+                .save(path)
+                .unwrap();
+            originals.push(fs::read(path).unwrap());
+        }
+        let source = Recipe {
+            exposure: 0.75,
+            temperature: 24.,
+            turns: 1,
+            sharpening: 60.,
+            ..Default::default()
+        };
+        let target = Recipe {
+            exposure: -0.5,
+            temperature: -10.,
+            sharpening: 12.,
+            crop: [0.1, 0.1, 0.9, 0.9],
+            advanced: serde_json::from_value(serde_json::json!({
+                "masks":[{"kind":"Luminance","center":45,"exposure":40},{}]
+            }))
+            .unwrap(),
+            ..Default::default()
+        };
+        let mut branch = Branch {
+            title: "Light sync".into(),
+            edits: Edits::Selective,
+            adjust: Adjust {
+                hundredths_ev: 25,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        branch.sync_fields = serde_json::from_value(serde_json::json!([
+            true, false, false, false, false, false, false, false, false, false
+        ]))
+        .unwrap();
+        let branch: Branch =
+            serde_json::from_str(&serde_json::to_string(&branch).unwrap()).unwrap();
+        let inputs = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| Input {
+                path: path.clone(),
+                stars: 3,
+                label: String::new(),
+                version: (i == 1).then(|| "Print".into()),
+            })
+            .collect();
+        let plan = inspect_with(
+            inputs,
+            vec![branch],
+            dir.clone(),
+            paths[0].clone(),
+            source.clone(),
+            &Default::default(),
+            |path, version| {
+                assert_eq!(path, paths[1]);
+                assert_eq!(version, "Print");
+                Ok(target.clone())
+            },
+        )
+        .unwrap();
+        assert!(plan.conflicts.is_empty() && plan.placement.ready());
+        let batch = &plan.batches[0];
+        assert_eq!(batch.recipe_for(0).unwrap().turns, 1);
+        assert_eq!(
+            batch.recipe_for(1).unwrap(),
+            Recipe {
+                exposure: 1.,
+                ..target.clone()
+            }
+        );
+        let out = batch.one(1, &Default::default()).unwrap();
+        let (w, h) = image::image_dimensions(out).unwrap();
+        assert!(w < h && w < 96 && h < 192);
+        for (path, bytes) in paths.iter().zip(originals) {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn workflow_offsets_are_relative_bounded_and_portable() {

@@ -13,6 +13,7 @@ const KEY: &str = "workflow-branches-2";
 struct Branch {
     disconnected: bool,
     edits: flow::Edits,
+    sync_fields: develop::batch::GlobalFields,
     adjust: Adjust,
     // None keeps the original per-image recipe format.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,6 +196,9 @@ fn portable(branches: &mut [Branch]) -> Result<()> {
         let mut value = serde_json::to_value(&o.watermark).map_err(err)?;
         value["path"] = serde_json::json!("");
         o.watermark = serde_json::from_value(value).map_err(err)?;
+        if branch.edits == flow::Edits::Selective && branch.sync_fields.empty() {
+            return Err("Select settings to sync before sharing this workflow.".into());
+        }
         if !branch.adjust.valid()
             || branch.stars > 5
             || !(1..=100).contains(&o.quality)
@@ -241,6 +245,7 @@ fn inspect_with(
     mut resolve: impl FnMut(&Path, &str) -> Result<Recipe>,
 ) -> Result<Plan> {
     let mut copies = BTreeMap::new();
+    let mut shared_source = None;
     let active_version = inputs
         .iter()
         .find(|i| i.path == active)
@@ -269,6 +274,19 @@ fn inspect_with(
             b.edits.title(),
             b.adjust.summary()
         ));
+        if b.edits == flow::Edits::Selective {
+            if b.sync_fields.empty() {
+                return Err(format!(
+                    "{} · Select settings to sync before running.",
+                    b.title
+                ));
+            }
+            plan.rows.push(format!(
+                "{}  →  {}  ·  Preserve each target’s crop and local edits",
+                name(&active),
+                b.sync_fields.summary()
+            ));
+        }
         let dir = b.folder.clone().unwrap_or_else(|| folder.clone());
         if !dir.is_dir() {
             return Err(format!("Choose an available destination for {}", b.title));
@@ -306,7 +324,7 @@ fn inspect_with(
             }
             let mut display = name(&input.path).to_owned();
             match b.edits {
-                flow::Edits::Saved => {
+                flow::Edits::Saved | flow::Edits::Selective => {
                     if let Some(version) = &input.version {
                         display.push_str(&format!("  [{version}]"));
                         // The active version was captured when leaving Deliver.
@@ -428,7 +446,9 @@ fn inspect_with(
             ));
         }
         let (first, same) = match b.edits {
-            flow::Edits::Saved => ((files[0] == active).then(|| recipe.clone()), false),
+            flow::Edits::Saved | flow::Edits::Selective => {
+                ((files[0] == active).then(|| recipe.clone()), false)
+            }
             flow::Edits::Global => (Some(develop::batch::global_only(&recipe)), true),
             flow::Edits::Active => {
                 if develop::batch::global_only(&recipe) != recipe {
@@ -445,7 +465,12 @@ fn inspect_with(
             }
             flow::Edits::Neutral => (Some(Recipe::default()), true),
         };
+        let sync = (b.edits == flow::Edits::Selective).then(|| {
+            let source = shared_source.get_or_insert_with(|| Arc::new(recipe.clone()));
+            (b.sync_fields, Arc::clone(source))
+        });
         plan.batches.push_back(Batch {
+            sync,
             copies: None,
             adjust: b.adjust,
             pdf,
@@ -826,7 +851,7 @@ impl Studio {
         ui.separator();
         Self::filters(ui, b);
         ui.collapsing("Develop and adjustments", |ui| {
-            b.edits.ui(ui);
+            b.edits.ui(ui, &mut b.sync_fields);
             b.adjust.ui(ui);
         });
         ui.separator();
