@@ -7,6 +7,7 @@ use std::{
     sync::mpsc,
 };
 
+mod panels;
 mod project;
 mod proof;
 mod publish;
@@ -21,8 +22,10 @@ use publish::{Job, Status};
 #[derive(Default)]
 pub(crate) struct Workspace {
     view: views::View,
+    drawer: Option<bool>,
     playing: Option<std::time::Instant>,
     slide: Option<Box<slides::Slide>>,
+    proxies: Option<Box<proof::Proxies>>,
     project: Project,
     file: Option<(PathBuf, u64)>,
     dirty: bool,
@@ -82,6 +85,7 @@ fn move_button(ui: &mut egui::Ui, enabled: bool, earlier: bool) -> bool {
 }
 impl Workspace {
     pub(crate) fn leave_view(&mut self) {
+        self.proxies = None;
         self.playing = None;
         self.slide = None;
     }
@@ -192,16 +196,18 @@ impl Workspace {
         self.status.clear();
         self.note="Project order is independent of Browse. Changes to the selection will not change this list.".into();
     }
-    fn toolbar(&mut self, ui: &mut egui::Ui, selection: &welcome::Selection<'_>) -> Option<Action> {
-        let mut action = None;
+    fn toolbar(&mut self, ui: &mut egui::Ui, selection: &welcome::Selection<'_>) {
         let n = selection.len();
         ui.horizontal_wrapped(|ui| {
-            ui.heading(
-                self.file
-                    .as_ref()
-                    .map(|(p, _)| name(p))
-                    .unwrap_or_else(|| "New delivery".into()),
-            );
+            let title = self
+                .file
+                .as_ref()
+                .map(|(p, _)| name(p))
+                .unwrap_or_else(|| "New delivery".into());
+            ui.add(egui::Label::new(egui::RichText::new(&title).strong()).truncate())
+                .on_hover_text(title);
+        });
+        ui.horizontal_wrapped(|ui| {
             if self.dirty {
                 ui.weak("Unsaved");
             }
@@ -250,39 +256,28 @@ impl Workspace {
             if keep {
                 self.confirm = Some(pending)
             }
-            return None;
+            return;
         }
         let count = self.project.items.len();
-        if count == 0 {
-            return None;
-        }
-        let working = self.project.items.iter().all(|i| i.version.is_none());
         ui.horizontal_wrapped(|ui| {
-            ui.strong(format!("{count} photos"));
+            if count > 0 {
+                ui.strong(format!("{count} photos"));
+            }
             ui.add_enabled_ui(n > 0, |ui| {
-                if ui.button(format!("Append {n}")).clicked() {
-                    self.include(selection.ordered(), false)
-                }
-                if ui.button(format!("Replace with {n}…")).clicked() {
-                    self.confirm = Some(Confirm::Replace(selection.ordered()))
-                }
-            });
-            ui.separator();
-            ui.add_enabled_ui(count > 0 && working, |ui| {
-                if self.view.base == 0 && ui.button("Export options…").clicked() {
-                    action = Some(Action::Export)
-                }
-                if self.web_mode && ui.button("Standalone gallery…").clicked() {
-                    action = Some(Action::Gallery)
+                if count == 0 {
+                    if ui.button(format!("Use {n} selected")).clicked() {
+                        self.include(selection.ordered(), false)
+                    }
+                } else {
+                    if ui.button(format!("Append {n}")).clicked() {
+                        self.include(selection.ordered(), false)
+                    }
+                    if ui.button(format!("Replace with {n}…")).clicked() {
+                        self.confirm = Some(Confirm::Replace(selection.ordered()))
+                    }
                 }
             });
         });
-        if !working {
-            ui.weak(
-                "Named copies work in Local JPEGs and Web proof. Standalone export and gallery use working edits.",
-            );
-        }
-        action
     }
     fn publishing(&mut self, ui: &mut egui::Ui) {
         if self.view.base == 0 {
@@ -297,25 +292,7 @@ impl Workspace {
         }
         if matches!(self.view.base, 1 | 4) {
             views::controls(ui, self.view.base, &mut self.view.prefs);
-            ui.horizontal_wrapped(|ui| {
-                let ready = self.project.items.iter().all(|i| i.version.is_none());
-                if ui
-                    .add_enabled(
-                        ready,
-                        egui::Button::new(if self.view.base == 4 {
-                            "Save print PDF…"
-                        } else {
-                            "Save contact sheet…"
-                        }),
-                    )
-                    .clicked()
-                {
-                    if let Err(e) = self.start_sheet(ui.ctx().clone()) {
-                        self.note = e;
-                    }
-                }
-                ui.weak("144 ppi · sRGB · Print from a PDF viewer");
-            });
+            ui.weak("144 ppi · sRGB · Print from a PDF viewer");
             return;
         }
         if self.view.base == 5 {
@@ -327,22 +304,34 @@ impl Workspace {
             self.web_controls(ui);
             return;
         }
-        ui.horizontal_wrapped(|ui|{
-            let setting=if self.view.prefs.reuse{&mut self.view.prefs.edge}else{&mut self.project.edge};
-            let edge=*setting;
-            egui::ComboBox::from_id_salt("deliver-edge").selected_text(format!("{edge} px")).show_ui(ui,|ui|{
-                for n in [1600,2400,3840]{ui.selectable_value(setting,n,format!("{n} px"));}
-            });
-            if *setting!=edge {self.dirty|=!self.view.prefs.reuse;self.status.clear()}
-            if ui.button("Destination…").clicked() && let Some(dir)=rfd::FileDialog::new().pick_folder(){
-                self.destination=Some(dir);self.status.clear();self.note.clear();
+        ui.horizontal_wrapped(|ui| {
+            let setting = if self.view.prefs.reuse {
+                &mut self.view.prefs.edge
+            } else {
+                &mut self.project.edge
+            };
+            let edge = *setting;
+            egui::ComboBox::from_id_salt("deliver-edge")
+                .selected_text(format!("{edge} px"))
+                .show_ui(ui, |ui| {
+                    for n in [1600, 2400, 3840] {
+                        ui.selectable_value(setting, n, format!("{n} px"));
+                    }
+                });
+            if *setting != edge {
+                self.dirty |= !self.view.prefs.reuse;
+                self.status.clear()
             }
-            if self.destination.is_some(){
-                if ui.button("Check changes").clicked(){self.run(ui.ctx().clone(),false);}
-                let changed=self.status.values().filter(|s|s.queued()).count();
-                if ui.add_enabled(changed>0 && self.status.len()==self.project.items.len(),egui::Button::new(format!("Publish {changed} JPEGs")))
-                    .on_hover_text("Writes new files and replaces previously published JPEGs with matching fingerprints. Never removes other files.").clicked(){
-                    self.run(ui.ctx().clone(),true);
+            if ui.button("Destination…").clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                self.destination = Some(dir);
+                self.status.clear();
+                self.note.clear();
+            }
+            if self.destination.is_some() {
+                if ui.button("Check changes").clicked() {
+                    self.run(ui.ctx().clone(), false);
                 }
             }
         });
@@ -352,25 +341,13 @@ impl Workspace {
     }
     fn rows(&mut self, ui: &mut egui::Ui, tiles: &mut crate::library::Thumbs) {
         let count = self.project.items.len();
-        if count == 0 || self.page.is_none() || self.view.base != 5 {
-            self.slide = None;
-            self.playing = None;
-        }
         if count == 0 {
-            return;
-        }
-        if self.page.is_some() {
-            if self.view.base == 5 {
-                self.slideshow(ui);
-                return;
-            }
-            self.proof(ui, tiles);
             return;
         }
         let mut remove = None;
         let mut reorder = None;
         let mut request = None;
-        let height = if self.view.prefs.compact { 54. } else { 76. };
+        let height = if self.view.prefs.compact { 62. } else { 88. };
         let mut scroll = egui::ScrollArea::vertical().id_salt("deliver-list");
         if let Some(target) = self.reveal.take() {
             scroll = scroll
@@ -379,6 +356,14 @@ impl Workspace {
         scroll.show_rows(ui, height, count, |ui, range| {
             for index in range {
                 let item = &mut self.project.items[index];
+                if self.page == Some(index) {
+                    let r = egui::Rect::from_min_size(
+                        ui.next_widget_position(),
+                        egui::vec2(ui.available_width(), height),
+                    );
+                    ui.painter()
+                        .rect_filled(r, 3., ui.visuals().selection.bg_fill);
+                }
                 let row = ui
                     .push_id(item.id, |ui| {
                         ui.horizontal(|ui| {
@@ -387,7 +372,7 @@ impl Workspace {
                                 MovePhoto(item.id, index),
                                 |ui| {
                                     let (r, _) = ui.allocate_exact_size(
-                                        egui::vec2(24., 38.),
+                                        egui::vec2(17., 38.),
                                         egui::Sense::hover(),
                                     );
                                     let stroke =
@@ -411,10 +396,14 @@ impl Workspace {
                                     reorder = Some((index, index + 1));
                                 }
                             });
-                            let (r, _) = ui.allocate_exact_size(
-                                egui::vec2(88., height - 6.),
-                                egui::Sense::hover(),
+                            let (r, choose) = ui.allocate_exact_size(
+                                egui::vec2(44., height - 6.),
+                                egui::Sense::click(),
                             );
+                            if choose.on_hover_text("Show in preview").clicked() {
+                                self.page = Some(index);
+                                self.playing = None;
+                            }
                             if item.version.is_none() {
                                 match tiles.get(&item.path) {
                                     Some(Ok(tile)) => {
@@ -437,7 +426,7 @@ impl Workspace {
                                 ui.painter().text(
                                     r.center(),
                                     egui::Align2::CENTER_CENTER,
-                                    "Virtual copy",
+                                    "Copy",
                                     egui::FontId::proportional(12.),
                                     ui.visuals().text_color(),
                                 );
@@ -450,33 +439,41 @@ impl Workspace {
                                     item.id,
                                     name(&item.path),
                                     if self.web_mode {
-                                        if pick.is_some() { "♥ Chosen" } else { "" }
+                                        if pick.is_some() { "Chosen" } else { "" }
                                     } else {
                                         self.status.get(&item.id).map(Status::label).unwrap_or("")
                                     }
                                 );
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(&label).strong())
-                                        .truncate(),
-                                )
-                                .on_hover_text(format!(
-                                    "{label}\n{}\n{}",
-                                    item.path.display(),
-                                    pick.unwrap_or("")
-                                ));
+                                if ui
+                                    .add(
+                                        egui::Label::new(egui::RichText::new(&label).strong())
+                                            .sense(egui::Sense::click())
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(format!(
+                                        "{label}\n{}\n{}",
+                                        item.path.display(),
+                                        pick.unwrap_or("")
+                                    ))
+                                    .clicked()
+                                {
+                                    self.page = Some(index);
+                                    self.playing = None;
+                                }
                                 ui.horizontal(|ui| {
                                     if ui
-                                        .button("Remove")
+                                        .small_button("Remove")
                                         .on_hover_text("Remove from list only")
                                         .clicked()
                                     {
                                         remove = Some(index)
                                     }
                                     ui.menu_button(
-                                        item.version
-                                            .as_deref()
-                                            .unwrap_or("Working edit")
-                                            .to_owned(),
+                                        if item.version.is_none() {
+                                            "Edit"
+                                        } else {
+                                            "Copy"
+                                        },
                                         |ui| {
                                             if self.copies.as_ref().map(|c| c.0) != Some(item.id) {
                                                 match develop::versions::delivery_versions(
@@ -564,6 +561,8 @@ impl Workspace {
         if let Some((i, j)) = reorder {
             let moving = self.project.items.remove(i);
             self.project.items.insert(j, moving);
+            self.page = Some(j);
+            self.reveal = Some(j);
             self.dirty = true;
         }
     }
@@ -573,80 +572,12 @@ impl Browser {
         let d = &mut self.delivery;
         d.poll(ui.ctx());
         self.nav.tiles.poll(ui.ctx());
-        let mut action = None;
         let selection = welcome::Selection {
             paths: &self.paths,
             selected: &self.desk.multi,
             active: self.selected,
         };
-        if let Some(job) = &d.web_job {
-            job.progress(ui, d.project.items.len());
-        } else if let Some(job) = &d.job {
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "Checking and publishing {} / {}",
-                    job.done,
-                    d.project.items.len()
-                ));
-                if ui.button("Cancel").clicked() {
-                    speed::stop(&job.cancel)
-                }
-            });
-        } else {
-            action = d.toolbar(ui, &selection);
-            if !d.project.items.is_empty() && d.confirm.is_none() {
-                d.publishing(ui)
-            }
-        }
-        if !d.note.is_empty() {
-            ui.label(&d.note);
-        }
-        ui.separator();
-        if !d.project.items.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(d.page.is_none(), "Arrange").clicked() {
-                    d.page = None;
-                }
-                if ui
-                    .selectable_label(
-                        d.page.is_some(),
-                        if d.view.base == 5 {
-                            "Slideshow"
-                        } else {
-                            "Proof pages"
-                        },
-                    )
-                    .clicked()
-                {
-                    d.page.get_or_insert(0);
-                }
-                if d.web_mode {
-                    ui.weak(format!("{} client favourites", d.project.web.picks.len()));
-                } else if !d.status.is_empty() {
-                    for kind in [
-                        Status::Current,
-                        Status::New,
-                        Status::Changed,
-                        Status::Missing,
-                    ] {
-                        let count = d.status.values().filter(|s| **s == kind).count();
-                        if count > 0 {
-                            ui.weak(format!("{count} {}", kind.label()));
-                        }
-                    }
-                }
-            });
-        }
-        ui.add_enabled_ui(
-            d.job.is_none() && d.web_job.is_none() && d.confirm.is_none(),
-            |ui| {
-                if d.project.items.is_empty() && d.confirm.is_none() {
-                    action = d.welcome(ui, &selection, &mut self.nav.tiles);
-                } else {
-                    d.rows(ui, &mut self.nav.tiles)
-                }
-            },
-        );
+        let action = d.columns(ui, &selection, &mut self.nav.tiles);
         if let Some(action) = action {
             let files = d
                 .project

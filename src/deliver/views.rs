@@ -34,13 +34,23 @@ pub(super) struct Settings {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Panels {
-    pub left: bool, pub right: bool,
-    pub source: u16, pub settings: u16,
-    pub phone: bool, pub guides: bool,
+    pub left: bool,
+    pub right: bool,
+    pub source: u16,
+    pub settings: u16,
+    pub phone: bool,
+    pub guides: bool,
 }
 impl Default for Panels {
     fn default() -> Self {
-        Self { left:true,right:true,source:300,settings:266,phone:false,guides:false }
+        Self {
+            left: true,
+            right: true,
+            source: 300,
+            settings: 266,
+            phone: false,
+            guides: false,
+        }
     }
 }
 fn factory(base: usize) -> Settings {
@@ -145,7 +155,9 @@ pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
     };
     ui.checkbox(&mut s.panels.left, "Show project and order");
     ui.checkbox(&mut s.panels.right, "Show output settings");
-    if base != 5 { ui.checkbox(&mut s.pages, "Open in layout preview"); }
+    if base != 5 {
+        ui.checkbox(&mut s.pages, "Open in layout preview");
+    }
     ui.checkbox(&mut s.compact, "Compact list · hide private captions");
     ui.checkbox(&mut s.reuse, "Remember output settings with this view");
     if s.reuse {
@@ -232,8 +244,7 @@ impl Workspace {
         self.page = Some(0);
         self.drawer = None;
         self.web_mode = view.is_web();
-        self.playing = None;
-        self.slide = None;
+        self.leave_view();
         if self.job.is_none() {
             self.status.clear();
         }
@@ -289,6 +300,28 @@ mod tests {
                 assert_eq!(s.cols, 3);
             }
         }
+    }
+    #[test]
+    fn panel_settings_survive_custom_views_and_legacy_views_open() {
+        let mut w = Workspace::default();
+        apply(&mut w, 1, "");
+        w.view.prefs.panels.source = 350;
+        w.view.prefs.panels.right = false;
+        w.view.prefs.panels.guides = true;
+        let data = capture(&w);
+        apply(&mut w, 1, "");
+        apply(&mut w, 1, &data);
+        assert_eq!(w.view.prefs.panels.source, 350);
+        assert!(!w.view.prefs.panels.right);
+        assert!(w.view.prefs.panels.guides);
+        let mut bad = serde_json::to_value(w.view.prefs).unwrap();
+        bad["panels"]["source"] = 1000.into();
+        assert!(!valid(1, &bad.to_string()));
+        bad.as_object_mut().unwrap().remove("panels");
+        assert_eq!(
+            decode(1, &bad.to_string()).unwrap().panels,
+            Panels::default()
+        );
     }
     #[test]
     fn no_reuse_preserves_project_settings() {

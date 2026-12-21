@@ -16,7 +16,7 @@ use std::{
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Proof {
     id: String,
-    title: String,
+    pub(super) title: String,
     sites: Vec<Site>,
     pub picks: BTreeMap<String, String>,
 }
@@ -342,7 +342,21 @@ impl Workspace {
         });
         Ok(())
     }
-    fn start_web(&mut self, dir: PathBuf, ctx: egui::Context) -> Result<()> {
+    pub(super) fn web_action(&self) -> &'static str {
+        let Some(dir) = &self.web_destination else {
+            return "Choose web folder…";
+        };
+        match (
+            self.project.web.sites.iter().any(|s| s.dir == *dir),
+            self.view.base == 3,
+        ) {
+            (true, true) => "Update local proof",
+            (true, false) => "Update local gallery",
+            (false, true) => "Build local proof",
+            (false, false) => "Build local gallery",
+        }
+    }
+    pub(super) fn start_web(&mut self, dir: PathBuf, ctx: egui::Context) -> Result<()> {
         if self
             .file
             .as_ref()
@@ -408,6 +422,8 @@ impl Workspace {
     }
     pub(super) fn web_controls(&mut self, ui: &mut egui::Ui) {
         let proof = self.view.base == 3;
+        ui.separator();
+        ui.strong("Site information");
         ui.horizontal_wrapped(|ui| {
             self.dirty |= ui
                 .add(
@@ -417,6 +433,10 @@ impl Workspace {
                         .char_limit(128),
                 )
                 .changed();
+        });
+        ui.separator();
+        ui.strong("Local output");
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button(if proof {
                     "Proof folder…"
@@ -427,21 +447,6 @@ impl Workspace {
                 && let Some(dir) = rfd::FileDialog::new().pick_folder()
             {
                 self.web_destination = Some(dir)
-            }
-            if let Some(dir) = &self.web_destination {
-                let update = self.project.web.sites.iter().any(|s| s.dir == *dir);
-                if ui
-                    .button(match (update, proof) {
-                        (true, true) => "Update local proof",
-                        (true, false) => "Update local gallery",
-                        (false, true) => "Build local proof",
-                        (false, false) => "Build local gallery",
-                    })
-                    .clicked()
-                    && let Err(e) = self.start_web(dir.clone(), ui.ctx().clone())
-                {
-                    self.note = e
-                }
             }
             if proof
                 && ui.button("Import favourites…").clicked()

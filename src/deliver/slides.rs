@@ -18,7 +18,7 @@ impl Drop for Slide {
     }
 }
 impl Slide {
-    fn present(&mut self, ui: &mut egui::Ui, item: &Item) -> bool {
+    pub(super) fn present(&mut self, ui: &mut egui::Ui, item: &Item) -> bool {
         if !self.key.as_ref().is_some_and(|(id, path, version)| {
             *id == item.id && path == &item.path && version == &item.version
         }) {
@@ -63,7 +63,7 @@ impl Slide {
                 false
             }
             Some(Err(_)) => {
-                ui.label("Slide unavailable. Check the original or named copy.");
+                ui.label("Preview unavailable. Check the original or named copy.");
                 true
             }
             Some(Ok(pixels)) => {
@@ -94,7 +94,7 @@ impl Workspace {
         let right = key(egui::Key::ArrowRight);
         if key(egui::Key::Escape) {
             self.playing = None;
-            self.page = None;
+            self.view.prefs.pages = true;
             self.slide = None;
             return;
         }
@@ -125,7 +125,7 @@ impl Workspace {
             if self.view.prefs.numbers {
                 ui.label(format!("{} / {n}", i + 1));
             }
-            ui.weak("Space to play or pause · Arrows to step · Esc to arrange");
+            ui.weak("Space to play or pause · Arrows to step · Esc for overview");
         });
         let shown = self
             .slide
