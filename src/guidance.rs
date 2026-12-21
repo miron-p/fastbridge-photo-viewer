@@ -72,6 +72,9 @@ enum Tour {
     Windows,
 }
 impl Tour {
+    fn is_tip(self) -> bool {
+        !matches!(self, Self::Welcome | Self::Changes)
+    }
     fn name(self) -> &'static str {
         match self {
             Self::Welcome => "Welcome to FastBridge",
@@ -310,6 +313,7 @@ impl Preferences {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Later,
+    DisableTips,
     Finish,
     Back,
     Next,
@@ -379,12 +383,25 @@ impl State {
             Action::Later => {
                 self.postponed.push(c.tour);
                 self.card = None;
+                self.shown = false;
+                return;
+            }
+            Action::DisableTips => {
+                if c.tour.is_tip() {
+                    // Closing this invitation leaves its seen flag untouched.
+                    // Re-enabling tips in Preferences can offer it again.
+                    self.prefs.tips = false;
+                    self.dirty = true;
+                    self.card = None;
+                    self.shown = false;
+                }
                 return;
             }
             Action::Finish => {
                 self.prefs.acknowledge(c.tour);
                 self.dirty = true;
                 self.card = None;
+                self.shown = false;
                 return;
             }
             Action::Back => c.step = c.step.saturating_sub(1),
@@ -472,7 +489,7 @@ pub(crate) fn begin(ctx: &Context) {
         s.anchors = [None; TARGETS.len()];
         s.active = None;
         (
-            std::mem::take(&mut s.shown),
+            std::mem::take(&mut s.shown) && s.card.is_some(),
             s.card.is_some_and(|c| !c.invitation),
         )
     });
@@ -712,9 +729,16 @@ fn draw(ctx: &Context, s: &mut State) {
         .map(|r| r.intersect(screen))
         .filter(Rect::is_positive);
     let width = screen.width().min(318.);
+    let tip_link = c.tour.is_tip() && s.prefs.tips;
     let size = vec2(
         width,
-        screen.height().min(if c.invitation { 142. } else { 205. }),
+        screen.height().min(if c.invitation {
+            142.
+        } else if tip_link {
+            227.
+        } else {
+            205.
+        }),
     );
     let anchor = target.unwrap_or(Rect::from_center_size(screen.center(), vec2(1., 1.)));
     let placement = if c.invitation && matches!(c.tour, Tour::Welcome | Tour::Changes) {
@@ -752,20 +776,20 @@ fn draw(ctx: &Context, s: &mut State) {
                     ui.strong(title);
                     egui::ScrollArea::vertical()
                         .id_salt("tour-body")
-                        .max_height((size.y - 119.).max(34.))
+                        .max_height((size.y - if tip_link { 141. } else { 119. }).max(24.))
                         .show(ui, |ui| {
                             ui.label(body);
                         });
                 }
                 ui.horizontal_wrapped(|ui| {
                     if c.invitation {
-                        if ui.button("Show me").clicked() {
+                        if ui.button("Show me").on_hover_text("Use Enter or arrow keys during the tour").clicked() {
                             action = Some(Action::Start);
                         }
-                        if ui.button("Later").clicked() {
+                        if ui.button("Later").on_hover_text("Hide this invitation for this session").clicked() {
                             action = Some(Action::Later);
                         }
-                        if ui.button("Dismiss").clicked() {
+                        if ui.button("Dismiss").on_hover_text("Hide this tour until you replay it from Help (Esc)").clicked() {
                             action = Some(Action::Finish);
                         }
                     } else {
@@ -788,11 +812,18 @@ fn draw(ctx: &Context, s: &mut State) {
                         if c.tour == Tour::Changes && ui.button("Show me").clicked() {
                             action = Some(Action::Show);
                         }
-                        if ui.button("Skip").clicked() {
+                        if ui.button("Skip").on_hover_text("Close this tour (Esc). Replay it from Help.").clicked() {
                             action = Some(Action::Finish);
                         }
                     }
                 });
+                if tip_link
+                    && ui.link("Turn off first-use tips")
+                        .on_hover_text("Keep release notes and Help tours. Re-enable tips in Preferences → General.")
+                        .clicked()
+                {
+                    action = Some(Action::DisableTips);
+                }
             });
         });
     if let Some(target) = target
@@ -820,6 +851,64 @@ fn draw(ctx: &Context, s: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn turning_off_tips_is_reversible_and_does_not_disable_upgrades_or_replay() {
+        let mut s = State::default();
+        s.prefs.last_version = "1.0.0".into();
+        s.prefs.acknowledge(Tour::Workflow);
+        s.anchors[index("Gradient").unwrap()] = Some(Rect::EVERYTHING);
+        s.automatic();
+        assert!(s.card.unwrap().invitation);
+        s.shown = true;
+        s.action(Action::DisableTips);
+        assert!(s.dirty && !s.shown && !s.prefs.tips && s.prefs.welcome);
+        assert_eq!(s.prefs.next(), Some(Tour::Changes));
+        assert_eq!(s.prefs.seen, vec!["workflow"]);
+        s.automatic();
+        assert!(s.card.is_none());
+        s.open(Tour::Web, false);
+        s.action(Action::Next);
+        assert_eq!(s.card.unwrap().step, 1);
+        s.action(Action::Finish);
+        s.prefs.tips = true;
+        s.automatic();
+        assert_eq!(s.card.unwrap().tour, Tour::Gradient);
+    }
+
+    #[test]
+    fn invitations_leave_enter_to_the_workspace_and_closing_releases_escape() {
+        let ctx = Context::default();
+        let mut state = State::default();
+        state.open(Tour::Proof, true);
+        state.shown = true;
+        ctx.data_mut(|d| d.insert_temp(id(), state));
+        let key = |key| egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run(key(Key::Enter), |ctx| {
+            begin(ctx);
+            assert!(ctx.input(|i| i.key_pressed(Key::Enter)));
+            ctx.data_mut(|d| {
+                let s = d.get_temp_mut_or_default::<State>(id());
+                assert!(s.card.unwrap().invitation);
+                s.action(Action::Start);
+                s.shown = true;
+                s.action(Action::Finish);
+            });
+        });
+        let _ = ctx.run(key(Key::Escape), |ctx| {
+            begin(ctx);
+            assert!(ctx.input(|i| i.key_pressed(Key::Escape)));
+        });
+    }
+
     #[test]
     fn deliver_tours_follow_the_real_panel_bar_and_fall_back_to_hidden_settings() {
         let ctx = Context::default();

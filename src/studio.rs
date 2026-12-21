@@ -516,7 +516,7 @@ impl Browser {
             self.develop_window(ctx, &mut detached_focus);
         }
         if self.studio.mirror {
-            use mirror::Source;
+            use mirror::{Frame, Source};
             let route = self.studio.routing.resolve(
                 self.editor.is_some(),
                 self.studio.child.is_some(),
@@ -528,13 +528,23 @@ impl Browser {
                 Source::Detached => self.studio.child.as_deref(),
                 _ => None,
             };
-            let source = editor.and_then(develop::Editor::mirror_source);
+            let source = self.studio.routing.frame(|| {
+                if route == Source::Browse {
+                    self.photo
+                        .as_ref()
+                        .map(|p| Frame::Browse(p.img.clone(), self.generation, self.ev))
+                } else {
+                    editor
+                        .and_then(develop::Editor::mirror_source)
+                        .map(Frame::Develop)
+                }
+            });
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("studio-live"),
                 egui::ViewportBuilder::default()
                     .with_title(format!(
                         "FastBridge · Live preview · {} · {}",
-                        route.label(),
+                        if self.studio.routing.locked() { "Locked reference" } else { route.label() },
                         crate::guidance::BUILD
                     ))
                     .with_inner_size([850., 640.]),
@@ -550,8 +560,9 @@ impl Browser {
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE.fill(C::BLACK))
                         .show(ctx, |ui| {
+                            self.studio.routing.shortcuts(ui);
                             ui.centered_and_justified(|ui| {
-                                if let Some(image) = source.as_ref() {
+                                if let Some(Frame::Develop(image)) = source.as_ref() {
                                     self.studio.preview = None;
                                     let t = self
                                         .studio
@@ -563,15 +574,13 @@ impl Browser {
                                             .fit_to_exact_size(ui.available_size())
                                             .maintain_aspect_ratio(true),
                                     );
-                                } else if route == Source::Browse
-                                    && let Some(photo) = &self.photo
-                                {
+                                } else if let Some(Frame::Browse(image, generation, ev)) = source.as_ref() {
                                     self.studio.mirror_cache = None;
                                     let t = self
                                         .studio
                                         .preview
                                         .get_or_insert_with(Default::default)
-                                        .get(ctx, &photo.img, self.generation, self.ev);
+                                        .get(ctx, image, *generation, *ev);
                                     ui.add(
                                         egui::Image::new(&t)
                                             .fit_to_exact_size(ui.available_size())
