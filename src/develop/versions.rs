@@ -6,6 +6,11 @@ use std::collections::BTreeMap;
 use std::io::Read;
 const MAX: usize = 32;
 const MAX_FILE: usize = 8 << 20;
+
+/// Read committed snapshots without opening a full-resolution editor.
+pub(crate) fn delivery_versions(path: &Path) -> Result<BTreeMap<String, Recipe>> {
+    Ok(Book::load(&desk::db()?, &Book::key(path, stamp(path)?))?.items)
+}
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Book {
     items: BTreeMap<String, Recipe>,

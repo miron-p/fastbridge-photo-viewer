@@ -721,6 +721,9 @@ impl Browser {
         self.hist_cache.as_ref().unwrap().2.ui(ui);
     }
     pub fn raw_editor(&mut self, ctx: &egui::Context) {
+        if self.focus_existing_develop(ctx) {
+            return;
+        }
         let Some(p) = self
             .paths
             .get(self.selected)

@@ -52,6 +52,14 @@ fn compile(chain: &Chain) -> Result<Vec<Defaults>> {
     Ok(jobs)
 }
 impl Dialog {
+    pub(super) fn saved_outputs() -> Result<BTreeMap<String, Vec<Defaults>>> {
+        let chains: BTreeMap<String, Chain> = desk::get(&desk::db()?, "chains10")?;
+        chains
+            .into_iter()
+            .map(|(name, chain)| Ok((name, compile(&chain)?)))
+            .collect()
+    }
+
     pub(super) fn workflow_ui(
         &mut self,
         ui: &mut egui::Ui,

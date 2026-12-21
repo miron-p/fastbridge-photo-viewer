@@ -872,13 +872,18 @@ impl Browser {
         }
     }
     pub(crate) fn close_window(&mut self, ctx: &egui::Context) {
+        if self.guard_studio_close(ctx) {
+            return;
+        }
         if self.desk.export_dialog.busy() || self.org.pending > 0 {
             self.desk.message =
                 "Finish active exports and pending catalog writes before closing".into();
             return;
         }
         self.remember_tabs();
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if !self.delivery.request_close(ctx) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
     pub fn duplicate_tab(&mut self) {
         self.tab(self.desk.tabs.len(), false);

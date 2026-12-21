@@ -128,7 +128,7 @@ impl develop::Editor {
                 if ui.button("Keep editing").clicked() {
                     self.state.close_prompt = Prompt::Closed;
                 }
-                if blocked.is_none()
+                if ctx.viewport_id() == egui::ViewportId::ROOT && blocked.is_none()
                     && ui
                         .button(if quitting {
                             "Back"

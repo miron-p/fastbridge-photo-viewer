@@ -67,7 +67,8 @@ impl Browser {
                 .unwrap_or(self.selected)
         };
         let n = self.paths.len();
-        if n == 0 {
+        if self.paths.get(i) != Some(&e.file) {
+            e.bars(ctx, 0, 1);
             return;
         }
         let mut next = i;
@@ -293,7 +294,20 @@ impl Browser {
         if next == i {
             return;
         }
+        self.switch_editor(ctx, next);
+    }
+    pub(crate) fn switch_editor(&mut self, ctx: &egui::Context, next: usize) {
+        let Some(e) = self.editor.as_mut() else { return };
+        if e.named.branch.is_some() || e.output.visible() || e.finishing || e.exporting
+            || e.state.framing.is_some() || e.single_paste.is_some() || e.sync.active()
+            || next >= self.paths.len() || self.paths[next] == e.file {
+            return;
+        }
         let p = self.paths[next].clone();
+        if self.studio.reserved(&p) {
+            e.status = "Already open in another Develop window".into();
+            return;
+        }
         let others = self
             .desk
             .multi

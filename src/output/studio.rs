@@ -1,0 +1,933 @@
+//! Workflow is deliberately lazy. A dry run freezes the exact batches to send to the
+//! ordinary export queue, including per-branch order and numbering. The active
+//! edit is captured here. Other edits are loaded by the normal export worker.
+use super::*;
+use std::collections::{HashSet, VecDeque};
+
+const KEY: &str = "workflow-branches-2";
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Branch {
+    title: String,
+    extension: String,
+    stars: u8,
+    label: String,
+    camera: String,
+    output: Defaults,
+    // Machine-local paths do not travel with a shared workflow.
+    #[serde(skip)]
+    folder: Option<PathBuf>,
+}
+impl Branch {
+    fn matches(&self, path: &Path, stars: u8, label: &str, camera: &str) -> bool {
+        stars >= self.stars
+            && (self.label.trim().is_empty()
+                || self.label.trim().eq_ignore_ascii_case(label.trim()))
+            && (self.extension.trim().is_empty()
+                || self.extension.split(',').any(|ext| {
+                    !ext.trim().is_empty()
+                        && path.extension().and_then(|v| v.to_str()).is_some_and(|s| {
+                            s.eq_ignore_ascii_case(ext.trim().trim_start_matches('.'))
+                        })
+                }))
+            && (self.camera.trim().is_empty()
+                || camera
+                    .to_lowercase()
+                    .contains(&self.camera.trim().to_lowercase()))
+    }
+    fn new(title: &str, output: Defaults) -> Self {
+        Self {
+            title: title.into(),
+            output,
+            ..Default::default()
+        }
+    }
+}
+type Library = BTreeMap<String, Vec<Branch>>;
+#[derive(Default)]
+pub(super) struct Studio {
+    loaded: bool,
+    tag_revision: u64,
+    library: Library,
+    legacy: BTreeMap<String, Vec<Defaults>>,
+    title: String,
+    branches: Vec<Branch>,
+    selected: usize,
+    pending: Option<Pending>,
+    plan: Option<Plan>,
+}
+struct Pending {
+    rx: mpsc::Receiver<Result<Plan>>,
+    stop: speed::Cancel,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        speed::stop(&self.stop);
+    }
+}
+struct Plan {
+    batches: VecDeque<Batch>,
+    rows: Vec<String>,
+    conflicts: usize,
+}
+struct Input {
+    path: PathBuf,
+    stars: u8,
+    label: String,
+}
+struct Drag(usize);
+
+fn portable(branches: &mut [Branch]) -> Result<()> {
+    if !(1..=32).contains(&branches.len()) {
+        return Err("Use 1–32 outputs".into());
+    }
+    for branch in branches {
+        branch.folder = None;
+        let o = &mut branch.output;
+        if o.watermark.picture {
+            return Err(
+                "Choose text watermarking or disable image logos before sharing a recipe".into(),
+            );
+        }
+        // Avoid inheriting a stale logo path from a text watermark.
+        let mut value = serde_json::to_value(&o.watermark).map_err(err)?;
+        value["path"] = serde_json::json!("");
+        o.watermark = serde_json::from_value(value).map_err(err)?;
+        if branch.stars > 5
+            || !(1..=100).contains(&o.quality)
+            || !(32..=32000).contains(&o.edge)
+            || !(1..=2400).contains(&o.ppi)
+        {
+            return Err("Invalid output settings".into());
+        }
+        o.target(Path::new("example.raw"), Path::new("."), "", 0)?;
+    }
+    Ok(())
+}
+
+fn inspect(
+    inputs: Vec<Input>,
+    branches: Vec<Branch>,
+    folder: PathBuf,
+    active: PathBuf,
+    recipe: Recipe,
+    stop: &speed::Cancel,
+) -> Result<Plan> {
+    let mut names = HashSet::new();
+    let mut plan = Plan {
+        batches: VecDeque::new(),
+        rows: vec![],
+        conflicts: 0,
+    };
+    let mut cameras = vec![None; inputs.len()];
+    for b in branches {
+        let dir = b.folder.clone().unwrap_or_else(|| folder.clone());
+        if !dir.is_dir() {
+            return Err(format!("Choose an available destination for {}", b.title));
+        }
+        let canonical = dir.canonicalize().map_err(err)?;
+        let mut files = vec![];
+        for (i, input) in inputs.iter().enumerate() {
+            if speed::cancelled(stop) {
+                return Err("Cancelled".into());
+            }
+            if !b.camera.trim().is_empty() && cameras[i].is_none() {
+                let mut stream = std::io::BufReader::new(fs::File::open(&input.path).map_err(err)?);
+                let mut value = String::new();
+                if let Ok(data) = exif::Reader::new().read_from_container(&mut stream) {
+                    for tag in [exif::Tag::Make, exif::Tag::Model] {
+                        if let Some(field) = data.get_field(tag, exif::In::PRIMARY) {
+                            value.push_str(&format!("{} ", field.display_value()));
+                        }
+                    }
+                }
+                cameras[i] = Some(value);
+            }
+            if !b.matches(
+                &input.path,
+                input.stars,
+                &input.label,
+                cameras[i].as_deref().unwrap_or_default(),
+            ) {
+                continue;
+            }
+            let target = b.output.target(&input.path, &dir, "", files.len())?;
+            let identity = canonical
+                .join(target.file_name().ok_or("Missing output filename")?)
+                .to_string_lossy()
+                .to_lowercase();
+            let (problem, details) = if !input.path.is_file() {
+                (true, "Source missing".to_owned())
+            } else if !names.insert(identity) {
+                (true, "Duplicate output".to_owned())
+            } else if target.try_exists().map_err(err)? {
+                (true, "Already exists".to_owned())
+            } else {
+                match Fields::read(&input.path, &b.output) {
+                    Ok(fields) => {
+                        let entries = ["Copyright", "Artist", "Make", "Model"]
+                            .into_iter()
+                            .zip(fields.0)
+                            .filter(|(_, v)| !v.is_empty())
+                            .map(|(k, v)| format!("{k} = {v}"))
+                            .collect::<Vec<_>>();
+                        (
+                            false,
+                            if entries.is_empty() {
+                                "No EXIF".into()
+                            } else {
+                                entries.join(" • ")
+                            },
+                        )
+                    }
+                    Err(reason) => (true, format!("Metadata unavailable • {reason}")),
+                }
+            };
+            if problem {
+                plan.conflicts += 1
+            }
+            plan.rows.push(format!(
+                "{}    {}   →   {}   {details}",
+                b.title,
+                name(&input.path),
+                target.display()
+            ));
+            files.push(input.path.clone());
+        }
+        if files.is_empty() {
+            plan.rows.push(format!("{}    No matching photos", b.title));
+            continue;
+        }
+        let first = (files[0] == active).then(|| recipe.clone());
+        plan.batches.push_back(Batch {
+            files: files.into(),
+            folder: dir,
+            recipe: first,
+            same: false,
+            custom: String::new(),
+            source: None,
+            prefs: b.output,
+        });
+    }
+    Ok(plan)
+}
+impl Studio {
+    fn invalidate(&mut self) {
+        self.pending = None;
+        self.plan = None;
+    }
+    fn replace(&mut self, title: String, branches: Vec<Branch>) {
+        self.title = title;
+        self.branches = branches;
+        self.selected = 0;
+        self.invalidate();
+    }
+    fn library_ui(&mut self, ui: &mut egui::Ui, defaults: &Defaults, notice: &mut String) {
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("saved-actions")
+                .selected_text("Load workflow")
+                .show_ui(ui, |ui| {
+                    let mut next = None;
+                    for (name, list) in &self.library {
+                        if ui.button(name).clicked() {
+                            next = Some((name.clone(), list.clone()));
+                        }
+                    }
+                    if !self.legacy.is_empty() {
+                        ui.separator();
+                        ui.small("From Save Options");
+                    }
+                    for (name, outputs) in &self.legacy {
+                        if ui.button(name).clicked() {
+                            next = Some((
+                                name.clone(),
+                                outputs
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, o)| {
+                                        Branch::new(&format!("Export {}", i + 1), o.clone())
+                                    })
+                                    .collect(),
+                            ));
+                        }
+                    }
+                    if self.library.is_empty() && self.legacy.is_empty() {
+                        ui.weak("No saved recipes");
+                    }
+                    if let Some((title, branches)) = next {
+                        self.replace(title, branches);
+                        ui.close_menu();
+                    }
+                });
+            if ui.button("New").clicked() {
+                self.replace(String::new(), vec![Branch::new("Export", defaults.clone())]);
+            }
+            if ui.button("Web + Print").clicked() {
+                let web = Defaults {
+                    resize: true,
+                    edge: 1920,
+                    suffix: "-web".into(),
+                    ..Default::default()
+                };
+                let print = Defaults {
+                    quality: 100,
+                    suffix: "-print".into(),
+                    ..Default::default()
+                };
+                self.replace(
+                    "Web + Print".into(),
+                    vec![Branch::new("Web", web), Branch::new("Print", print)],
+                );
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.title)
+                    .desired_width(160.)
+                    .char_limit(64)
+                    .hint_text("Workflow name"),
+            );
+            let title = self.title.trim().to_owned();
+            if ui
+                .add_enabled(
+                    !title.is_empty(),
+                    egui::Button::new(if self.library.contains_key(&title) {
+                        "Update recipe"
+                    } else {
+                        "Save recipe"
+                    }),
+                )
+                .on_hover_text("Destinations are chosen for each run")
+                .clicked()
+            {
+                let result = desk::db().and_then(|db| {
+                    let mut list: Library = desk::get(&db, KEY)?;
+                    let mut saved = self.branches.clone();
+                    for branch in &mut saved {
+                        branch.folder = None
+                    }
+                    list.insert(title, saved);
+                    desk::put(&db, KEY, &list)?;
+                    self.library = list;
+                    Ok(())
+                });
+                *notice = result
+                    .err()
+                    .unwrap_or_else(|| "Recipe saved without destination paths".into());
+            }
+            if ui.button("Duplicate").clicked() {
+                self.title = format!("{} copy", self.title.chars().take(59).collect::<String>());
+            }
+            if ui.button("Import…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Workflow", &["json"])
+                    .pick_file()
+            {
+                let result = (|| -> Result<()> {
+                    if fs::metadata(&path).map_err(err)?.len() > 1_048_576 {
+                        return Err("Recipe exceeds 1 MiB".into());
+                    }
+                    let mut list: Vec<Branch> =
+                        serde_json::from_slice(&fs::read(&path).map_err(err)?).map_err(err)?;
+                    portable(&mut list)?;
+                    self.replace(String::new(), list);
+                    Ok(())
+                })();
+                *notice = result.err().unwrap_or_else(|| {
+                    "Imported for review. Choose destinations before running.".into()
+                });
+            }
+            if ui
+                .button("Export recipe…")
+                .on_hover_text("Includes text watermarks and credit overrides")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("workflow.json")
+                    .save_file()
+            {
+                let result = (|| -> Result<()> {
+                    let mut list = self.branches.clone();
+                    portable(&mut list)?;
+                    let bytes = serde_json::to_vec_pretty(&list).map_err(err)?;
+                    fs::File::create_new(path)
+                        .map_err(err)?
+                        .write_all(&bytes)
+                        .map_err(err)
+                })();
+                *notice = result.err().unwrap_or_else(|| "Recipe exported".into());
+            }
+        });
+    }
+    fn cards(&mut self, ui: &mut egui::Ui, defaults: &Defaults) {
+        ui.strong("Output branches");
+        ui.small(
+            "Every output uses the original with its own saved edits. Drag a grip to reorder.",
+        );
+        let mut action = None;
+        for (i, b) in self.branches.iter().enumerate() {
+            ui.push_id(i, |ui| {
+                let response = egui::Frame::group(ui.style())
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.dnd_drag_source(ui.id().with("drag"), Drag(i), |ui| ui.label("≡"));
+                            if ui
+                                .selectable_label(
+                                    i == self.selected,
+                                    format!("{}   {}", i + 1, b.title),
+                                )
+                                .clicked()
+                            {
+                                self.selected = i;
+                            }
+                            if i > 0 && ui.small_button("↑").clicked() {
+                                action = Some((i, i - 1));
+                            }
+                            if i + 1 < self.branches.len() && ui.small_button("↓").clicked() {
+                                action = Some((i, i + 1));
+                            }
+                        });
+                        ui.label(b.output.summary());
+                        if b.stars > 0
+                            || !b.extension.is_empty()
+                            || !b.label.is_empty()
+                            || !b.camera.is_empty()
+                        {
+                            ui.small(format!(
+                                "Filter   {}+ ★   {}   {}   {}",
+                                b.stars, b.extension, b.label, b.camera
+                            ));
+                        }
+                    })
+                    .response;
+                if let Some(src) = response.dnd_release_payload::<Drag>() {
+                    action = Some((src.0, i));
+                }
+            });
+        }
+        if let Some((from, to)) = action
+            && from < self.branches.len()
+        {
+            let b = self.branches.remove(from);
+            self.branches.insert(to, b);
+            self.selected = to;
+            self.invalidate();
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(self.branches.len() < 32, egui::Button::new("+ Output"))
+                .clicked()
+            {
+                self.branches.push(Branch::new("Export", defaults.clone()));
+                self.selected = self.branches.len() - 1;
+                self.invalidate();
+            }
+            if ui
+                .add_enabled(
+                    self.branches.len() < 32,
+                    egui::Button::new("Duplicate branch"),
+                )
+                .clicked()
+            {
+                let mut b = self.branches[self.selected].clone();
+                b.title.push_str(" copy");
+                b.output.suffix.push_str("-copy");
+                self.selected += 1;
+                self.branches.insert(self.selected, b);
+                self.invalidate();
+            }
+            if ui
+                .add_enabled(self.branches.len() > 1, egui::Button::new("Remove branch"))
+                .clicked()
+            {
+                self.branches.remove(self.selected);
+                self.selected = self.selected.saturating_sub(1);
+                self.invalidate();
+            }
+        });
+    }
+    fn inspector(&mut self, ui: &mut egui::Ui, base: &Path) {
+        let b = &mut self.branches[self.selected];
+        let before = b.clone();
+        ui.strong("Branch settings");
+        ui.add(egui::TextEdit::singleline(&mut b.title).char_limit(64));
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Destination…").clicked()
+                && let Some(p) = rfd::FileDialog::new().set_directory(base).pick_folder()
+            {
+                b.folder = Some(p);
+            }
+            if b.folder.is_some() && ui.button("Use shared folder").clicked() {
+                b.folder = None;
+            }
+        });
+        ui.label(b.folder.as_deref().unwrap_or(base).display().to_string());
+        ui.separator();
+        ui.strong("Include matching photos");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Minimum stars");
+            ui.add(egui::DragValue::new(&mut b.stars).range(0..=5));
+            ui.add(
+                egui::TextEdit::singleline(&mut b.label)
+                    .hint_text("Label, e.g. Red")
+                    .desired_width(145.)
+                    .char_limit(64),
+            );
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut b.extension)
+                    .hint_text("Types, e.g. NEF, CR3")
+                    .desired_width(160.)
+                    .char_limit(128),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut b.camera)
+                    .hint_text("EXIF camera contains")
+                    .desired_width(190.)
+                    .char_limit(128),
+            );
+        });
+        ui.small("All conditions apply. Empty fields match everything.");
+        ui.separator();
+        ui.strong("Export settings");
+        b.output.ui(ui);
+        if b.output.keep != Keep::None {
+            ui.add(
+                egui::TextEdit::singleline(&mut b.output.override_credits[0])
+                    .hint_text("Copyright override")
+                    .char_limit(255),
+            );
+            if b.output.keep == Keep::Selected && b.output.fields[0] {
+                ui.add(
+                    egui::TextEdit::singleline(&mut b.output.override_credits[1])
+                        .hint_text("Artist override")
+                        .char_limit(255),
+                );
+            }
+        }
+        if before != *b {
+            self.invalidate();
+        }
+    }
+}
+
+impl Dialog {
+    pub(crate) fn leave_workflow(&mut self) {
+        if let Some(s) = self.studio.as_mut() {
+            s.invalidate();
+            s.library.clear();
+            s.legacy.clear();
+            s.loaded = false;
+        }
+        self.visible = false;
+        self.hidden_job = self.busy() || self.retry.is_some();
+        if !self.hidden_job {
+            self.release_inputs();
+        }
+    }
+    pub(crate) fn workflow_workspace(
+        &mut self,
+        ui: &mut egui::Ui,
+        file: &Path,
+        others: &[PathBuf],
+        recipe: Recipe,
+        status: &mut String,
+        org: &crate::organize::Organizer,
+    ) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx, status);
+        if self.init {
+            self.init = false;
+            if self.folder.as_os_str().is_empty() {
+                self.folder = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+            }
+        }
+        if self.sheet_job.is_some() {
+            ui.label("Finish the PDF in Save Options before creating a workflow.");
+            return;
+        }
+        if let Some(job) = self.running.as_ref() {
+            let p = job.progress.lock().unwrap_or_else(|e| e.into_inner());
+            ui.add(
+                egui::ProgressBar::new((p.done + p.errors) as f32 / p.total.max(1) as f32).text(
+                    format!(
+                        "{} / {}    {} failed    {} queued    {}",
+                        p.done + p.errors,
+                        p.total,
+                        p.errors,
+                        self.queue.len(),
+                        p.active
+                    ),
+                ),
+            );
+            drop(p);
+            ui.horizontal_wrapped(|ui| {
+                use std::sync::atomic::Ordering;
+                let paused = job.pause.load(Ordering::Relaxed);
+                if ui
+                    .button(if paused {
+                        "Resume"
+                    } else {
+                        "Pause after active files"
+                    })
+                    .clicked()
+                {
+                    job.pause.store(!paused, Ordering::Relaxed);
+                }
+                if ui.button("Stop all").clicked() {
+                    self.queue.clear();
+                    speed::stop(&job.cancel);
+                }
+            });
+            self.waiting_ui(ui);
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if let Some((batch, failed)) = &self.retry
+            && ui
+                .button(format!("Retry {} unfinished", failed.len()))
+                .clicked()
+        {
+            match batch.clone().run(ctx.clone(), failed.clone()) {
+                Ok(job) => {
+                    self.running = Some(job);
+                    if let Some(studio) = self.studio.as_mut() {
+                        studio.invalidate();
+                    }
+                    self.retry = None;
+                }
+                Err(e) => self.notice = e,
+            }
+        }
+        if !self.busy() && self.retry.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                if !self.failures.is_empty()
+                    && ui.button("Next failed job").clicked()
+                    && let Some(previous) = self.retry.take()
+                {
+                    self.failures.push(previous);
+                    self.retry = Some(self.failures.remove(0));
+                }
+                if ui
+                    .button("Dismiss retry list")
+                    .on_hover_text("Keeps your exported files and clears pending retries")
+                    .clicked()
+                {
+                    self.retry = None;
+                    self.failures.clear();
+                }
+            });
+        }
+        if !self.notice.is_empty() {
+            ui.add(egui::Label::new(&self.notice).truncate())
+                .on_hover_text(&self.notice);
+        }
+        if !self.history.is_empty() || !self.issues.is_empty() {
+            ui.collapsing("Queue history", |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("prior")
+                    .max_height(90.)
+                    .show(ui, |ui| {
+                        for line in self.history.iter().chain(&self.issues) {
+                            ui.label(line);
+                        }
+                    });
+            });
+        }
+        let mut s = self.studio.take().unwrap_or_default();
+        if org.tag_revision != s.tag_revision {
+            s.tag_revision = org.tag_revision;
+            if s.branches
+                .iter()
+                .any(|b| b.stars > 0 || !b.label.is_empty())
+            {
+                s.invalidate();
+            }
+        }
+        if s.branches.is_empty() || !s.loaded {
+            match desk::db().and_then(|db| desk::get(&db, KEY)) {
+                Ok(l) => s.library = l,
+                Err(e) => self.notice = e,
+            }
+            s.library.retain(|_, b| (1..=32).contains(&b.len()));
+            match Dialog::saved_outputs() {
+                Ok(l) => s.legacy = l,
+                Err(e) => self.notice = e,
+            }
+            if s.branches.is_empty() {
+                s.replace(
+                    String::new(),
+                    vec![Branch::new("Export", self.settings.clone())],
+                );
+            }
+            s.loaded = true;
+        }
+        s.library_ui(ui, &self.settings, &mut self.notice);
+        if self.resumed_sources {
+            ui.weak("Resumed the previous export selection. Finish the queue and return to Browse before starting a new selection.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!(
+                "{} selected   •   {}",
+                others.len() + 1,
+                name(file)
+            ));
+            if ui.button("Shared destination…").clicked()
+                && let Some(p) = rfd::FileDialog::new()
+                    .set_directory(&self.folder)
+                    .pick_folder()
+            {
+                self.folder = p;
+                s.invalidate();
+            }
+            ui.add(egui::Label::new(self.folder.display().to_string()).truncate())
+                .on_hover_text(self.folder.display().to_string());
+        });
+        ui.separator();
+        if let Some(pending) = s.pending.as_ref() {
+            match pending.rx.try_recv() {
+                Ok(Ok(plan)) => {
+                    s.plan = Some(plan);
+                    s.pending = None;
+                }
+                Ok(Err(e)) => {
+                    self.notice = e;
+                    s.invalidate();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.notice = "Preview worker stopped".into();
+                    s.invalidate();
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100))
+                }
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.busy() {
+                ui.weak("Dry run available when the current queue finishes.");
+            } else if s.pending.is_some() {
+                ui.spinner();
+                if ui.button("Cancel preview").clicked() {
+                    s.invalidate();
+                }
+            } else if !org.ready
+                && s.branches
+                    .iter()
+                    .any(|b| b.stars > 0 || !b.label.is_empty())
+            {
+                ui.weak(
+                    "Ratings and labels are unavailable. Wait for Browse to finish loading them.",
+                );
+            } else if ui.button("Dry run workflow").clicked() {
+                s.invalidate();
+                self.notice.clear();
+                let inputs = std::iter::once(file)
+                    .chain(others.iter().map(PathBuf::as_path))
+                    .map(|p| {
+                        let mark = org.mark(p);
+                        Input {
+                            path: p.to_owned(),
+                            stars: mark.map_or(0, |m| m.stars),
+                            label: mark.map_or_else(String::new, |m| m.label.clone()),
+                        }
+                    })
+                    .collect();
+                let branches = s.branches.clone();
+                let folder = self.folder.clone();
+                let active = file.to_path_buf();
+                let stop = speed::Cancel::default();
+                let worker = stop.clone();
+                let wake = ctx.clone();
+                let (tx, rx) = mpsc::channel();
+                match std::thread::Builder::new()
+                    .name("workflow-review".into())
+                    .spawn(move || {
+                        speed::background_io();
+                        let _ = tx.send(inspect(inputs, branches, folder, active, recipe, &worker));
+                        wake.request_repaint();
+                    }) {
+                    Ok(_) => s.pending = Some(Pending { stop, rx }),
+                    Err(e) => self.notice = err(e),
+                }
+            }
+            if let Some(plan) = &s.plan {
+                let n = plan.batches.iter().map(|b| b.files.len()).sum::<usize>();
+                ui.label(format!("{n} files   •   {} conflicts", plan.conflicts));
+                if ui
+                    .add_enabled(
+                        !self.busy() && n > 0 && plan.conflicts == 0,
+                        egui::Button::new("Run workflow"),
+                    )
+                    .clicked()
+                {
+                    let mut jobs = s.plan.take().unwrap().batches;
+                    let first = jobs.pop_front().unwrap();
+                    match first.start(ctx.clone()) {
+                        Ok(job) => {
+                            self.running = Some(job);
+                            self.queue.extend(jobs);
+                            self.notice.clear();
+                        }
+                        Err(e) => self.notice = e,
+                    }
+                }
+            }
+        });
+        if let Some(plan) = &s.plan {
+            egui::ScrollArea::vertical()
+                .id_salt("destinations")
+                .max_height((ui.available_height() * 0.28).min(180.))
+                .show_rows(ui, 20., plan.rows.len(), |ui, range| {
+                    for line in &plan.rows[range] {
+                        ui.add(egui::Label::new(line).truncate())
+                            .on_hover_text(line);
+                    }
+                });
+        }
+        if ui.available_width() >= 780. {
+            ui.columns(2, |cols| {
+                egui::ScrollArea::vertical()
+                    .id_salt("outputs")
+                    .show(&mut cols[0], |ui| s.cards(ui, &self.settings));
+                egui::ScrollArea::vertical()
+                    .id_salt("inspector")
+                    .show(&mut cols[1], |ui| s.inspector(ui, &self.folder));
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("studio")
+                .show(ui, |ui| {
+                    s.cards(ui, &self.settings);
+                    ui.separator();
+                    s.inspector(ui, &self.folder);
+                });
+        }
+        self.studio = Some(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn two_branches_render_separately_and_preserve_original() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastbridge-workflow-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let web = dir.join("web");
+        fs::create_dir(&web).unwrap();
+        let file = dir.join("proof.png");
+        image::RgbImage::from_pixel(100, 50, image::Rgb([120, 30, 90]))
+            .save(&file)
+            .unwrap();
+        let bytes = fs::read(&file).unwrap();
+        let small = Branch {
+            folder: Some(web.clone()),
+            output: Defaults {
+                resize: true,
+                edge: 64,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let inspect_both = || {
+            inspect(
+                vec![Input {
+                    path: file.clone(),
+                    stars: 0,
+                    label: String::new(),
+                }],
+                vec![small.clone(), Branch::default()],
+                dir.clone(),
+                file.clone(),
+                Recipe::default(),
+                &Default::default(),
+            )
+            .unwrap()
+        };
+        let plan = inspect_both();
+        assert_eq!((plan.conflicts, plan.batches.len()), (0, 2));
+        for batch in plan.batches {
+            batch.one(0, &Default::default()).unwrap();
+        }
+        assert_eq!(
+            image::image_dimensions(web.join("proof-edited.jpg")).unwrap(),
+            (64, 32)
+        );
+        assert_eq!(
+            image::image_dimensions(dir.join("proof-edited.jpg")).unwrap(),
+            (100, 50)
+        );
+        assert_eq!(inspect_both().conflicts, 2);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn filters_are_conjunctive() {
+        let b = Branch {
+            extension: "NEF, .dng".into(),
+            stars: 4,
+            label: "RED".into(),
+            camera: "D40".into(),
+            ..Default::default()
+        };
+        assert!(b.matches(Path::new("a.NEF"), 5, "Red", "Nikon D40X"));
+        assert!(!b.matches(Path::new("a.NEF"), 3, "Red", "Nikon D40X"));
+        assert!(!b.matches(Path::new("a.NEF"), 5, "Blue", "Nikon D40X"));
+        assert!(!b.matches(Path::new("a.jpg"), 5, "Red", "Nikon D40X"));
+        assert!(!b.matches(Path::new("a.dng"), 5, "Red", "Sony A1"));
+    }
+    #[test]
+    fn dry_run_prevents_duplicate_outputs_and_wrong_edits() {
+        let dir = std::env::temp_dir();
+        let active = PathBuf::from("Cargo.toml");
+        let inputs = vec![
+            Input {
+                path: active.clone(),
+                stars: 1,
+                label: String::new(),
+            },
+            Input {
+                path: PathBuf::from("Cargo.lock"),
+                stars: 4,
+                label: String::new(),
+            },
+        ];
+        let b = Branch {
+            stars: 4,
+            output: Defaults {
+                suffix: format!("-workflow-{}", std::process::id()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let plan = inspect(
+            inputs,
+            vec![b.clone(), b],
+            dir,
+            active,
+            Recipe::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(plan.conflicts, 1);
+        assert_eq!(plan.batches.len(), 2);
+        for job in plan.batches {
+            assert_eq!(job.files.len(), 1);
+            assert!(job.recipe.is_none());
+        }
+    }
+    #[test]
+    fn portable_workflow_never_imports_destination() {
+        let mut list = vec![Branch {
+            folder: Some("private".into()),
+            ..Default::default()
+        }];
+        portable(&mut list).unwrap();
+        assert!(list[0].folder.is_none());
+        list[0].output.suffix = "../unsafe".into();
+        assert!(portable(&mut list).is_err());
+        assert!(portable(&mut []).is_err());
+    }
+}

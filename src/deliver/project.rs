@@ -1,0 +1,244 @@
+use super::*;
+use std::{
+    fs,
+    io::{Read, Write},
+    time::UNIX_EPOCH,
+};
+
+pub(super) type Result<T> = std::result::Result<T, String>;
+pub(super) fn err(e: impl ToString) -> String {
+    e.to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(super) struct Revision {
+    bytes: u64,
+    modified: u128,
+    recipe: u64,
+    version: Option<String>,
+    edge: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Publication {
+    pub revision: Revision,
+    pub output: PathBuf,
+    pub hash: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Item {
+    pub id: u64,
+    pub path: PathBuf,
+    pub version: Option<String>,
+    pub caption: String,
+    pub published: Vec<Publication>,
+}
+impl Item {
+    pub fn file(&self, dir: &Path) -> PathBuf {
+        dir.join(format!("Photo-{:05}.jpg", self.id))
+    }
+    pub fn publication(&self, dir: &Path) -> Option<&Publication> {
+        let file = self.file(dir);
+        self.published.iter().find(|p| p.output == file)
+    }
+    pub fn record(&mut self, p: Publication) {
+        self.published.retain(|prev| prev.output != p.output);
+        self.published.push(p);
+    }
+    pub fn current(&self, edge: u32) -> Result<(Revision, develop::Recipe)> {
+        let meta = fs::metadata(&self.path).map_err(err)?;
+        let recipe = match &self.version {
+            Some(v) => develop::versions::delivery_versions(&self.path)?
+                .remove(v)
+                .ok_or("Virtual copy missing")?,
+            None => develop::saved_recipe(&self.path)?,
+        };
+        Ok((
+            Revision {
+                bytes: meta.len(),
+                modified: meta
+                    .modified()
+                    .map_err(err)?
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(err)?
+                    .as_nanos(),
+                recipe: hash(&serde_json::to_vec(&recipe).map_err(err)?),
+                version: self.version.clone(),
+                edge,
+            },
+            recipe,
+        ))
+    }
+}
+pub(super) fn hash(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Project {
+    format: u32,
+    next: u64,
+    pub items: Vec<Item>,
+    pub edge: u32,
+}
+impl Default for Project {
+    fn default() -> Self {
+        Self {
+            format: 1,
+            next: 1,
+            items: vec![],
+            edge: 2400,
+        }
+    }
+}
+const LIMIT: u64 = 16 << 20;
+impl Project {
+    pub fn include(&mut self, paths: Vec<PathBuf>, replace: bool) {
+        // Preserve client IDs and notes even if the new selection is reordered.
+        let mut old = if replace {
+            std::mem::take(&mut self.items)
+                .into_iter()
+                .map(|i| (i.path.clone(), i))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut known: HashSet<_> = self.items.iter().map(|i| i.path.clone()).collect();
+        for path in paths {
+            if known.insert(path.clone()) {
+                let item = old.remove(&path).unwrap_or_else(|| {
+                    let id = self.next;
+                    self.next += 1;
+                    Item {
+                        id,
+                        path,
+                        version: None,
+                        caption: String::new(),
+                        published: vec![],
+                    }
+                });
+                self.items.push(item);
+            }
+        }
+    }
+    pub fn save(&self, path: &Path, previous: Option<u64>) -> Result<u64> {
+        let dir = path.parent().ok_or("Choose a project folder")?;
+        let mut disk = self.clone();
+        for item in &mut disk.items {
+            if let Ok(rel) = item.path.strip_prefix(dir) {
+                item.path = rel.to_owned()
+            }
+        }
+        let bytes = serde_json::to_vec_pretty(&disk).map_err(err)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("Project exceeds 16 MiB".into());
+        }
+        stage(path, &bytes, previous)?;
+        Ok(hash(&bytes))
+    }
+    pub fn load(path: &Path) -> Result<(Self, u64)> {
+        let bytes = read(path, LIMIT)?;
+        let mut p: Self = serde_json::from_slice(&bytes).map_err(err)?;
+        if p.format != 1
+            || !matches!(p.edge, 1600 | 2400 | 3840)
+            || p.next == 0
+            || p.next > u32::MAX as u64
+        {
+            return Err("Unsupported project".into());
+        }
+        let mut ids = HashSet::new();
+        let mut paths = HashSet::new();
+        for item in &mut p.items {
+            if !item.path.is_absolute() {
+                if item.path.as_os_str().is_empty()
+                    || item
+                        .path
+                        .components()
+                        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                {
+                    return Err("Invalid relative source".into());
+                }
+                item.path = path
+                    .parent()
+                    .ok_or("Invalid project path")?
+                    .join(&item.path);
+            }
+            if item.id == 0
+                || item.id >= p.next
+                || !ids.insert(item.id)
+                || !paths.insert(item.path.clone())
+            {
+                return Err("Duplicate source or invalid proof number".into());
+            }
+        }
+        Ok((p, hash(&bytes)))
+    }
+}
+fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(err)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(err)?;
+    if bytes.len() as u64 > limit {
+        return Err("File exceeds size limit".into());
+    }
+    Ok(bytes)
+}
+pub(super) fn fingerprint(path: &Path) -> Result<u64> {
+    if crate::library::is_link(path) {
+        return Err("Refusing to replace a link".into());
+    }
+    read(path, 64 << 20).map(|b| hash(&b))
+}
+pub(super) fn stage(path: &Path, bytes: &[u8], prior: Option<u64>) -> Result<()> {
+    let tmp = path.with_extension(format!(
+        "fb-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(err)?
+            .as_nanos()
+    ));
+    let mut f = fs::File::create_new(&tmp).map_err(err)?;
+    let result = (|| {
+        f.write_all(bytes).and_then(|_| f.sync_all()).map_err(err)?;
+        drop(f);
+        if let Some(expected) = prior {
+            if fingerprint(path)? != expected {
+                return Err("Destination changed. Reload or choose a new location.".into());
+            }
+            fs::rename(&tmp, path).map_err(err)
+        } else {
+            // Atomic create without clobbering a new file from another job.
+            create_entry(&tmp, path).map_err(|e| format!("Cannot create a new file here. {e}"))
+        }
+    })();
+    let _ = fs::remove_file(tmp);
+    result
+}
+#[cfg(not(windows))]
+fn create_entry(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::hard_link(tmp, dest)
+}
+#[cfg(windows)]
+fn create_entry(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+    let from = wide(tmp);
+    let to = wide(dest);
+    // Both buffers are nul-terminated and remain alive for the call. Flags 0
+    // performs a same-volume rename and will never replace an existing file.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0)
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}

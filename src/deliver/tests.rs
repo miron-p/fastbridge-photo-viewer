@@ -1,0 +1,166 @@
+use super::*;
+use std::fs;
+struct Lab(PathBuf);
+impl Lab {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "fastbridge-project-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+impl Drop for Lab {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+#[test]
+fn seven_finalists_reordered_and_reopened() {
+    let lab = Lab::new();
+    let paths = (1..=8)
+        .map(|i| lab.0.join(format!("{i}.nef")))
+        .collect::<Vec<_>>();
+    let mut p = Project::default();
+    p.include(paths[1..].to_vec(), false);
+    p.items[5].caption = "private note".into();
+    p.items[5].version = Some("Print".into());
+    p.include(paths[1..].iter().rev().cloned().collect(), true);
+    p.include(paths[2..].to_vec(), false);
+    assert_eq!(p.items.len(), 7);
+    let file = lab.0.join("test.fbdelivery");
+    let h = p.save(&file, None).unwrap();
+    let (p, read) = Project::load(&file).unwrap();
+    assert_eq!(read, h);
+    assert_eq!(p.items[1].id, 6);
+    assert_eq!(p.items[1].caption, "private note");
+    assert_eq!(p.items[1].path, paths[6]);
+    assert_eq!(p.items[1].version.as_deref(), Some("Print"));
+    assert!(
+        !fs::read_to_string(&file)
+            .unwrap()
+            .contains("fastbridge-project")
+    );
+    assert!(p.save(&file, None).is_err());
+    fs::write(&file, b"another window").unwrap();
+    assert!(p.save(&file, Some(h)).is_err());
+    assert_eq!(fs::read(&file).unwrap(), b"another window");
+}
+#[test]
+fn staged_publish_detects_unrelated_or_changed_outputs() {
+    let lab = Lab::new();
+    let out = lab.0.join("Photo-00001.jpg");
+    stage(&out, b"one", None).unwrap();
+    assert!(stage(&out, b"two", None).is_err());
+    stage(&out, b"two", Some(hash(b"one"))).unwrap();
+    assert!(stage(&out, b"three", Some(hash(b"one"))).is_err());
+    assert_eq!(fs::read(&out).unwrap(), b"two");
+    assert_eq!(fs::read_dir(&lab.0).unwrap().count(), 1);
+}
+#[test]
+fn corrupt_project_rejected() {
+    let lab = Lab::new();
+    let mut p = Project::default();
+    p.include(vec![lab.0.join("a.jpg"), lab.0.join("b.jpg")], false);
+    p.items[1].id = p.items[0].id;
+    let file = lab.0.join("unsafe.fbdelivery");
+    p.save(&file, None).unwrap();
+    assert!(Project::load(&file).is_err());
+}
+#[test]
+fn publishing_same_jpeg_twice_skips_second_render() {
+    let lab = Lab::new();
+    let source = lab.0.join("sample.jpg");
+    image::RgbImage::from_pixel(120, 80, image::Rgb([27, 90, 120]))
+        .save(&source)
+        .unwrap();
+    let mut p = Project::default();
+    p.include(vec![source.clone()], false);
+    let item = &mut p.items[0];
+    let run =
+        |item: &Item, edge, save| publish::run_one(item, &lab.0, edge, save, &Default::default());
+    assert_eq!(run(item, 2400, false).unwrap().0, Status::New);
+    let published = run(item, 2400, true).unwrap().1.unwrap();
+    let dest = published.output.clone();
+    item.record(published);
+    assert_eq!(run(item, 2400, true).unwrap().0, Status::Current);
+    assert!(run(item, 2400, true).unwrap().1.is_none());
+    assert_eq!(run(item, 1600, false).unwrap().0, Status::Changed);
+    fs::write(&dest, b"manual edit").unwrap();
+    assert!(run(item, 1600, true).is_err());
+    fs::remove_file(source).unwrap();
+    assert_eq!(run(item, 2400, true).unwrap().0, Status::Missing);
+    assert_eq!(fs::read(dest).unwrap(), b"manual edit");
+}
+
+#[test]
+#[ignore = "exercise a complete 800-file local delivery with 12 changes"]
+fn twelve_of_eight_hundred() {
+    let lab = Lab::new();
+    let sources = (0..800)
+        .map(|id| lab.0.join(format!("src-{id}.jpg")))
+        .collect::<Vec<_>>();
+    let frame = image::RgbImage::from_pixel(120, 80, image::Rgb([27, 90, 120]));
+    for path in &sources {
+        frame.save(path).unwrap();
+    }
+    let mut workspace = Workspace {
+        destination: Some(lab.0.clone()),
+        ..Default::default()
+    };
+    workspace.include(sources.clone(), true);
+    let ctx = egui::Context::default();
+    let step = |w: &mut Workspace, write: bool| {
+        w.run(ctx.clone(), write);
+        let started = std::time::Instant::now();
+        while w.job.is_some() {
+            w.poll(&ctx);
+            assert!(started.elapsed().as_secs() < 240);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(w.status.len(), 800);
+        assert!(
+            !w.status
+                .values()
+                .any(|s| matches!(s, Status::Blocked(_) | Status::Missing))
+        );
+    };
+    step(&mut workspace, false);
+    assert_eq!(
+        workspace.status.values().filter(|s| s.queued()).count(),
+        800
+    );
+    step(&mut workspace, true);
+    let original = workspace
+        .project
+        .items
+        .iter()
+        .map(|item| item.file(&lab.0).metadata().unwrap().modified().unwrap())
+        .collect::<Vec<_>>();
+    let second = image::RgbImage::from_pixel(150, 90, image::Rgb([220, 120, 100]));
+    for path in &sources[..12] {
+        second.save(path).unwrap();
+    }
+    step(&mut workspace, false);
+    assert_eq!(
+        workspace
+            .status
+            .values()
+            .filter(|s| **s == Status::Changed)
+            .count(),
+        12
+    );
+    step(&mut workspace, true);
+    assert!(workspace.status.values().all(|s| *s == Status::Current));
+    for (i, item) in workspace.project.items.iter().enumerate().skip(12) {
+        assert_eq!(
+            item.file(&lab.0).metadata().unwrap().modified().unwrap(),
+            original[i]
+        );
+    }
+}

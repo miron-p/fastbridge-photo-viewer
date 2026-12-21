@@ -11,6 +11,7 @@ pub(crate) fn gallery_mark(text: &str, w: u32, h: u32) -> Result<image::RgbaImag
 }
 #[path = "workflows.rs"]
 mod workflows;
+mod studio;
 use crate::develop::{Linear, Recipe};
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};
@@ -1350,6 +1351,8 @@ impl Review {
 type Presets = BTreeMap<String, Defaults>;
 #[derive(Default)]
 pub struct Dialog {
+    studio: Option<Box<studio::Studio>>,
+    resumed_sources: bool,
     local: Option<Arc<Vec<PathBuf>>>,
     scanning: Option<mpsc::Receiver<Result<Vec<PathBuf>>>>,
     workflows: workflows::Workflows,
@@ -1422,6 +1425,7 @@ impl Dialog {
         if self.busy() {
             return;
         }
+        self.resumed_sources = false;
         self.local = None;
         self.scanning = None;
         self.workflows = Default::default();
@@ -1777,6 +1781,7 @@ impl Dialog {
         )
     }
     pub fn foreground(&mut self) {
+        self.resumed_sources |= self.hidden_job;
         self.hidden_job = false;
         self.visible = true;
     }

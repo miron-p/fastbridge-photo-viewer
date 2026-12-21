@@ -9,6 +9,8 @@ mod compare;
 mod context;
 mod crop;
 mod desk;
+mod deliver;
+mod studio;
 mod detail;
 mod develop;
 mod disk;
@@ -146,6 +148,8 @@ fn render_at(
 
 type Reply = Result<Photo, String>;
 struct Browser {
+    studio: studio::Session,
+    delivery: deliver::Workspace,
     dock: dock::Dock,
     tree: tree::Tree,
     extra: workspace::Extras,
@@ -217,6 +221,8 @@ impl Browser {
         }
         cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let mut app = Self {
+            studio: Default::default(),
+            delivery: Default::default(),
             dock: Default::default(),
             tree: Default::default(),
             extra: Default::default(),
@@ -587,6 +593,12 @@ impl Browser {
 }
 impl eframe::App for Browser {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.root_frame(ctx, frame);
+        self.studio_windows(ctx);
+    }
+}
+impl Browser {
+    fn root_frame(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if colour::follow_monitor(ctx, frame) {
             self.nav.tiles.clear();
             self.review.clear_tiles();
@@ -598,6 +610,7 @@ impl eframe::App for Browser {
             }
         }
         self.output_background(ctx);
+        self.delivery.background(ctx);
         if self.smoke
             && self.shown >= 7
             && (self.merge.visible
@@ -640,9 +653,18 @@ impl eframe::App for Browser {
                 if editor.guard_window_close(ctx) {
                     return;
                 }
-            } else if ctx.input(|i| i.viewport().close_requested()) {
-                self.remember_tabs();
+            } else {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    if self.guard_studio_close(ctx) {
+                        return;
+                    }
+                    self.remember_tabs();
+                }
+                if self.delivery.guard_close(ctx) { return; }
             }
+        }
+        if self.workspace_frame(ctx) {
+            return;
         }
         self.custom_key(ctx);
         // Keep the configured cache as an upper bound. Only trim idle previews

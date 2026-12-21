@@ -110,6 +110,34 @@ pub fn monitor(path: Option<&std::path::Path>) -> Result<()> {
     Ok(())
 }
 type DisplayOp = std::sync::Arc<moxcms::Transform8BitExecutor>;
+
+/// Scope editor conversions to the current viewport without bumping the root
+/// display revision, which would otherwise invalidate the whole browser grid.
+#[derive(Default)]
+pub(crate) struct ViewportProfile {
+    tracker: Tracking,
+    manual: bool,
+}
+pub(crate) struct RestoreDisplay(Option<DisplayOp>);
+impl Drop for RestoreDisplay {
+    fn drop(&mut self) {
+        MONITOR.set(self.0.take());
+    }
+}
+impl ViewportProfile {
+    pub(crate) fn enter(&mut self, ctx: &crate::egui::Context) -> (RestoreDisplay, bool) {
+        let manual = MANUAL.get();
+        let switched = manual != self.manual;
+        self.manual = manual;
+        let changed = !manual && self.tracker.update(ctx, None);
+        let previous = if manual {
+            MONITOR.with_borrow(Clone::clone)
+        } else {
+            MONITOR.replace(self.tracker.op.clone())
+        };
+        (RestoreDisplay(previous), switched || changed)
+    }
+}
 fn read_profile(p: &std::path::Path) -> Result<DisplayOp> {
     use std::io::Read;
     let mut bytes = Vec::new();
