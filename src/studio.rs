@@ -205,6 +205,15 @@ impl Browser {
                     *inline = module_tabs(ui, current, target, detach, blocked, true);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("Displays", |ui| self.studio_menu(ui));
+                        let panel_width = ctx.available_rect().width()
+                            - egui::Frame::central_panel(&ctx.style())
+                                .inner_margin
+                                .sum()
+                                .x;
+                        if current == Page::Deliver && panel_width >= 920. {
+                            ui.separator();
+                            self.delivery.panel_bar(ui, panel_width);
+                        }
                         if current == Page::Develop
                             && ui
                                 .add_enabled(blocked.is_none(), egui::Button::new("Detach"))

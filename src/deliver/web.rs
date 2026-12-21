@@ -304,7 +304,11 @@ impl Build {
 impl Workspace {
     pub(super) fn start_sheet(&mut self, ctx: egui::Context) -> Result<()> {
         let Some(mut path) = rfd::FileDialog::new()
-            .set_file_name("Proof.pdf")
+            .set_file_name(if self.view.base == views::BOOK {
+                "Book.pdf"
+            } else {
+                "Proof.pdf"
+            })
             .add_filter("PDF", &["pdf"])
             .save_file()
         else {
@@ -315,6 +319,7 @@ impl Workspace {
             return Err("Save the PDF outside the web gallery folder.".into());
         }
         let prefs = self.view.output(&Default::default())?;
+        let versions = self.project.workflow_versions();
         let files = self
             .project
             .items
@@ -333,7 +338,7 @@ impl Workspace {
         self.note.clear();
         std::thread::spawn(move || {
             speed::background_io();
-            let result = crate::output::delivery_sheet(&prefs, &path, &files, &token, |i| {
+            let result = render_pdf(&prefs, &path, &files, &versions, &token, |i| {
                 progress.store(i + 1, Ordering::Relaxed);
                 Ok(())
             });
@@ -560,4 +565,36 @@ mod tests {
         assert!(run(&p).is_err());
         assert_eq!(fs::read(index).unwrap(), intact);
     }
+}
+
+pub(super) fn render_pdf(
+    prefs: &crate::output::Defaults,
+    path: &Path,
+    files: &[PathBuf],
+    versions: &BTreeMap<PathBuf, String>,
+    token: &speed::Cancel,
+    progress: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    if versions.is_empty() {
+        return crate::output::delivery_sheet(prefs, path, files, token, progress);
+    }
+    crate::output::delivery_sheet_with_edits(
+        prefs,
+        path,
+        files,
+        token,
+        |i| {
+            let file = &files[i];
+            match versions.get(file) {
+                Some(version) => develop::versions::delivery_versions(file)?
+                    .remove(version)
+                    .ok_or_else(|| {
+                        let page=i+1;
+                        format!("Missing virtual copy on page {page}. Check the project before saving again.")
+                    }),
+                None => develop::saved_recipe(file),
+            }
+        },
+        progress,
+    )
 }

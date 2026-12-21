@@ -24,6 +24,18 @@ pub(crate) fn delivery_sheet(
         .sheet
         .make_with_progress(path, files, None, cancel, progress)
 }
+pub(crate) fn delivery_sheet_with_edits(
+    prefs: &Defaults,
+    path: &Path,
+    files: &[PathBuf],
+    cancel: &speed::Cancel,
+    edits: impl FnMut(usize) -> Result<Recipe>,
+    progress: impl FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    prefs
+        .sheet
+        .make_with_edits(path, files, edits, cancel, progress)
+}
 use crate::develop::{Linear, Recipe};
 use image::ImageEncoder;
 use serde::{Deserialize, Serialize};

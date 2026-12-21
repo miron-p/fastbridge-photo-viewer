@@ -161,6 +161,38 @@ fn after_delete(i: usize, deleted: usize) -> usize {
 struct Shelf {
     books: [Library; 4],
     migrated: bool,
+    #[serde(default)]
+    delivery_builtins: usize,
+}
+impl Shelf {
+    fn upgrade_delivery_views(&mut self) {
+        let p = Page::Deliver;
+        // The first shelf format had seven built-ins before user views.
+        let prior = if self.delivery_builtins == 0 {
+            7
+        } else {
+            self.delivery_builtins
+        };
+        let current = p.names().len();
+        if prior >= current {
+            return;
+        }
+        let b = &mut self.books[p as usize];
+        for i in b.unpinned.iter_mut().chain(std::iter::once(&mut b.default)) {
+            if *i >= prior {
+                *i = i.saturating_add(current - prior);
+            }
+        }
+        for j in 0..b.custom.len() {
+            if p.names()[prior..]
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&b.custom[j].name))
+            {
+                b.custom[j].name = b.suggest(p, &b.custom[j].name);
+            }
+        }
+        self.delivery_builtins = current;
+    }
 }
 #[derive(Default)]
 pub(super) struct Manager {
@@ -247,6 +279,7 @@ impl Browser {
         let mut s = desk::db()
             .and_then(|db| desk::get::<Shelf>(&db, KEY))
             .unwrap_or_default();
+        s.upgrade_delivery_views();
         if !s.migrated {
             let b = &mut s.books[0];
             for (name, l) in &self.desk.layouts {
@@ -807,4 +840,30 @@ fn named_views_survive_restart_for_all_modules() {
         assert!(p.valid(&b.view(*p, b.default)));
         assert_eq!(b.unpinned, [0]);
     }
+}
+
+#[test]
+fn older_delivery_views_keep_their_default_and_pin_choices() {
+    let mut shelf = Shelf::default();
+    let b = &mut shelf.books[2];
+    b.custom.push(View {
+        name: "Book".into(),
+        base: 1,
+        options: String::new(),
+    });
+    b.custom.push(View {
+        name: "Book 1".into(),
+        base: 4,
+        options: String::new(),
+    });
+    b.default = 7;
+    b.unpinned = vec![6, 8];
+    shelf.upgrade_delivery_views();
+    shelf.upgrade_delivery_views();
+    let b = &shelf.books[2];
+    let n = Page::Deliver.names().len();
+    assert_eq!(b.default, n);
+    assert_eq!(b.unpinned, [6, n + 1]);
+    assert_eq!(b.name(Page::Deliver, n), "Book 2");
+    assert_eq!(b.view(Page::Deliver, n).base, 1);
 }

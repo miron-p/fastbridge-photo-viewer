@@ -8,7 +8,9 @@ pub(crate) const NAMES: &[&str] = &[
     "Print",
     "Slideshow",
     "Publishing",
+    "Book",
 ];
+pub(crate) const BOOK: usize = 7;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Settings {
@@ -66,10 +68,10 @@ impl Default for Panels {
     }
 }
 fn factory(base: usize) -> Settings {
-    let side = if base == 4 { 1 } else { 2 };
+    let side = if matches!(base, 4 | BOOK) { 1 } else { 2 };
     Settings {
         panels: Panels::default(),
-        pages: matches!(base, 1..=4),
+        pages: matches!(base, 1..=4 | BOOK),
         compact: false,
         reuse: false,
         format: 0,
@@ -80,7 +82,7 @@ fn factory(base: usize) -> Settings {
         margin: 20,
         landscape: false,
         letter: false,
-        numbers: base != 4,
+        numbers: !matches!(base, 4 | BOOK),
         dark: true,
         layout: 0,
         seconds: 5,
@@ -136,7 +138,7 @@ impl Default for View {
 impl View {
     pub fn shape(self) -> (usize, usize) {
         match self.base {
-            5 => (1, 1),
+            5 | BOOK => (1, 1),
             1 | 4 => (self.prefs.cols, self.prefs.rows),
             _ => (2, 2),
         }
@@ -150,7 +152,11 @@ impl View {
             v["resize"] = true.into();
             v["edge"] = s.edge.into();
         }
-        if matches!(self.base, 1 | 4) {
+        if self.base == BOOK {
+            // An imported contact sheet configuration must never introduce
+            // extra cells or filename captions into a book.
+            v["sheet"] = serde_json::json!({"rows":1,"cols":1,"margin":s.margin,"landscape":s.landscape,"letter":s.letter,"captions":false,"caption_format":"{number}"});
+        } else if matches!(self.base, 1 | 4) {
             v["sheet"] = serde_json::json!({"rows":s.rows,"cols":s.cols,"margin":s.margin,"landscape":s.landscape,"letter":s.letter,"captions":s.numbers,"caption_format":"{number}"});
         }
         serde_json::from_value(v).map_err(err)
@@ -208,17 +214,19 @@ pub(super) fn controls(ui: &mut egui::Ui, base: usize, s: &mut Settings) {
                 ui.selectable_value(&mut s.edge, n, format!("{n} px"));
             }
         }
-        1 | 4 => {
-            ui.add(
-                egui::DragValue::new(&mut s.cols)
-                    .range(1..=6)
-                    .prefix("Columns "),
-            );
-            ui.add(
-                egui::DragValue::new(&mut s.rows)
-                    .range(1..=6)
-                    .prefix("Rows "),
-            );
+        1 | 4 | BOOK => {
+            if base != BOOK {
+                ui.add(
+                    egui::DragValue::new(&mut s.cols)
+                        .range(1..=6)
+                        .prefix("Columns "),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut s.rows)
+                        .range(1..=6)
+                        .prefix("Rows "),
+                );
+            }
             ui.add(
                 egui::DragValue::new(&mut s.margin)
                     .range(4..=54)
@@ -227,7 +235,9 @@ pub(super) fn controls(ui: &mut egui::Ui, base: usize, s: &mut Settings) {
             ui.selectable_value(&mut s.letter, false, "A4");
             ui.selectable_value(&mut s.letter, true, "Letter");
             ui.checkbox(&mut s.landscape, "Landscape");
-            ui.checkbox(&mut s.numbers, "Number cells");
+            if base != BOOK {
+                ui.checkbox(&mut s.numbers, "Number cells");
+            }
         }
         2 | 3 => {
             for (n, title) in ["Grid", "Story", "Contact sheet"].iter().enumerate() {
@@ -303,7 +313,7 @@ mod tests {
             bad["path"] = "private/gallery".into();
             assert!(!valid(base, &bad.to_string()));
         }
-        assert!(!valid(7, ""));
+        assert!(!valid(NAMES.len(), ""));
         assert!(!valid(3, "bad json"));
     }
     #[test]

@@ -99,6 +99,7 @@ impl Workspace {
             1 | 4 => &["Single", "2 × 2", "3 × 4", "4 × 5"],
             2 | 3 => &["Grid", "Story", "Contact sheet"],
             5 => &["Quick", "Review", "Slow"],
+            views::BOOK => &["Classic", "Wide", "Portfolio"],
             _ => &["1600 px", "2400 px", "3840 px"],
         };
         ui.horizontal_wrapped(|ui| {
@@ -126,6 +127,11 @@ impl Workspace {
                             s.layout = i as u8;
                             s.pages = true;
                         }
+                        views::BOOK => {
+                            s.margin = [20, 12, 42][i];
+                            s.landscape = i == 1;
+                            s.pages = true;
+                        }
                         5 => {
                             s.seconds = [2, 5, 10][i];
                             s.pages = false;
@@ -151,11 +157,12 @@ impl Workspace {
             format!("Use {} selected", selection.len())
         } else {
             match base {
-                0 | 1 | 4 => {
-                    enabled = working;
+                0 | 1 | 4 | views::BOOK => {
+                    enabled = base != 0 || working;
                     match base {
                         0 => "Export options…",
                         1 => "Save contact sheet…",
+                        views::BOOK => "Save book PDF…",
                         _ => "Save print PDF…",
                     }
                     .to_owned()
@@ -196,7 +203,7 @@ impl Workspace {
             }
             match base {
                 0 => return Some(Action::Export),
-                1 | 4 => {
+                1 | 4 | views::BOOK => {
                     if let Err(e) = self.start_sheet(ui.ctx().clone()) {
                         self.note = e;
                     }
@@ -228,7 +235,7 @@ impl Workspace {
         }
         None
     }
-    fn panel_bar(&mut self, ui: &mut Ui, width: f32) {
+    pub(crate) fn panel_bar(&mut self, ui: &mut Ui, width: f32) {
         let p = &mut self.view.prefs.panels;
         let c = layout(width, *p, self.drawer);
         ui.horizontal_wrapped(|ui| {
@@ -262,15 +269,6 @@ impl Workspace {
             ui.toggle_value(&mut p.strip, "Filmstrip").on_hover_text(
                 "Show or hide the project filmstrip. Drag its top edge to resize it.",
             );
-            ui.separator();
-            ui.strong(views::NAMES[self.view.base]);
-            if self.dirty {
-                ui.weak("Unsaved");
-            }
-            if !self.note.is_empty() {
-                ui.add(egui::Label::new(self.note.as_str()).truncate())
-                    .on_hover_text(&self.note);
-            }
         });
     }
     fn output_panel(&mut self, ui: &mut Ui) -> Option<Action> {
@@ -284,6 +282,7 @@ impl Workspace {
             0 => "File settings",
             1 | 4 => "Page layout",
             2 | 3 => "Appearance",
+            views::BOOK => "Book layout",
             5 => "Playback",
             _ => "Local JPEGs",
         };
@@ -310,7 +309,7 @@ impl Workspace {
             }
             ui.weak("Use the Browse selection to start a delivery project.");
         }
-        if matches!(base, 1 | 4) {
+        if matches!(base, 1 | 4 | views::BOOK) {
             let s = self.view.prefs;
             let (mut width, mut height) = if s.letter {
                 (215.9, 279.4)
@@ -322,8 +321,24 @@ impl Workspace {
             }
             let margin = s.margin as f32 * 25.4 / 72.;
             ui.small(format!("{width} × {height} mm · Margin {margin:.1} mm"));
-            ui.small(format!("{} photos per page", s.cols * s.rows));
-            ui.checkbox(&mut self.view.prefs.panels.guides, "Show cell guides");
+            if base == views::BOOK {
+                ui.label(
+                    "The first photo is the cover. Drag in the filmstrip to change the order.",
+                );
+                ui.small(format!(
+                    "{count} PDF pages · One photo per page · No captions or filenames"
+                ));
+            } else {
+                ui.small(format!("{} photos per page", s.cols * s.rows));
+            }
+            ui.checkbox(
+                &mut self.view.prefs.panels.guides,
+                if base == views::BOOK {
+                    "Show image bounds"
+                } else {
+                    "Show cell guides"
+                },
+            );
         }
         if self.web_mode {
             ui.checkbox(&mut self.view.prefs.panels.phone, "Phone layout preview");
@@ -356,8 +371,8 @@ impl Workspace {
                 action = Some(Action::Gallery)
             }
         }
-        if !working {
-            ui.weak("Use Open in Workflow for images and PDF sheets with named copies. Direct export and standalone PDF require working edits.");
+        if !working && (base == 0 || self.web_mode) {
+            ui.weak("Use Open in Workflow for images with named copies. Direct export and standalone galleries require working edits.");
         }
         if base == 6 {
             for kind in [
@@ -397,7 +412,18 @@ impl Workspace {
     ) -> Option<Action> {
         let mut action = None;
         let width = ui.available_width();
-        self.panel_bar(ui, width);
+        if width < 920. {
+            self.panel_bar(ui, width);
+        }
+        if !self.note.is_empty() {
+            ui.horizontal(|ui| {
+                if ui.small_button("Dismiss").clicked() {
+                    self.note.clear();
+                }
+                ui.add(egui::Label::new(self.note.as_str()).truncate())
+                    .on_hover_text(&self.note);
+            });
+        }
         if let Some(job) = &self.web_job {
             job.progress(ui, self.project.items.len());
         } else if let Some(job) = &self.job {
@@ -455,7 +481,9 @@ impl Workspace {
                     if !self.project.items.is_empty() {
                         ui.separator();
                         ui.horizontal_wrapped(|ui| {
-                            ui.strong("Photo order");
+                            ui.strong("Photo order").on_hover_text(
+                                "Changing the Browse selection leaves this project intact.",
+                            );
                             ui.checkbox(&mut self.view.prefs.compact, "Compact");
                         });
                     } else {
@@ -528,6 +556,7 @@ impl Workspace {
                 pages,
                 true,
                 match base {
+                    views::BOOK => "Spreads",
                     1 | 4 => "Page",
                     2 | 3 => "Gallery",
                     _ => "Overview",
@@ -561,7 +590,11 @@ impl Workspace {
         if *pages {
             self.slide = None;
             self.playing = None;
-            self.proof(ui, tiles);
+            if base == views::BOOK {
+                self.book(ui);
+            } else {
+                self.proof(ui, tiles);
+            }
         } else if base == 5 {
             self.slideshow(ui);
             if self.page != Some(index) {

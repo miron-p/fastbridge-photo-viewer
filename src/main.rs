@@ -343,6 +343,9 @@ impl Browser {
             return;
         }
         self.store.edge = edge;
+        if self.pressure {
+            self.store.resize(self.preview_budget());
+        }
         self.ahead.cancel();
         if edge == 2560 && !self.develop && !self.paths.is_empty() {
             // Keep showing the same photo and preserve EV during the upgrade.
@@ -1215,7 +1218,8 @@ fn preview_throttle(previous: bool, working_mb: f64) -> bool {
 impl Browser {
     fn preview_budget(&self) -> usize {
         if self.pressure {
-            self.budget.min(20)
+            self.budget
+                .min(if self.store.edge <= 1024 { 12 } else { 20 })
         } else {
             self.budget
         }
@@ -1298,7 +1302,9 @@ fn main() -> eframe::Result {
                 }
             })
             .with_inner_size(
-                if smoke && std::env::var_os("GRAINSTRIDE_SMALL_TEST").is_some() {
+                if (smoke || std::env::var_os("GRAINSTRIDE_DATA_HOME").is_some())
+                    && std::env::var_os("GRAINSTRIDE_SMALL_TEST").is_some()
+                {
                     [960., 600.]
                 } else {
                     [1440., 870.]

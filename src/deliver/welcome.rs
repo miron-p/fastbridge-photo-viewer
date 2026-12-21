@@ -117,6 +117,10 @@ impl Workspace {
                 "Preview slideshow",
                 "Preview the selection and press Space to begin playback.",
             ),
+            views::BOOK => (
+                "Arrange photo book",
+                "The first photo is the cover. Review facing pages, then save a PDF with one photo per page.",
+            ),
             _ => (
                 "Prepare local publishing",
                 "Check for changed edits before publishing JPEGs to a local folder.",

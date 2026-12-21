@@ -7,6 +7,7 @@ use std::{
     sync::mpsc,
 };
 
+mod book;
 mod filmstrip;
 mod panels;
 mod project;
@@ -198,7 +199,7 @@ impl Workspace {
         self.project.include(paths, replace);
         self.dirty = true;
         self.status.clear();
-        self.note="Project order is independent of Browse. Changes to the selection will not change this list.".into();
+        self.note.clear();
     }
     fn toolbar(&mut self, ui: &mut egui::Ui, selection: &welcome::Selection<'_>) {
         let n = selection.len();
@@ -294,7 +295,7 @@ impl Workspace {
             }
             return;
         }
-        if matches!(self.view.base, 1 | 4) {
+        if matches!(self.view.base, 1 | 4 | views::BOOK) {
             views::controls(ui, self.view.base, &mut self.view.prefs);
             ui.weak("144 ppi · sRGB · Print from a PDF viewer");
             return;

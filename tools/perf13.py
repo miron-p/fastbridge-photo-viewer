@@ -39,25 +39,27 @@ def populate(folder):
             target.hardlink_to(folder / f"{index % 5:04}{suffix}")
 
 
-def trial(binary, folder, count, home):
+def trial(binary, folder, count, home, expected=2048):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
     env.update(GRAINSTRIDE_BENCH="1", GRAINSTRIDE_VISITS=str(count),
                GRAINSTRIDE_CACHE_HOME=home, GRAINSTRIDE_DATA_HOME=home)
     result = subprocess.run([binary, folder], cwd=home, env=env, timeout=1800,
-                            capture_output=True, text=True, errors="replace")
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode:
         raise RuntimeError(f"Viewer exited with {result.returncode}")
     rows = [line.split(",") for line in result.stdout.splitlines()]
     signature = next(r for r in rows if r[0] == "FILES")
     ready = next(r for r in rows if r[0] == "READY")
     scan = next(r[2] for r in rows if r[:2] == ["METRIC", "scan"])
+    if int(signature[1]) < count:
+        raise ValueError(f"Only {signature[1]} images available for {count} visits")
     cache = next(r[2:] for r in rows if r[:2] == ["CACHE", str(count)])
     pressure = next((r[1:] for r in rows if r[0] == "PRESSURE"), [""] * 5)
     redisplays = next((r[1] for r in rows if r[0] == "REDISPLAYS"), "")
     if len(pressure) != 5:
         raise ValueError("Unexpected pressure diagnostics")
     visits = [r for r in rows if r[:2] == ["METRIC", "visit"]]
-    if len(visits) != count or int(ready[1]) != count or int(signature[1]) != 2048:
+    if len(visits) != count or int(ready[1]) != count or (expected is not None and int(signature[1]) != expected):
         raise ValueError(f"Incomplete run. {len(visits)} visits, {ready[1]} deliveries")
     times = sorted(float(r[2]) for r in visits)
     peak, private = (round(max(int(r[i]) for r in visits) / 1e6, 2) for i in [4, 5])
@@ -67,12 +69,26 @@ def trial(binary, folder, count, home):
                        times[math.ceil(0.95 * count) - 1], peak, private, *cache, *pressure, redisplays)
 
 
+def snapshot(folder):
+    # Compare ordinary files before and after each run without reading photo
+    # bytes into the OS cache. Names and timestamps never enter the report.
+    result = {}
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            if entry.is_file(follow_symlinks=False):
+                info = entry.stat(follow_symlinks=False)
+                result[entry.name] = (info.st_size, info.st_mtime_ns)
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", nargs="?", type=Path)
     parser.add_argument("--rounds", default=5, type=int)
     parser.add_argument("--visits", default=256, type=int)
+    parser.add_argument("--folder", type=Path,
+                        help="Browse an existing folder in place with isolated profiles. Report no filenames.")
     args = parser.parse_args()
     if args.rounds < 1 or not 1 <= args.visits <= 2048:
         parser.error("Use positive rounds and 1 to 2048 visits")
@@ -85,15 +101,24 @@ def main():
     writer.writerow(FIELDS)
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="perf13-") as root:
-        photos = Path(root) / "fixtures"
-        photos.mkdir()
-        populate(photos)
+        if args.folder:
+            photos = args.folder.resolve(strict=True)
+            before = snapshot(photos)
+            if len(before) < args.visits:
+                parser.error("Choose a larger folder or fewer visits")
+        else:
+            photos = Path(root) / "fixtures"
+            photos.mkdir()
+            populate(photos)
         signature = None
         for seq in range(args.rounds):
             for label, binary, digest in builds[::(-1 if seq % 2 else 1)]:
                 with tempfile.TemporaryDirectory(dir=root) as home:
                     for state in ("fresh", "reopened"):
-                        current, row = trial(binary, photos, args.visits, home)
+                        current, row = trial(binary, photos, args.visits, home,
+                                             None if args.folder else 2048)
+                        if args.folder and snapshot(photos) != before:
+                            raise ValueError("Source folder changed during trial")
                         if signature and current != signature:
                             raise ValueError("Folder order or content changed")
                         signature = current
