@@ -86,3 +86,23 @@ pub(super) fn display_list(ctx: &egui::Context) -> List {
     }
     previous
 }
+
+#[test]
+fn private_x11_display_discovery() {
+    if std::env::var_os("GRAINSTRIDE_X11_TEST").is_none() {
+        return;
+    }
+    assert!(available());
+    let ctx = egui::Context::default();
+    assert!(probe(&ctx).is_none());
+    assert!(display_list(&ctx).is_empty());
+    let pending = probe(&ctx).expect("start RandR query");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pending.result.get().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let displays = pending.result.get().expect("RandR worker timed out");
+    assert_eq!(displays.as_slice(), &[[0, 0, 1366, 768]]);
+    assert!(Arc::ptr_eq(&display_list(&ctx), displays));
+    assert!(!waiting(&ctx));
+}

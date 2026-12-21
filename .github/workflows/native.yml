@@ -85,6 +85,10 @@ jobs:
       - name: Run release tests
         run: cargo test --release --locked
 
+      - name: Exercise display detection and ICC switching on a private X11 server
+        if: runner.os == 'Linux'
+        run: GRAINSTRIDE_X11_TEST=1 xvfb-run -a -s "-screen 0 1366x768x24" cargo test --release --locked private_x11_ -- --test-threads=1
+
       - name: Run RAW and printer reference tests
         if: runner.os == 'Linux'
         run: cargo test --release --locked -- --ignored --test-threads=1
