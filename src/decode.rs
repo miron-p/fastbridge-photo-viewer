@@ -1197,3 +1197,24 @@ fn local_raw_editor_samples() {
     assert!(errors.is_empty(), "{errors:?}");
     assert!(count > 0);
 }
+
+#[cfg(all(test, windows))]
+pub(crate) fn profile_thumbnail(path: &Path) -> Vec<u8> {
+    // Match the native Browse input. Keep the output alive through the copy.
+    unsafe {
+        let handle = libraw_init(0);
+        assert!(!handle.is_null());
+        let ctx = Context(handle);
+        ctx.open_path(path).unwrap();
+        check(libraw_unpack_thumb(ctx.0)).unwrap();
+        let mut err = 0;
+        let p = libraw_dcraw_make_mem_thumb(ctx.0, &mut err);
+        assert!(!p.is_null());
+        let _guard = Output(p);
+        check(err).unwrap();
+        assert_eq!((*p).kind, 1);
+        let n = (*p).len as usize;
+        assert!(n > 0 && n < 32 << 20);
+        slice::from_raw_parts(ptr::addr_of!((*p).data).cast::<u8>(), n).to_vec()
+    }
+}

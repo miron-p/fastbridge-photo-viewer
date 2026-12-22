@@ -92,3 +92,7 @@ fn with_frame(
         read(&factory, &frame)
     }
 }
+
+#[cfg(test)]
+#[path = "scaled/profile.rs"]
+mod profile;

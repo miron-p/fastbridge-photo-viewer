@@ -546,6 +546,37 @@ four. Profile extraction, JPEG decoding and resizing separately before
 attributing the delay to any one stage. One file cannot establish general
 performance for that camera or format.
 
+### Where fresh RAW preview time goes on Windows
+
+Run `cargo test --release --locked preview_stage_timings -- --ignored --nocapture`
+with the public fixtures installed. On Windows x64, each sample had one
+warmup and eleven measured passes. All twelve Browse outputs for each file
+matched pixel for pixel. Values below are medians in milliseconds.
+
+| Sample | LibRaw extraction | Native JPEG | WIC scaled JPEG | Browse decode |
+| --- | ---: | ---: | ---: | ---: |
+| Canon EOS 350D | 3.42 | 31.14 | 35.56 | 38.48 |
+| Nikon D40X | 0.93 | 16.01 | 21.03 | 22.21 |
+| Olympus E-P3 | 1.16 | 16.57 | 21.19 | 22.82 |
+| Pentax K-7 | 1.15 | 20.40 | 22.93 | 24.43 |
+| Sony ILCE-7SM2 | 1.07 | 10.42 | 14.54 | 15.74 |
+
+These measurements overlap. Extraction includes a test-only copy of the
+compressed JPEG. Native JPEG asks Windows for the nearest supported BGR
+size, 1728 by 1152 for the Canon. The scaled path decodes the same bytes,
+resizes to a 1024-pixel long edge and converts to RGBA. Browse decode
+runs the complete file-to-preview decoder independently, excluding cache
+writes, prefetch, tile generation and display. The native pass alone
+accounts for most of the time on this CR2. A subtraction would mix resize,
+format conversion and decoder differences.
+
+A scheduling trial started the second eligible preview in the same layout
+pass as the first. Five alternating rounds of 64 visits per build and cache
+state with `tools/rendered.py --memory` showed fresh median readback moving
+from 18.14 to 17.34 ms, p95 from 38.70 to 38.83 ms and the Canon median
+from 33.50 to 35.97 ms. Fresh visits over 33 ms rose from 35 to 47 of 320.
+Reopened median moved from 11.03 to 11.27 ms. Keep existing scheduling.
+
 ## Direct Browse uploads
 
 Neutral exposure now copies the reusable upload buffer straight to the sampled sRGB texture. The first nonzero exposure allocates compute buffers on demand and copies the original into the shader input. Subsequent exposure changes reuse it. Selecting another photo invalidates the input. The startup comparison resets exposure without a reload, then switches to a horizontally flipped ramp to catch stale pixels.
