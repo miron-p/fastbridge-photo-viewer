@@ -33,7 +33,13 @@ fn panel(parent: &mut Ui, rect: Rect, title: &str, center: bool, draw: impl FnOn
 impl Dialog {
     pub(super) fn import_columns(&mut self, ui: &mut Ui, ready: &mut Option<bool>) {
         let w = ui.available_width();
-        let reserve = if self.auto_review { 174. } else { 110. };
+        // Keep the preview still when Workflow is toggled. Leave one extra
+        // line only when its controls need to wrap or display a warning.
+        let reserve = if self.auto_review && (w < 900. || self.workflow_busy) {
+            134.
+        } else {
+            110.
+        };
         let h = (ui.available_height() - reserve).max(192.);
         let (_, area) = ui.allocate_space(egui::vec2(w, h));
         let left = (w * 0.19).clamp(170., 250.);
@@ -53,8 +59,13 @@ impl Dialog {
             return;
         }
         // Apply destination changes before computing target examples and readiness.
+        let mut repair = None;
         panel(ui, destination, "Destination", false, |ui| {
             self.destinations(ui);
+            if !self.files.is_empty() && !self.settings.destination.as_os_str().is_empty() {
+                ui.separator();
+                repair = self.review_copies(ui);
+            }
         });
         panel(ui, center, "Preview", true, |ui| {
             if self.files.is_empty() {
@@ -65,7 +76,7 @@ impl Dialog {
                     ui.weak("Originals stay on the card. Existing files are never overwritten.");
                 });
             } else {
-                self.choose_files(ui, ready, false, true);
+                self.choose_files(ui, ready, false, true, repair);
             }
         });
     }

@@ -32,7 +32,7 @@ Choose separate destination and backup folders. FastBridge checks available spac
 
 If a backup was disconnected, reconnect it, scan the same source and restore the same naming and destination settings.
 
-1. Choose **Review all copies** to include unchecked files, such as incomplete pairs excluded by **Select only new files**. **Review selected copies** limits the check to checked rows. Both reviews are read-only.
+1. In the **Destination** panel, choose **Review all copies** to include unchecked files, such as incomplete pairs excluded by **Select only new files**. **Review selected copies** limits the check to checked rows. Both reviews are read-only.
 2. Check the source and proposed destination on each line. Hover over long paths to read them in full. Files missing everywhere stay out of repair. Use ordinary import for them. If a copy or matching partial exists, FastBridge can fill a missing member at the other destination.
 3. Check the proposed write count and space needed. **Back** preserves your selection. **Confirm reviewed repairs** checks available space for the whole plan, accounting for both copies on a shared volume. It rechecks each file before writing. A changed item is skipped and reported. Review it again.
 4. **Stop** checks for cancellation between 4 MiB transfer chunks. A device operation already in progress may still take time. Stopped batches keep completed copies and cannot authorize card cleanup. If interrupted, inspect the report, reconnect any disconnected disk, then review again using the same settings. Completed work stays on disk. A stopped verification can leave a file awaiting a full comparison.

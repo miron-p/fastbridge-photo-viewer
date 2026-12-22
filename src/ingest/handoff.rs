@@ -118,14 +118,24 @@ fn run_handoff(scale: f32) {
             .save(settings.root.join(name))
             .unwrap();
     }
-    let files = scan(&settings, &Work::default()).unwrap();
-    // Keep the chosen subset through the three panels and the narrow fallback.
+    // Exercise the same scan, preview and transfer controls as a real import.
     let ctx = Context::default();
-    import.visible = true;
+    import.defaults.discover = false;
+    import.open(false);
     import.settings = settings.clone();
-    import.files = files.clone();
-    import.sheet.sort(&import.files, &import.settings);
+    click("Scan source", |events| {
+        frame(&ctx, scale, events, |ctx| import.ui(ctx))
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while import.job.is_some() {
+        frame(&ctx, scale, vec![], |ctx| import.ui(ctx));
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(import.files.len(), 2, "{}", import.status);
+    assert!(import.sheet.enabled);
+    // Keep the chosen subset through the three panels and the narrow fallback.
     let mut draw = |events| frame(&ctx, scale, events, |ctx| import.ui(ctx));
+    click("List", &mut draw);
     click("Select none", &mut draw);
     let output = draw(vec![]);
     let centers = ["Source", "Preview", "Destination"].map(|title| {
@@ -157,19 +167,10 @@ fn run_handoff(scale: f32) {
         frame(&ctx, scale, events, |ctx| import.ui(ctx))
     });
     assert!(import.files.iter().all(|f| f.selected));
-    let report = transfer(&settings, import.files.clone(), &Work::default()).unwrap();
-    assert!(report.ready_for_review());
-    let expected: Vec<_> = report.workflow_photos().cloned().collect();
-    for r in &report.receipts {
-        assert_eq!(r.copies.len(), 2);
-        for (path, _) in &r.copies {
-            assert!(equal(path, &r.entry.src, &Work::default()).unwrap());
-        }
-    }
-    fs::rename(&settings.root, dir.join("ejected")).unwrap();
-    import.visible = true;
-    import.settings = settings;
-    import.auto_review = true;
+    click("Open a Workflow dry run", |events| {
+        frame(&ctx, scale, events, |ctx| import.ui(ctx))
+    });
+    assert!(import.auto_review);
     let missing = format!(
         "missing-{}",
         dir.file_name()
@@ -180,10 +181,14 @@ fn run_handoff(scale: f32) {
             .unwrap()
     );
     import.workflow_preset = Some(missing.clone());
-    import.run("Copying and verifying", move |_| {
-        Ok(Outcome::Report(report))
+    click("Copy and verify 2 files", |events| {
+        frame(&ctx, scale, events, |ctx| import.ui(ctx))
     });
-    let ctx = Context::default();
+    assert!(
+        import.job.is_some() || import.report.is_some(),
+        "{}",
+        import.status
+    );
     let mut output = crate::output::Dialog::default();
     let defaults = crate::output::Defaults::default();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -191,6 +196,16 @@ fn run_handoff(scale: f32) {
         frame(&ctx, scale, vec![], |ctx| import.ui(ctx));
         assert!(Instant::now() < deadline);
     }
+    let report = import.report.as_ref().expect("verified transfer report");
+    assert!(report.ready_for_review());
+    let expected: Vec<_> = report.workflow_photos().cloned().collect();
+    for r in &report.receipts {
+        assert_eq!(r.copies.len(), 2);
+        for (path, _) in &r.copies {
+            assert!(equal(path, &r.entry.src, &Work::default()).unwrap());
+        }
+    }
+    fs::rename(&settings.root, dir.join("ejected")).unwrap();
     assert_eq!(ctx.pixels_per_point(), scale);
     assert!(import.workflow_requested);
     assert!(import.take_review(&mut output, &defaults).is_none());

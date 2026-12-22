@@ -922,6 +922,11 @@ impl Dialog {
         self.open(false);
         self.auto_review = std::env::var_os("GRAINSTRIDE_IMPORT_REVIEW_TEST").is_some();
         self.settings.root = paths[0].parent().unwrap().to_path_buf();
+        if self.auto_review && let Some(home) = std::env::var_os("GRAINSTRIDE_DATA_HOME") {
+            // Exercise the populated footer and both destination panels in smoke mode.
+            self.settings.destination = Path::new(&home).join("Primary");
+            self.settings.backup = Path::new(&home).join("Backup");
+        }
         let files = paths
             .into_iter()
             .map(|src| Entry {
@@ -1196,7 +1201,7 @@ impl Dialog {
                                 self.source_options(ui, false);
                             }
                             if self.job.is_none() && !self.files.is_empty() && (!compact || !self.setup_page) {
-                                self.choose_files(ui, &mut ready, compact, false);
+                                self.choose_files(ui, &mut ready, compact, false, None);
                             }
                         }
                     });
@@ -1206,7 +1211,7 @@ impl Dialog {
             }
             if let Some(needs_dates) = ready {
                 let n = self.selection_summary(ui);
-                ui.horizontal_wrapped(|ui| self.transfer_actions(ui, n, needs_dates));
+                ui.horizontal_wrapped(|ui| self.transfer_actions(ui, n, needs_dates, columns));
                 if self.job.is_some() {
                     return;
                 }
@@ -1352,12 +1357,27 @@ impl Dialog {
         }
     }
 
+    fn review_copies(&self, ui: &mut egui::Ui) -> Option<bool> {
+        if self.settings.destination.as_os_str().is_empty() {
+            return None;
+        }
+        let all = ui.button("Review all copies…")
+            .on_hover_text("Compare every listed file, including unchecked rows, before deciding whether to repair.")
+            .clicked();
+        let selected = ui.add_enabled(
+            self.files.iter().any(|e| e.selected),
+            egui::Button::new("Review selected copies…"),
+        ).clicked();
+        (all || selected).then_some(selected)
+    }
+
     fn choose_files(
         &mut self,
         ui: &mut egui::Ui,
         ready: &mut Option<bool>,
         compact: bool,
         columns: bool,
+        mut repair: Option<bool>,
     ) {
         if compact {
             if folder(ui, "Destination\u{2026}", &mut self.settings.destination) {
@@ -1380,7 +1400,6 @@ impl Dialog {
                 .on_hover_text(&summary);
         }
         let mut preflight = false;
-        let mut repair = None;
         let mut read = false;
         ui.horizontal_wrapped(|ui|{
             ui.selectable_value(&mut self.sheet.enabled,false,"List");
@@ -1389,13 +1408,8 @@ impl Dialog {
             if columns && self.sheet.enabled {
                 self.sheet.size_control(ui);
             }
-            if !self.settings.destination.as_os_str().is_empty(){
-                if ui.button("Review all copies…").on_hover_text("Compare every listed file, including unchecked rows, before deciding whether to repair.").clicked(){
-                    repair=Some(false);
-                }
-                if ui.add_enabled(self.files.iter().any(|e|e.selected),egui::Button::new("Review selected copies…")).clicked(){
-                    repair=Some(true);
-                }
+            if !columns {
+                repair = self.review_copies(ui);
             }
         });
         if read {
@@ -1526,7 +1540,7 @@ impl Dialog {
         n
     }
 
-    fn transfer_actions(&mut self, ui: &mut egui::Ui, n: usize, needs_dates: bool) {
+    fn transfer_actions(&mut self, ui: &mut egui::Ui, n: usize, needs_dates: bool, columns: bool) {
         let destination_missing = self.settings.destination.as_os_str().is_empty();
         if ui
             .add_enabled(
@@ -1559,6 +1573,7 @@ impl Dialog {
                 &mut self.auto_review,
                 "Open a Workflow dry run after successful import",
             )
+            .on_hover_text("Only new verified photos. Review before running. Originals stay on the card.")
             .changed()
             && self.auto_review
         {
@@ -1569,9 +1584,9 @@ impl Dialog {
         }
         if self.auto_review {
             Self::workflow_picker(ui, &mut self.workflow_preset, &mut self.workflow_names);
-            ui.small(
-                "Only new verified photos. Review before running. Originals stay on the card.",
-            );
+            if !columns {
+                ui.small("Only new verified photos. Review before running. Originals stay on the card.");
+            }
             if self.workflow_busy {
                 ui.small("An earlier export is open. If still open when copying finishes, review manually.");
             }
