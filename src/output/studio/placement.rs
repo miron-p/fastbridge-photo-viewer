@@ -1,17 +1,13 @@
-//! Approvals belong to a single frozen dry run. The review holds one small
-//! cancellable preview and indices into the same batches used by the queue.
+//! Approvals belong to a single frozen dry run. The review holds one target with an
+//! optional comparison preview and indices into the same batches used by the queue.
 use super::*;
 #[derive(Clone, Copy, PartialEq)]
 enum Stamp {
-    Edited(u64, std::time::SystemTime),
+    Edited(crate::metadata::PhotoId),
     Imported(crate::metadata::PhotoId),
 }
-fn stamp(path: &Path) -> Result<Stamp> {
-    let m = path
-        .metadata()
-        .map_err(|e| format!("{} · {e}. Repeat the dry run.", name(path)))?;
-    Ok(Stamp::Edited(m.len(), m.modified().map_err(err)?))
-}
+mod identity;
+use identity::stamp;
 
 // Keep only file identities. The actual recipe and branch adjustments already
 // live in the immutable Batch, shared with the review, queue and retry path.
@@ -129,6 +125,8 @@ pub(super) struct Review {
     stale: Option<String>,
     open: bool,
     preview: Option<develop::batch::Preview>,
+    global: Option<develop::batch::Preview>,
+    comparing: bool,
 }
 impl Review {
     pub(super) fn add(&mut self, batch: usize, file: usize) {
@@ -158,15 +156,34 @@ impl Review {
             Err(e) => self.stale = Some(e),
         }
     }
+    fn clear_preview(&mut self) {
+        self.preview = None;
+        self.global = None;
+        self.comparing = false;
+    }
+    fn rewind(&mut self) {
+        self.clear_preview();
+        self.approved = self.approved.saturating_sub(1);
+        self.open = true;
+    }
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, batches: &VecDeque<Batch>) {
         if let Some(e) = &self.stale {
             ui.colored_label(ui.visuals().error_fg_color, e);
             return;
         }
-        let Some(&(batch, file)) = self.targets.get(self.approved) else {
-            return;
-        };
         let total = self.targets.len();
+        if self.ready() {
+            if total > 0
+                && ui
+                    .small_button(format!("Undo last placement approval ({total}/{total})"))
+                    .clicked()
+            {
+                self.rewind();
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
+        let (batch, file) = self.targets[self.approved];
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button(format!("Review placement…  {} / {total}", self.approved))
@@ -213,17 +230,45 @@ impl Review {
                     }
                 }
             }
-            let shown = egui::ScrollArea::vertical()
-                .max_height((size.y - 190.).max(60.))
-                .show(ui, |ui| self.preview.as_mut().is_some_and(|p| p.show(ui)))
-                .inner;
+            // Keep the controls stationary as async renders arrive, including portrait crops.
+            let height = (size.y - 218.).clamp(60., 460.);
+            let width = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+            let mut canvas = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(
+                egui::Layout::top_down(egui::Align::Center).with_main_align(egui::Align::Center)
+            ));
+            canvas.set_clip_rect(rect.intersect(ui.clip_rect()));
+            let preview = if self.comparing { &mut self.global } else { &mut self.preview };
+            let shown = preview.as_mut().is_some_and(|p| p.show_fitted(&mut canvas, height));
+            let comparing = self.comparing;
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(shown, egui::Button::new("Approve placement"))
+                ui.selectable_value(&mut self.comparing, false, "All edits");
+                // Never start a second decoder while the first is running.
+                ui.add_enabled_ui(shown || comparing, |ui| {
+                    if ui.selectable_label(comparing, "Globals only").on_hover_text(
+                        "Compare without the active crop, geometry, masks or repairs. Output stays on All edits."
+                    ).clicked() && !comparing {
+                        if self.global.is_none() {
+                            if let Some(source) = job.recipe.as_ref() {
+                                let recipe = job.adjust.apply(develop::batch::global_only(source));
+                                self.global = Some(develop::batch::Preview::new(path.clone(), recipe, ctx.clone()));
+                            }
+                        }
+                        self.comparing = self.global.is_some();
+                    }
+                });
+                ui.small(if comparing { "Comparison only" } else { "Placement preview" });
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(self.approved > 0, egui::Button::new("Previous")).on_hover_text("Reopen the previous placement for approval").clicked() {
+                    self.rewind();
+                    ctx.request_repaint();
+                } else if ui
+                    .add_enabled(shown && !comparing && !self.comparing, egui::Button::new("Approve placement"))
                     .clicked()
                 {
                     self.approve(batches);
-                    self.preview = None;
+                    self.clear_preview();
                     close = self.ready() || self.stale.is_some();
                     ctx.request_repaint();
                 }
@@ -232,7 +277,7 @@ impl Review {
         });
         if close || modal.should_close() {
             self.open = false;
-            self.preview = None;
+            self.clear_preview();
         }
     }
 }
@@ -282,7 +327,7 @@ fn global_and_local_workflow_branches_require_different_review() {
     assert_eq!(clean.crop, Recipe::default().crop);
     assert_eq!(clean.turns, 0);
     assert_eq!(plan.batches[1].recipe_for(1).unwrap(), recipe);
-    plan.placement.approve(&plan.batches);
+    check_comparison(&mut plan.placement, &plan.batches);
     assert!(plan.placement.ready());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -381,4 +426,97 @@ fn placement_is_per_output_and_rejects_replaced_files_before_run_and_retry() {
         assert_eq!(fs::read_dir(&web).unwrap().count(), 0);
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(test)]
+fn check_comparison(review: &mut Review, batches: &VecDeque<Batch>) {
+    let ctx = egui::Context::default();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760., 460.));
+    let frame = |r: &mut Review, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| r.ui(ui, batches));
+            },
+        )
+    };
+    let click = |r: &mut Review, label: &str| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let pos = loop {
+            let output = frame(r, vec![]);
+            let mut found = None;
+            let mut loading = false;
+            for shape in output.shapes {
+                match shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                        assert!(screen.contains_rect(rect), "{label} {rect:?}");
+                        found = Some(rect.center());
+                    }
+                    _ => (),
+                }
+            }
+            if r.open {
+                let p = if r.comparing {
+                    &mut r.global
+                } else {
+                    &mut r.preview
+                };
+                loading = p.as_mut().and_then(|p| p.loaded_size()).is_none();
+            }
+            if let Some(pos) = found
+                && !loading
+            {
+                break pos;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "{label} loading={loading}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        for _ in 0..4 {
+            frame(r, vec![egui::Event::PointerMoved(pos)]);
+        }
+        for pressed in [true, false] {
+            frame(
+                r,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+    };
+    review.open = true;
+    for _ in 0..5 {
+        frame(review, vec![]);
+    }
+    assert!(review.global.is_none());
+    click(review, "Globals only");
+    assert!(review.comparing);
+    click(review, "Approve placement");
+    assert!(review.open && review.comparing && !review.ready());
+    let [pw, ph] = review.preview.as_mut().unwrap().loaded_size().unwrap();
+    let [gw, gh] = review.global.as_mut().unwrap().loaded_size().unwrap();
+    assert!(
+        pw > ph && gw < gh,
+        "rotation should only affect the full preview"
+    );
+    click(review, "All edits");
+    assert!(!review.comparing);
+    click(review, "Approve placement");
+    assert!(review.ready() && review.preview.is_none() && review.global.is_none());
+    click(review, "Undo last placement approval (1/1)");
+    assert!(!review.ready() && review.open);
+    for _ in 0..5 {
+        frame(review, vec![]);
+    }
+    click(review, "Approve placement");
 }

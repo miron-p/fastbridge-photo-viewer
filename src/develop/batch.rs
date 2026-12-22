@@ -114,6 +114,10 @@ impl Drop for Preview {
     }
 }
 impl Preview {
+    #[cfg(test)]
+    pub(crate) fn loaded_size(&mut self) -> Option<[usize; 2]> {
+        self.image.as_mut().map(|img| img.get().size())
+    }
     pub(crate) fn new(path: PathBuf, r: Recipe, ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = speed::Cancel::default();
@@ -136,6 +140,9 @@ impl Preview {
         }
     }
     pub(crate) fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        self.show_fitted(ui, 380.)
+    }
+    pub(crate) fn show_fitted(&mut self, ui: &mut egui::Ui, height: f32) -> bool {
         if let Ok(r) = self.rx.try_recv() {
             match r {
                 Ok(img) => {
@@ -146,7 +153,7 @@ impl Preview {
         }
         if let Some(t) = &mut self.image {
             let t = t.get();
-            ui.add(egui::Image::new(&*t).max_size(egui::vec2(ui.available_width(), 380.)));
+            ui.add(egui::Image::new(&*t).max_size(egui::vec2(ui.available_width(), height)));
             true
         } else {
             if self.error.is_empty() {
