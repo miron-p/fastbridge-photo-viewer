@@ -801,7 +801,9 @@ impl Batch {
         if self.pdf.is_some()
             || self.prefs.watermark.picture
             || self.prefs.format != Format::Jpeg
-            || self.prefs.sharpen != Sharpen::Off
+            // Output sharpening uses bounded row buffers. Limit concurrent
+            // sharpening to web-size derivatives to avoid large CPU bursts.
+            || (self.prefs.sharpen != Sharpen::Off && self.prefs.long_edge() > 2560)
             || !modest(&self.files[i], recipe)
         {
             return None;
@@ -1225,6 +1227,73 @@ fn profile_sample_export() {
     )
     .one(0, &token)
     .unwrap();
+}
+
+#[test]
+fn sharpened_jpeg_scheduling_keeps_large_jobs_serial() {
+    let root = std::env::temp_dir().join(format!("fastbridge-sharpen-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let photo = root.join("source.jpg");
+    image::RgbImage::new(72, 48).save(&photo).unwrap();
+    let mut batch = Batch::benchmark_fixture(root.clone(), photo.clone(), Recipe::default());
+    let eligible = |b: &Batch| b.parallel_key(0, &Recipe::default()).is_some();
+    for mode in [Sharpen::Screen, Sharpen::Print] {
+        batch.prefs.sharpen = mode;
+        batch.prefs.resize = true;
+        batch.prefs.edge = 2560;
+        assert!(eligible(&batch));
+        batch.prefs.edge += 1;
+        assert!(!eligible(&batch));
+        batch.prefs.resize = false;
+        assert!(!eligible(&batch));
+    }
+    fs::remove_file(photo).unwrap();
+    fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn sharpened_web_batch_reference() {
+    let Some(root) = std::env::var_os("FASTBRIDGE_WEB_BATCH").map(PathBuf::from) else {
+        return;
+    };
+    let files = [
+        "Canon EOS 350D.CR2",
+        "Nikon D40X.NEF",
+        "Olympus E-P3.ORF",
+        "Pentax K-7.DNG",
+        "Sony ILCE-7SM2.ARW",
+    ]
+    .map(|file| PathBuf::from("samples").join(file));
+    let token = speed::Cancel::default();
+    let mut batch = Batch::benchmark_fixture(root.clone(), files[0].clone(), Recipe::default());
+    batch.files = files.to_vec().into();
+    batch.prefs.resize = true;
+    batch.prefs.edge = 2048;
+    batch.prefs.sharpen = Sharpen::Screen;
+    batch.prefs.numbering = Numbering::Append;
+    let parallel = std::env::var_os("FASTBRIDGE_SERIAL").is_none();
+    let start = Instant::now();
+    if parallel {
+        for i in 0..files.len() {
+            assert!(
+                batch
+                    .parallel_key(i, &batch.recipe_for(i).unwrap())
+                    .is_some()
+            );
+        }
+        let running = batch.start(egui::Context::default()).unwrap();
+        while !running.thread.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(300));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let progress = running.progress.lock().unwrap();
+        assert_eq!(progress.done, files.len(), "{:?}", progress.issues);
+    } else {
+        for i in 0..files.len() {
+            batch.one(i, &token).unwrap();
+        }
+    }
+    crate::bench::sample("web_batch", start.elapsed().as_secs_f64() * 1000.);
 }
 
 #[test]

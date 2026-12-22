@@ -29,7 +29,7 @@ Up to 32 waiting jobs run in order. **Manage waiting jobs** shows the first file
 
 ### Mixed-size exports
 
-The queue processes one job at a time. Within a JPEG job, FastBridge can process up to three eligible photos concurrently, depending on CPU capacity. A large file, an unsupported fast-path format or a memory-intensive adjustment runs alone. Eligible photos before and after that file can still run concurrently within their respective groups. Output sharpening and picture watermarks keep processing serial.
+The queue processes one job at a time. Within a JPEG job, FastBridge can process up to three eligible photos concurrently, depending on CPU capacity. A large file, an unsupported fast-path format or a memory-intensive adjustment runs alone. Eligible photos before and after that file can still run concurrently within their respective groups. Screen and Print sharpening can run concurrently for JPEGs resized to a long edge of 2,560 pixels or less. Larger or unresized sharpened outputs and picture watermarks run one at a time. This uses additional memory only during eligible exports.
 
 Selection order determines filenames and numbering, including for retries. Concurrent files can finish in a different order. Repeated destination names are separated so the first selected photo gets the first attempt. The writer still refuses to replace existing files. Pause lets active exports finish. Stop leaves unfinished entries available for retry.
 

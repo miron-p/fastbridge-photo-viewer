@@ -307,3 +307,16 @@ On Windows x64 with DirectX 12, each row covers 50 RAW cycles with Undo followed
 | Two selection changes in pressured Browse | Grouped | 1601 | 5.24 / 6.96 | 809 | 361 / 350 |
 
 Keep the five-second reuse window. Neither experiment demonstrated a consistent speed benefit or lower retained memory. The selection rule improved both seven-second readings in this run, but both fifteen-second readings were higher. Each combination ran once on the same machine. Timing and allocation variance preclude attributing peak differences to the policies alone.
+
+### Sharpened web JPEG exports
+
+Run `python tools/web_batch.py <release-test-executable>` from a checkout with the five public samples. Use the test executable from `cargo test --release --locked --no-run` and make the normal decoder libraries available. Each round runs two fresh processes, alternating order. Serial calls the single-photo export path in sequence. Scheduled uses the regular batch worker, including progress and completion. The temporary destination starts empty for each process.
+
+Windows x64, 12 logical processors, five rounds of Canon CR2, Nikon NEF, Olympus ORF, Pentax DNG and Sony ARW. JPEG quality 90, 2,048 pixel long edge, sRGB, Screen sharpening at Standard strength. Time spans the five exports, excluding process startup. Peak is the test process working set in decimal MB. No browser was active inside that process.
+
+| Method | Five batch times in seconds | Median seconds | Photos/s | Maximum peak MB |
+| --- | --- | ---: | ---: | ---: |
+| Serial | 8.456, 8.884, 8.280, 8.298, 8.286 | 8.298 | 0.603 | 247.40 |
+| Scheduled, three workers | 4.226, 4.077, 4.103, 4.095, 4.080 | 4.095 | 1.221 | 413.49 |
+
+The script verified all input hashes and compared filenames and JPEG contents across the ten processes. The only omitted bytes are the validated 12-byte creation date in the generated ICC header, which changes even between serial runs. Image data, colour tags and other metadata matched. This measures a small derivative batch. Full-size sharpened JPEGs still run serially. Concurrent browsing latency and sustained use on larger shoots require separate measurements.
