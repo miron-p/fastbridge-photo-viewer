@@ -11,6 +11,8 @@ pub(crate) struct Check {
     requested_ms: f64,
     previous: Vec<[u8; 3]>,
     finished: bool,
+    #[cfg(all(feature = "bench-heap", windows))]
+    native: Option<super::heap::native::Probe>,
     arrows_only: bool,
 }
 
@@ -55,6 +57,8 @@ fn compare(
 impl Check {
     pub fn new() -> Self {
         Self {
+            #[cfg(all(feature = "bench-heap", windows))]
+            native: super::heap::native::Probe::enabled(),
             arrows_only: std::env::var_os("FASTBRIDGE_ARROWS_ONLY").is_some(),
             ..Self::default()
         }
@@ -135,6 +139,10 @@ impl Check {
         if elapsed.is_some() {
             #[cfg(feature = "bench-heap")]
             super::heap::report(selected);
+            #[cfg(all(feature = "bench-heap", windows))]
+            if let Some(probe) = &self.native {
+                probe.report(selected);
+            }
             // Keep allocator introspection outside the timed interval. Unsupported
             // backends omit the record rather than claiming zero usage.
             if std::env::var_os("FASTBRIDGE_FRAME_MEMORY").is_some()

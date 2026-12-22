@@ -7,6 +7,14 @@ from rendered import memory_rows, run
 
 
 class MemoryTests(unittest.TestCase):
+    def test_native_segments_are_independent_and_can_be_zero(self):
+        rows = ["FRAME_NATIVE,1,10000000,12000000,51000000,0",
+                "FRAME_NATIVE,2,9000000,11000000,0,32000000"]
+        self.assertEqual(list(memory_rows(rows, 2, "NATIVE")), [[10, 12, 51, 0], [9, 11, 0, 32]])
+        for sample in ["1,1,2,3", "1,2,1,0,3", "1,1,2,-1,0", "2,1,2,0,0"]:
+            with self.assertRaises(ValueError):
+                list(memory_rows(["FRAME_NATIVE," + sample], 1, "NATIVE"))
+
     def test_allocator_samples_follow_visits(self):
         rows = ["FRAME_GPU,1,1250000,2500000", "noise", "FRAME_GPU,2,2000000,3500000"]
         self.assertEqual(list(memory_rows(rows, 2)), [[1.25, 2.5], [2, 3.5]])
@@ -30,6 +38,16 @@ class MemoryTests(unittest.TestCase):
                 list(memory_rows(rows, 2))
 
 class CaptureTests(unittest.TestCase):
+    def test_native_csv_columns_match_the_same_visit(self):
+        data = ("GPU verified\nARROW,1,1.2,2.1\nMETRIC,arrow,2.1,100000000,200000000,80000000\n"
+                "FRAME_HEAP,1,10000000,12000000\nFRAME_NATIVE,1,15000000,20000000,50000000,0\n"
+                "FRAME_GPU,1,30000000,35000000")
+        with patch("rendered.subprocess.run", return_value=CompletedProcess([], 0, data, "")) as launch:
+            result = list(run("viewer", "photos", "profile", False, 1, False, memory=True,
+                              arrows=True, heap=True, native=True))
+            self.assertEqual(launch.call_args.kwargs["env"]["FASTBRIDGE_NATIVE_MEMORY"], "1")
+            self.assertEqual(result[0][5:], [100, 200, 80, 30, 35, 10, 12, 15, 20, 50, 0])
+
     def samples(self, data, arrows):
         response = CompletedProcess([], 0, "GPU verified\n" + data, "")
         with patch("rendered.subprocess.run", return_value=response) as launch:

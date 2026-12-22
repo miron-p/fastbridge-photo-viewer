@@ -17,23 +17,27 @@ def memory_rows(lines, visits, name="GPU"):
         raise RuntimeError(f"Missing {name} samples. Check the build features and backend.")
     previous_peak = 0
     for index, row in enumerate(rows, 1):
-        visit, allocated, reserved = map(int, row)
+        visit, allocated, reserved, *segments = map(int, row)
+        if len(segments) != (2 if name == "NATIVE" else 0) or any(v < 0 for v in segments):
+            raise ValueError(f"Unexpected {name} segments {row}")
         if visit != index or allocated <= 0 or reserved < allocated:
             raise ValueError(f"Unexpected {name} sample {row}")
         if name == "HEAP":
             if reserved < previous_peak:
                 raise ValueError(f"Rust peak decreased at visit {index}")
             previous_peak = reserved
-        yield [round(allocated / 1e6, 2), round(reserved / 1e6, 2)]
+        yield [round(value / 1e6, 2) for value in (allocated, reserved, *segments)]
 
 
-def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False, heap=False):
+def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False, heap=False, native=False):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("GRAINSTRIDE_", "FASTBRIDGE_"))}
     env.update(GRAINSTRIDE_BENCH="1", FASTBRIDGE_FRAME_CHECK="1",
                GRAINSTRIDE_DATA_HOME=str(home), GRAINSTRIDE_CACHE_HOME=str(home))
     if memory:
         env["FASTBRIDGE_FRAME_MEMORY"] = "1"
+    if native:
+        env["FASTBRIDGE_NATIVE_MEMORY"] = "1"
     if arrows:
         env["FASTBRIDGE_ARROWS_ONLY"] = "1"
     if small:
@@ -50,6 +54,7 @@ def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False, he
         raise RuntimeError(f"{result.returncode} {result.stdout[-850:]} {result.stderr[-900:]}")
     gpu = list(memory_rows(lines, visits)) if memory else []
     rust = list(memory_rows(lines, visits, "HEAP")) if heap else []
+    windows = list(memory_rows(lines, visits, "NATIVE")) if native else []
     for index, (frame, metric) in enumerate(zip(frames, metrics), 1):
         i, requested, elapsed, *pixels = frame
         if (int(i) != index or not 0 <= float(requested) <= float(elapsed) == float(metric[0])
@@ -63,6 +68,8 @@ def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False, he
             row.extend([round(int(metric[3]) / 1e6, 2), *gpu[index - 1]])
         if heap:
             row.extend(rust[index - 1])
+        if native:
+            row.extend(windows[index - 1])
         yield row
 
 
@@ -79,6 +86,8 @@ def main(args):
                     + (["private_or_anon_MB", "gpu_allocated_MB", "gpu_reserved_MB"]
                        if args.memory else [])
                     + (["rust_live_MB", "rust_peak_MB"] if args.heap else [])
+                    + (["default_heap_allocated_MB", "default_heap_committed_MB",
+                        "dxgi_local_MB", "dxgi_nonlocal_MB"] if args.native else [])
                     + (["build"] if args.compare else [])
                     + (["sample"] if args.compare_capture else []))
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="rendered-") as temp:
@@ -103,7 +112,7 @@ def main(args):
                 home.mkdir()
                 for cache in ("fresh", "reopened"):
                     for row in run(binary, folder, home, args.small, args.visits, args.cpu,
-                                   args.memory, arrows=label == "arrow", heap=args.heap):
+                                   args.memory, arrows=label == "arrow", heap=args.heap, native=args.native):
                         writer.writerow([n, cache, *row] + ([label] if args.compare or args.compare_capture else []))
         if any(hashlib.sha256(p.read_bytes()).digest() != digest for p, digest in originals.items()):
             raise RuntimeError("Source fixture changed")
@@ -127,7 +136,13 @@ if __name__ == "__main__":
                         help="Require per-frame GPU allocator data and report private or anonymous MB")
     parser.add_argument("--heap", action="store_true",
                         help="Require a bench-heap build and report live and peak Rust heap requests")
+    parser.add_argument("--native", action="store_true",
+                        help="Include Windows default heap and DXGI segments. Implies --heap --memory")
     args = parser.parse_args()
+    if args.native:
+        if sys.platform != "win32":
+            parser.error("--native requires Windows")
+        args.heap = args.memory = True
     if args.cpu and args.memory:
         parser.error("--memory requires the GPU preview path")
     if not 4 <= args.visits <= 2048 or args.rounds < 1:

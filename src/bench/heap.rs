@@ -56,3 +56,72 @@ pub(super) fn report(index: usize) {
     let peak = PEAK.load(Relaxed);
     println!("FRAME_HEAP,{index},{live},{peak}");
 }
+
+#[cfg(windows)]
+pub(super) mod native {
+    use windows::Win32::Graphics::Dxgi::*;
+    use windows::core::Interface;
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HEAP_SUMMARY, HeapSummary};
+
+    fn adapters() -> Vec<IDXGIAdapter3> {
+        // SAFETY: DXGI returns owned interfaces. Keep them on the sampling
+        // thread, and never query a software adapter as a physical device.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+            let mut list = Vec::new();
+            for i in 0.. {
+                match factory.EnumAdapters1(i) {
+                    Ok(adapter) => {
+                        if adapter.GetDesc1().unwrap().Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32
+                            == 0
+                        {
+                            list.push(adapter.cast().unwrap());
+                        }
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(e) => panic!("DXGI adapter enumeration failed: {e}"),
+                }
+            }
+            assert!(
+                !list.is_empty(),
+                "No hardware adapters for memory diagnostics"
+            );
+            list
+        }
+    }
+
+    pub(in crate::bench) struct Probe(Vec<IDXGIAdapter3>);
+    impl Probe {
+        pub(in crate::bench) fn enabled() -> Option<Self> {
+            std::env::var_os("FASTBRIDGE_NATIVE_MEMORY").map(|_| Self(adapters()))
+        }
+        pub(in crate::bench) fn report(&self, index: usize) {
+            let [local, shared] = [
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+            ]
+            .map(|group| {
+                self.0
+                    .iter()
+                    .map(|adapter| {
+                        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                        // SAFETY: node zero exists on every adapter. The output lives through the call.
+                        unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.unwrap();
+                        info.CurrentUsage
+                    })
+                    .sum::<u64>()
+            });
+            let mut summary = HEAP_SUMMARY {
+                cb: size_of::<HEAP_SUMMARY>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the default heap lives for the process lifetime. Do not
+            // walk transient heaps owned by other threads or libraries.
+            assert_ne!(unsafe { HeapSummary(GetProcessHeap(), 0, &mut summary) }, 0);
+            println!(
+                "FRAME_NATIVE,{index},{},{},{local},{shared}",
+                summary.cbAllocated, summary.cbCommitted
+            );
+        }
+    }
+}

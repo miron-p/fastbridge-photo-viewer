@@ -8,7 +8,7 @@ edition = "2024"
 publish = false
 
 [features]
-bench-heap = []
+bench-heap = ["windows/Win32_Graphics_Dxgi", "windows-sys/Win32_System_Memory"]
 
 [dependencies]
 jxl-oxide = "=0.12.6"

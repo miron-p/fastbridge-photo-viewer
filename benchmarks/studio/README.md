@@ -833,6 +833,46 @@ counters exclude retained free heap blocks, native libraries and driver
 allocations outside Rust. The cause of the earlier 801 MB peak remains
 unverified. Do not reduce the normal browsing cache on this evidence alone.
 
+### Windows heap and graphics memory during Browse
+
+Use a Windows diagnostic build with the same five public RAWs. The optional
+`--native` flag includes the Rust and wgpu counters. Each launch checks
+every visit and must exit successfully. Keep the executable and DLLs together.
+
+```text
+cargo build --release --locked --features bench-heap --target-dir target/heap
+python tools/rendered.py target/heap/release/fastbridge.exe --native --compare-capture --rounds 3 --visits 512
+```
+
+On Windows x64 DX12, each row covers 1,536 visits over three launches.
+The Windows peak includes time between samples. Other memory columns are
+the maximum sampled values in decimal MB. HeapSummary covers the default
+process heap. DXGI reports process usage summed across hardware adapters
+on node zero. Non-local usage was zero throughout. These counters overlap.
+Do not add them. Sampling occurs outside the timed interval but can affect
+subsequent work. Use ordinary builds for published speed measurements.
+
+| Route | Windows peak MB | Default heap committed MB | DXGI local MB | Samples at least 400 MB |
+| --- | ---: | ---: | ---: | ---: |
+| Arrow fresh | 322.46 | 121.57 | 81.26 | 0 |
+| Arrow reopened | 260.51 | 95.51 | 45.47 | 0 |
+| Readback fresh | 701.38 | 121.34 | 87.55 | 139 |
+| Readback reopened | 296.39 | 108.10 | 60.02 | 0 |
+
+All 139 elevated samples occurred in the third fresh readback launch.
+Visit 169 had the largest sampled working set at 695.26 MB. Private
+commit was 660.50 MB, default heap commitment 57.55 MB, live Rust requests
+20.22 MB, wgpu allocations 39.65 MB and DXGI local usage 85.19 MB.
+Private commit fell to 242.35 MB by visit 289. The other fresh readback
+launches peaked at 325.19 and 326.14 MB. Median sample time was 40.54 ms
+during the elevated samples and 16.57 ms for the other fresh readbacks.
+
+The extra private commitment is not explained by retained blocks on the
+default heap or a matching increase in DXGI usage. Other heaps, direct
+virtual allocations and CPU-side driver storage remain possible. Trace the
+size and lifetime of private regions around the next increase before
+changing the preview cache. This does not establish a driver leak.
+
 ## Direct Browse uploads
 
 Neutral exposure now copies the reusable upload buffer straight to the sampled sRGB texture. The first nonzero exposure allocates compute buffers on demand and copies the original into the shader input. Subsequent exposure changes reuse it. Selecting another photo invalidates the input. The startup comparison resets exposure without a reload, then switches to a horizontally flipped ramp to catch stale pixels.
