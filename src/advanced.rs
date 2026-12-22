@@ -5,6 +5,8 @@ mod brush;
 mod brush_frames;
 mod brush_geometry;
 #[cfg(test)]
+mod foreground_quality;
+#[cfg(test)]
 mod guided_frames;
 mod matte;
 use matte::{same_coverage, same_geometry};
@@ -934,6 +936,7 @@ impl Controls {
             radius: 2,
             ..Default::default()
         };
+        m.select.texture = true;
         m.points[0] = pack(vec2(0.16, 0.06));
         m.points[1] = pack(vec2(0.66, 0.72));
         m.begin(pack(vec2(0.43, 0.35)), false);

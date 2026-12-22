@@ -61,4 +61,20 @@ The sequence draws a box, marks Keep, uses Alt to remove, resizes from a corner 
 
 Run the release executable with `--smoke` and a disposable folder containing a copy of reference-nef.png from the camera family test. Set GRAINSTRIDE_DATA_HOME and GRAINSTRIDE_CACHE_HOME to a new temporary directory, use it as the working directory and create a target subfolder. Set GRAINSTRIDE_SMALL_TEST=1 and GRAINSTRIDE_RAW_TEST=foreground for a 960 by 600 native window. Inspect target/editor.png. Repeat with GRAINSTRIDE_RAW_TEST=mask to see the layer list.
 
-The Windows check found that the mask tint covered the Keep marker and some arrow glyphs rendered as squares. After the fix, the green plus, orange minus and four box corners were distinct, the Mask list button and shortcut hint read correctly and the filmstrip and Done controls remained visible. A single Keep stroke covered only part of the building in this example. Extra marks are needed for areas with different colours or separated edges. This check uses a reduced image and the application's own frame capture.
+The Windows check found that the mask tint covered the Keep marker and some arrow glyphs rendered as squares. After the fix, the green plus, orange minus and four box corners were distinct, the Mask list button and shortcut hint read correctly and the filmstrip and Done controls remained visible. In the original mode a single Keep stroke covered only part of the building in this example. The current foreground smoke test enables Textured surface, which extends coverage across the windows and brickwork. Extra marks are needed for areas with different colours or separated edges. This check uses a reduced image and the application's own frame capture.
+
+### Textured surface evaluation
+
+Run `cargo test --release --locked foreground_quality_patches -- --ignored --nocapture` with the public RAW samples. The test maps 96 hand-labelled patches on the preview images to the decoded RAWs and measures selection weights at 25 points per patch. It uses a threshold of 0.5. Each photo has 300 interior and 300 background points within the box. Both modes use the same normalized box, one Keep stroke and one Remove stroke. These are development photos used while tuning the tool. They do not measure performance on unseen photos or boundary accuracy across a whole object.
+
+| Subject | Interior selected, original / textured | Background selected, original / textured |
+|---|---:|---:|
+| Nikon building | 141 / 269 | 0 / 0 |
+| Sony tree canopy | 75 / 300 | 0 / 150 |
+| Olympus swan boat | 144 / 164 | 34 / 0 |
+| Canon canal | 75 / 100 | 0 / 0 |
+| Total | 435 / 833 | 34 / 150 |
+
+On the canopy, a second Remove stroke on the crowd changed the textured result to 232 interior and zero background hits. Keep the original mode available because texture matching can cross into adjacent subjects. The new mode uses local contrast and the photographer's samples on a grid up to 384 pixels across. It refines a three-cell band using the original colours and reapplies marked pixels after smoothing. The option belongs to each foreground component. It adds no image analysis when the mask is absent.
+
+On the same Windows x64 machine the `foreground_camera_frames` test with texture enabled recorded a maximum live CPU update of 21.03 ms and maximum release of 28.89 ms across all five files, including Pentax DNG. The 960 by 600 native frame check on the Nikon preview showed wider coverage of the facade. Some fine edges and the lower wall still need manual correction. The striped-panel test separately checks coverage, recipe reopening and exact equality of a native tile and the corresponding full-render crop.

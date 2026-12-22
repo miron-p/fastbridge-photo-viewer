@@ -32,6 +32,10 @@ pub(in crate::advanced) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
             } else {
                 ui.small("Green keeps pixels. Orange removes them. Hold Alt / Option to remove.");
             }
+            ui.checkbox(&mut m.select.texture, "Textured surface")
+                .on_hover_text(
+                    "Follow repeating detail. Mark both Keep and Remove to guide colour matching.",
+                );
             slider(ui, "Mark size", &mut m.radius, 1..=15, 2);
             if m.count > 2 {
                 ui.horizontal_wrapped(|ui| {
@@ -365,12 +369,57 @@ pub(super) fn build(m: &Mask, src: &Linear, cancel: impl Fn() -> bool) -> Option
         return Some(f);
     }
     let seeds = marks(&f, m);
-    let mut label = seeds.clone();
     let colors: Vec<_> = (0..n).map(|i| source_color(src, f.pos(i))).collect();
     f.guide = colors
         .iter()
         .map(|rgb| rgb.map(|v| (v * 255.).round() as u8))
         .collect();
+    let texture = if m.select.texture {
+        let detail = texture::contrast(&colors, width, &cancel)?;
+        let preference = texture::preference(m, &f, &colors, &detail, &seeds, &cancel)?;
+        Some((detail, preference))
+    } else {
+        None
+    };
+    let mut label = flood(&seeds, width, &colors, m.range, texture.as_ref(), &cancel)?;
+    if texture.is_some() {
+        // A 5x5 neighbourhood straddles both sides of the silhouette. Resolve
+        // just that band on original colours, preserving all explicit seeds.
+        let mut band = label.clone();
+        for _ in 0..3 {
+            if cancel() {
+                return None;
+            }
+            for i in 0..n {
+                if seeds[i] == 0 && neighbors(i, width, n).any(|j| label[i] != label[j]) {
+                    band[i] = 0;
+                }
+            }
+            label.copy_from_slice(&band);
+        }
+        label = flood(&band, width, &colors, m.range, None, &cancel)?;
+    }
+    for (v, k) in f.data.iter_mut().zip(label) {
+        *v = if k == 2 { 255 } else { 0 };
+    }
+    f.refine(m);
+    for (v, k) in f.data.iter_mut().zip(seeds) {
+        if k != 0 {
+            *v = if k == 2 { 255 } else { 0 };
+        }
+    }
+    Some(f)
+}
+fn flood(
+    seeds: &[u8],
+    width: usize,
+    colors: &[[f32; 3]],
+    range: u8,
+    texture: Option<&(Vec<f32>, Vec<i8>)>,
+    cancel: &impl Fn() -> bool,
+) -> Option<Vec<u8>> {
+    let n = seeds.len();
+    let mut label = seeds.to_vec();
     let mut cost = vec![u32::MAX; n];
     let mut heap = BinaryHeap::new();
     for i in 0..n {
@@ -394,13 +443,17 @@ pub(super) fn build(m: &Mask, src: &Linear, cancel: impl Fn() -> bool) -> Option
             if seeds[j] != 0 {
                 continue;
             }
-            let edge = (distance(colors[i], colors[j]) * 12000.) as u32;
-            let next = value.max(edge)
-                + if label[i] == 2 {
-                    (100 - m.range) as u32 / 10 + 1
-                } else {
-                    7
-                };
+            let raw = distance(colors[i], colors[j]);
+            let (boundary, bias) = texture.map_or((raw, 0), |(t, preference)| {
+                (texture::edge(raw, t[i], t[j]), preference[j] as i32)
+            });
+            let edge = (boundary * 12000.) as u32;
+            let step = if label[i] == 2 {
+                (100 - range) as i32 / 10 + 1 - bias
+            } else {
+                7 + bias
+            };
+            let next = value.max(edge) + step.max(1) as u32;
             if next < cost[j] {
                 cost[j] = next;
                 label[j] = label[i];
@@ -408,17 +461,9 @@ pub(super) fn build(m: &Mask, src: &Linear, cancel: impl Fn() -> bool) -> Option
             }
         }
     }
-    for (v, k) in f.data.iter_mut().zip(label) {
-        *v = if k == 2 { 255 } else { 0 };
-    }
-    f.refine(m);
-    for (v, k) in f.data.iter_mut().zip(seeds) {
-        if k != 0 {
-            *v = if k == 2 { 255 } else { 0 };
-        }
-    }
-    Some(f)
+    Some(label)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

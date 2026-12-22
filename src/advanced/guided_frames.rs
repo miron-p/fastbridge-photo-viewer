@@ -1,6 +1,6 @@
 use super::*;
 
-fn exercise(src: &Linear, label: &str) {
+fn exercise(src: &Linear, label: &str, texture: bool) {
     let ctx = egui::Context::default();
     let mut r = Recipe::default();
     r.advanced.masks[0] = Mask {
@@ -9,6 +9,7 @@ fn exercise(src: &Linear, label: &str) {
         radius: 2,
         ..Default::default()
     };
+    r.advanced.masks[0].select.texture = texture;
     let mut c = Controls {
         drawing: true,
         section: 4,
@@ -125,7 +126,7 @@ fn exercise(src: &Linear, label: &str) {
     times.sort_by(f64::total_cmp);
     releases.sort_by(f64::total_cmp);
     eprintln!(
-        "{label} live max {:.2} ms, release median {:.2} ms, max {:.2} ms",
+        "{label} texture={texture} live max {:.2} ms, release median {:.2} ms, max {:.2} ms",
         times.last().unwrap(),
         releases[2],
         releases.last().unwrap()
@@ -134,7 +135,7 @@ fn exercise(src: &Linear, label: &str) {
 
 #[test]
 fn foreground_handles_and_marks() {
-    exercise(&Linear::new(192, 128), "flat");
+    exercise(&Linear::new(192, 128), "flat", false);
 }
 
 #[test]
@@ -146,6 +147,8 @@ fn foreground_camera_frames() {
     for path in paths {
         let src =
             crate::decode::linear_recipe(&path, &Default::default(), Recipe::default()).unwrap();
-        exercise(&src, path.file_name().unwrap().to_str().unwrap());
+        for texture in [false, true] {
+            exercise(&src, path.file_name().unwrap().to_str().unwrap(), texture);
+        }
     }
 }

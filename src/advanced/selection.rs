@@ -2,12 +2,16 @@
 use super::*;
 #[path = "guided.rs"]
 pub(super) mod guided;
+#[path = "texture.rs"]
+mod texture;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Options {
     pub connected: bool,
     pub global: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub texture: bool,
     pub grow: i8,
     pub smooth: u8,
 }
@@ -292,7 +296,9 @@ pub(super) fn weight(m: &Mask, field: Option<&Field>, p: Vec2, aspect: Vec2, c: 
                 value += f.data[i] as f32 * affinity;
                 sum += affinity;
             }
-            w = value / (255. * sum);
+            // The two rounded sums can differ by an ulp even when all
+            // neighbours are opaque. Inversion must never go negative.
+            w = (value / (255. * sum)).clamp(0., 1.);
         }
         if m.invert { 1. - w } else { w }
     } else {
@@ -349,5 +355,32 @@ mod tests {
     #[test]
     fn unused_layers_do_not_allocate() {
         assert!(prepare(&Mask::default(), None).is_none());
+    }
+}
+
+#[test]
+fn edge_refinement_stays_normalized_after_inversion() {
+    // The diagonal is transparent, so the bilinear sample needs refining.
+    // The five axial taps are opaque and their weights round independently.
+    let mut f = Field {
+        width: 3,
+        height: 3,
+        origin: Vec2::ZERO,
+        span: Vec2::splat(1.),
+        data: vec![255; 9],
+        guide: vec![[7; 3]; 9],
+    };
+    f.data[8] = 0;
+    let p = Vec2::splat(0.6);
+    assert!(f.sample(p) > 0. && f.sample(p) < 1.);
+    let mut m = Mask {
+        kind: Kind::Foreground,
+        ..Default::default()
+    };
+    for invert in [false, true] {
+        m.invert = invert;
+        let w = weight(&m, Some(&f), p, Vec2::splat(1.), [0.; 3]);
+        assert!((0.0..=1.0).contains(&w));
+        assert!((w - if invert { 0. } else { 1. }).abs() < 1e-6);
     }
 }

@@ -26,6 +26,8 @@ Choose **Foreground** and drag a box around the subject. Start with the subject 
 
 Return to **Box** to drag a corner or draw a replacement box. Both actions preserve your marks. **Undo mark** removes the most recent stroke. **Clear marks** resets the selection to the current box. Each component holds up to 14 marks. Use **Hide guides** to inspect coverage without the outline and strokes. Invert for the background. Use another mark when similar colours meet, or when the selection is nearly empty. **Sky** selects a connected region from a click or top seed. Use Subtract for unwanted reflections. **Magnetic lasso** attracts your traced path to nearby contrast and closes it on release.
 
+For brickwork, foliage and other repeating detail, try **Textured surface**. It reduces the influence of individual edges in busy areas. With both Keep and Remove marks, it also compares colour and local contrast to your marks. If a box includes two different backgrounds, mark each one. For example, when selecting a tree against a sky and crowd, place Remove strokes on both the sky and the crowd. Toggle the option off to compare the original outline without losing your marks. It is saved per mask and defaults to off.
+
 The foreground tool uses a seeded watershed at up to 384 pixels and source-colour weighting along uncertain boundaries. The test suite compares the flood with an exhaustive minimum cut on a tiny separated target. This checks a simple case only. The tool does not recognize objects. Inspect hair, trees, overcast skies and reflections manually. Sky selection uses colour, brightness and connectivity with no sky classifier.
 
 ## v17
