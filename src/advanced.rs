@@ -906,12 +906,16 @@ pub struct Controls {
     knot: Option<usize>,
 }
 impl Controls {
-    pub(crate) fn gradient_active(&self) -> bool {
-        self.gradient.is_some()
+    pub(crate) fn mask_drag_active(&self) -> bool {
+        self.gradient.is_some() || self.painting
     }
     #[cfg(test)]
-    pub(crate) fn start_gradient_test(&mut self, r: &mut Recipe, radial: bool) {
-        r.advanced.masks[0].kind = if radial { Kind::Radial } else { Kind::Linear };
+    pub(crate) fn start_drag_test(&mut self, r: &mut Recipe, radial: Option<bool>) {
+        r.advanced.masks[0].kind = match radial {
+            Some(true) => Kind::Radial,
+            Some(false) => Kind::Linear,
+            None => Kind::Brush,
+        };
         *self = Self {
             drawing: true,
             section: 4,
@@ -2668,10 +2672,11 @@ pub fn canvas(
     // egui clears press_origin on release. A quick stroke may also arrive
     // entirely inside one frame and never raise drag_started/drag_stopped.
     // Respect canvas ownership and use the actual release, not a later hover.
-    let (press, release, pointer, focused) = ui.input(|input| {
+    let (press, release, pointer, focused, moves) = ui.input(|input| {
         let mut press = None;
         let mut release = None;
-        for event in &input.events {
+        let mut moves = 0..input.events.len();
+        for (index, event) in input.events.iter().enumerate() {
             if let egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -2682,12 +2687,14 @@ pub fn canvas(
                 if *pressed {
                     press = Some(*pos);
                     release = None;
+                    moves = index + 1..input.events.len();
                 } else {
                     release = Some(*pos);
+                    moves.end = index;
                 }
             }
         }
-        (press, release, input.pointer.interact_pos(), input.focused)
+        (press, release, input.pointer.interact_pos(), input.focused, moves)
     });
     let quick = press.is_some() && release.is_some() && response.hovered();
     if !focused {
@@ -2803,6 +2810,15 @@ pub fn canvas(
                     }
                 }
                 if s.painting {
+                    // A fast turn can arrive entirely between two frames.
+                    // Exclude hover before the press and after the release.
+                    ui.input(|input| {
+                        for event in &input.events[moves] {
+                            if let egui::Event::PointerMoved(pos) = event {
+                                m.append_point(pack(sensor(image.clamp(*pos))), 0);
+                            }
+                        }
+                    });
                     m.append_point(p, 0)
                 }
             } else if m.spatial() && (down || released) {

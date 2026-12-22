@@ -85,3 +85,65 @@ fn brush_frame_updates() {
         assert!(!controls.painting);
     }
 }
+
+#[test]
+fn rapid_retrace_keeps_turn_and_ignores_hover_samples() {
+    let ctx = egui::Context::default();
+    let mut recipe = Recipe::default();
+    recipe.advanced.masks[0].kind = Kind::Brush;
+    let mut controls = Controls {
+        drawing: true,
+        section: 4,
+        mask_id: 1,
+        ..Default::default()
+    };
+    let mut frame = |events, recipe: &mut Recipe| {
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(720., 480.), egui::Sense::click_and_drag());
+                    canvas(
+                        ui,
+                        &response,
+                        rect,
+                        recipe,
+                        &mut controls,
+                        [6000, 4000],
+                        None,
+                    );
+                });
+            },
+        );
+    };
+    let start = pos2(110., 130.);
+    let turn = pos2(290., 380.);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: start,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    use egui::Event::PointerMoved;
+    frame(vec![PointerMoved(start)], &mut recipe);
+    frame(
+        vec![
+            PointerMoved(pos2(40., 220.)),
+            button(true),
+            PointerMoved(turn),
+            PointerMoved(start),
+            button(false),
+            PointerMoved(pos2(600., 210.)),
+        ],
+        &mut recipe,
+    );
+    let m = recipe.advanced.mask_at(0);
+    assert_eq!(m.strokes(), 1);
+    assert_eq!(m.count, 3);
+    assert_eq!(m.points[0], m.points[2]);
+    assert!((point(m.points[1]) - point(m.points[0])).length() > 0.5);
+}

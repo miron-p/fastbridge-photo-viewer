@@ -9,6 +9,12 @@
 5. Select the main mask to hide, move, duplicate or delete the entire group. Select a child to edit it independently within its group. The main mask owns the adjustment sliders.
 6. Undo a change, redo it, press **Done**, reopen the photo and inspect it at 100% before export.
 
+## Brush gestures and undo
+
+A brush drag creates one history entry when you release. During a stroke, Escape cancels the stroke and preserves the existing Undo and Redo history. Losing window focus or receiving a touch cancellation also rolls back the active stroke.
+
+FastBridge follows intermediate pointer movements within a frame, including a quick change of direction. Complex paths still share the component's point budget. At capacity, FastBridge simplifies the path by dropping a point with the smallest local deviation. **Undo stroke** removes the last stroke from the current component. To restore the exact previous geometry after simplification, use the editor's **Undo** immediately after releasing the stroke.
+
 ## Compatibility
 
 Existing six-slot edits retain their original colour sampling. Unused rows are hidden. New ranges and edge-aware brush strokes use the decoded source before global tone adjustments. Changing exposure leaves the sampled boundary in place. A different source decode or camera profile can change sampled colours. Positions follow the uncropped image through crop and rotation.

@@ -2,8 +2,8 @@ use super::*;
 use egui::{Event, pos2};
 
 #[test]
-fn gradient_release_records_once_and_cancellation_preserves_redo() {
-    for radial in [false, true] {
+fn mask_drag_records_once_and_cancellation_preserves_redo() {
+    for radial in [Some(false), Some(true), None] {
         enum Interrupt {
             Escape,
             Blur,
@@ -23,7 +23,7 @@ fn gradient_release_records_once_and_cancellation_preserves_redo() {
             );
             let mut state = State::default();
             let mut r = Recipe::default();
-            state.advanced_ui.start_gradient_test(&mut r, radial);
+            state.advanced_ui.start_drag_test(&mut r, radial);
             let start = r.clone();
             let mut redo = start.clone();
             redo.exposure = 0.25;
@@ -37,9 +37,9 @@ fn gradient_release_records_once_and_cancellation_preserves_redo() {
                         ..Default::default()
                     },
                     |ctx| {
-                        state.cancel_interrupted_gradient(ctx, r);
+                        state.cancel_interrupted_mask_drag(ctx, r);
                         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                            state.cancel_gradient(r);
+                            state.cancel_mask_drag(r);
                         }
                         let previous = r.clone();
                         egui::CentralPanel::default()
@@ -74,7 +74,7 @@ fn gradient_release_records_once_and_cancellation_preserves_redo() {
                 button: egui::PointerButton::Primary,
                 modifiers: Default::default(),
             };
-            let a = pos2(95., 151.);
+            let a = pos2(if radial.is_none() { 195. } else { 95. }, 151.);
             let b = pos2(375., 182.);
             frame(&mut state, &mut r, vec![], true);
             frame(
@@ -131,7 +131,7 @@ fn gradient_release_records_once_and_cancellation_preserves_redo() {
                 vec![Event::PointerMoved(b), button(b, false)],
                 true,
             );
-            assert!(!state.dragging && state.gradient_start.is_none());
+            assert!(!state.dragging && state.mask_drag_start.is_none());
             if cancel.is_some() {
                 assert_eq!(r, start);
                 assert!(state.undo.is_empty());

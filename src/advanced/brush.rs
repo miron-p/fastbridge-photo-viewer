@@ -50,6 +50,16 @@ pub(super) fn read_points<'de, D: serde::Deserializer<'de>>(
 pub(super) fn unstyled(v: &[[u8; 2]; CAPACITY]) -> bool {
     *v == [[0; 2]; CAPACITY]
 }
+// Squared deviation in packed sensor coordinates. Clamping the projection
+// to the segment preserves a reversal even when the two endpoints coincide.
+fn deviation(a: [u16; 2], b: [u16; 2], c: [u16; 2]) -> f32 {
+    let v = |p: [u16; 2]| vec2(p[0] as f32, p[1] as f32);
+    let whole = v(c) - v(a);
+    let tip = v(b) - v(a);
+    let t = (tip.dot(whole) / whole.length_sq().max(1.)).clamp(0., 1.);
+    (tip - t * whole).length_sq()
+}
+
 impl Mask {
     pub(super) fn brush_weight(&self, p: Vec2, aspect: Vec2, soft: f32, c: [f32; 3]) -> f32 {
         let mut w = 0_f32;
@@ -146,7 +156,9 @@ impl Mask {
             }
             if n > 1
                 && self.starts[n - 1] == 0
-                && (point(self.points[n - 2]) - point(p)).length() < 0.004
+                && (n == self.points.len()
+                    || (point(self.points[n - 2]) - point(p)).length_sq() < 0.004 * 0.004)
+                && deviation(self.points[n - 2], self.points[n - 1], p) <= 1.
             {
                 self.points[n - 1] = p;
                 return;
@@ -154,14 +166,19 @@ impl Mask {
         }
         if n == self.points.len() {
             // The stroke cap leaves room for interior vertices even at capacity.
-            let mut best = f32::MAX;
-            let mut index = 1;
+            // The previous tip can be removed only if this point extends
+            // that stroke. Prefer it on ties to protect completed strokes.
+            let mut best = if size == 0 && self.starts[n - 1] == 0 {
+                deviation(self.points[n - 2], self.points[n - 1], p)
+            } else {
+                f32::MAX
+            };
+            let mut index = n - 1;
             for i in 1..n - 1 {
                 if self.starts[i] != 0 || self.starts[i + 1] != 0 {
                     continue;
                 }
-                let [x, y, z] = [i - 1, i, i + 1].map(|j| point(self.points[j]));
-                let error = (y - x).length() + (z - y).length() - (z - x).length();
+                let error = deviation(self.points[i - 1], self.points[i], self.points[i + 1]);
                 if error < best {
                     best = error;
                     index = i
@@ -220,6 +237,26 @@ mod tests {
         assert_eq!(m.count as usize, VERTICES);
         assert_eq!(m.weight(vec2(0., 0.9), Vec2::splat(1.), [0.; 3]), 0.);
     }
+    #[test]
+    fn straight_extension_at_capacity_leaves_earlier_corners_and_undo_intact() {
+        let mut m = Mask {
+            kind: Kind::Brush,
+            ..Default::default()
+        };
+        m.begin([0, 0], false);
+        for i in 1..VERTICES - 2 {
+            m.append_point([i as u16 * 900, (i % 2) as u16 * 3000], 0);
+        }
+        let before = m;
+        assert!(m.begin([0, 40000], true));
+        for x in 1..=200 {
+            m.append_point([x * 300, 40000], 0);
+        }
+        assert_eq!(m.points[VERTICES - 1], [60000, 40000]);
+        m.undo_stroke();
+        assert_eq!(m, before);
+    }
+
     #[test]
     fn edge_sample_is_specific_to_each_stroke() {
         let mut m = Mask {

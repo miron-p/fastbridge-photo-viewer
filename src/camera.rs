@@ -47,7 +47,7 @@ pub struct State {
     pub(crate) undo: Vec<Recipe>,
     pub(crate) redo: Vec<Recipe>,
     dragging: bool,
-    gradient_start: Option<Box<Recipe>>,
+    mask_drag_start: Option<Box<Recipe>>,
     pub(crate) second_drag: bool,
     second_alt: Option<Diagnostic>,
     touch_start: Option<Box<Recipe>>,
@@ -169,14 +169,14 @@ impl State {
     // cancelled or zero-distance drag must preserve Redo and the oldest Undo.
     fn finish_edit_frame(&mut self, previous: Recipe, recipe: &Recipe, held: bool) -> bool {
         let changed = previous != *recipe;
-        if held && self.advanced_ui.gradient_active() {
-            if self.gradient_start.is_none() && changed {
-                self.gradient_start = Some(Box::new(previous));
+        if held && self.advanced_ui.mask_drag_active() {
+            if self.mask_drag_start.is_none() && changed {
+                self.mask_drag_start = Some(Box::new(previous));
                 self.dragging = true;
             }
             return changed;
         }
-        if let Some(start) = self.gradient_start.take() {
+        if let Some(start) = self.mask_drag_start.take() {
             self.dragging = false;
             if *start != *recipe {
                 self.record(*start, false);
@@ -189,8 +189,8 @@ impl State {
         changed
     }
 
-    fn cancel_interrupted_gradient(&mut self, ctx: &egui::Context, recipe: &mut Recipe) {
-        if self.advanced_ui.gradient_active()
+    fn cancel_interrupted_mask_drag(&mut self, ctx: &egui::Context, recipe: &mut Recipe) {
+        if self.advanced_ui.mask_drag_active()
             && ctx.input(|i| {
                 !i.focused
                     || i.events.iter().any(|e| {
@@ -204,16 +204,24 @@ impl State {
                     })
             })
         {
-            self.cancel_gradient(recipe);
+            self.cancel_mask_drag(recipe);
             self.touch_start = None;
         }
     }
 
-    fn cancel_gradient(&mut self, recipe: &mut Recipe) -> bool {
-        if !self.advanced_ui.rollback_gradient(recipe) {
+    fn cancel_mask_drag(&mut self, recipe: &mut Recipe) -> bool {
+        if !self.advanced_ui.mask_drag_active() {
             return false;
         }
-        self.gradient_start = None;
+        if !self.advanced_ui.rollback_gradient(recipe) {
+            // A brush may already have simplified older points to fit the
+            // component. Restore the complete starting recipe on cancellation.
+            if let Some(start) = self.mask_drag_start.take() {
+                *recipe = *start;
+            }
+            self.advanced_ui.cancel_drag();
+        }
+        self.mask_drag_start = None;
         self.dragging = false;
         true
     }
@@ -1139,13 +1147,13 @@ impl develop::Editor {
             self.clipping = [true; 2];
         }
         self.state
-            .cancel_interrupted_gradient(ctx, &mut self.recipe);
+            .cancel_interrupted_mask_drag(ctx, &mut self.recipe);
         if !ctx.wants_keyboard_input() && !self.exporting && !modal {
             ctx.input(|i| {
                 if i.key_pressed(Key::Escape) {
                     if self.state.advanced_ui.eyes.target.is_some() {
                         self.state.advanced_ui.eyes.clear();
-                    } else if self.state.cancel_gradient(&mut self.recipe) {
+                    } else if self.state.cancel_mask_drag(&mut self.recipe) {
                     } else if self.state.quick.escape(&mut self.recipe) {
                     } else if self.state.picker
                         || self.state.sampler
@@ -1169,7 +1177,7 @@ impl develop::Editor {
                         self.state.changed_only = false;
                     }
                     if i.key_pressed(Key::Z) || i.key_pressed(Key::Y) {
-                        if !self.state.cancel_gradient(&mut self.recipe) {
+                        if !self.state.cancel_mask_drag(&mut self.recipe) {
                             self.state
                                 .step(&mut self.recipe, i.modifiers.shift || i.key_pressed(Key::Y));
                         }

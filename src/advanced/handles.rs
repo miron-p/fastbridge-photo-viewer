@@ -569,7 +569,7 @@ mod tests {
         let image = Rect::from_min_size(pos2(-130., -100.), vec2(1000., 800.));
         let mut r = Recipe::default();
         let mut c = Controls::default();
-        c.start_gradient_test(&mut r, false);
+        c.start_drag_test(&mut r, Some(false));
         let m = &mut r.advanced.masks[0];
         let projection = Projection::new(Recipe::default(), [1000, 800]);
         Drag::New(vec2(-0.2, 0.4)).update(m, vec2(0.55, 0.4), projection.aspect());
