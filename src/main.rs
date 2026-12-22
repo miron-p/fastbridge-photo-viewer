@@ -642,6 +642,31 @@ impl Browser {
 }
 impl eframe::App for Browser {
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        if self.smoke
+            && input.viewport_id == egui::ViewportId::ROOT
+            && self.desk.compare.reviewing()
+            && std::env::var_os("GRAINSTRIDE_SURVEY_BOUNDARY").is_some()
+        {
+            use egui::Key;
+            let key = match self.review_frames {
+                4 => Some(Key::End),
+                6 => Some(Key::Delete),
+                8 => Some(Key::Backspace),
+                10 => Some(Key::G),
+                _ => None,
+            };
+            if let Some(key) = key {
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+        }
         if input.viewport_id == egui::ViewportId::ROOT
             && let Some(check) = self.bench.as_mut().and_then(|b| b.rendered.as_mut())
         {

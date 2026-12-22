@@ -121,7 +121,22 @@ The paired JPEGs supplied detail for these unedited photos. The native screensho
 
 A separate 960 by 600 Windows grid run with 17 mixed entries including an unreadable JPEG showed both 100% loupes, the pinned reference and a readable Retry button on page two. Working set was 211.5 MB at entry, 267.4 MB with both loupes and 252.4 MB on return. The process peaked at 423.1 MB, above the soft target. All 17 input hashes were unchanged. Simulated input tests cover Retry and R after a missing file becomes readable. Physical drive reconnection remains unverified.
 
-Run `python tools/survey_smoke.py target/release/fastbridge.exe --screenshot target/survey-check.png` with a fresh screenshot filename. This uses 2,047 paths backed by five temporary copies of public RAW files and one damaged JPEG. On Windows x64 at 960 by 600, page 2 of 256 showed a pinned ARW, two 100% loupes and a Retry control for the damaged JPEG. Working set was 206.07 MB at entry, 267.13 MB with both loupes and 250.36 MB on return. The process peaked at 439.85 MB. All input paths, identities and contents were unchanged. These repeated fixtures exercise a large selection with limited file diversity.
+Run `python tools/survey_smoke.py target/release/fastbridge.exe --screenshot target/survey-check.png` with a fresh screenshot filename. The earlier test used 2,047 paths backed by five temporary copies of public RAW files and one damaged JPEG. On Windows x64 at 960 by 600, page 2 of 256 showed a pinned ARW, two 100% loupes and a Retry control for the damaged JPEG. Working set was 206.07 MB at entry, 267.13 MB with both loupes and 250.36 MB on return. The process peaked at 439.85 MB. All input paths, identities and contents were unchanged. These repeated fixtures exercise a large selection with limited file diversity.
+
+The extended check uses 2,049 RAW paths and one damaged JPEG. Pinning
+the first photo leaves a single candidate on page 257. After capturing
+page two, the check enables Follow selection and injects End, Delete,
+Backspace and G through the native input hook. It requires both native
+patches to be ready after each transition and verifies the active candidate,
+pin, page, removal count and return to the original Browse selection.
+Source identities and hashes must match on exit.
+
+On Windows x64 at 960 by 600, working set measured 203.95 MB at entry,
+269.01 MB with both loupes on page two, 281.00 MB after switching to
+Carousel and 259.24 MB back in Browse. Full detail decoding briefly
+peaked at 439.71 MB. The screenshot showed a warmer DNG loupe than its
+embedded preview. Investigate colour consistency separately from navigation.
+These synthetic keys do not validate physical pen or touch behaviour.
 
 A separate automated test uses simulated touch and keyboard input with two 200% loupes. It retries an unavailable detail while the file is absent, provides a readable file, then presses R and checks the pinned reference, shortlist, active candidate, zoom and normal click-to-close behaviour. This does not establish physical display or removable drive behaviour.
 

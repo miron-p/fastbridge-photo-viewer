@@ -70,6 +70,7 @@ pub(crate) struct ReviewOptions {
     pub independent: bool,
     pub survey: bool,
     pub linked: bool,
+    pub follow_loupe: bool,
     pub zoom: u8,
 }
 
@@ -854,6 +855,7 @@ impl Browser {
                     ui.selectable_value(&mut o.survey, true, "Survey");
                 });
                 ui.checkbox(&mut o.linked, "Link loupe panning");
+                ui.checkbox(&mut o.follow_loupe, "Follow selection with the candidate loupe");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Loupe");
                     for (i, label) in ["100%", "200%", "400%"].into_iter().enumerate() {

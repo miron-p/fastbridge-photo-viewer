@@ -189,6 +189,30 @@ impl Survey {
             *stage = 1;
             return;
         }
+        if *stage >= 4 {
+            // End, Delete, Backspace and G arrive through the native input hook.
+            // Wait for both patches after each action before requesting another.
+            let last = self.paths.len() - 1;
+            let removed = matches!(*stage, 6 | 7);
+            let candidate = last - usize::from(removed);
+            assert_eq!(self.list.current(), candidate);
+            assert_eq!(self.list.pin, Some(0));
+            assert_eq!(self.list.removed.len(), usize::from(removed));
+            assert_eq!(self.list.grid().page, (candidate - 1) / 8);
+            assert_eq!(self.carousel, *stage >= 10);
+            assert!(self.lenses.active(0) && self.lenses.active(candidate));
+            if *stage % 2 == 0 {
+                *stage += 1;
+            } else if self.lenses.ready_count() == 2 && self.job.is_none() {
+                if *stage == 11 {
+                    bench::sample("survey-follow", 0.);
+                    *stage = 3;
+                } else {
+                    *stage += 1;
+                }
+            }
+            return;
+        }
         if self.job.is_some() || self.images.len() < self.list.slots(false, true).len() {
             return;
         }
@@ -216,7 +240,13 @@ impl Survey {
                     image::ColorType::Rgba8,
                 )
                 .unwrap();
-                *stage = 3;
+                if std::env::var_os("GRAINSTRIDE_SURVEY_BOUNDARY").is_some() {
+                    assert_eq!((self.paths.len() - 2) % 8, 0);
+                    self.lenses.follow = true;
+                    *stage = 4;
+                } else {
+                    *stage = 3;
+                }
             } else {
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             }
@@ -341,6 +371,7 @@ impl Browser {
         if let Some(review) = self.desk.compare.survey.as_mut() {
             review.lenses.zoom = o.zoom.min(2);
             review.lenses.linked = o.linked;
+            review.lenses.follow = o.follow_loupe;
         }
     }
     pub fn begin_survey(&mut self, ctx: &egui::Context) {
@@ -847,6 +878,7 @@ fn review_frame(
             }
         }
     });
+    let previous = s.list.current();
     if let Some(j) = target {
         if j != s.list.cursor {
             let n = s.list.included.len();
@@ -867,6 +899,7 @@ fn review_frame(
         s.list.step(step as isize);
         ctx.request_repaint();
     }
+    let from = if hide { s.list.current() } else { previous };
     if restore {
         s.list.restore();
         ctx.request_repaint()
@@ -878,6 +911,7 @@ fn review_frame(
         }
         ctx.request_repaint()
     }
+    s.lenses.follow_selection(from, s.list.current());
     (exit, apply, rating)
 }
 

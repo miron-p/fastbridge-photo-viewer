@@ -1171,6 +1171,7 @@ fn view_dialog_fits_compact_screens_and_keeps_actions_in_reach() {
 fn review_options_are_portable_bounded_and_do_not_change_browse_presets() {
     let opts = desk::ReviewOptions {
         linked: true,
+        follow_loupe: true,
         survey: true,
         zoom: 2,
         ..Default::default()

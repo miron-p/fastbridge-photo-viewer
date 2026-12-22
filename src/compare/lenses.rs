@@ -103,6 +103,7 @@ pub(super) struct Lenses {
     lenses: Vec<Lens>,
     protected: Option<usize>,
     pub(super) linked: bool,
+    pub(super) follow: bool,
     pub(super) zoom: u8,
     owner: Option<usize>,
     worker: speed::Inspection<Pixels>,
@@ -171,6 +172,23 @@ impl Lenses {
             error: None,
         });
     }
+    // Transfer only the position. Never reuse pixels, errors or a pending
+    // request from the previous candidate. Explicitly placed loupes win.
+    pub(super) fn follow_selection(&mut self, from: usize, to: usize) {
+        if !self.follow
+            || from == to
+            || self.protected == Some(from)
+            || self.protected == Some(to)
+            || self.active(to)
+        {
+            return;
+        }
+        if let Some(uv) = self.lenses.iter().find(|l| l.index == from).map(|l| l.uv) {
+            self.toggle(from, uv);
+            self.toggle(to, uv);
+        }
+    }
+
     pub(super) fn place(&mut self, index: usize, uv: Vec2, synchronize: bool) {
         let uv = uv.clamp(Vec2::ZERO, Vec2::splat(1.));
         if !self.active(index) {
@@ -232,6 +250,8 @@ impl Lenses {
         ui.separator();
         ui.checkbox(&mut self.linked, "Link pan")
             .on_hover_text("Move both loupes together while preserving their relative positions");
+        ui.checkbox(&mut self.follow, "Follow selection")
+            .on_hover_text("Move the active loupe to the same point on the next photo. A pinned loupe stays in place.");
         let zoom_out = ui.input(|i| i.key_pressed(egui::Key::Minus));
         let zoom_in =
             ui.input(|i| i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals));
@@ -497,6 +517,31 @@ mod tests {
         lenses.toggle(7, Vec2::ZERO);
         assert!(lenses.owner.is_none() && !lenses.active(7) && lenses.active(5));
     }
+    #[test]
+    fn follow_moves_only_candidate_position_and_cancels_stale_detail() {
+        let mut l = Lenses::default();
+        l.protect(Some(0));
+        l.toggle(0, Vec2::splat(0.25));
+        let uv = vec2(0.75, 0.3);
+        l.toggle(1, uv);
+        l.owner = Some(1);
+        l.lenses[1].error = Some("offline".into());
+        l.follow_selection(1, 2);
+        assert!(l.active(1) && !l.active(2));
+        l.follow = true;
+        l.follow_selection(0, 3);
+        l.follow_selection(1, 0);
+        assert_eq!(l.owner, Some(1));
+        l.follow_selection(1, 2);
+        assert_eq!(l.owner, None);
+        assert!(l.active(0) && l.active(2) && !l.active(1));
+        assert_eq!(l.lenses[1].uv, uv);
+        assert!(!l.failed(2));
+        l.toggle(2, uv);
+        l.follow_selection(2, 3);
+        assert!(!l.active(3));
+    }
+
     #[test]
     fn pin_changes_do_not_reorder_loupes_or_retain_offscreen_detail() {
         let mut lenses = Lenses::default();
