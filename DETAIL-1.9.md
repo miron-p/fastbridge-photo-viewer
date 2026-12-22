@@ -26,7 +26,7 @@ Reading starts on demand. A normalized 8-bit plane up to 256 pixels on its longe
 
 ## Drawing
 
-Enable **Use pen pressure for brushes** in Camera Raw preferences or toggle pressure in the brush controls. Initial pressure determines each stroke’s size where the platform supplies a positive touch force. Pressure does not vary width continuously during a stroke. Mouse and devices without reported force use the ordinary brush size. In an open mask with Expand / contract available, use Up and Down to change that value outside text input.
+Enable **Use pen pressure for brushes** in Camera Raw preferences or toggle pressure in the brush controls. With this option on, positive force samples vary the width of the brush or eraser along the stroke. The selected size is the maximum. Light pressure narrows the tip. Mouse input and devices without reported force use the ordinary brush size. This setting is off by default. Existing constant-width strokes retain their original appearance. Use this build or newer to reopen variable-width masks because older builds reject the new width markers. In an open mask with Expand / contract available, use Up and Down to change that value outside text input.
 
 ### Gradients near an edge
 

@@ -34,7 +34,63 @@ pub(super) fn affinity(sample: u16, c: [f32; 3], range: u8) -> f32 {
     smooth(1.25 - d / (cutoff * cutoff))
 }
 
-// A signed nonzero size marks each stroke start, negative for the eraser.
+// Signed radii 1..=50 begin a stroke (negative erases). Zero continues
+// at the initial size. 51..=100 continue at radius marker - 50, keeping
+// pressure data inside the existing fixed vertex and history budgets.
+pub(super) fn begins(marker: i8) -> bool {
+    marker != 0 && marker <= 50
+}
+
+pub(super) fn radius(marker: i8, base: u8) -> u8 {
+    match marker {
+        0 => base,
+        51.. => marker as u8 - 50,
+        _ => marker.unsigned_abs(),
+    }
+}
+
+pub(super) fn force(
+    event: &egui::Event,
+    phase: egui::TouchPhase,
+    pos: egui::Pos2,
+    tip: u8,
+) -> Option<u8> {
+    if let egui::Event::Touch {
+        phase: seen,
+        pos: at,
+        force: Some(f),
+        ..
+    } = event
+        && *seen == phase
+        && *at == pos
+        && f.is_finite()
+        && *f > 0.
+    {
+        Some((tip as f32 * f.clamp(0.1, 1.)).round().max(1.) as u8)
+    } else {
+        None
+    }
+}
+
+// Minimise squared distance divided by squared linearly interpolated
+// radius. Both endpoints matter when the brush grows faster than it moves.
+pub(super) fn tapered(r: Vec2, delta: Vec2, a: f32, b: f32) -> f32 {
+    let c = r.length_sq();
+    let d = r.dot(delta);
+    let slope = b - a;
+    let denom = a * delta.length_sq() + slope * d;
+    let ends = (c / (a * a)).min((r - delta).length_sq() / (b * b));
+    if denom <= 0. {
+        return ends;
+    }
+    let t = (a * d + slope * c) / denom;
+    if t <= 0. || t >= 1. {
+        return ends;
+    }
+    let radius = a + t * slope;
+    ends.min((r - delta * t).length_sq() / (radius * radius))
+}
+
 // A zero at the first point reads pre-0.8.4 single strokes.
 pub(super) fn read_points<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -71,15 +127,24 @@ impl Mask {
             } else {
                 self.starts[i]
             };
+            let base = size.unsigned_abs();
+            let mut prev = base;
             let mut start = point(self.points[i]) * aspect;
             let mut dist = (p - start).length_sq();
             i += 1;
-            while i < self.count as usize && self.starts[i] == 0 {
+            while i < self.count as usize && !begins(self.starts[i]) {
                 let end = point(self.points[i]) * aspect;
                 let delta = end - start;
                 let r = p - start;
-                let t = (r.dot(delta) / delta.length_sq().max(1e-12)).clamp(0., 1.);
-                dist = dist.min((r - delta * t).length_sq());
+                let next = radius(self.starts[i], base);
+                if prev == base && next == base {
+                    let t = (r.dot(delta) / delta.length_sq().max(1e-12)).clamp(0., 1.);
+                    dist = dist.min((r - delta * t).length_sq());
+                } else {
+                    dist = dist
+                        .min(tapered(r, delta, prev as f32, next as f32) * (base as f32).powi(2));
+                }
+                prev = next;
                 start = end;
                 i += 1;
             }
@@ -118,12 +183,15 @@ impl Mask {
     }
     pub(super) fn strokes(&self) -> usize {
         (0..self.count as usize)
-            .filter(|&i| i == 0 || self.starts[i] != 0)
+            .filter(|&i| i == 0 || begins(self.starts[i]))
             .count()
     }
     pub(super) fn undo_stroke(&mut self) {
         let n = self.count as usize;
-        let i = self.starts[..n].iter().rposition(|&v| v != 0).unwrap_or(0);
+        let i = self.starts[..n]
+            .iter()
+            .rposition(|&v| begins(v))
+            .unwrap_or(0);
         self.points[i..].fill([0; 2]);
         self.starts[i..].fill(0);
         self.count = i as u8;
@@ -150,12 +218,21 @@ impl Mask {
     }
     pub(super) fn append_point(&mut self, p: [u16; 2], size: i8) {
         let mut n = self.count as usize;
-        if size == 0 && n > 0 {
+        let size = if size == 0 && n > 0 && self.starts[n - 1] > 50 {
+            self.starts[n - 1]
+        } else {
+            size
+        };
+        if !begins(size) && n > 0 {
             if p == self.points[n - 1] {
+                if size > 50 && !begins(self.starts[n - 1]) {
+                    self.starts[n - 1] = size;
+                }
                 return;
             }
             if n > 1
-                && self.starts[n - 1] == 0
+                && self.starts[n - 1] == size
+                && (size == 0 || self.starts[n - 2] == size)
                 && (n == self.points.len()
                     || (point(self.points[n - 2]) - point(p)).length_sq() < 0.004 * 0.004)
                 && deviation(self.points[n - 2], self.points[n - 1], p) <= 1.
@@ -168,17 +245,35 @@ impl Mask {
             // The stroke cap leaves room for interior vertices even at capacity.
             // The previous tip can be removed only if this point extends
             // that stroke. Prefer it on ties to protect completed strokes.
-            let mut best = if size == 0 && self.starts[n - 1] == 0 {
-                deviation(self.points[n - 2], self.points[n - 1], p)
+            // Include radius in simplification so a straight pressure ramp
+            // retains its peaks as well as turns in the path.
+            let error_at = |i: usize, p, marker| {
+                let d = deviation(self.points[i - 1], self.points[i], p);
+                if self.starts[i - 1] <= 50 && self.starts[i] <= 50 && marker <= 50 {
+                    return d;
+                }
+                let base = self.starts[..i]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&v| begins(v))
+                    .map_or(self.radius, i8::unsigned_abs);
+                let a = radius(self.starts[i - 1], base) as f32;
+                let b = radius(self.starts[i], base) as f32;
+                let c = radius(marker, base) as f32;
+                d + ((b - (a + c) * 0.5) * 655.35).powi(2)
+            };
+            let mut best = if !begins(size) && !begins(self.starts[n - 1]) {
+                error_at(n - 1, p, size)
             } else {
                 f32::MAX
             };
             let mut index = n - 1;
             for i in 1..n - 1 {
-                if self.starts[i] != 0 || self.starts[i + 1] != 0 {
+                if begins(self.starts[i]) || begins(self.starts[i + 1]) {
                     continue;
                 }
-                let error = deviation(self.points[i - 1], self.points[i], self.points[i + 1]);
+                let error = error_at(i, self.points[i + 1], self.starts[i + 1]);
                 if error < best {
                     best = error;
                     index = i

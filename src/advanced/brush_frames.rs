@@ -147,3 +147,75 @@ fn rapid_retrace_keeps_turn_and_ignores_hover_samples() {
     assert_eq!(m.points[0], m.points[2]);
     assert!((point(m.points[1]) - point(m.points[0])).length() > 0.5);
 }
+
+#[test]
+fn coalesced_pressure_samples_keep_one_stroke_and_ignore_release_force() {
+    use egui::{Event, TouchPhase};
+    for enabled in [false, true] {
+        let ctx = egui::Context::default();
+        let mut controls = Controls {
+            drawing: true,
+            section: 4,
+            mask_id: 1,
+            pen_pressure: enabled,
+            ..Default::default()
+        };
+        let mut r = Recipe::default();
+        r.advanced.masks[0].kind = Kind::Brush;
+        let a = pos2(90., 170.);
+        let b = pos2(190., 170.);
+        let c = pos2(290., 170.);
+        let touch = |pos, phase, f| Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            pos,
+            phase,
+            force: Some(f),
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        for events in [
+            vec![Event::PointerMoved(a)],
+            vec![
+                touch(a, TouchPhase::Start, 0.33),
+                Event::PointerMoved(a),
+                button(a, true),
+                touch(b, TouchPhase::Move, 1.),
+                Event::PointerMoved(b),
+                touch(c, TouchPhase::Move, 0.5),
+                Event::PointerMoved(c),
+            ],
+            vec![touch(c, TouchPhase::End, 0.), button(c, false)],
+        ] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(720., 480.), egui::Sense::click_and_drag());
+                        canvas(
+                            ui,
+                            &response,
+                            rect,
+                            &mut r,
+                            &mut controls,
+                            [6000, 4000],
+                            None,
+                        );
+                    });
+                },
+            );
+        }
+        let m = r.advanced.mask_at(0);
+        assert_eq!(m.strokes(), 1);
+        assert_eq!(m.count, 3);
+        assert_eq!(m.starts[..3], if enabled { [2, 56, 53] } else { [6, 0, 0] });
+    }
+}

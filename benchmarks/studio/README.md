@@ -75,6 +75,30 @@ serial input and readback loop after RAW loading. High-rate hardware input,
 physical presentation latency, touch, pen pressure and OS focus behaviour
 require separate tests.
 
+### Variable pressure through the native editor
+
+Add `--pressure` to the native brush trial above. The harness injects
+touch events before their corresponding pointer events with sinusoidal
+force from 0.6 to 1.0, followed by zero on release. It checks that both
+4% and 6% radii survive simplification within the same stroke. At compact
+sizes a 5 by 5 patch can overlap the shrinking tip outline. For pressure
+runs with a preview shorter than 220 points, sample four 2 by 2 patches
+around the crosshair using the same red threshold. The original single
+patch detected only 88 of 100 live Pentax positions at 760 x 420 but all
+100 after release.
+
+Windows x64 DX12, one trial per size per camera. Across the five RAW
+fixtures, 1,500 of 1,500 live samples and 1,498 released samples passed
+the colour check. The two misses after release were on the Olympus image.
+These inputs exercise the application event path, excluding hardware
+support for force reporting, physical pen latency and panel scan-out.
+
+| Window | Minimum to maximum per-photo p95 (ms) | Release range (ms) |
+| --- | ---: | ---: |
+| 1440 x 870 | 16.76 to 17.72 | 27.21 to 30.98 |
+| 960 x 600 | 12.63 to 13.35 | 24.06 to 26.77 |
+| 760 x 420 | 10.46 to 10.73 | 11.83 to 14.50 |
+
 ### Refinement after releasing the brush
 
 On the same Windows x64 machine, seven alternating runs of the brush frame test compared 7ea80ee with row-parallel overlay refinement. Each run uses 100 simulated updates, one release and eight existing strokes per layer, including erasers. The [individual measurements](brush-refinement.csv) are in milliseconds. Values below are medians across the seven runs.

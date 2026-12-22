@@ -272,7 +272,13 @@ pub fn valid(a: &Advanced) -> bool {
                     || (matches!(m.kind, Kind::Linear | Kind::Radial)
                         && m.count == 2
                         && m.offset_v1.iter().flatten().all(|v| v.unsigned_abs() <= 8)))
-                && m.starts.iter().all(|v| v.unsigned_abs() <= 50)
+                && m.starts.iter().enumerate().all(|(i, &v)| {
+                    v.unsigned_abs() <= 50
+                        || (m.kind == Kind::Brush
+                            && i > 0
+                            && i < m.count as usize
+                            && (51..=100).contains(&v))
+                })
                 && m.strokes() <= brush::CAPACITY
                 && m.stroke_v1.iter().all(|&[f, v]| {
                     (f == 0 && v == 0)
@@ -2122,7 +2128,7 @@ pub fn ui(
                     if n >= brush::CAPACITY {
                         next_brush = groups_ui::brush_capacity(ui, a, s.mask);
                     }
-                    ui.checkbox(&mut s.pen_pressure, "Pressure sets initial brush size");
+                    ui.checkbox(&mut s.pen_pressure, "Pen pressure controls brush size");
                     picker::tools(ui, m, s);
                     ui.small(format!("{n} / {} strokes", brush::CAPACITY));
                     if m.select.connected || s.edge_aware || m.edge.iter().any(|&v| v != 0) {
@@ -2616,7 +2622,12 @@ pub fn canvas(
         if m.kind == Kind::Brush
             && let Some(pos) = response.hover_pos()
         {
-            let radius = tip_radius as f32
+            let live_radius = if s.pen_pressure && s.painting && m.count > 0 {
+                brush::radius(m.starts[m.count as usize - 1], tip_radius)
+            } else {
+                tip_radius
+            };
+            let radius = live_radius as f32
                 * 0.01
                 * projection.size.min_elem()
                 * projection.zoom
@@ -2762,21 +2773,14 @@ pub fn canvas(
                     let size = tip_radius;
                     m.radius = size;
                     if s.pen_pressure
-                        && let Some(f) = ui.input(|i| {
-                            i.events.iter().rev().find_map(|e| {
-                                if let egui::Event::Touch { force: Some(f), .. } = e {
-                                    Some(*f)
-                                } else {
-                                    None
-                                }
-                            })
+                        && let Some(width) = ui.input(|input| {
+                            input
+                                .events
+                                .iter()
+                                .find_map(|e| brush::force(e, egui::TouchPhase::Start, start, size))
                         })
-                        && f > 0.
                     {
-                        if m.count > 0 && m.starts[0] == 0 {
-                            m.starts[0] = size as i8;
-                        }
-                        m.radius = (size as f32 * f.clamp(0.1, 1.)).round().max(1.) as u8;
+                        m.radius = width;
                     }
                     s.painting = m.begin(pack(sensor(start)), erase);
                     m.radius = saved;
@@ -2802,9 +2806,22 @@ pub fn canvas(
                     // A fast turn can arrive entirely between two frames.
                     // Exclude hover before the press and after the release.
                     ui.input(|input| {
-                        for event in &input.events[moves] {
-                            if let egui::Event::PointerMoved(pos) = event {
-                                m.append_point(pack(sensor(image.clamp(*pos))), 0);
+                        // egui-winit emits the pressure sample immediately before
+                        // its matching pointer move, including coalesced turns.
+                        for i in moves {
+                            if let egui::Event::PointerMoved(pos) = input.events[i] {
+                                let marker = if s.pen_pressure && i > 0 {
+                                    brush::force(
+                                        &input.events[i - 1],
+                                        egui::TouchPhase::Move,
+                                        pos,
+                                        tip_radius,
+                                    )
+                                    .map_or(0, |width| 50 + width as i8)
+                                } else {
+                                    0
+                                };
+                                m.append_point(pack(sensor(image.clamp(pos))), marker);
                             }
                         }
                     });

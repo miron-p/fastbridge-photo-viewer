@@ -175,7 +175,7 @@ pub(super) fn build(
         let radius = m
             .starts
             .iter()
-            .map(|n| n.unsigned_abs())
+            .map(|n| brush::radius(*n, 0))
             .max()
             .unwrap_or(0)
             .max(m.radius);
@@ -211,7 +211,9 @@ pub(super) fn build(
     let mut shape = *m;
     shape.edge.fill(0);
     for start in 0..m.count as usize {
-        if start != 0 && (matches!(m.kind, Kind::Wand | Kind::Sky) || m.starts[start] == 0) {
+        if start != 0
+            && (matches!(m.kind, Kind::Wand | Kind::Sky) || !brush::begins(m.starts[start]))
+        {
             continue;
         }
         let erase = m.starts[start] < 0;
@@ -233,11 +235,12 @@ pub(super) fn build(
         }
         if m.kind == Kind::Brush {
             let end = (start + 1..m.count as usize)
-                .find(|&j| m.starts[j] != 0)
+                .find(|&j| brush::begins(m.starts[j]))
                 .unwrap_or(m.count as usize);
             shape.points[..end - start].copy_from_slice(&m.points[start..end]);
             shape.count = (end - start) as u8;
             shape.starts.fill(0);
+            shape.starts[..end - start].copy_from_slice(&m.starts[start..end]);
             shape.starts[0] = m.starts[start].abs();
             shape.stroke_v1[0] = m.stroke_v1[stroke];
         }

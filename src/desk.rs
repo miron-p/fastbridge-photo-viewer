@@ -2078,7 +2078,8 @@ impl Browser {
                                     ui.selectable_value(&mut p.camera.mask_overlay, i, *label);
                                 }
                             });
-                            ui.checkbox(&mut p.camera.pen_pressure, "Use pen pressure for brushes");
+                            ui.checkbox(&mut p.camera.pen_pressure, "Use pen pressure for brushes")
+                                .on_hover_text("Vary brush and eraser size during a stroke on devices that report pressure.");
                             ui.checkbox(&mut p.camera.show_grid, "Show alignment grid on open");
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Expand on open");

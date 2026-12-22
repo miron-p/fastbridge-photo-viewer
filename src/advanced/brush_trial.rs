@@ -7,6 +7,7 @@ const N: usize = 100;
 pub(crate) fn prepare(s: &mut Controls, a: &mut Advanced) {
     s.full_brush_smoke(a);
     s.choose_overlay(0);
+    s.pen_pressure = std::env::var_os("FASTBRIDGE_BRUSH_PRESSURE").is_some();
     let m = a.mask_mut(0);
     *m = Mask {
         kind: Kind::Brush,
@@ -33,6 +34,7 @@ pub(crate) struct Trial {
     reference: Vec<f32>,
     times: Vec<f64>,
     hits: usize,
+    pressure: bool,
 }
 
 impl Trial {
@@ -43,15 +45,26 @@ impl Trial {
 
     fn red(&self, img: &egui::ColorImage, i: usize) -> f32 {
         // Offset the patch from the white crosshair at the centre of the tip.
-        let p = (self.point(i) + vec2(3.5, 3.5)) * self.scale;
+        // A compact preview can have a tip radius of only 5 pixels.
+        // Sample all four inner quadrants there to avoid the outer ring.
+        let small = self.pressure && self.area.unwrap().size().min_elem() < 220.;
+        let offsets: &[f32] = if small {
+            &[-3., -2., 2., 3.]
+        } else {
+            &[1.5, 2.5, 3.5, 4.5, 5.5]
+        };
+        let p = self.point(i) * self.scale;
         let mut sum = 0.;
-        for y in -2..=2 {
-            for x in -2..=2 {
-                let v = img[((p.x as i32 + x) as usize, (p.y as i32 + y) as usize)];
+        for &y in offsets {
+            for &x in offsets {
+                let v = img[(
+                    (p.x + x * self.scale) as usize,
+                    (p.y + y * self.scale) as usize,
+                )];
                 sum += v.r() as f32 - (v.g() as f32 + v.b() as f32) * 0.5;
             }
         }
-        sum / 25.
+        sum / (offsets.len() * offsets.len()) as f32
     }
 
     pub(crate) fn input(&mut self, input: &mut egui::RawInput) {
@@ -96,6 +109,24 @@ impl Trial {
         self.index += 1;
         let pos = self.point(self.index.min(N));
         self.start = Some(Instant::now());
+        if self.pressure {
+            let phase = match self.index {
+                1 => egui::TouchPhase::Start,
+                i if i > N => egui::TouchPhase::End,
+                _ => egui::TouchPhase::Move,
+            };
+            input.events.push(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(1),
+                pos,
+                phase,
+                force: Some(if self.index > N {
+                    0.
+                } else {
+                    0.8 + 0.2 * (self.index as f32 * 0.15).sin()
+                }),
+            });
+        }
         input.events.push(egui::Event::PointerMoved(pos));
         if self.index == 1 || self.index > N {
             input.events.push(egui::Event::PointerButton {
@@ -111,6 +142,9 @@ impl Trial {
         let area = editor.state.sample_rect.expect("Missing Develop preview");
         assert_eq!(*self.area.get_or_insert(area), area, "Preview moved");
         self.scale = ctx.pixels_per_point();
+        if self.index == 0 {
+            self.pressure = editor.state.advanced_ui.pen_pressure;
+        }
         if (1..=N).contains(&self.index) {
             assert!(
                 editor.state.advanced_ui.painting,
@@ -121,6 +155,15 @@ impl Trial {
         if self.index > N + 1 {
             assert_eq!(editor.recipe.advanced.mask_at(0).strokes(), 9);
             assert!(!editor.state.advanced_ui.painting);
+            let widths = editor.recipe.advanced.mask_at(0).starts;
+            if self.pressure {
+                assert!(
+                    widths.contains(&54) && widths.contains(&56),
+                    "Missing pen widths"
+                );
+            } else {
+                assert!(widths.iter().all(|v| *v <= 50));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if !self.waiting {
             self.waiting = true;

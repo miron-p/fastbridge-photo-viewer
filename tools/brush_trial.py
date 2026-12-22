@@ -15,7 +15,7 @@ PHOTOS = ("Olympus E-P3.ORF", "Canon EOS 350D.CR2", "Nikon D40X.NEF",
           "Pentax K-7.DNG", "Sony ILCE-7SM2.ARW")
 
 
-def run(binary, photo, size):
+def run(binary, photo, size, pressure=False):
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="brush-") as directory:
         home = Path(directory)
         folder = home / "photos"
@@ -27,6 +27,8 @@ def run(binary, photo, size):
                if not k.startswith(("GRAINSTRIDE_", "FASTBRIDGE_"))}
         env.update(GRAINSTRIDE_DATA_HOME=directory, GRAINSTRIDE_CACHE_HOME=directory,
                    GRAINSTRIDE_RAW_TEST="brush-trial")
+        if pressure:
+            env["FASTBRIDGE_BRUSH_PRESSURE"] = "1"
         if size != "normal":
             env["GRAINSTRIDE_SMALL_TEST"] = size
         result = subprocess.run([binary, "--smoke", folder], env=env, cwd=home, timeout=90,
@@ -48,10 +50,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--size", choices=("compact", "small", "normal"), default="normal")
+    parser.add_argument("--pressure", action="store_true", help="Simulate varying stylus force")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["photo", "window", "moves", "median_ms", "p95_ms", "release_ms",
                      "live_hits", "released_hits"])
     for sample in PHOTOS:
-        writer.writerow(run(args.binary.resolve(strict=True), sample, args.size))
+        writer.writerow(run(args.binary.resolve(strict=True), sample, args.size, args.pressure))
         sys.stdout.flush()
