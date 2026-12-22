@@ -320,3 +320,13 @@ Windows x64, 12 logical processors, five rounds of Canon CR2, Nikon NEF, Olympus
 | Scheduled, three workers | 4.226, 4.077, 4.103, 4.095, 4.080 | 4.095 | 1.221 | 413.49 |
 
 The script verified all input hashes and compared filenames and JPEG contents across the ten processes. The only omitted bytes are the validated 12-byte creation date in the generated ICC header, which changes even between serial runs. Image data, colour tags and other metadata matched. This measures a small derivative batch. Full-size sharpened JPEGs still run serially. Concurrent browsing latency and sustained use on larger shoots require separate measurements.
+
+A separate Windows test ran the native browser against 2,048 temporary paths backed by those five public samples. After one priming pass, each condition ran three times with 128 cached visits per run, rotating the order. The browser started 350 ms after the export process launched. In each overlap trial the export process was still running when Browse finished. Values below are medians across the three runs, except peak memory.
+
+| Separate export process | Median visit ms | p95 visit ms | Browser peak MB | Batch seconds |
+| --- | ---: | ---: | ---: | ---: |
+| None | 5.17 | 9.43 | 282.06 | — |
+| Serial | 5.51 | 9.55 | 282.91 | 8.57 |
+| Scheduled | 5.85 | 10.33 | 296.84 | 4.23 |
+
+Scheduled export increased median visit time by 0.34 ms and p95 by 0.79 ms versus serial export. Both exceed the 5% investigation threshold. Confirm with five alternating runs in a shared app process before deciding whether to reduce concurrency during active navigation. These measurements exclude the physical display and do not test contention for shared app resources.
