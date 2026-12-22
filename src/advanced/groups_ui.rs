@@ -207,7 +207,9 @@ fn tree_host(ui: &mut Ui, mut floating: bool, draw: impl FnOnce(&mut Ui, bool)) 
         {
             floating = !floating;
         }
-        ui.small("Shift ↑ ↓ Select layer");
+        ui.small("Shift ↑ ↓ Select layer").on_hover_text(
+            "Shift ← goes to the parent or collapses a mask. Shift → expands it or selects its first component.",
+        );
     });
     if floating {
         let ctx = ui.ctx();
@@ -232,8 +234,19 @@ fn tree_host(ui: &mut Ui, mut floating: bool, draw: impl FnOnce(&mut Ui, bool)) 
     floating
 }
 
+// Leave a row of context below the selection whenever the viewport permits.
+fn reveal_slot(height: f32, pitch: f32) -> usize {
+    ((height / pitch).floor() as usize).saturating_sub(2)
+}
+
 // Plain arrows remain available for refining connected selection boundaries.
-fn step_layer(ui: &Ui, visible: &[usize], current: usize) -> Option<usize> {
+fn step_layer(
+    ui: &Ui,
+    visible: &[usize],
+    current: usize,
+    rows: &[Row],
+    s: &mut Controls,
+) -> Option<usize> {
     if !ui.is_enabled() || ui.ctx().wants_keyboard_input() {
         return None;
     }
@@ -241,6 +254,20 @@ fn step_layer(ui: &Ui, visible: &[usize], current: usize) -> Option<usize> {
     ui.input_mut(|input| {
         if input.pointer.any_down() || input.modifiers != egui::Modifiers::SHIFT {
             return None;
+        }
+        let g = group(rows, current);
+        let id = rows[g.start].0;
+        if input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft) {
+            if current == g.start && g.len() > 1 {
+                s.folded.insert(id);
+            }
+            return Some(g.start);
+        }
+        if input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight) {
+            if current == g.start && g.len() > 1 && !s.folded.remove(&id) {
+                return Some(current + 1);
+            }
+            return Some(current);
         }
         let next = if input.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowUp) {
             at.checked_sub(1)?
@@ -326,18 +353,23 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                     (expanded || m.operation == 0).then_some(j)
                 })
                 .collect();
-            let next = step_layer(ui, &visible, i);
+            let next = step_layer(ui, &visible, i, &shown, s);
             if let Some(slot) = next {
-                i = slot;
-                select(s, &shown[i]);
+                if i != slot {
+                    i = slot;
+                    select(s, &shown[i]);
+                }
+                ui.ctx().request_repaint();
             }
+            let height = if detached {
+                (ui.ctx().screen_rect().height() - 165.).clamp(pitch, 5. * pitch)
+            } else {
+                5. * pitch
+            };
             let mut area = egui::ScrollArea::vertical()
                 .id_salt("mask-groups")
-                .max_height(if detached {
-                    (ui.ctx().screen_rect().height() - 165.).clamp(pitch, 5. * pitch)
-                } else {
-                    5. * pitch
-                })
+                .min_scrolled_height(pitch)
+                .max_height(height)
                 .auto_shrink([false, true]);
             if reveal || next.is_some() || s.floating_masks != detached {
                 area = area.vertical_scroll_offset(
@@ -345,7 +377,7 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                         .iter()
                         .position(|&j| j == i)
                         .unwrap_or(0)
-                        .saturating_sub(3) as f32
+                        .saturating_sub(reveal_slot(height, pitch)) as f32
                         * pitch,
                 );
             }
@@ -603,6 +635,18 @@ mod tests {
     }
 
     #[test]
+    fn short_mask_lists_keep_selection_in_a_complete_row() {
+        for rows in 1..=5 {
+            for fraction in [0., 0.4, 0.9] {
+                let height = (rows as f32 + fraction) * 29.;
+                let slot = reveal_slot(height, 29.);
+                assert!((slot + 1) as f32 * 29. <= height);
+                assert_eq!(slot, (rows as usize).saturating_sub(2));
+            }
+        }
+    }
+
+    #[test]
     fn floating_and_docked_trees_share_selection_without_editing() {
         let ctx = egui::Context::default();
         let mut a = Advanced::default();
@@ -655,8 +699,20 @@ mod tests {
         assert_eq!(s.mask_id, 10);
         frame(&mut s, Some(egui::Key::ArrowUp), egui::Modifiers::NONE);
         assert_eq!(s.mask_id, 10);
-        s.folded.clear();
         frame(&mut s, Some(egui::Key::ArrowUp), shift);
+        assert_eq!(s.mask_id, 7);
+        frame(&mut s, Some(egui::Key::ArrowRight), shift);
+        assert!(!s.folded.contains(&7));
+        assert_eq!(s.mask_id, 7);
+        frame(&mut s, Some(egui::Key::ArrowRight), shift);
+        assert_eq!(s.mask_id, 8);
+        frame(&mut s, Some(egui::Key::ArrowLeft), shift);
+        assert_eq!(s.mask_id, 7);
+        frame(&mut s, Some(egui::Key::ArrowLeft), shift);
+        assert!(s.folded.contains(&7));
+        frame(&mut s, Some(egui::Key::ArrowRight), shift);
+        frame(&mut s, Some(egui::Key::ArrowDown), shift);
+        frame(&mut s, Some(egui::Key::ArrowDown), shift);
         assert_eq!((s.mask_id, s.mask), (9, 2));
         s.floating_masks = false;
         frame(&mut s, None, shift);
