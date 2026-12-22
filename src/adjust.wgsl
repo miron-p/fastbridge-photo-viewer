@@ -4,7 +4,7 @@ struct Settings {
     dims: vec4<f32>,    // source width, height, output width, height
     window: vec4<f32>,  // trimmed extent and origin
     orient: vec4<f32>,  // oriented half extents, straighten zoom, turns
-    rotate: vec4<f32>,  // cos, sin, reserved
+    rotate: vec4<f32>,  // cos, sin, vibrance protection, first output row
     gains: vec4<f32>,   // white balance and exposure, contrast
     tone: vec4<f32>,    // highlights, shadows, whites, blacks
     color: vec4<f32>,   // saturation, vibrance, radial red and blue shifts
@@ -33,8 +33,9 @@ fn bilinear(pos: vec2<f32>) -> vec3<f32> {
 
 @compute @workgroup_size(8, 8)
 fn develop(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= vec2<u32>(p.dims.zw)) { return; }
-    let local = ((vec2<f32>(id.xy) + 0.5) / p.dims.zw * p.window.xy
+    let pixel = id.xy + vec2<u32>(0u, u32(p.rotate.w));
+    if any(pixel >= vec2<u32>(p.dims.zw)) { return; }
+    let local = ((vec2<f32>(pixel) + 0.5) / p.dims.zw * p.window.xy
         + p.window.zw - p.orient.xy) / p.orient.z;
     let uv = local / (p.perspective.z + dot(p.perspective.xy, local / p.orient.xy));
     let q = vec2<f32>(p.rotate.x * uv.x + p.rotate.y * uv.y,

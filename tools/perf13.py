@@ -62,8 +62,10 @@ def parse_trace(rows, visits):
         yield (*row[1:], round(int(metric[3]) / 1e6, 3))
 
 
-def trial(binary, folder, count, home, expected=2048, trace=None):
+def trial(binary, folder, count, home, expected=2048, trace=None, backend=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
+    if backend:
+        env["WGPU_BACKEND"] = backend
     env.pop("FASTBRIDGE_VISIT_TRACE", None)
     if trace is not None:
         env["FASTBRIDGE_VISIT_TRACE"] = "1"
@@ -74,6 +76,8 @@ def trial(binary, folder, count, home, expected=2048, trace=None):
     if result.returncode:
         raise RuntimeError(f"Viewer exited with {result.returncode}")
     rows = [line.split(",") for line in result.stdout.splitlines()]
+    if backend and not any(line.lower().endswith(backend) for line in result.stdout.splitlines()):
+        raise RuntimeError(f"Viewer did not select {backend}")
     signature = next(r for r in rows if r[0] == "FILES")
     ready = next(r for r in rows if r[0] == "READY")
     scan = next(r[2] for r in rows if r[:2] == ["METRIC", "scan"])
@@ -118,6 +122,8 @@ def main():
     parser.add_argument("candidate", nargs="?", type=Path)
     parser.add_argument("--trace", type=Path,
                         help="Write per-visit timings without file names to a new CSV")
+    parser.add_argument("--compare-backends", action="store_true",
+                        help="Alternate DX12 and Vulkan with the same executable on Windows")
     parser.add_argument("--rounds", default=5, type=int)
     parser.add_argument("--visits", default=256, type=int)
     parser.add_argument("--folder", type=Path,
@@ -135,6 +141,10 @@ def main():
         if binary:
             builds.append((label, binary.resolve(strict=True),
                            hashlib.sha256(binary.read_bytes()).hexdigest()))
+    if args.compare_backends:
+        if args.candidate or sys.platform != "win32":
+            parser.error("Use a single Windows executable with --compare-backends")
+        builds = [(backend, *builds[0][1:]) for backend in ("dx12", "vulkan")]
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(FIELDS)
     (ROOT / "target").mkdir(exist_ok=True)
@@ -166,7 +176,8 @@ def main():
                     for state in ("fresh", "reopened"):
                         trace = [] if args.trace else None
                         current, row = trial(binary, photos, args.visits, home,
-                                             None if args.folder else 2048, trace)
+                                             None if args.folder else 2048, trace,
+                                             label if args.compare_backends else None)
                         if trace:
                             trace_rows.extend((seq + 1, label, state, *v) for v in trace)
                         if args.folder and snapshot(photos) != before:

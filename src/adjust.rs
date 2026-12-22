@@ -14,12 +14,17 @@ fn reusable(w: u32, h: u32, limit: u32) -> bool {
         && u64::from(w) * u64::from(h) >= 6_000_000
 }
 // Shared only by editors on the same device. The slot is empty while in use.
-pub type Slot = std::sync::Arc<std::sync::Mutex<Option<(Texture, Instant)>>>;
+pub type Slot = std::sync::Arc<Shared>;
+#[derive(Default)]
+pub struct Shared {
+    free: std::sync::Mutex<Option<(Texture, Instant)>>,
+    verified: std::sync::OnceLock<ComputePipeline>,
+}
 
 // A short reuse window avoids repeated DX12 allocations while stepping through
 // RAWs. An unused surface should not stay resident for a whole browsing session.
 pub(crate) fn release_idle(slot: &Slot, ctx: &eframe::egui::Context) {
-    let Ok(mut free) = slot.try_lock() else {
+    let Ok(mut free) = slot.free.try_lock() else {
         return;
     };
     let Some((_, since)) = free.as_ref() else {
@@ -79,7 +84,9 @@ fn checked<T>(d: &Device, f: impl FnOnce() -> Result<T, String>) -> Result<T, St
 
 impl Adjust {
     pub fn new(rs: RenderState, slot: Slot) -> Result<Self, String> {
-        let slot = crate::compact_dx12(&rs.adapter).then_some(slot);
+        let cached = slot.verified.get().cloned();
+        let reuse = cached.is_some();
+        let compact = crate::compact_dx12(&rs.adapter);
         let device = rs.device;
         let limits = device.limits();
         if !cfg!(target_endian = "little")
@@ -89,14 +96,16 @@ impl Adjust {
             return Err("GPU preview requires compute shader support".into());
         }
         let (pipeline, lut, settings) = checked(&device, || {
-            let shader = device.create_shader_module(include_wgsl!("adjust.wgsl"));
-            let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some("Develop preview"),
-                layout: None,
-                module: &shader,
-                entry_point: Some("develop"),
-                compilation_options: Default::default(),
-                cache: None,
+            let pipeline = cached.unwrap_or_else(|| {
+                let shader = device.create_shader_module(include_wgsl!("adjust.wgsl"));
+                device.create_compute_pipeline(&ComputePipelineDescriptor {
+                    label: Some("Develop preview"),
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some("develop"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
             });
             let data: Vec<_> = develop::transfer()
                 .iter()
@@ -115,8 +124,8 @@ impl Adjust {
             });
             Ok((pipeline, lut, settings))
         })?;
-        Ok(Self {
-            slot,
+        let mut editor = Self {
+            slot: compact.then(|| slot.clone()),
             device,
             queue: rs.queue,
             pipeline,
@@ -125,10 +134,17 @@ impl Adjust {
             settings,
             source: None,
             buffers: None,
-        })
+        };
+        // Share only the immutable pipeline. Every editor still owns its
+        // settings, mutable tone table and in-flight preview buffers.
+        if !reuse || std::env::var_os("GRAINSTRIDE_VERIFY_REUSE").is_some() {
+            editor.verify()?;
+            let _ = slot.verified.set(editor.pipeline.clone());
+        }
+        Ok(editor)
     }
 
-    pub fn verify(&mut self) -> Result<(), String> {
+    fn verify(&mut self) -> Result<(), String> {
         // Smooth, non-square ramp with edges deliberately misaligned to workgroups.
         let src = Linear::from_fn(247, 153, |x, y| {
             image::Rgb([(x * 257) as u16, (y * 393) as u16, ((x + y) * 131) as u16])
@@ -194,8 +210,8 @@ impl Adjust {
                     exposure: 0.45,
                     ..Default::default()
                 };
-                let actual = self.render(&pixels, r.clone(), 513)?;
-                let expected = develop::render(&pixels, r, 513);
+                let actual = self.render(&pixels, r.clone(), 1217)?;
+                let expected = develop::render(&pixels, r, 1217);
                 if actual.dimensions() != expected.dimensions() {
                     return Err("Reused texture size".into());
                 }
@@ -228,7 +244,7 @@ impl Adjust {
             if let Some(slot) = &self.slot
                 && texture.width() == SURFACE[0]
                 && texture.height() == SURFACE[1]
-                && let Ok(mut free) = slot.lock()
+                && let Ok(mut free) = slot.free.lock()
                 && free.is_none()
             {
                 *free = Some((texture, Instant::now()));
@@ -260,7 +276,7 @@ impl Adjust {
             .slot
             .as_ref()
             .filter(|_| reuse)
-            .and_then(|slot| slot.lock().ok()?.take().map(|(texture, _)| texture));
+            .and_then(|slot| slot.free.lock().ok()?.take().map(|(texture, _)| texture));
         let texture = cached.unwrap_or_else(|| {
             self.device.create_texture(&TextureDescriptor {
                 label: Some("Linear RGB16"),
@@ -441,7 +457,7 @@ impl Adjust {
             let warm = (r.temperature / 150.).exp2();
             let tint = (r.tint / 180.).exp2();
             let lens = crate::optics::Lens::new(r.clone(), w, h);
-            let params = [
+            let mut params = [
                 w,
                 h,
                 dw as f32,
@@ -483,44 +499,49 @@ impl Adjust {
                 lens.radial[2],
                 lens.radial[3],
             ];
-            let bytes = u64::from(dw) * u64::from(dh) * 8;
-            self.prepare(bytes)?;
-            let out = self.buffers.as_ref().ok_or("Missing preview buffers")?;
-            self.queue.write_buffer(
-                &self.settings,
-                0,
-                params.map(f32::to_le_bytes).as_flattened(),
-            );
-            let mut encoder = d.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &out.group, &[]);
-                pass.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
-            }
-            encoder.copy_buffer_to_buffer(&out.pixels, 0, &out.readback, 0, bytes);
-            let submission = self.queue.submit([encoder.finish()]);
-            let slice = out.readback.slice(..bytes);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(MapMode::Read, move |r| {
-                let _ = tx.send(r);
-            });
-            let _ = d.poll(Maintain::WaitForSubmissionIndex(submission));
-            rx.recv_timeout(Duration::from_secs(3))
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
+            let rows = band_rows(dw, dh, self.slot.is_some());
+            self.prepare(u64::from(dw) * u64::from(rows) * 8)?;
             let mut rgb = Vec::with_capacity((dw * dh * 3) as usize);
-            {
-                let data = slice.get_mapped_range();
-                for px in data.as_chunks::<8>().0 {
-                    rgb.extend_from_slice(&[
-                        u16::from_le_bytes([px[0], px[1]]),
-                        u16::from_le_bytes([px[2], px[3]]),
-                        u16::from_le_bytes([px[4], px[5]]),
-                    ]);
+            for top in (0..dh).step_by(rows as usize) {
+                let height = (dh - top).min(rows);
+                params[15] = top as f32;
+                let bytes = u64::from(dw) * u64::from(height) * 8;
+                let out = self.buffers.as_ref().ok_or("Missing preview buffers")?;
+                self.queue.write_buffer(
+                    &self.settings,
+                    0,
+                    params.map(f32::to_le_bytes).as_flattened(),
+                );
+                let mut encoder = d.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&self.pipeline);
+                    pass.set_bind_group(0, &out.group, &[]);
+                    pass.dispatch_workgroups(dw.div_ceil(8), height.div_ceil(8), 1);
                 }
+                encoder.copy_buffer_to_buffer(&out.pixels, 0, &out.readback, 0, bytes);
+                let submission = self.queue.submit([encoder.finish()]);
+                let slice = out.readback.slice(..bytes);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+                let _ = d.poll(Maintain::WaitForSubmissionIndex(submission));
+                rx.recv_timeout(Duration::from_secs(3))
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                {
+                    let data = slice.get_mapped_range();
+                    for px in data.as_chunks::<8>().0 {
+                        rgb.extend_from_slice(&[
+                            u16::from_le_bytes([px[0], px[1]]),
+                            u16::from_le_bytes([px[2], px[3]]),
+                            u16::from_le_bytes([px[4], px[5]]),
+                        ]);
+                    }
+                }
+                out.readback.unmap();
             }
-            out.readback.unmap();
             Linear::from_raw(dw, dh, rgb).ok_or("Incorrect preview length".into())
         })
     }
@@ -533,4 +554,26 @@ fn reuse_bounds() {
     assert!(!reusable(4000, 4000, 8192));
     assert!(!reusable(6000, 4000, 8192));
     assert!(!reusable(1024, 1024, 8192));
+}
+
+// All non-final stripes must fill whole 8-row workgroups. The shader uses
+// the full frame for geometry and local coordinates only for the destination.
+fn band_rows(width: u32, height: u32, compact: bool) -> u32 {
+    if !compact {
+        return height.max(1);
+    }
+    let rows = ((4 << 20) / 8 / width.max(1)) & !7;
+    rows.max(8).min(height.max(1))
+}
+
+#[test]
+fn stripes_fit_and_cover_odd_sizes() {
+    for w in [1, 513, 1600, 2049, 2560, 4096] {
+        for h in [1, 8, 1599, 2560, 4096] {
+            let rows = band_rows(w, h, true);
+            assert!(rows == h || rows % 8 == 0);
+            assert!(w * rows * 8 <= 4 << 20);
+            assert_eq!(band_rows(w, h, false), h);
+        }
+    }
 }

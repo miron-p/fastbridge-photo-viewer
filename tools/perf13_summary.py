@@ -15,10 +15,15 @@ def summarize(path):
         cells[row["build"], row["cache"]].append(row)
     if not cells:
         raise ValueError("No trials found")
-    rounds = [int(r["round"]) for r in cells["baseline", "fresh"]]
+    reference = "dx12" if ("dx12", "fresh") in cells else "baseline"
+    if reference == "dx12" and {key[0] for key in cells} != {"dx12", "vulkan"}:
+        raise ValueError("Both graphics backends are required")
+    rounds = [int(r["round"]) for r in cells[reference, "fresh"]]
     if not rounds or sorted(rounds) != list(range(1, len(rounds) + 1)):
         raise ValueError("Invalid trial order")
     rows = [r for cell in cells.values() for r in cell]
+    if reference == "dx12" and len({r["sha256"] for r in rows}) != 1:
+        raise ValueError("Backend comparison requires one executable")
     if len({(r["files"], r["visits"]) for r in rows}) != 1:
         raise ValueError("Mismatched corpus sizes")
     print(f'{len(rounds)} rounds, {rows[0]["files"]} files, {rows[0]["visits"]} visits per pass')

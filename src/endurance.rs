@@ -17,6 +17,7 @@ pub(crate) struct Endurance {
     finished: bool,
     modules: bool,
     cooling: bool,
+    last_source: Option<std::sync::Weak<crate::develop::Linear>>,
     pub(crate) trip: Option<crate::studio::ModuleTrip>,
 }
 fn number(key: &str) -> usize {
@@ -57,6 +58,7 @@ impl Endurance {
             last_report: start,
             finished: false,
             cooling: false,
+            last_source: None,
             modules: number("GRAINSTRIDE_EDITOR_MODULES") == 1,
             trip: None,
         })
@@ -98,6 +100,7 @@ impl Endurance {
         }
         self.edits += 1;
         if self.modules {
+            self.last_source = e.original.as_ref().map(std::sync::Arc::downgrade);
             self.trip = Some(Default::default());
         }
         bench::sample("cycle", self.next.elapsed().as_secs_f64() * 1000.);
@@ -163,6 +166,11 @@ impl Browser {
             r.next = Instant::now() + delay;
             ctx.request_repaint_after(delay);
             return;
+        }
+        if done && r.cooling {
+            let source = r.last_source.as_ref().expect("No decoded source observed");
+            assert!(source.upgrade().is_none(), "Decoded source still retained");
+            println!("ENDURANCE_SOURCE_RELEASED");
         }
         if done {
             r.finished = true;

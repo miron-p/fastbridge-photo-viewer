@@ -1392,10 +1392,7 @@ fn worker(
         return;
     }
     let mut gpu = rs.and_then(|(rs, slot)| {
-        let r = adjust::Adjust::new(rs, slot).and_then(|mut g| {
-            g.verify()?;
-            Ok(g)
-        });
+        let r = adjust::Adjust::new(rs, slot);
         match r {
             Ok(g) => Some(g),
             Err(e) => {

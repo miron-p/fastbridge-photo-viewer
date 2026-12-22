@@ -13,6 +13,22 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+// Adapter selection precedes window creation. Never run schema creation,
+// block on a busy profile or load the full preferences on this path.
+#[cfg(windows)]
+pub(crate) fn prefer_vulkan() -> bool {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Graphics {
+        prefer_vulkan: bool,
+    }
+    let Some(path) = catalog::location() else { return false };
+    let Ok(db) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return false;
+    };
+    db.busy_timeout(std::time::Duration::ZERO).is_ok()
+        && get::<Graphics>(&db, "prefs").is_ok_and(|p| p.prefer_vulkan)
+}
 pub fn db() -> Result<Connection, String> {
     catalog::open(&catalog::location().ok_or("No catalog location")?)
 }
@@ -324,6 +340,7 @@ struct Prefs {
     ahead: usize,
     disk: bool,
     disk_gib: u64,
+    prefer_vulkan: bool,
     #[serde(skip)]
     xmp: bool,
 }
@@ -345,6 +362,7 @@ impl Default for Prefs {
             ahead: 2,
             disk: true,
             disk_gib: 3,
+            prefer_vulkan: false,
             xmp: true,
         }
     }
@@ -383,6 +401,7 @@ pub struct Desk {
     appearance: theme::Appearance,
     pub camera: CameraPrefs,
     disk_gib: u64,
+    prefer_vulkan: bool,
     pub popup: context::ImageMenu,
     pub multi: BTreeSet<PathBuf>,
     pub anchor: Option<usize>,
@@ -678,6 +697,7 @@ impl Browser {
         self.budget = p.ram.min(256);
         self.store.resize(self.preview_budget());
         self.desk.disk_gib = p.disk_gib.clamp(1, 32);
+        self.desk.prefer_vulkan = p.prefer_vulkan;
         if let Some(cache) = &self.store.disk {
             cache.set_budget(self.desk.disk_gib);
         }
@@ -1733,6 +1753,10 @@ const KEYS: &[(&str, &str)] = &[
     ),
 ];
 impl Browser {
+    pub(crate) fn performance_settings(&mut self) {
+        self.desk.section = 1;
+        self.settings = true;
+    }
     pub fn general_settings(&mut self) {
         self.desk.section = 8;
         self.desk.search.clear();
@@ -1761,6 +1785,7 @@ impl Browser {
             ahead: self.ahead.depth,
             disk: self.desk.maintenance.enabled,
             disk_gib: self.desk.disk_gib.max(1),
+            prefer_vulkan: self.desk.prefer_vulkan,
             xmp: self.org.read_xmp,
         };
         let p = self.desk.draft.get_or_insert(current);
@@ -1911,10 +1936,21 @@ impl Browser {
                         }
                         if show(
                             1,
-                            "performance memory ram cache disk read ahead previews gpu",
+                            "performance memory ram cache disk read ahead previews gpu graphics directx vulkan",
                         ) {
                             ui.heading("Performance");
                             ui.small(&self.adapter);
+                            #[cfg(windows)]
+                            {
+                                let manual = std::env::var_os("WGPU_BACKEND").is_some()
+                                    || std::env::var_os("WGPU_POWER_PREF").is_some();
+                                ui.add_enabled(!manual, egui::Checkbox::new(
+                                    &mut p.prefer_vulkan, "Prefer Vulkan after restart",
+                                )).on_hover_text("DirectX 12 is preferred by default. Memory use and speed vary by driver. FastBridge keeps hardware acceleration and prefers a dedicated GPU when available.");
+                                if manual {
+                                    ui.small("A graphics environment variable overrides this choice.");
+                                }
+                            }
                             ui.add_enabled_ui(self.engine.is_some(), |ui| {
                                 ui.checkbox(
                                     &mut self.cpu,
@@ -2122,6 +2158,7 @@ impl Browser {
                                     p.ram = defaults.ram;
                                     p.disk = true;
                                     p.disk_gib = defaults.disk_gib;
+                                    p.prefer_vulkan = defaults.prefer_vulkan;
                                     p.ahead = defaults.ahead
                                 }
                                 8 => {
@@ -2530,6 +2567,7 @@ mod tests {
         put(&c, "prefs", &disabled).unwrap();
         assert!(!get::<Prefs>(&c, "prefs").unwrap().pairs);
         assert_eq!(defaults.ram, 64);
+        assert!(!defaults.prefer_vulkan);
         let mut p = Prefs {
             ram: 32,
             external: Some("My editor.exe".into()),
@@ -2544,6 +2582,7 @@ mod tests {
         p.layout.film = true;
         p.layout.details = true;
         p.camera.gpu = false;
+        p.prefer_vulkan = true;
         p.camera.clipping = true;
         p.camera.adaptive = false;
         p.camera.edge = 1024;
@@ -2557,6 +2596,7 @@ mod tests {
         assert_eq!(restored.external, p.external);
         assert_eq!(restored.appearance, p.appearance);
         assert_eq!(restored.ram, 32);
+        assert!(restored.prefer_vulkan);
         assert!(restored.camera.clipping && !restored.camera.gpu && !restored.camera.adaptive);
         assert_eq!(restored.camera.edge, 1024);
         assert!(

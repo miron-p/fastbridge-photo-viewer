@@ -15,7 +15,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def fixture(folder, home, grouped, raw=False):
+def fixture(folder, home, grouped, raw=False, prefer_vulkan=False):
     photos = sorted((ROOT / "target").glob("reference-*.png"))
     if raw:
         photos = [ROOT / "samples" / name for name in (
@@ -28,6 +28,9 @@ def fixture(folder, home, grouped, raw=False):
     catalog.parent.mkdir(parents=True)
     db = sqlite3.connect(catalog)
     db.execute("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)")
+    if prefer_vulkan:
+        db.execute("CREATE TABLE browser04(k TEXT PRIMARY KEY,v TEXT)")
+        db.execute("INSERT INTO browser04 VALUES ('prefs',?)", (json.dumps({"prefer_vulkan": True}),))
     originals = {}
     for image in photos:
         path = folder / image.name
@@ -68,7 +71,8 @@ def module_report(rows, count):
     print("Browse after seven seconds, working set MB", round(int(idle[3]) / 1e6, 2))
     for row in rows:
         if row[0] == "IDLE_GPU":
-            print("Idle GPU allocations MB", round(int(row[1]) / 1e6, 2), "sensor textures", row[3])
+            print("Idle GPU allocated / reserved MB", round(int(row[1]) / 1e6, 2),
+                  round(int(row[2]) / 1e6, 2), "sensor textures", row[3])
             if int(row[3]):
                 raise RuntimeError("Unused sensor texture retained")
     private = "private commit" if sys.platform == "win32" else "anonymous RSS"
@@ -80,17 +84,22 @@ def module_report(rows, count):
                   round(statistics.median(values[-10:]), 2), round(max(values), 2))
 
 
-def run(binary, grouped, count, undo, modules=False, raw=False):
+def run(binary, grouped, count, undo, modules=False, raw=False, verify_gpu=False, prefer_vulkan=False):
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="mask-check-") as temp:
         home = Path(temp).resolve()
         folder = home / "photos"
-        originals = fixture(folder, home, grouped, raw)
+        originals = fixture(folder, home, grouped, raw, prefer_vulkan)
         env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
         env.update(GRAINSTRIDE_BENCH="1", GRAINSTRIDE_EDITOR_CYCLES=str(count),
                    GRAINSTRIDE_EDITOR_UNDO=str(int(undo)),
                    GRAINSTRIDE_CACHE_HOME=str(home), GRAINSTRIDE_DATA_HOME=str(home))
+        if prefer_vulkan:
+            env.pop("WGPU_BACKEND", None)
+            env.pop("WGPU_POWER_PREF", None)
         if modules:
             env["GRAINSTRIDE_EDITOR_MODULES"] = "1"
+        if verify_gpu:
+            env["GRAINSTRIDE_VERIFY_REUSE"] = "1"
         log = home / "cycles.log"
         with log.open("wb") as stream:
             result = subprocess.run([binary, folder], cwd=home, env=env, text=True,
@@ -98,6 +107,8 @@ def run(binary, grouped, count, undo, modules=False, raw=False):
         if result.returncode:
             raise RuntimeError(f"FastBridge exited {result.returncode}\n{result.stderr[-1200:]}")
         rows = [line.split(",") for line in log.read_text(encoding="utf-8").splitlines() if line]
+        if prefer_vulkan and not any(row[-1].endswith("Vulkan") for row in rows):
+            raise RuntimeError("The Vulkan preference did not select Vulkan")
         settled = [int(r[3]) / 1e6 for r in rows if r[:2] == ["METRIC", "settled"]]
         gpu = [int(r[1]) / 1e6 for r in rows if r[0] == "ENDURANCE_GPU"]
         cycles = [float(r[2]) for r in rows if r[:2] == ["METRIC", "cycle"]]
@@ -115,7 +126,14 @@ def run(binary, grouped, count, undo, modules=False, raw=False):
                 raise RuntimeError("Could not verify the grouped preview cache")
         print("Grouped" if grouped else "Control", len(cycles), "cycles with undo" if undo else "cycles",
               "median ms", round(statistics.median(cycles), 2))
+        if verify_gpu:
+            errors = [int(row[3]) for row in rows if row[0] == "ENDURANCE_REUSE"]
+            if len(errors) != 2 * count or max(errors) > 32:
+                raise RuntimeError("Missing or inaccurate DX12 sensor checks")
+            print("Extended GPU check max channel error / 65535", max(errors))
         if modules:
+            if ["ENDURANCE_SOURCE_RELEASED"] not in rows:
+                raise RuntimeError("No confirmation that the decoded photo was released")
             module_report(rows, count)
         for label, series in [("working set", settled), ("GPU allocations", gpu)]:
             if series:
@@ -132,8 +150,15 @@ if __name__ == "__main__":
     parser.add_argument("--modules", action="store_true",
                         help="Visit Deliver and Workflow each cycle and measure the return to Browse")
     parser.add_argument("--raw", action="store_true", help="Use the five public RAW samples instead of reduced PNGs")
+    parser.add_argument("--verify-gpu", action="store_true",
+                        help="Check DX12 texture reuse against CPU pixels on every edit. Exclude these runs from timings.")
+    parser.add_argument("--prefer-vulkan", action="store_true",
+                        help="Set the Windows Vulkan preference in a disposable profile and verify the backend")
     args = parser.parse_args()
+    if args.prefer_vulkan and (sys.platform != "win32" or args.verify_gpu):
+        parser.error("--prefer-vulkan requires Windows and is incompatible with DX12 verification")
     if not 10 <= args.cycles <= 500:
         parser.error("Choose between 10 and 500 cycles")
     for grouped in (False, True):
-        run(args.binary.resolve(strict=True), grouped, args.cycles, args.undo, args.modules, args.raw)
+        run(args.binary.resolve(strict=True), grouped, args.cycles, args.undo,
+            args.modules, args.raw, args.verify_gpu, args.prefer_vulkan)

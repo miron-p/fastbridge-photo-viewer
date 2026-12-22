@@ -97,6 +97,8 @@ Version 1.2.2 adds Sigma X3F, Sinar STI, Raspberry Pi RAW, monochrome and select
 
 The [native build workflow](https://github.com/miron-p/fastbridge-photo-viewer/actions/workflows/native.yml) builds Windows and Ubuntu 24.04 on x64 and ARM64. For the [available packages](https://github.com/miron-p/fastbridge-photo-viewer/releases), select **arm64** on Windows on Arm and **x64** on Intel or AMD. Extract the portable ZIP to a writable folder for an isolated test. Keep portable.flag next to the executable. For Ubuntu use the [DEB guide](linux/README.md).
 
+On Windows, **Preferences → Performance** shows the graphics adapter and backend in use. FastBridge tries DirectX 12 first. To try Vulkan, enable **Prefer Vulkan after restart**, apply the setting and restart FastBridge. If the preferred backend cannot initialize before the app opens, FastBridge tries the available adapters again. Driver performance varies by device. See the [Browse and Develop measurements](benchmarks/studio/README.md#graphics-backends-on-windows).
+
 On touchscreens, pinch the thumbnail grid to resize images. Swipe left or right at Fit in Review, pinch to zoom, drag while enlarged and double-tap to switch between Fit and 100%. The editor and comparison views accept two-finger gestures. Enable **Preferences → Appearance → Larger controls for touchscreens** for bigger controls. Physical pen, touch and GPU behavior still needs checking on individual laptops.
 
 ## Browsing measurements for 1.9

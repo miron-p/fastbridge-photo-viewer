@@ -192,3 +192,38 @@ The initial diagnostic run overlapped local compilation. Median Deliver time acr
 Both runs passed all 50 undo checks. The native test found zero remaining sensor textures after the idle period. The editing session still leaves Browse above the 400 MB target. This is a five-photo endurance test on one Windows machine, separate from a large-folder Browse benchmark. GPU allocation totals can overlap process memory.
 
 Deliver's photo view and slideshow use a 1600-pixel RAW preview in the existing disk cache when enabled. Each lookup checks the saved version first. The cache key includes file identity and recipe and uses a separate revision from Browse, so an embedded or paired JPEG cannot substitute for the developed preview. Changes to the source or edits cause a fresh render. Exports always use the source. DX12 keeps a free sensor texture available for five seconds for rapid editing and releases it after inactivity.
+
+## Graphics backends on Windows
+
+Windows x64, Ryzen 5 PRO 5650GE with integrated Radeon graphics. Five alternating rounds of 128 visits per pass in the same folder of 465 paired items. Each round uses an isolated profile for each backend. Fresh means a new FastBridge cache. Reopened reuses that cache. The operating system file cache remains intact. These measurements used the same development binary with the backend forced through WGPU_BACKEND. They compare rendering backends, not application startup times.
+
+| Backend | Cache | Visit p50 / p95 ms | Peak working set MB |
+| --- | --- | ---: | ---: |
+| DirectX 12 | Fresh | 57.12 / 155.13 | 303.48 |
+| DirectX 12 | Reopened | 4.63 / 10.53 | 227.95 |
+| Vulkan | Fresh | 89.90 / 133.40 | 344.68 |
+| Vulkan | Reopened | 6.41 / 11.42 | 329.76 |
+
+DirectX 12 had lower median latency and peak memory in both passes. Vulkan had lower p95 latency in the fresh pass. The table reports medians of pass percentiles and the highest process peak. Reproduce with a new trace filename and a folder containing at least 128 visible photos.
+
+```text
+python tools/perf13.py target/release/fastbridge.exe --compare-backends --folder <folder> --pairing on --rounds 5 --visits 128 --trace trace.csv > results.csv
+python tools/perf13_summary.py results.csv --trace trace.csv
+```
+
+The Windows startup test forced first-adapter selection to fail using FASTBRIDGE_TEST_ADAPTER_FAILURE=1 in benchmark mode. The same process recovered, reported Vulkan and completed three visits. An explicit WGPU_BACKEND or WGPU_POWER_PREF takes precedence over the saved preference.
+
+For an extended DX12 correctness check, add `--verify-gpu` to the four-module test. Each iteration compares two 1217-pixel previews against the CPU renderer using different input dimensions and the same reusable sensor surface. The 4 MiB limit applies separately to the compute output and readback buffers. Geometry uses the complete image dimensions across all strips. Exclude these verification runs from timing results. The 20-cycle check with and without saved masks compared 40 synthetic previews, with a maximum per-channel error of 21 out of 65,535 against a limit of 32. This checks FastBridge CPU and GPU consistency only.
+
+### Return from Develop with one graphics backend
+
+The next tests used the Windows default and the saved **Prefer Vulkan after restart** setting, with no WGPU overrides. Run `tools/mask_cycles.py` as described above, adding `--prefer-vulkan` for the second backend. Each row represents a separate 50-cycle process with the same five RAWs. Startup requests only the selected backend. The fallback runs only if initialization fails before the application opens. The revised path also shares a validated compute pipeline between editors on the same device, with separate tone tables and settings.
+
+| Backend | Saved edits | Edit and undo median ms | Return to Browse median ms | Process peak MB | Browse immediately MB | Browse idle MB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| DirectX 12 | None | 1474.37 | 3.10 | 850.79 | 612.30 | 464.08 |
+| DirectX 12 | Grouped masks | 1587.95 | 3.20 | 822.30 | 562.01 | 474.18 |
+| Vulkan | None | 1499.21 | 2.05 | 774.71 | 471.02 | 269.84 |
+| Vulkan | Grouped masks | 1541.56 | 1.93 | 851.45 | 463.74 | 278.22 |
+
+Immediate memory is the median of the final ten return samples. Idle memory is one sample seven seconds after the last cycle. Each run checked Undo, original hashes, and release of the final decoded image via a weak reference. DirectX reported zero idle sensor textures. The allocator report was unavailable on Vulkan. The default backend remained above 400 MB after heavy editing even though it met the browsing target in the folder test. Vulkan used less idle memory in this test but had higher median latency in the separate folder benchmark. These are device-specific observations.

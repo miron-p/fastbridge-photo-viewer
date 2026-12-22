@@ -655,7 +655,8 @@ impl Browser {
         self.delivery.background(ctx);
         if self.smoke
             && self.shown >= 7
-            && (self.merge.visible
+            && (self.settings
+                || self.merge.visible
                 || self.migration.visible
                 || self.places.visible
                 || self.ingest.visible()
@@ -671,8 +672,13 @@ impl Browser {
                 !awaiting_sheet || self.review_frames < 3000,
                 "Import sheet timeout"
             );
-            // Let the import modal finish fading in before sampling its controls.
-            if !awaiting_sheet && self.review_frames >= if self.ingest.visible() { 45 } else { 15 }
+            // Frame counts alone can capture translucent controls on fast GPUs.
+            let opened = ctx.data_mut(|data| {
+                *data.get_temp_mut_or_insert_with(egui::Id::new("smoke-dialog-opened"), Instant::now)
+            });
+            if !awaiting_sheet
+                && opened.elapsed() >= std::time::Duration::from_millis(350)
+                && self.review_frames >= if self.ingest.visible() { 45 } else { 15 }
             {
                 if let Some(img) = ctx.input(|i| {
                     i.events.iter().find_map(|e| {
@@ -1213,6 +1219,7 @@ impl Browser {
                 if let Ok(mode) = std::env::var("GRAINSTRIDE_DIALOG_TEST") {
                     let paths = self.paths.iter().take(5).cloned().collect::<Vec<_>>();
                     match mode.as_str() {
+                        "performance" => self.performance_settings(),
                         "merge" => self.merge.open(paths, ctx),
                         "places" => self.places.open(paths, ctx),
                         "migration" => self.migration.open(paths, ctx),
@@ -1330,10 +1337,10 @@ impl Browser {
     }
 }
 #[cfg(windows)]
-fn adapter_rank(kind: wgpu::DeviceType, backend: wgpu::Backend) -> (u8, bool) {
+fn adapter_rank(kind: wgpu::DeviceType, backend: wgpu::Backend, vulkan: bool) -> (u8, bool) {
     use wgpu::DeviceType::*;
     // Keep hardware and discrete-GPU preference. For the same device class,
-    // use the path with compact heaps and reusable upload buffers.
+    // prefer the selected backend when it supports the current surface.
     let rank = match kind {
         DiscreteGpu => 0,
         IntegratedGpu => 1,
@@ -1341,7 +1348,8 @@ fn adapter_rank(kind: wgpu::DeviceType, backend: wgpu::Backend) -> (u8, bool) {
         Other => 3,
         Cpu => 4,
     };
-    (rank, backend != wgpu::Backend::Dx12)
+    let preferred = if vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Dx12 };
+    (rank, backend != preferred)
 }
 fn main() -> eframe::Result {
     #[cfg(windows)]
@@ -1422,18 +1430,36 @@ fn main() -> eframe::Result {
         options.wgpu_options.present_mode = wgpu::PresentMode::AutoNoVsync;
         options.wgpu_options.desired_maximum_frame_latency = Some(1);
     }
+    #[cfg(windows)]
+    let mut fallback = None;
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         #[cfg(windows)]
         if std::env::var_os("WGPU_BACKEND").is_none()
             && std::env::var_os("WGPU_POWER_PREF").is_none()
         {
-            setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+            let vulkan = desk::prefer_vulkan();
+            // Loading both drivers at startup can keep substantial allocations
+            // resident even when only one backend is used. Retain the full
+            // adapter selection for a single retry before Browser exists.
+            fallback = Some(setup.instance_descriptor.backends);
+            setup.instance_descriptor.backends = if vulkan {
+                wgpu::Backends::VULKAN
+            } else {
+                wgpu::Backends::DX12
+            };
+            let exercise_retry = std::env::var_os("GRAINSTRIDE_BENCH").is_some()
+                && std::env::var_os("FASTBRIDGE_TEST_ADAPTER_FAILURE").is_some();
+            setup.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
+                if exercise_retry {
+                    return Err("Simulated unavailable graphics backend".to_owned());
+                }
                 adapters
                     .iter()
+                    .filter(|a| a.get_info().device_type != wgpu::DeviceType::Cpu)
                     .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
                     .min_by_key(|a| {
                         let i = a.get_info();
-                        adapter_rank(i.device_type, i.backend)
+                        adapter_rank(i.device_type, i.backend, vulkan)
                     })
                     .cloned()
                     .ok_or_else(|| "No graphics adapter supports this window".to_owned())
@@ -1453,11 +1479,32 @@ fn main() -> eframe::Result {
             desc
         });
     }
-    eframe::run_native(
-        "FastBridge Photo Viewer",
-        options,
-        Box::new(move |cc| Ok(Box::new(Browser::new(cc, dir, smoke, cpu)))),
-    )
+    let created = std::rc::Rc::new(std::cell::Cell::new(false));
+    let launch = |options| {
+        let created = created.clone();
+        let dir = dir.clone();
+        eframe::run_native(
+            "FastBridge Photo Viewer",
+            options,
+            Box::new(move |cc| {
+                created.set(true);
+                Ok(Box::new(Browser::new(cc, dir, smoke, cpu)))
+            }),
+        )
+    };
+    #[cfg(windows)]
+    if let Some(backends) = fallback {
+        let result = launch(options.clone());
+        if created.get() || !matches!(&result, Err(eframe::Error::Wgpu(_))) {
+            return result;
+        }
+        eprintln!("Preferred graphics backend unavailable. Trying available adapters.");
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+            setup.instance_descriptor.backends = backends;
+            setup.native_adapter_selector = None;
+        }
+    }
+    launch(options)
 }
 
 #[cfg(test)]
@@ -1470,9 +1517,11 @@ mod tests {
             Backend::{Dx12, Vulkan},
             DeviceType::{Cpu, DiscreteGpu, IntegratedGpu},
         };
-        assert!(adapter_rank(IntegratedGpu, Dx12) < adapter_rank(IntegratedGpu, Vulkan));
-        assert!(adapter_rank(DiscreteGpu, Vulkan) < adapter_rank(IntegratedGpu, Dx12));
-        assert!(adapter_rank(IntegratedGpu, Vulkan) < adapter_rank(Cpu, Dx12));
+        assert!(adapter_rank(IntegratedGpu, Dx12, false) < adapter_rank(IntegratedGpu, Vulkan, false));
+        assert!(adapter_rank(DiscreteGpu, Vulkan, false) < adapter_rank(IntegratedGpu, Dx12, false));
+        assert!(adapter_rank(IntegratedGpu, Vulkan, false) < adapter_rank(Cpu, Dx12, false));
+        assert!(adapter_rank(IntegratedGpu, Vulkan, true) < adapter_rank(IntegratedGpu, Dx12, true));
+        assert!(adapter_rank(DiscreteGpu, Dx12, true) < adapter_rank(IntegratedGpu, Vulkan, true));
         assert!(!preview_pressure(false, 310.));
         assert!(preview_pressure(false, 321.));
         assert!(preview_pressure(true, 310.));
