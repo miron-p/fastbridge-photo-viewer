@@ -535,6 +535,17 @@ allocator report covers its own allocations and reservations only. Do not
 sum those columns or treat them as total VRAM. Linux reports anonymous RSS
 in place of Windows private bytes. Missing GPU reports fail the memory run.
 
+All 38 fresh visits over 33 ms were at the Canon EOS 350D slot. A follow-up
+used eight new profiles with 60 visits each. For photo number i starting
+at zero, use sample index (i * step) modulo five in samples.csv order.
+Steps were 1, 2, 3, 4, 4, 3, 2, 1. This changes every predecessor twice.
+The CR2 accounted for 57 of the 58 visits over 33 ms. Its per-run median
+ranged from 29.8 to 37.0 ms. LibRaw returned a 3,343,866-byte 3456 by 2304
+JPEG for that file, compared with 819,172 to 1,253,503 bytes for the other
+four. Profile extraction, JPEG decoding and resizing separately before
+attributing the delay to any one stage. One file cannot establish general
+performance for that camera or format.
+
 ## Direct Browse uploads
 
 Neutral exposure now copies the reusable upload buffer straight to the sampled sRGB texture. The first nonzero exposure allocates compute buffers on demand and copies the original into the shader input. Subsequent exposure changes reuse it. Selecting another photo invalidates the input. The startup comparison resets exposure without a reload, then switches to a horizontally flipped ramp to catch stale pixels.
