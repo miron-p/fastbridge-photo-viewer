@@ -4,6 +4,8 @@ mod brush;
 #[cfg(test)]
 mod brush_frames;
 mod brush_geometry;
+#[cfg(test)]
+mod guided_frames;
 mod matte;
 use matte::{same_coverage, same_geometry};
 mod depth;
@@ -16,6 +18,7 @@ mod point_curve;
 mod portrait;
 mod thumbnails;
 pub(crate) use local::{LinearMasks, bypass_local, linear};
+mod seed_stamp;
 mod selection;
 const MAX_LAYERS: usize = 128;
 pub(crate) use groups::{history_bytes, uses_groups};
@@ -867,6 +870,8 @@ pub struct Controls {
     refit_eye: Option<u64>,
     fit_note: String,
     guide: usize,
+    hide_guides: bool,
+    guide_origin: Option<Vec2>,
     loupe: bool,
     edge_aware: bool,
     redraw_gradient: Option<u64>,
@@ -940,6 +945,7 @@ impl Controls {
     pub fn cancel_drag(&mut self) {
         self.refit_eye = None;
         self.mask_press = None;
+        self.guide_origin = None;
         self.gradient = None;
         self.redraw_gradient = None;
         self.target_start = None;
@@ -958,6 +964,7 @@ impl Controls {
         self.refit_eye = None;
         self.fit_note.clear();
         self.mask_press = None;
+        self.guide_origin = None;
         self.matte = None;
         self.mask_base = None;
         self.gradient = None;
@@ -2512,7 +2519,8 @@ pub fn canvas(
             picker::sliders(ui, s);
         });
     }
-    let erase = s.erase || ui.input(|i| i.modifiers.alt);
+    let alt = ui.input(|i| i.modifiers.alt);
+    let erase = s.erase || alt;
     let [tip_radius, tip_feather, tip_flow] = s.brushes.tip(erase);
     if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
@@ -2618,7 +2626,14 @@ pub fn canvas(
                     );
                 }
             } else if matches!(m.kind, Kind::Foreground | Kind::Sky | Kind::Lasso) {
-                if let Some(src) = original {
+                if m.kind == Kind::Foreground
+                    && (s.guide == 0 || m.count < 2 || s.guide_origin.is_some())
+                {
+                    if m.count < 2 {
+                        s.guide = 0;
+                    }
+                    selection::guided::box_drag(m, s, &projection, image, start, end, touch);
+                } else if let Some(src) = original {
                     selection::guided::draw(
                         m,
                         s,
@@ -2627,12 +2642,8 @@ pub fn canvas(
                         p,
                         fresh,
                         response.clicked(),
-                        erase,
+                        alt,
                     );
-                }
-                if down && m.kind == Kind::Foreground && s.guide == 0 {
-                    let rect = Rect::from_two_pos(start, end);
-                    painter.rect_stroke(rect, 2., (1.5, C::WHITE), egui::StrokeKind::Inside);
                 }
             } else if m.kind == Kind::Wand {
                 if response.clicked() {
@@ -2768,11 +2779,24 @@ pub fn canvas(
     }
     if !down {
         s.mask_press = None;
+        s.guide_origin = None;
         s.painting = false;
         s.gradient = None;
     }
-    if *r.advanced.mask_at(s.mask) != *m {
+    let changed = *r.advanced.mask_at(s.mask) != *m;
+    if changed {
         *r.advanced.mask_mut(s.mask) = *m;
+    }
+    if m.kind == Kind::Foreground {
+        selection::guided::paint(
+            &painter,
+            m,
+            s,
+            &projection,
+            image,
+            response.hover_pos(),
+            alt,
+        );
     }
     if let Some(pins) = handles::handles(m, &projection, image) {
         handles::paint(
@@ -2788,6 +2812,13 @@ pub fn canvas(
         s.mask_base = None;
         return;
     }
+    // A stationary box press should retain the refined texture. Continue using
+    // the live size through pauses once an actual drag has started.
+    let down = down
+        && (m.kind != Kind::Foreground
+            || s.guide != 0
+            || changed
+            || s.matte.as_ref().is_some_and(|(key, _)| key.view.live));
     let blue = s.overlay == 1;
     let view = MatteView {
         image,

@@ -42,3 +42,17 @@ On Windows x64 with a Ryzen 5 PRO 5650GE and Rust 1.100.1, the [five alternating
 Set `FASTBRIDGE_BRUSH_BENCH=1` and run `cargo test --release --locked brush_frame_updates -- --nocapture`. For the baseline, copy the same brush_frames.rs test module into the older checkout and register it in advanced.rs under cfg(test). Alternate which executable runs first. The test drives 100 pressed frames plus a separate pointer release through egui on a 720 by 480 canvas. It checks each mask texture update at 144 pixels on the long edge during movement and 512 on release. Timing ends when the CPU has prepared the texture delta. It excludes GPU presentation, image decoding, connected selections, the rest of the editor and hardware input latency. Long strokes covering the whole canvas can benefit less from bounds checks.
 
 A separate test compares 48,471 coverage samples with the scalar renderer bit for bit across three aspect ratios, including erasers, per-stroke feather and flow, colour affinity, inversion and repeated points.
+
+## Foreground selection
+
+Windows x64, Ryzen 5 PRO 5650GE, release mode. Run `cargo test --release --locked foreground_camera_frames -- --ignored --nocapture --test-threads=1` with the five public samples in samples.csv. Each row is a single sequence of simulated gestures on a 540 by 360 logical canvas. Timings in milliseconds run from egui input processing through CPU texture generation after decoding. Each sequence includes seven live updates and five refined releases. A final tap must leave the mask unchanged without another texture upload.
+
+| Source | Slowest live update | Median release | Slowest release |
+|---|---:|---:|---:|
+| Canon EOS 350D CR2 | 10.86 | 19.60 | 23.13 |
+| Nikon D40X NEF | 10.39 | 18.51 | 19.81 |
+| Olympus E-P3 ORF | 11.62 | 19.99 | 21.14 |
+| Pentax K-7 DNG | 11.35 | 19.91 | 20.67 |
+| Sony ILCE-7SM2 ARW | 10.70 | 19.92 | 20.61 |
+
+The sequence draws a box, marks Keep, uses Alt to remove, resizes from a corner and redraws the box. It checks the fixed corner, stored coordinates, mark signs and final coverage at two seeds. The same coordinates are used for each camera. This checks interaction and computational cost. It does not evaluate subject outlines, full Develop rendering or physical display latency.

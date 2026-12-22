@@ -27,7 +27,8 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [ ] Check window placement, focus, close prompts and zoom on physical monitors at different DPI settings.
 - [ ] Finish version-aware shared document state and linked edit review. Exercise display recovery on actual Windows and Linux X11 monitors, including unplugging. Leave Wayland placement to the compositor.
 - [x] Reuse mask overlay textures across tone edits and update only affected coverage thumbnails. Check 64 adjustment changes, subtraction, projection, adjusted colour sampling and release of inactive overlays.
-- [ ] Improve mask tree access, then measure gesture latency, selection quality, colour accuracy, export consistency and inactive resource use. Texture upload counts alone do not measure input latency.
+- [x] Add mask tree keyboard navigation and adjustable Foreground boxes that preserve Keep and Remove marks. Record [brush and guided preview CPU timings](benchmarks/studio/README.md) with simulated gestures and verify seed placement on five RAW files.
+- [ ] Measure input through display presentation on real devices, assess selection quality, colour accuracy, export consistency and inactive resource use. Texture generation timings cover only part of the interaction.
 - [ ] Run the complete release evidence matrix below. Keep browsing performance first, track the 400 MB soft target and avoid adding any AI or background image analysis.
 
 ## Navigation and named views

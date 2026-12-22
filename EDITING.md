@@ -22,7 +22,9 @@ The optional histogram samples the visible masked area while drawing with the ov
 
 ## v16
 
-Choose **Foreground** and drag a box around the subject. Start with the subject near the middle. Keep and Remove strokes supply new seeds, including separated features. Invert for the background. Use another mark when similar colours meet, or when the selection is nearly empty. **Sky** selects a connected region from a click or top seed. Use Subtract for unwanted reflections. **Magnetic lasso** attracts your traced path to nearby contrast and closes it on release.
+Choose **Foreground** and drag a box around the subject. Start with the subject near the middle. Switch to **Keep** to mark a feature in green (+) or **Remove** to exclude it in orange (-). Hold Alt or Option while starting a Keep stroke to remove instead. A mark can include a separate feature outside the box.
+
+Return to **Box** to drag a corner or draw a replacement box. Both actions preserve your marks. **Undo mark** removes the most recent stroke. **Clear marks** resets the selection to the current box. Each component holds up to 14 marks. Use **Hide guides** to inspect coverage without the outline and strokes. Invert for the background. Use another mark when similar colours meet, or when the selection is nearly empty. **Sky** selects a connected region from a click or top seed. Use Subtract for unwanted reflections. **Magnetic lasso** attracts your traced path to nearby contrast and closes it on release.
 
 The foreground tool uses a seeded watershed at up to 384 pixels and source-colour weighting along uncertain boundaries. The test suite compares the flood with an exhaustive minimum cut on a tiny separated target. This checks a simple case only. The tool does not recognize objects. Inspect hair, trees, overcast skies and reflections manually. Sky selection uses colour, brightness and connectivity with no sky classifier.
 
