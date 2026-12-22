@@ -1,7 +1,10 @@
 use super::*;
+#[path = "content_pane/views.rs"]
+mod views;
 use catalog::Mark;
 use egui::{Key, Modifiers, Ui};
 use std::collections::{BTreeSet, HashMap};
+use views::Mode;
 #[derive(Clone)]
 enum Action {
     Info,
@@ -126,6 +129,9 @@ struct Read {
 }
 #[derive(Default)]
 pub(super) struct Pane {
+    views: views::Views,
+    pairs: Pairs,
+    film_preview: Option<Box<Peek>>,
     preview: Option<Box<Peek>>,
     folder: PathBuf,
     back: Vec<PathBuf>,
@@ -147,6 +153,40 @@ pub(super) struct Pane {
     read: Option<Read>,
     refresh: bool,
 }
+// Only indices into the current sorted scan survive. No duplicate paths or pixels.
+#[derive(Default)]
+struct Pairs {
+    enabled: bool,
+    mates: HashMap<usize, (usize, usize)>,
+    expanded: std::collections::HashSet<usize>,
+}
+impl Pairs {
+    fn rebuild(&mut self, files: &[PathBuf], enabled: bool) {
+        *self = Self {
+            enabled,
+            ..Default::default()
+        };
+        if !enabled || !files.iter().any(|p| desk::jpeg(p)) {
+            return;
+        }
+        let matches = desk::paired_files(files.iter(), &Default::default());
+        self.mates.reserve(matches.len() * 2);
+        for (raw, jpeg) in matches {
+            if let (Ok(r), Ok(j)) = (files.binary_search(&raw), files.binary_search(&jpeg)) {
+                self.mates.insert(r, (r, j));
+                self.mates.insert(j, (r, j));
+            }
+        }
+    }
+    fn pair(&self, id: usize) -> Option<(usize, usize)> {
+        self.mates.get(&id).copied()
+    }
+    fn cover(&self, id: usize) -> Option<usize> {
+        let (raw, jpeg) = self.pair(id)?;
+        (id == raw && !self.expanded.contains(&raw)).then_some(jpeg)
+    }
+}
+
 /// One shared-cache read at a time even during rapid arrow-key traversal.
 #[derive(Default)]
 struct Peek {
@@ -164,7 +204,14 @@ impl Drop for Peek {
     }
 }
 impl Peek {
-    fn show(&mut self, ui: &mut Ui, path: &Path, store: &speed::Store, excluded: bool) {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        path: &Path,
+        pair: Option<&Path>,
+        store: &speed::Store,
+        excluded: bool,
+    ) {
         if self.path.as_deref() != Some(path) {
             self.path = Some(path.to_owned());
             self.shown = None;
@@ -189,6 +236,13 @@ impl Peek {
         }
         if self.shown.is_none() && self.pending.is_none() {
             let mut reader = store.clone();
+            // The main grid may be expanded or browsing a different folder.
+            if reader.pairs.get(path).map(PathBuf::as_path) != pair {
+                reader.pairs = match pair {
+                    Some(jpeg) => std::sync::Arc::new([(path.to_owned(), jpeg.to_owned())].into()),
+                    None => Default::default(),
+                };
+            }
             reader.edge = if ui.available_width() * ui.ctx().pixels_per_point() > 1100. {
                 2560
             } else {
@@ -237,6 +291,8 @@ impl Pane {
         }
         self.folder = dir;
         self.preview = None;
+        self.film_preview = None;
+        self.pairs = Default::default();
         self.files.clear();
         self.children.clear();
         self.view.clear();
@@ -248,18 +304,97 @@ impl Pane {
         self.reveal = true;
         self.scan = Some(library::scan(self.folder.clone(), ctx.clone(), false));
     }
-    fn filter(&mut self) {
+    fn rebuild_rows(&mut self) {
         self.preview = None;
+        self.film_preview = None;
         let q = self.search.to_lowercase();
-        self.view = (0..self.files.len())
-            .filter(|&i| q.is_empty() || name(&self.files[i]).to_lowercase().contains(&q))
-            .collect();
-        if self.reverse {
-            self.view.reverse();
+        let matches = |i: usize| q.is_empty() || name(&self.files[i]).to_lowercase().contains(&q);
+        self.view.clear();
+        // Keep the RAW first within an expanded pair, even in reverse order.
+        // A filename search for only the JPEG still reaches that member.
+        for n in 0..self.files.len() {
+            let i = if self.reverse {
+                self.files.len() - 1 - n
+            } else {
+                n
+            };
+            if !matches(i) {
+                continue;
+            }
+            if let Some((raw, jpeg)) = self.pairs.pair(i) {
+                if i == jpeg && matches(raw) {
+                    continue;
+                }
+                if i == raw && self.pairs.expanded.contains(&raw) && matches(jpeg) {
+                    self.view.extend([raw, jpeg]);
+                    continue;
+                }
+            }
+            self.view.push(i);
         }
-        self.selected = Default::default();
         self.reveal = true;
         self.request = None;
+    }
+    fn filter(&mut self) {
+        self.rebuild_rows();
+        self.selected = Default::default();
+    }
+    fn reorder(&mut self) {
+        let query = self.search.to_lowercase();
+        let identity = |row: &usize| {
+            let &id = self.view.get(*row)?;
+            Some(match self.pairs.pair(id) {
+                Some((raw, _))
+                    if !self.pairs.expanded.contains(&raw)
+                        && (self.search.is_empty()
+                            || name(&self.files[raw]).to_lowercase().contains(&query)) =>
+                {
+                    raw
+                }
+                _ => id,
+            })
+        };
+        let chosen: std::collections::HashSet<_> =
+            self.selected.chosen.iter().filter_map(identity).collect();
+        let cursor = self.selected.cursor.as_ref().and_then(identity);
+        let anchor = self.selected.anchor.as_ref().and_then(identity);
+        self.rebuild_rows();
+        self.selected = Default::default();
+        for (row, &id) in self.view.iter().enumerate() {
+            if chosen.contains(&id) {
+                self.selected.chosen.insert(row);
+            }
+            if Some(id) == cursor {
+                self.selected.cursor = Some(row);
+            }
+            if Some(id) == anchor {
+                self.selected.anchor = Some(row);
+            }
+        }
+    }
+    fn set_expanded(&mut self, id: usize, open: bool) {
+        let Some((raw, _)) = self.pairs.pair(id) else {
+            return;
+        };
+        let changed = if open {
+            self.pairs.expanded.insert(raw)
+        } else {
+            self.pairs.expanded.remove(&raw)
+        };
+        if changed {
+            self.reorder();
+        }
+    }
+    fn copy_paths(&self) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for &row in &self.selected.chosen {
+            let id = self.view[row];
+            files.push(self.files[id].clone());
+            if let Some(jpeg) = self.pairs.cover(id) {
+                files.push(self.files[jpeg].clone());
+            }
+        }
+        files
     }
     fn paths(&self) -> Vec<PathBuf> {
         self.selected
@@ -276,6 +411,9 @@ impl Pane {
                 Key::A if m.shift => self.selected = Default::default(),
                 Key::A => self.selected.all(n),
                 Key::I if m.alt && m.shift => self.request = Some(Action::Info),
+                Key::ArrowLeft | Key::ArrowRight if self.selected.cursor.is_some() => {
+                    self.set_expanded(self.view[cur], k == Key::ArrowRight);
+                }
                 Key::S => self.request = Some(Action::Export),
                 _ => {}
             }
@@ -344,6 +482,23 @@ impl Pane {
         }
     }
     fn top(&mut self, ctx: &egui::Context, ui: &mut Ui, open: &mut bool) {
+        let previous = (self.reverse, self.edge, self.views.mode());
+        self.views.bar(ui, &mut self.edge, &mut self.reverse);
+        if self.views.mode() == Mode::Filmstrip
+            && previous.2 != Mode::Filmstrip
+            && self.selected.cursor.is_none()
+            && !self.view.is_empty()
+        {
+            self.selected.select(0, Modifiers::NONE);
+        }
+        if self.reverse != previous.0 {
+            self.reorder();
+        }
+        if self.edge != previous.1 || self.views.mode() != previous.2 {
+            self.preview = None;
+            self.film_preview = None;
+            self.reveal = true;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.colored_label(if self.focused { accent() } else { fg() }, "Content 2");
             if ui
@@ -422,7 +577,7 @@ impl Pane {
                 .clicked()
             {
                 self.reverse = !self.reverse;
-                self.filter();
+                self.reorder();
             }
         });
         ui.add(egui::Slider::new(&mut self.edge, 80.0..=225.).text("Size"));
@@ -509,6 +664,10 @@ impl Pane {
     }
 }
 impl Extras {
+    pub(crate) fn release_content_preview(&mut self) {
+        self.pane.preview = None;
+        self.pane.film_preview = None;
+    }
     pub(crate) fn content_busy(&self) -> bool {
         self.second && self.pane.read.is_some()
     }
@@ -609,9 +768,17 @@ impl Browser {
                 w.children.sort();
                 w.scan = None;
                 w.notice = page.message.unwrap_or_default();
+                w.pairs.rebuild(&w.files, self.desk.pairs_enabled());
                 w.filter();
+                if w.views.mode() == Mode::Filmstrip && !w.view.is_empty() {
+                    w.selected.select(0, Modifiers::NONE);
+                }
             }
             ctx.request_repaint();
+        }
+        if w.scan.is_none() && w.pairs.enabled != self.desk.pairs_enabled() {
+            w.pairs.rebuild(&w.files, self.desk.pairs_enabled());
+            w.reorder();
         }
         let render = |ui: &mut Ui| {
             if w.read.is_some() {
@@ -643,7 +810,10 @@ impl Browser {
                         !blocked && !same && count > 0,
                         egui::Button::new(format!("Copy {count} here…")),
                     )
-                    .on_hover_text(format!("Review copies from {}", self.nav.folder.display()))
+                    .on_hover_text(format!(
+                        "Review copies from {}. Collapsed RAW + JPEG pairs include both files.",
+                        self.nav.folder.display()
+                    ))
                     .clicked()
                 {
                     w.request = Some(Action::CopyFromMain);
@@ -657,7 +827,10 @@ impl Browser {
                             && !self.nav.folder.as_os_str().is_empty(),
                         egui::Button::new(format!("Copy {selected} to Browse…")),
                     )
-                    .on_hover_text(format!("Review copies to {}", self.nav.folder.display()))
+                    .on_hover_text(format!(
+                        "Review copies to {}. Collapsed RAW + JPEG pairs include both files.",
+                        self.nav.folder.display()
+                    ))
                     .clicked()
                 {
                     w.request = Some(Action::CopyToMain);
@@ -686,153 +859,313 @@ impl Browser {
                     w.notice = "Drop a folder to browse or photos to review copying.".into()
                 }
             }
-            w.top(ctx, ui, &mut self.extra.second);
+            let max_header = (ui.available_height() * 0.48).max(64.);
+            egui::ScrollArea::vertical()
+                .id_salt("content2-header")
+                .max_height(max_header)
+                .show(ui, |ui| {
+                    w.top(ctx, ui, &mut self.extra.second);
+                });
+            if !self.extra.second {
+                return;
+            }
+            let mode = w.views.mode();
+            let film = mode == Mode::Filmstrip;
+            if !film {
+                w.film_preview = None;
+            }
+
             if let Some(i) = w.selected.cursor {
-                let p = &w.files[w.view[i]];
+                let id = w.view[i];
+                let path = &w.files[id];
+                let pair = w.pairs.cover(id).map(|j| w.files[j].as_path());
+                let excluded = self
+                    .desk
+                    .maintenance
+                    .excluded
+                    .iter()
+                    .any(|dir| path.starts_with(dir));
                 if ui
                     .button(if w.preview.is_some() {
-                        "Back to grid · Space"
+                        "Back to view · Space"
                     } else {
                         "Preview · Space"
                     })
                     .clicked()
                     && w.preview.take().is_none()
                 {
-                    w.preview = Some(Box::default());
+                    w.preview = w.film_preview.take().or_else(|| Some(Box::default()));
                 }
                 if let Some(peek) = w.preview.as_mut() {
+                    w.film_preview = None;
                     w.columns = 1;
-                    peek.show(
-                        ui,
-                        p,
-                        &self.store,
-                        self.desk
-                            .maintenance
-                            .excluded
-                            .iter()
-                            .any(|dir| p.starts_with(dir)),
-                    );
+                    peek.show(ui, path, pair, &self.store, excluded);
                     return;
+                }
+                if film {
+                    let space = ui.available_size();
+                    let strip = w.edge.min(space.y * 0.42).max(48.);
+                    let height = (space.y - strip - 26.).max(1.);
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(space.x, height), egui::Sense::hover());
+                    let mut canvas = ui.new_child(egui::UiBuilder::new().max_rect(r));
+                    canvas.set_clip_rect(ui.clip_rect().intersect(r));
+                    w.film_preview.get_or_insert_with(Box::default).show(
+                        &mut canvas,
+                        path,
+                        pair,
+                        &self.store,
+                        excluded,
+                    );
                 }
             } else {
                 w.preview = None;
+                w.film_preview = None;
             }
-            let cols = (ui.available_width() / (w.edge + 10.)).floor().max(1.) as usize;
+            let details = mode == Mode::Details;
+            let edge = if film {
+                w.edge.min((ui.available_height() - 18.).max(42.))
+            } else {
+                w.edge
+            };
+            let size = if details {
+                egui::vec2(ui.available_width().max(1.), (edge * 0.65).clamp(62., 118.))
+            } else {
+                egui::Vec2::splat(edge)
+            };
+            let step = size + ui.spacing().item_spacing;
+            let cols = if details || film {
+                1
+            } else {
+                (ui.available_width() / step.x).floor().max(1.) as usize
+            };
             w.columns = cols;
-            let mut scroll = egui::ScrollArea::vertical().id_salt("content2");
+            let n = w.view.len();
+            let mut scroll = if film {
+                egui::ScrollArea::horizontal()
+            } else {
+                egui::ScrollArea::vertical()
+            };
+            scroll = scroll
+                .id_salt(("content2", mode as u8))
+                .auto_shrink([false, false]);
             if w.reveal {
                 let row = w.selected.cursor.unwrap_or(0) / cols;
-                scroll = scroll.vertical_scroll_offset(
-                    (row as f32 * (w.edge + ui.spacing().item_spacing.y)
-                        - ui.available_height() / 3.)
-                        .max(0.),
-                );
+                scroll = if film {
+                    scroll.horizontal_scroll_offset(
+                        (row as f32 * step.x - ui.available_width() / 3.).max(0.),
+                    )
+                } else {
+                    scroll.vertical_scroll_offset(
+                        (row as f32 * step.y - ui.available_height() / 3.).max(0.),
+                    )
+                };
                 w.reveal = false;
             }
-            scroll.show_rows(ui, w.edge, w.view.len().div_ceil(cols), |ui, range| {
-                for row in range {
-                    ui.horizontal(|ui| {
-                        for i in row * cols..((row + 1) * cols).min(w.view.len()) {
-                            let p = &w.files[w.view[i]];
-                            let (r, b) = ui.allocate_exact_size(
-                                egui::vec2(w.edge, w.edge),
-                                egui::Sense::click(),
-                            );
-                            let paint = ui.painter_at(r);
-                            if w.selected.chosen.contains(&i) {
-                                paint.rect_filled(
-                                    r,
-                                    2.,
-                                    crate::theme::panel().lerp_to_gamma(accent(), 0.21),
-                                );
-                                let width = if w.selected.cursor == Some(i) { 2. } else { 1. };
-                                paint.rect_stroke(
-                                    r,
-                                    2.,
-                                    (width, accent()),
-                                    egui::StrokeKind::Inside,
-                                );
-                            } else if b.hovered() {
-                                paint.rect_filled(r, 2., crate::theme::raised());
-                            }
-                            if let Some(Ok(t)) = self.nav.tiles.get(p) {
-                                let sz = t.size_vec2();
-                                let sz =
-                                    sz * ((r.width() - 6.) / sz.x).min((r.height() - 22.) / sz.y);
-                                paint.image(
-                                    t.id(),
-                                    egui::Rect::from_center_size(
-                                        r.center() - egui::vec2(0., 9.),
-                                        sz,
-                                    ),
-                                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
-                                    C::WHITE,
-                                );
-                            } else if (detached || !self.pending) && !self.nav.tiles.busy() {
-                                self.nav.tiles.request(
-                                    ctx,
-                                    p.clone(),
-                                    if self.store.enabled
-                                        && !self
-                                            .desk
-                                            .maintenance
-                                            .excluded
-                                            .iter()
-                                            .any(|dir| p.starts_with(dir))
-                                    {
-                                        self.store.disk.clone()
-                                    } else {
-                                        None
-                                    },
-                                );
-                            }
-                            self.org.badge(p, &paint, r);
-                            paint.text(
-                                r.center_bottom() - egui::vec2(0., 3.),
-                                egui::Align2::CENTER_BOTTOM,
-                                name(p),
-                                egui::FontId::proportional(11.),
-                                fg(),
-                            );
-                            if b.clicked() {
-                                w.selected.select(i, ui.input(|s| s.modifiers));
-                            }
-                            if b.double_clicked() {
-                                w.selected.select(i, Modifiers::NONE);
-                                if detached {
-                                    w.preview = Some(Box::default())
+            let mut toggle = None;
+            let mut draw = |ui: &mut Ui, i: usize| {
+                let id = w.view[i];
+                let path = &w.files[id];
+                let pair = w.pairs.cover(id).map(|j| w.files[j].as_path());
+                let face = match w.pairs.pair(id) {
+                    Some((raw, _)) if w.pairs.expanded.contains(&raw) => {
+                        browser_ui::StackFace::pair(Some(usize::from(id != raw)))
+                    }
+                    _ if pair.is_some() => browser_ui::StackFace::pair(None),
+                    _ => Default::default(),
+                };
+                let (r, b) = ui.allocate_exact_size(size, egui::Sense::click());
+                let paint = ui.painter_at(r);
+                if w.selected.chosen.contains(&i) {
+                    paint.rect_filled(r, 2., crate::theme::panel().lerp_to_gamma(accent(), 0.21));
+                    paint.rect_stroke(
+                        r,
+                        2.,
+                        (if w.selected.cursor == Some(i) { 2. } else { 1. }, accent()),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if b.hovered() {
+                    paint.rect_filled(r, 2., crate::theme::raised());
+                }
+                let mut photo = r.shrink(3.);
+                if details {
+                    photo.max.x = photo.right().min(photo.left() + size.y * 1.35);
+                } else if w.views.names() {
+                    photo.max.y -= 16.;
+                }
+                let can_load = (detached || !self.pending) && !self.nav.tiles.busy();
+                match self.nav.tiles.get_for(path, pair) {
+                    Some(Ok(t)) => {
+                        let frame = face.frame(&paint, photo, Some(t.size_vec2()));
+                        paint.image(
+                            t.id(),
+                            frame,
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                            C::WHITE,
+                        );
+                    }
+                    Some(Err(_)) => {
+                        paint.text(
+                            photo.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "!",
+                            egui::FontId::proportional(17.),
+                            fg(),
+                        );
+                    }
+                    None if can_load => {
+                        let cache = if self.store.enabled
+                            && !self
+                                .desk
+                                .maintenance
+                                .excluded
+                                .iter()
+                                .any(|dir| path.starts_with(dir))
+                        {
+                            self.store.disk.clone()
+                        } else {
+                            None
+                        };
+                        self.nav.tiles.request_for(
+                            ctx,
+                            path.clone(),
+                            cache,
+                            pair.map(Path::to_owned),
+                        );
+                    }
+                    _ => {}
+                }
+                if w.views.badges() {
+                    self.org.badge(path, &paint, photo);
+                }
+                if details {
+                    let x = photo.right() + 10.;
+                    let area = egui::Rect::from_min_max(egui::pos2(x, r.top()), r.max);
+                    let text = paint.with_clip_rect(area);
+                    let ext = decode::extension(path).to_ascii_uppercase();
+                    let kind = if pair.is_some() {
+                        format!("{ext} + JPEG")
+                    } else {
+                        ext
+                    };
+                    let state = if self.store.edits.contains(path) {
+                        "    Edited"
+                    } else {
+                        ""
+                    };
+                    let y = r.center().y;
+                    if w.views.names() {
+                        text.text(
+                            egui::pos2(x, y - 11.),
+                            egui::Align2::LEFT_CENTER,
+                            name(path),
+                            egui::FontId::proportional(13.),
+                            fg(),
+                        );
+                    }
+                    text.text(
+                        egui::pos2(x, y + 9.),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{kind}{state}"),
+                        egui::FontId::proportional(11.),
+                        crate::theme::muted(),
+                    );
+                } else if w.views.names() {
+                    paint.text(
+                        r.center_bottom() - egui::vec2(0., 2.),
+                        egui::Align2::CENTER_BOTTOM,
+                        name(path),
+                        egui::FontId::proportional(11.),
+                        fg(),
+                    );
+                }
+                if face.badge(&paint, photo, &b) {
+                    toggle = Some((id, pair.is_some()));
+                } else if b.clicked() {
+                    w.selected.select(i, ui.input(|s| s.modifiers));
+                }
+                if b.double_clicked() && toggle.is_none() {
+                    w.selected.select(i, Modifiers::NONE);
+                    if detached {
+                        w.preview = w.film_preview.take().or_else(|| Some(Box::default()))
+                    } else {
+                        w.request = Some(Action::Open);
+                    }
+                }
+                if b.secondary_clicked() && !w.selected.chosen.contains(&i) {
+                    w.selected.select(i, Modifiers::NONE);
+                }
+                let paired = pair.is_some();
+                b.on_hover_ui_at_pointer(|ui| {
+                    ui.label(path.display().to_string());
+                })
+                .context_menu(|ui| {
+                    if let Some((raw, _)) = w.pairs.pair(id) {
+                        let open = w.pairs.expanded.contains(&raw);
+                        if (open || paired)
+                            && ui
+                                .button(if open {
+                                    "Collapse RAW + JPEG"
                                 } else {
-                                    w.request = Some(Action::Open);
-                                }
-                            }
-                            if b.secondary_clicked() && !w.selected.chosen.contains(&i) {
-                                w.selected.select(i, Modifiers::NONE);
-                            }
-                            b.context_menu(|ui| {
-                                for (label, a) in [
-                                    ("Open in main Browse", Action::Open),
-                                    ("File Info…", Action::Info),
-                                    ("Organize files…", Action::Organize),
-                                    ("Export…", Action::Export),
-                                ] {
-                                    if ui.button(label).clicked() {
-                                        w.request = Some(a);
-                                        ui.close_menu();
-                                    }
-                                }
-                                ui.separator();
-                                w.actions(ui);
-                            });
+                                    "Expand RAW + JPEG"
+                                })
+                                .clicked()
+                        {
+                            toggle = Some((id, !open));
+                            ui.close_menu();
+                        }
+                    }
+                    for (label, a) in [
+                        ("Open in main Browse", Action::Open),
+                        ("File Info…", Action::Info),
+                        ("Organize files…", Action::Organize),
+                        ("Export…", Action::Export),
+                    ] {
+                        if ui.button(label).clicked() {
+                            w.request = Some(a);
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    w.actions(ui);
+                });
+            };
+            if film {
+                scroll.show_viewport(ui, |ui, viewport| {
+                    ui.set_min_width((step.x * n as f32 - ui.spacing().item_spacing.x).max(0.));
+                    let start = (viewport.left() / step.x).floor().max(0.) as usize;
+                    let end = ((viewport.right() / step.x).ceil() as usize).min(n);
+                    ui.horizontal(|ui| {
+                        ui.add_space(step.x * start as f32);
+                        for i in start..end {
+                            draw(ui, i);
                         }
                     });
-                }
-            });
+                });
+            } else {
+                scroll.show_rows(ui, size.y, n.div_ceil(cols), |ui, range| {
+                    for row in range {
+                        ui.horizontal(|ui| {
+                            for i in row * cols..((row + 1) * cols).min(n) {
+                                draw(ui, i);
+                            }
+                        });
+                    }
+                });
+            }
+            if let Some((id, open)) = toggle {
+                w.set_expanded(id, open);
+                ctx.request_repaint();
+            }
         };
         let panel = if detached {
             egui::CentralPanel::default().show(ctx, render)
         } else {
+            let available = ctx.available_rect().width();
+            let max = (available - 350.).max(available * 0.45).max(1.);
             egui::SidePanel::right("second content")
-                .default_width(345.)
+                .width_range(275_f32.min(max)..=max)
+                .default_width(345_f32.min(max))
                 .resizable(true)
                 .show(ctx, render)
         };
@@ -899,9 +1232,19 @@ impl Browser {
             };
             w.refresh = true;
             let files = match action {
-                Action::CopyFromMain => self.selection(),
+                Action::CopyFromMain => {
+                    let mut files = self.selection();
+                    if !self.store.pairs.is_empty() {
+                        let companions: Vec<_> = files
+                            .iter()
+                            .filter_map(|path| self.store.pairs.get(path).cloned())
+                            .collect();
+                        files.extend(companions);
+                    }
+                    files
+                }
                 Action::Dropped(files) => files,
-                _ => w.paths(),
+                _ => w.copy_paths(),
             };
             if let Some(root) = files.first().and_then(|f| f.parent()).map(Path::to_owned) {
                 self.files.open_copy(files, root, destination);
@@ -960,6 +1303,78 @@ impl Browser {
     }
 }
 impl Browser {
+    // tools/pane_pairs.py provides copies of the public Nikon fixture and
+    // a separate profile. No actions in this check write to a photograph.
+    pub(crate) fn pair_window_smoke(&mut self, ctx: &egui::Context) -> bool {
+        assert!(std::env::var_os("GRAINSTRIDE_DATA_HOME").is_some());
+        assert!(
+            self.nav.last_selection.elapsed().as_secs() < 80,
+            "Secondary preview timeout at step {}",
+            self.review_frames
+        );
+        self.extra.second = true;
+        self.extra.browse_detached = true;
+        ctx.request_repaint_of(egui::ViewportId::from_hash_of("fastbridge-browse-2"));
+        let w = &mut self.extra.pane;
+        if w.scan.is_some() || w.files.is_empty() {
+            return false;
+        }
+        assert_eq!(self.paths.len(), 5);
+        assert_eq!(self.store.pairs.len(), 3);
+        assert_eq!(w.views.mode(), Mode::Filmstrip);
+        assert_eq!(w.view.len(), if self.review_frames == 1 { 6 } else { 5 });
+        let Some(peek) = w.film_preview.as_ref() else {
+            return false;
+        };
+        let path = &w.files[w.view[w.selected.cursor.unwrap()]];
+        if peek.path.as_ref() != Some(path) {
+            return false;
+        }
+        let Some(shown) = peek.shown.as_ref() else {
+            return false;
+        };
+        let image = shown.as_ref().unwrap();
+        assert!(self.store.pairs.contains_key(path));
+        let cover = image.dims.starts_with("JPEG preview");
+        let edited = image.detail.starts_with("ADJUSTED");
+        match self.review_frames {
+            0 => {
+                assert_eq!(name(path), "a.NEF");
+                assert!(cover && !edited);
+                assert_eq!(image.img.dimensions(), (64, 24));
+                assert_eq!(w.copy_paths().len(), 2);
+                w.key(Key::ArrowRight, Modifiers::COMMAND);
+            }
+            1 => {
+                assert_eq!(name(path), "a.NEF");
+                assert!(!cover && !edited && image.img.width() > 64);
+                w.key(Key::ArrowLeft, Modifiers::COMMAND);
+            }
+            2 => {
+                assert_eq!(name(path), "a.NEF");
+                assert!(cover);
+                w.key(Key::ArrowRight, Modifiers::NONE);
+            }
+            3 => {
+                assert_eq!(name(path), "b.NEF");
+                assert!(edited && !cover);
+                w.key(Key::ArrowRight, Modifiers::NONE);
+            }
+            _ => {
+                assert_eq!(name(path), "c.NEF");
+                assert!(!cover && !edited && image.img.width() > 64);
+                bench::sample("second-pairs", 0.);
+                println!("BROWSE2_OK jpeg raw jpeg adjusted fallback");
+                self.extra.browse_detached = false;
+                self.extra.second = false;
+                self.extra.pane = Default::default();
+                return true;
+            }
+        }
+        self.review_frames += 1;
+        false
+    }
+
     pub(crate) fn pane_smoke(&mut self) -> bool {
         assert!(
             self.nav.last_selection.elapsed().as_secs() < 40,
@@ -1028,6 +1443,47 @@ mod tests {
         assert_eq!(p.paths(), [PathBuf::from("c.nef"), PathBuf::from("a.nef")]);
         p.key(Key::Escape, Modifiers::NONE);
         assert!(p.paths().is_empty());
+    }
+    #[test]
+    fn independent_pairs_keep_raw_identity_and_explicit_copy_members() {
+        let mut pane = Pane {
+            files: ["a.JPG", "a.NEF", "b.png", "c.jpg", "c.nef"]
+                .map(PathBuf::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        pane.pairs.rebuild(&pane.files, true);
+        pane.filter();
+        assert_eq!(pane.view, [1, 2, 4]);
+        pane.key(Key::Home, Modifiers::NONE);
+        assert_eq!(pane.paths(), [PathBuf::from("a.NEF")]);
+        assert_eq!(
+            pane.copy_paths(),
+            [PathBuf::from("a.NEF"), PathBuf::from("a.JPG")]
+        );
+        pane.key(Key::ArrowRight, Modifiers::COMMAND);
+        assert_eq!(pane.view, [1, 0, 2, 4]);
+        assert!(pane.pairs.cover(1).is_none());
+        pane.key(Key::ArrowRight, Modifiers::NONE);
+        pane.reverse = true;
+        pane.reorder();
+        assert_eq!(pane.view, [4, 2, 1, 0]);
+        assert_eq!(pane.copy_paths(), [PathBuf::from("a.JPG")]);
+        pane.key(Key::ArrowLeft, Modifiers::COMMAND);
+        assert_eq!(pane.paths(), [PathBuf::from("a.NEF")]);
+        assert_eq!(pane.pairs.cover(1), Some(0));
+        pane.search = ".jpg".into();
+        pane.filter();
+        assert_eq!(pane.view, [3, 0]);
+        pane.search.clear();
+        pane.pairs.rebuild(&pane.files, false);
+        pane.filter();
+        assert_eq!(pane.view.len(), 5);
+        pane.files[0] = "a-other.JPG".into();
+        pane.files.sort();
+        pane.pairs.rebuild(&pane.files, true);
+        pane.filter();
+        assert_eq!(pane.view.len(), 4);
     }
     #[test]
     fn quick_edits_only_override_requested_catalog_fields() {

@@ -7,6 +7,35 @@ use serde::{Deserialize, Serialize};
 const SLOTS: [&str; 4] = ["Upper left", "Lower left", "Upper right", "Lower right"];
 const DIV: f32 = 6.;
 
+// Keep both photo grids usable without changing the saved dock widths.
+// On a laptop retain folder navigation first. The inspector returns on resize
+// or as soon as the second grid is detached or closed.
+fn paired_dock_limit(width: f32, side: usize, focus: bool) -> Option<f32> {
+    let spare = width - 640.;
+    if spare >= 440. && !focus {
+        Some(spare / 2.)
+    } else if spare >= 200. && side == usize::from(focus) {
+        Some(spare)
+    } else {
+        None
+    }
+}
+
+#[test]
+fn two_grids_reserve_space_before_inspector_and_folders() {
+    for width in [760., 960., 1080., 1280., 1920.] {
+        for focus in [false, true] {
+            let sides: f32 = (0..2)
+                .filter_map(|s| paired_dock_limit(width, s, focus))
+                .sum();
+            assert!(width - sides >= 640.);
+        }
+    }
+    assert_eq!(paired_dock_limit(960., 0, false), Some(320.));
+    assert_eq!(paired_dock_limit(960., 1, false), None);
+    assert_eq!(paired_dock_limit(960., 1, true), Some(320.));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub(crate) enum Panel {
     Favorites,
@@ -323,7 +352,13 @@ impl Browser {
             if !top && !bottom && !dragging {
                 continue;
             }
-            let max = (width * if self.nav.focus { 0.52 } else { 0.38 }).clamp(170., 610.);
+            let mut max = (width * if self.nav.focus { 0.52 } else { 0.38 }).clamp(170., 610.);
+            if self.extra.second && !self.extra.browse_detached {
+                let Some(limit) = paired_dock_limit(width, side, self.nav.focus) else {
+                    continue;
+                };
+                max = max.min(limit);
+            }
             let size = self.dock.widths[side].clamp(170., max);
             let side_panel = if side == 0 {
                 egui::SidePanel::left("dock-left")

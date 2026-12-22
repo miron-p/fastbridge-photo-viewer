@@ -537,6 +537,7 @@ impl Edits {
 impl Browser {
     // A single edit must not deserialize the entire catalog on the UI thread.
     pub fn update_saved(&mut self, changed: &[PathBuf]) {
+        self.extra.release_content_preview();
         let updates = (|| -> Result<Vec<_>> {
             let db = desk::db()?;
             changed
@@ -563,6 +564,7 @@ impl Browser {
         self.nav.tiles.edits = self.store.edits.clone();
     }
     pub fn refresh_edits(&mut self) {
+        self.extra.release_content_preview();
         match Edits::new() {
             Ok(index) => {
                 self.store.edits = index.clone();

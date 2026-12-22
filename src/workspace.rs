@@ -23,6 +23,14 @@ impl Browser {
     /// Called from the root update, including when another workspace owns the canvas.
     pub(crate) fn detached_browse(&mut self, ctx: &egui::Context) {
         if !self.extra.browse_detached {
+            if !self.extra.second
+                || self.desk.hidden
+                || self.fullscreen
+                || self.editor.is_some()
+                || !self.studio.browse_active()
+            {
+                self.extra.release_content_preview();
+            }
             return;
         }
         self.extra.second = true;
@@ -39,7 +47,12 @@ impl Browser {
                 if ctx.input(|i| i.viewport().close_requested()) {
                     self.extra.browse_detached = false;
                     self.extra.second = false;
+                    self.extra.pane = Default::default();
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    return;
+                }
+                if ctx.input(|i| i.viewport().minimized == Some(true)) {
+                    self.extra.release_content_preview();
                     return;
                 }
                 if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F11)) {

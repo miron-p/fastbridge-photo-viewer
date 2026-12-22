@@ -283,10 +283,14 @@ impl Browser {
             }),
         };
         app.init_desk();
+        // An explicit folder can enumerate while the edit index loads.
+        // Pages are first consumed after the index is installed.
+        let restore = std::env::args_os().len() == 1;
+        if !restore && !dir.as_os_str().is_empty() {
+            app.open(dir.clone());
+        }
         app.refresh_edits();
-        if (std::env::args_os().len() != 1 || !app.try_restore_tabs())
-            && !dir.as_os_str().is_empty()
-        {
+        if restore && !app.try_restore_tabs() && !dir.as_os_str().is_empty() {
             app.open(dir);
         }
         app

@@ -14,7 +14,8 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [ ] Verify desktop handoff from Develop through Workflow and Deliver with virtual copies, mixed aspect ratios, local edits, interrupted writes and a disconnected destination. Add stable version identity across rename, web change previews, local proof branches and opt-in post-import dry runs.
 - [x] Add reversible layout diagrams to all four custom-view dialogs. Test action visibility and cancellation in simulated 760 × 460 windows including detached Develop. Offer named Compare and Review options.
 - [x] Check opt-in filter and zoom recall with a preconfigured local view, a native restart and a changed folder. Exercise private criteria exclusion from shared views. Repeat on actual touch and mixed-DPI displays before release.
-- [ ] Finish independent second Browse layouts, version-aware shared document state and linked edit review. Exercise display recovery on actual Windows and Linux X11 monitors, including unplugging. Leave Wayland placement to the compositor.
+- [x] Give docked and detached Browse 2 independent named layouts, defaults and pair expansion. Share a bounded thumbnail cache with distinct entries for paired covers and individual RAWs.
+- [ ] Finish version-aware shared document state and linked edit review. Exercise display recovery on actual Windows and Linux X11 monitors, including unplugging. Leave Wayland placement to the compositor.
 - [ ] Improve mask tree access and overlay reuse, then measure gesture latency, selection quality, colour accuracy, export consistency and inactive resource use.
 - [ ] Run the complete release evidence matrix below. Keep browsing performance first, track the 400 MB soft target and avoid adding any AI or background image analysis.
 

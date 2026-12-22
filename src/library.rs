@@ -17,8 +17,11 @@ pub struct Page {
     pub message: Option<String>,
     pub target: Option<PathBuf>,
 }
+// Let one full UI frame's worth of pages arrive before the first poll.
+// Otherwise the last page races the UI and can cost a full extra frame.
+pub const SCAN_PAGES_PER_FRAME: usize = 4;
 pub fn scan(path: PathBuf, ctx: egui::Context, recursive: bool) -> Receiver<Page> {
-    let (tx, rx) = mpsc::sync_channel(3);
+    let (tx, rx) = mpsc::sync_channel(SCAN_PAGES_PER_FRAME);
     std::thread::spawn(move || {
         let send = |page| {
             let ok = tx.send(page).is_ok();
@@ -143,12 +146,51 @@ struct Entry {
     seen: u64,
     cost: usize,
 }
-type Delivery = (PathBuf, Result<egui::ColorImage, String>);
+// Cache identity includes the requested preview source, including when a
+// missing or corrupt JPEG forces a RAW fallback. Borrow both paths for hot
+// lookups instead of cloning PathBufs for every visible tile on every frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TileKey(PathBuf, Option<PathBuf>);
+trait Identity {
+    fn paths(&self) -> (&Path, Option<&Path>);
+}
+impl Identity for TileKey {
+    fn paths(&self) -> (&Path, Option<&Path>) {
+        (&self.0, self.1.as_deref())
+    }
+}
+impl Identity for (&Path, Option<&Path>) {
+    fn paths(&self) -> (&Path, Option<&Path>) {
+        *self
+    }
+}
+impl std::hash::Hash for TileKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.paths(), state);
+    }
+}
+impl std::hash::Hash for dyn Identity + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.paths(), state);
+    }
+}
+impl PartialEq for dyn Identity + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.paths() == other.paths()
+    }
+}
+impl Eq for dyn Identity + '_ {}
+impl<'a> std::borrow::Borrow<dyn Identity + 'a> for TileKey {
+    fn borrow(&self) -> &(dyn Identity + 'a) {
+        self
+    }
+}
+type Delivery = (TileKey, Result<egui::ColorImage, String>);
 #[derive(Default)]
 pub struct Thumbs {
     pub pairs: crate::speed::Pairs,
     pub edits: crate::develop::Edits,
-    entries: HashMap<PathBuf, Entry>,
+    entries: HashMap<TileKey, Entry>,
     used: usize,
     tick: u64,
     busy: Option<Receiver<Delivery>>,
@@ -166,11 +208,24 @@ impl Thumbs {
         self.discard = self.busy.is_some();
     }
     pub fn invalidate(&mut self, paths: &[PathBuf]) {
-        for p in paths {
-            if let Some(e) = self.entries.remove(p) {
-                self.used -= e.cost;
+        // The small cache bounds this scan, even on a large batch edit.
+        let mut changed: std::collections::HashSet<&Path> =
+            paths.iter().map(PathBuf::as_path).collect();
+        let paired: Vec<_> = self
+            .entries
+            .keys()
+            .filter(|key| key.1.as_deref().is_some_and(|p| changed.contains(p)))
+            .map(|key| key.0.clone())
+            .collect();
+        changed.extend(paired.iter().map(PathBuf::as_path));
+        self.entries.retain(|key, entry| {
+            if changed.contains(key.0.as_path()) {
+                self.used -= entry.cost;
+                false
+            } else {
+                true
             }
-        }
+        });
         self.discard = self.busy.is_some();
     }
     pub fn len(&self) -> usize {
@@ -180,9 +235,25 @@ impl Thumbs {
         self.busy.is_some()
     }
     pub fn get(&mut self, path: &Path) -> Option<&Tile> {
-        self.tick += 1;
-        let entry = self.entries.get_mut(path)?;
-        entry.seen = self.tick;
+        let pair = if self.pairs.is_empty() {
+            None
+        } else {
+            self.pairs.get(path).map(PathBuf::as_path)
+        };
+        Self::lookup(&mut self.entries, &mut self.tick, path, pair)
+    }
+    pub fn get_for(&mut self, path: &Path, pair: Option<&Path>) -> Option<&Tile> {
+        Self::lookup(&mut self.entries, &mut self.tick, path, pair)
+    }
+    fn lookup<'a>(
+        entries: &'a mut HashMap<TileKey, Entry>,
+        tick: &mut u64,
+        path: &Path,
+        pair: Option<&Path>,
+    ) -> Option<&'a Tile> {
+        let entry = entries.get_mut(&(path, pair) as &dyn Identity)?;
+        *tick += 1;
+        entry.seen = *tick;
         Some(&entry.tile)
     }
     pub fn put(
@@ -191,8 +262,19 @@ impl Thumbs {
         path: PathBuf,
         img: Result<egui::ColorImage, String>,
     ) {
+        let pair = self.pairs.get(&path).cloned();
+        self.insert(ctx, TileKey(path, pair), img)
+    }
+    fn insert(&mut self, ctx: &egui::Context, key: TileKey, img: Result<egui::ColorImage, String>) {
+        let img = img.and_then(|tile| {
+            if tile.pixels.len() > LIMIT / 4 {
+                Err("Thumbnail exceeds cache budget".into())
+            } else {
+                Ok(tile)
+            }
+        });
         let cost = img.as_ref().map_or(0, |i| i.pixels.len() * 4);
-        if let Some(old) = self.entries.remove(&path) {
+        if let Some(old) = self.entries.remove(&key) {
             self.used -= old.cost;
         }
         while self.used + cost > LIMIT || self.entries.len() >= 512 {
@@ -209,7 +291,7 @@ impl Thumbs {
         self.used += cost;
         self.tick += 1;
         self.entries.insert(
-            path,
+            key,
             Entry {
                 tile: img.map(|i| {
                     ctx.load_texture(
@@ -229,7 +311,7 @@ impl Thumbs {
                 Ok((p, img)) => {
                     self.busy = None;
                     if !self.discard && !self.entries.contains_key(&p) {
-                        self.put(ctx, p, img);
+                        self.insert(ctx, p, img);
                     }
                     self.discard = false;
                 }
@@ -244,7 +326,21 @@ impl Thumbs {
         path: PathBuf,
         cache: Option<crate::disk::Cache>,
     ) {
-        if self.busy.is_some() || self.entries.contains_key(&path) {
+        if self.busy.is_some() {
+            return;
+        }
+        let pair = self.pairs.get(&path).cloned();
+        self.request_for(ctx, path, cache, pair);
+    }
+    pub fn request_for(
+        &mut self,
+        ctx: &egui::Context,
+        path: PathBuf,
+        cache: Option<crate::disk::Cache>,
+        pair: Option<PathBuf>,
+    ) {
+        let key = TileKey(path, pair);
+        if self.busy.is_some() || self.entries.contains_key(&key) {
             return;
         }
         let ctx = ctx.clone();
@@ -252,7 +348,6 @@ impl Thumbs {
         self.discard = false;
         self.busy = Some(rx);
         let edits = self.edits.clone();
-        let pair = self.pairs.get(&path).cloned();
         std::thread::spawn(move || {
             let load = |path: &Path| {
                 let edit = edits.get(&path);
@@ -285,14 +380,14 @@ impl Thumbs {
                 }
                 img.as_ref().map(tile).map_err(Clone::clone)
             };
-            let img = if let Some(jpeg) = pair
-                && edits.get(&path).is_none()
+            let img = if let Some(jpeg) = &key.1
+                && edits.get(&key.0).is_none()
             {
-                load(&jpeg).or_else(|_| load(&path))
+                load(jpeg).or_else(|_| load(&key.0))
             } else {
-                load(&path)
+                load(&key.0)
             };
-            let _ = tx.send((path, img));
+            let _ = tx.send((key, img));
             ctx.request_repaint();
         });
     }
@@ -329,11 +424,89 @@ mod tests {
         t.busy = Some(rx);
         t.clear();
         assert!(t.busy());
-        tx.send((PathBuf::from("stale.jpg"), Err("old".into())))
+        tx.send((TileKey(PathBuf::from("stale.jpg"), None), Err("old".into())))
             .unwrap();
         t.poll(&egui::Context::default());
         assert!(!t.busy());
         assert_eq!(t.len(), 0);
+    }
+    #[test]
+    fn pane_overrides_share_lru_without_overwriting_main_tiles() {
+        let ctx = egui::Context::default();
+        let mut t = Thumbs::default();
+        let raw = PathBuf::from("a.NEF");
+        let jpg = PathBuf::from("a.JPG");
+        t.pairs = std::sync::Arc::new([(raw.clone(), jpg.clone())].into());
+        t.put(&ctx, raw.clone(), Err("paired".into()));
+        t.insert(&ctx, TileKey(raw.clone(), None), Err("raw".into()));
+        assert!(t.get_for(&raw, Some(Path::new("other.JPG"))).is_none());
+        for i in 0..510 {
+            t.put(&ctx, i.to_string().into(), Err("x".into()));
+        }
+        assert_eq!(t.get(&raw).unwrap().as_ref().err().unwrap(), "paired");
+        t.put(&ctx, "extra".into(), Err("x".into()));
+        assert_eq!(t.len(), 512);
+        assert!(t.get_for(&raw, None).is_none());
+        assert_eq!(
+            t.get_for(&raw, Some(&jpg)).unwrap().as_ref().err().unwrap(),
+            "paired"
+        );
+    }
+
+    #[test]
+    fn pane_worker_preserves_requested_pair_and_falls_back_to_real_raw() {
+        let src = Path::new("samples/Nikon D40X.NEF");
+        if !src.exists() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("fastbridge-dual-thumbs-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let raw = dir.join("test.NEF");
+        std::fs::copy(src, &raw).unwrap();
+        let jpg = dir.join("test.JPG");
+        image::RgbImage::new(32, 8).save(&jpg).unwrap();
+        let ctx = egui::Context::default();
+        let mut t = Thumbs::default();
+        let wait = |t: &mut Thumbs| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while t.busy() {
+                assert!(Instant::now() < deadline);
+                t.poll(&ctx);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        t.request_for(&ctx, raw.clone(), None, Some(jpg.clone()));
+        t.request(&ctx, raw.clone(), None);
+        wait(&mut t);
+        assert_eq!(t.len(), 1);
+        assert!(t.get(&raw).is_none());
+        let pair_size = t
+            .get_for(&raw, Some(&jpg))
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .size();
+        assert_eq!(pair_size[0], pair_size[1] * 4);
+        t.request(&ctx, raw.clone(), None);
+        t.pairs = std::sync::Arc::new([(raw.clone(), jpg.clone())].into());
+        wait(&mut t);
+        assert_eq!(t.len(), 2);
+        let raw_size = t.get_for(&raw, None).unwrap().as_ref().unwrap().size();
+        assert_ne!(pair_size, raw_size);
+        assert_eq!(t.get(&raw).unwrap().as_ref().unwrap().size(), pair_size);
+        t.invalidate(std::slice::from_ref(&jpg));
+        assert_eq!((t.len(), t.used), (0, 0));
+        std::fs::remove_file(&jpg).unwrap();
+        t.request(&ctx, raw.clone(), None);
+        wait(&mut t);
+        assert_eq!(t.get(&raw).unwrap().as_ref().unwrap().size(), raw_size);
+        t.request_for(&ctx, raw.clone(), None, None);
+        t.invalidate(std::slice::from_ref(&raw));
+        wait(&mut t);
+        assert_eq!((t.len(), t.used), (0, 0));
+        std::fs::remove_file(raw).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn thumbnail_budget_evicts_old_entries() {

@@ -618,7 +618,8 @@ impl Browser {
             .as_ref()
             .is_some_and(|p| self.store.pairs.get(p) != pairs.get(p));
         if self.store.pairs != pairs {
-            self.nav.tiles.clear();
+            // The thumbnail LRU distinguishes paired and individual sources.
+            // Expanding a stack does not invalidate either pane's other tiles.
             self.review.clear_tiles();
             self.nav.tiles.pairs = pairs.clone();
             self.store.pairs = pairs;

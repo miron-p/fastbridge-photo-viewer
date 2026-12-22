@@ -447,7 +447,7 @@ impl Browser {
         self.info = "Scanning folder…".into();
     }
     pub fn receive_pages(&mut self) {
-        for _ in 0..4 {
+        for _ in 0..library::SCAN_PAGES_PER_FRAME {
             let Some(rx) = &self.nav.scan else { break };
             let page = match rx.try_recv() {
                 Ok(p) => p,
@@ -910,6 +910,15 @@ impl Browser {
                 if inline && !painting {
                     self.quick_toggle(ui);
                 }
+            }
+            if ui.available_width() < 220. {
+                self.order_menu(ui);
+                let next = if self.desk.details { "Grid" } else { "Details" };
+                if ui.button(next).clicked() {
+                    self.desk.details = !self.desk.details;
+                    self.nav.reveal = true;
+                }
+                return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.order_menu(ui);
@@ -1463,6 +1472,14 @@ pub(crate) struct StackFace {
     pair: bool,
 }
 impl StackFace {
+    pub(crate) fn pair(position: Option<usize>) -> Self {
+        Self {
+            count: 2,
+            position,
+            pair: true,
+        }
+    }
+
     pub fn new(d: &desk::Desk, p: &Path, paired: bool) -> Self {
         let Some(g) = d.groups.get(p) else {
             return Self::default();

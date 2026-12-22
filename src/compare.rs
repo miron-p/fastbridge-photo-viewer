@@ -637,6 +637,9 @@ impl Browser {
         if mode == "view-recall" {
             return self.view_recall_smoke(ctx);
         }
+        if mode == "second-pairs" {
+            return self.pair_window_smoke(ctx);
+        }
         if mode == "second" {
             return self.pane_smoke();
         }

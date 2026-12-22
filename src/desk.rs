@@ -483,6 +483,9 @@ impl Desk {
         self.expanded.clear();
         self.compare = Default::default();
     }
+    pub(crate) fn pairs_enabled(&self) -> bool {
+        self.pairs
+    }
     pub fn may_group(&self, paths: &[PathBuf]) -> bool {
         !self.manual.is_empty()
             || (self.pairs
@@ -510,32 +513,13 @@ impl Desk {
             return Default::default();
         }
         let mut hidden = HashSet::new();
-        let mut pairs = HashMap::new();
         let mut previews = HashMap::new();
         let manual: HashSet<_> = self.manual.iter().flatten().collect();
-        if self.pairs && paths.iter().any(|p| jpeg(p)) {
-            let mut stems = HashMap::<_, Vec<_>>::new();
-            for p in paths.iter() {
-                if decode::raw(p) || jpeg(p) {
-                    stems
-                        .entry((
-                            p.parent(),
-                            p.file_stem().unwrap_or_default().to_ascii_lowercase(),
-                        ))
-                        .or_default()
-                        .push(p);
-                }
-            }
-            for g in stems.values() {
-                if g.len() == 2 && jpeg(g[0]) != jpeg(g[1]) {
-                    let i = usize::from(jpeg(g[0]));
-                    let (raw, jpg) = (g[i], g[1 - i]);
-                    if !manual.contains(jpg) {
-                        pairs.insert(raw.clone(), jpg.clone());
-                    }
-                }
-            }
-        }
+        let pairs = if self.pairs_enabled() && paths.iter().any(|p| jpeg(p)) {
+            paired_files(paths.iter(), &manual)
+        } else {
+            HashMap::new()
+        };
         let mut add = |group: Vec<PathBuf>| {
             if group.len() < 2 {
                 return;
@@ -574,6 +558,47 @@ impl Desk {
         Arc::new(previews)
     }
 }
+/// Pair exactly one RAW and one JPEG per folder and ASCII-folded stem.
+/// A manual stack can own a RAW together with its JPEG. A JPEG already
+/// assigned manually must never be attached a second time. Count it before
+/// applying exclusions so a second JPEG cannot resolve an ambiguous group.
+pub(crate) fn paired_files<'a>(
+    paths: impl Iterator<Item = &'a PathBuf>,
+    excluded: &HashSet<&PathBuf>,
+) -> HashMap<PathBuf, PathBuf> {
+    // One fixed-size entry per stem avoids a separate Vec per photo.
+    #[derive(Default)]
+    struct Candidates<'a> {
+        raw: Option<&'a PathBuf>,
+        jpeg: Option<&'a PathBuf>,
+        ambiguous: bool,
+    }
+    let mut stems = HashMap::<_, Candidates<'a>>::new();
+    for path in paths {
+        let is_jpeg = jpeg(path);
+        if !is_jpeg && !decode::raw(path) {
+            continue;
+        }
+        let stem = path.file_stem().unwrap_or_default().to_ascii_lowercase();
+        let entry = stems.entry((path.parent(), stem)).or_default();
+        let slot = if is_jpeg {
+            &mut entry.jpeg
+        } else {
+            &mut entry.raw
+        };
+        if slot.replace(path).is_some() {
+            entry.ambiguous = true;
+        }
+    }
+    stems
+        .into_values()
+        .filter_map(|entry| {
+            let (raw, jpg) = (entry.raw?, entry.jpeg?);
+            (!entry.ambiguous && !excluded.contains(jpg)).then(|| (raw.clone(), jpg.clone()))
+        })
+        .collect()
+}
+
 pub fn jpeg(p: &Path) -> bool {
     p.extension()
         .and_then(|x| x.to_str())
@@ -2404,6 +2429,55 @@ mod tests {
         assert!(!d.may_group(&files));
         d.manual.push(files.to_vec());
         assert!(d.may_group(&files));
+    }
+    #[test]
+    fn pairs_respect_folder_stem_and_manual_ownership_in_any_order() {
+        let files = [
+            "one/Été à Brașov.01.JpEg",
+            "one/Été à BRAȘOV.01.NEF", // Different non-ASCII letter, no match.
+            "one/Été à BRAșOV.01.NEF",
+            "one/Été à Brașov.01.xmp",
+            "one/.trip.final.3.Cr3",
+            "one/.trip.final.3.JPG",
+            "two/.trip.final.3.JPG",
+            "two/other.NEF",
+            "three/other.jpg",
+        ]
+        .map(PathBuf::from);
+        let expected = HashMap::from([
+            (files[2].clone(), files[0].clone()),
+            (files[4].clone(), files[5].clone()),
+        ]);
+        assert_eq!(paired_files(files.iter(), &HashSet::new()), expected);
+        assert_eq!(paired_files(files.iter().rev(), &HashSet::new()), expected);
+        let manual = HashSet::from([&files[2], &files[5]]);
+        assert_eq!(
+            paired_files(files.iter(), &manual),
+            HashMap::from([(files[2].clone(), files[0].clone())])
+        );
+    }
+    #[test]
+    fn ambiguous_stems_stay_unpaired_even_when_a_jpeg_is_excluded() {
+        let files = [
+            "a.jpg", "a.ARW", "A.dng", "b.JPEG", "B.JPG", "b.orf", "c.nef", "c.ARW", "d.jpg",
+            "d.jpeg",
+        ]
+        .map(PathBuf::from);
+        for manual in [HashSet::new(), HashSet::from([&files[3]])] {
+            assert!(paired_files(files.iter(), &manual).is_empty());
+            assert!(paired_files(files.iter().rev(), &manual).is_empty());
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn pairing_preserves_distinct_non_utf8_stems() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let files = [b"a\xff.NEF", b"A\xff.jpg", b"a\xfe.jpg"]
+            .map(|bytes| PathBuf::from(OsStr::from_bytes(bytes)));
+        assert_eq!(
+            paired_files(files.iter(), &HashSet::new()),
+            HashMap::from([(files[0].clone(), files[1].clone())])
+        );
     }
     #[test]
     fn pair_scope_and_stack_cover() {
