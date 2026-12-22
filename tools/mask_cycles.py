@@ -89,6 +89,27 @@ def module_report(rows, count):
                   round(statistics.median(values[-10:]), 2), round(max(values), 2))
 
 
+def recovery_report(elapsed, visits):
+    """Report a sustained return to the soft Browse target without enforcing a cap."""
+    sizes = [int(row[3]) for row in visits]
+    if not sizes or len(sizes) != len(elapsed) or min(sizes) <= 0:
+        raise RuntimeError("Missing working set samples")
+    high = [size > 400_000_000 for size in sizes]
+    last = max((i for i, above in enumerate(high) if above), default=-1)
+    if last < 0:
+        print("Active Browse within 400 MB throughout")
+    elif last + 1 == len(sizes) or elapsed[-1] - elapsed[last + 1] < 1:
+        print("Active Browse recovery to 400 MB unconfirmed in this sequence")
+    else:
+        print("Active Browse at or below 400 MB through end from",
+              round(elapsed[last + 1], 2), "s")
+    for above, label in ((True, "above"), (False, "at or below")):
+        times = sorted(float(row[2]) for flag, row in zip(high, visits) if flag == above)
+        if times:
+            print("Preview", label, "400 MB, visits / median / p95 ms", len(times),
+                  round(statistics.median(times), 2), times[math.ceil(0.95 * len(times)) - 1])
+
+
 def follow_report(rows, photos):
     steps = [r for r in rows if r[0] == "FOLLOW"]
     visits = [r for r in rows if r[:2] == ["METRIC", "follow"]]
@@ -112,6 +133,7 @@ def follow_report(rows, photos):
             i = next(i for i, t in enumerate(elapsed) if t >= second)
             print("Active Browse", round(elapsed[i], 2), "s, working set MB", round(int(visits[i][3]) / 1e6, 2))
         print("Active Browse sampled max MB", round(max(int(r[3]) for r in visits) / 1e6, 2))
+        recovery_report(elapsed, visits)
 
 
 def run(binary, grouped, count, undo, modules=False, raw=False, verify_gpu=False,

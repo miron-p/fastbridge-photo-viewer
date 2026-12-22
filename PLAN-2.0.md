@@ -2,6 +2,12 @@
 
 The starting point is the 1.9.1 laptop and close-button patch over 11a3e6a. Keep [the existing roadmap](ROADMAP-2.0.md) for smart tools and its release tests. This plan adds the four workspaces and multi-screen design. Checkpoints below describe work to verify, not shipped capabilities.
 
+## Performance priorities
+
+Speed comes first. Aim for about 400 MB in ordinary single-window Browse. During multi-window editing, batch processing and export, allow higher working sets when they measurably improve responsiveness or throughput. Treat multi-window memory figures as observations to investigate, never as caps. Avoid paging, unbounded queues and repeated decoding.
+
+For each tradeoff, record median and p95 interaction latency, total job time, photos per second, peak memory and retained memory after work drains. Include time to reopen the next RAW, navigation during background work and a sustained run with repeated batches. Require equivalent output and intact originals. A transient spike after a heavy session is acceptable if memory settles and responsiveness holds.
+
 ## Development checklist
 
 These are development checkpoints. Hardware checks and release gates below remain open.
@@ -41,7 +47,7 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [ ] Measure input through display presentation on real devices, assess selection quality, colour accuracy, export consistency and inactive resource use. Texture generation timings cover only part of the interaction.
 - [x] Run [50 four-module cycles](benchmarks/studio/README.md) with and without grouped masks on five RAWs. Measure peak and idle memory and verify Undo and source hashes.
 - [x] Measure [Windows graphics backends](benchmarks/studio/README.md#graphics-backends-on-windows) on the paired folder and after 50 RAW cycles per profile. Verify the Vulkan preference, driver retry and release of the last decoded photo.
-- [ ] Reduce retained memory after RAW editing on DirectX 12. [Dual idle samples](benchmarks/studio/README.md#directx-12-memory-after-returning-to-browse) showed 455 MB and 445 MB at seven seconds and 329 MB and 316 MB at fifteen seconds. [Active navigation](benchmarks/studio/README.md#active-browse-after-editing) after 50 cycles measured 453 and 486 MB at seven seconds and 320 and 341 MB at fifteen seconds. Reduce the initial overshoot without losing the cache lookup speedup. Vulkan measured 270 MB and 278 MB, with slower median browsing in this folder. Repeat on other hardware.
+- [ ] Check sustained Browse responsiveness and memory recovery after RAW editing on DirectX 12. [Dual idle samples](benchmarks/studio/README.md#directx-12-memory-after-returning-to-browse) showed 455 MB and 445 MB at seven seconds and 329 MB and 316 MB at fifteen seconds. [Active navigation](benchmarks/studio/README.md#active-browse-after-editing) after 50 cycles measured 453 and 486 MB at seven seconds and 320 and 341 MB at fifteen seconds. Prefer fast reuse during repeated edits. Investigate sustained retention and slowdowns separately from the initial peak. Vulkan measured 270 MB and 278 MB, with slower median browsing in this folder. Repeat on other hardware.
 - [ ] Run the complete release evidence matrix below. Keep browsing performance first, track the 400 MB soft target and avoid adding any AI or background image analysis.
 
 ## Navigation and named views

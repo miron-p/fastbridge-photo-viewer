@@ -290,3 +290,20 @@ python tools/proof_smoke.py target/release/fastbridge.exe target/proof-check-01
 The Windows x64 DX12 run at 960 × 600 used two generated PNG charts, a 640 × 360 landscape and a 320 × 480 portrait. Scripted actions inside the native app save a named landscape edit with exposure, crop and a local radial adjustment. Workflow adds the portrait, runs a local proof dry run and sends the checked sources to Deliver. The captured review showed two new photos, four JPEG derivatives and a new index. The test stops before publication. It verifies both original hashes, an empty destination and the three handoff events. Inspect the new profile's `target/editor.png` for the folder name, the Light version, the unversioned portrait and both actions.
 
 The release tests exercise publishing separately in temporary local directories. They interrupt the second staged JPEG, check the unchanged previous site, replace a newly installed preview with an identical independent copy before rollback, and retry. A folder substitution test swaps the destination after the replacement page has flushed. Both folders retain their original index and the substitute folder retains its independent temporary file. These are simulated interruptions. Physical unplugging and recovery after process termination remain unverified. If a folder disappears during publication, FastBridge leaves files it can no longer identify alone.
+
+### Reuse after editing under memory pressure
+
+The follow-browse test also reports the first sample after the last excursion above 400 decimal MB. It requires at least one further second at or below target through the end of navigation. It reports an unconfirmed recovery if the observation ends too early. The two latency groups are descriptive. Cache state, selection order and time since editing can all affect these samples.
+
+On Windows x64 with DirectX 12, each row covers 50 RAW cycles with Undo followed by 160 selections. Times cover application frames. Memory is process working set in decimal MB. The peak includes editing.
+
+| Reuse policy | Masks | Edit median ms | Preview median / p95 ms | Peak MB | Active Browse at 7 / 15 seconds MB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Five seconds | None | 1493 | 5.34 / 7.14 | 682 | 386 / 254 |
+| Five seconds | Grouped | 1576 | 5.33 / 6.83 | 736 | 405 / 271 |
+| 800 ms in pressured Browse | None | 1609 | 7.56 / 32.62 | 806 | 370 / 336 |
+| 800 ms in pressured Browse | Grouped | 1594 | 5.48 / 7.14 | 924 | 568 / 567 |
+| Two selection changes in pressured Browse | None | 1482 | 5.27 / 6.48 | 880 | 365 / 321 |
+| Two selection changes in pressured Browse | Grouped | 1601 | 5.24 / 6.96 | 809 | 361 / 350 |
+
+Keep the five-second reuse window. Neither experiment demonstrated a consistent speed benefit or lower retained memory. The selection rule improved both seven-second readings in this run, but both fifteen-second readings were higher. Each combination ran once on the same machine. Timing and allocation variance preclude attributing peak differences to the policies alone.

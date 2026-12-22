@@ -93,7 +93,7 @@ G1–G4 are local web export and manual response workflows. [G5 and G6](GALLERIE
 | Selection quality | Faster correction than a manual brush at equal accepted quality | Compare time, correction strokes, overlap and boundary errors on a held-out set. Include failed proposals. |
 | Edit safety | No silent loss of prior edits or originals | Test legacy recipes, crop/rotate, undo, restart, interrupted save and export. Verify original file checksums. |
 
-The targets above are proposals. Set reference devices and record baseline variability in 1.3. Browsing speed remains the first priority. A justified memory increase during an active edit is acceptable. Keep the 400 MB target scoped to browsing.
+The targets above are proposals. Set reference devices and record baseline variability in 1.3. Browsing speed remains the first priority. The 400 MB soft target applies to ordinary single-window browsing. Allow higher memory use during intensive edits, multiple windows, batch processing and exports when it improves speed. Measure responsiveness, throughput and recovery after each workload, including repeated runs.
 
 ## Technical references
 
