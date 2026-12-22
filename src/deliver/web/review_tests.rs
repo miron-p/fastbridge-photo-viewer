@@ -189,7 +189,13 @@ fn web_worker_waits_for_explicit_publish_and_disposes_abandoned_review() {
                 .project
                 .items
                 .iter()
-                .map(|i| (i.path.clone(), None))
+                .map(|i| {
+                    (
+                        i.path.clone(),
+                        None,
+                        crate::metadata::safe_id(&i.path).unwrap(),
+                    )
+                })
                 .collect(),
         },
         &ctx,
@@ -281,12 +287,14 @@ fn web_worker_waits_for_explicit_publish_and_disposes_abandoned_review() {
     assert!(w.note.contains("folder changed"), "{}", w.note);
     assert!(w.dirty && w.project.items.len() == 2 && w.project.web.sites.is_empty());
     assert_eq!(w.workflow_folder_id, Some(folder_id));
+    assert!(w.project.items.iter().all(|i| i.workflow_source.is_some()));
     restore();
     w.start_web(g.dir.clone(), ctx.clone()).unwrap();
     wait(&mut w, true);
     publish(&mut w);
     assert!(g.dir.join("index.html").is_file(), "{}", w.note);
     assert!(w.dirty && w.project.web.sites.len() == 1);
+    assert!(w.project.items.iter().all(|i| i.workflow_source.is_none()));
 }
 
 #[test]
@@ -301,4 +309,27 @@ fn same_tick_reviews_stage_separate_private_files() {
         file.read_to_string(&mut contents).unwrap();
         assert_eq!(contents, expected);
     }
+}
+
+#[test]
+fn replacing_a_source_with_matching_size_and_timestamp_invalidates_its_preview() {
+    let mut g = Gallery::new(3);
+    let path = g.project.items[0].path.clone();
+    let first = g.review(&[Change::Added, Change::Added]);
+    g.publish(first);
+    let time = fs::metadata(&path).unwrap().modified().unwrap();
+    let held = g.lab.0.join("original.png");
+    fs::rename(&path, &held).unwrap();
+    fs::copy(&held, &path).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+    let changed = g.review(&[Change::Changed, Change::Reused]);
+    assert_eq!(changed.reused, 1);
+    g.publish(changed);
+    let unchanged = g.review(&[Change::Reused, Change::Reused]);
+    assert_eq!(unchanged.reused, 2);
 }

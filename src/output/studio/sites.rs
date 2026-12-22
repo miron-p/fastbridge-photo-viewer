@@ -158,7 +158,7 @@ impl Site {
             rows: self
                 .rows
                 .iter()
-                .map(|r| (r.path.clone(), r.version.clone()))
+                .map(|r| (r.path.clone(), r.version.clone(), r.identity))
                 .collect(),
         }
     }

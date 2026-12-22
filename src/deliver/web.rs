@@ -36,6 +36,9 @@ struct Site {
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Asset {
+    // Older projects have no file identity. Re-render once before reusing.
+    #[serde(default)]
+    source: Option<crate::metadata::PhotoId>,
     revision: Revision,
     thumb: u64,
     preview: u64,
@@ -261,6 +264,7 @@ impl Drop for PendingAssets {
 }
 fn render(
     item: &Item,
+    identity: crate::metadata::PhotoId,
     dir: &Path,
     pending: &mut PendingAssets,
     key: &str,
@@ -269,6 +273,7 @@ fn render(
 ) -> Result<(Asset, bool)> {
     let (revision, recipe) = item.current(1600)?;
     if let Some(previous) = old
+        && previous.source == Some(identity)
         && previous.revision == revision
         && previous.matches(key, dir)
     {
@@ -282,6 +287,7 @@ fn render(
         return Err("Cancelled or changed during render".into());
     }
     let asset = Asset {
+        source: Some(identity),
         revision,
         thumb: hash(&thumb),
         preview: hash(&preview),
@@ -401,9 +407,20 @@ fn prepare(
             return Err("Cancelled · Existing proof unchanged".into());
         }
         let key = id(item.id);
-        sources.push((item.path.clone(), crate::metadata::safe_id(&item.path)?));
+        let identity = crate::metadata::safe_id(&item.path)?;
+        if item
+            .workflow_source
+            .is_some_and(|expected| expected != identity)
+        {
+            return Err(format!(
+                "{} changed after Workflow review. Repeat the dry run.",
+                name(&item.path)
+            ));
+        }
+        sources.push((item.path.clone(), identity));
         let (asset, hit) = render(
             item,
+            identity,
             dir,
             &mut pending,
             &key,
@@ -414,7 +431,9 @@ fn prepare(
         let change = match old.and_then(|s| s.photos.get(&key)) {
             None => Change::Added,
             Some(_) if hit => Change::Reused,
-            Some(prev) if prev.revision == asset.revision => Change::Repaired,
+            Some(prev) if prev.source == asset.source && prev.revision == asset.revision => {
+                Change::Repaired
+            }
             Some(_) => Change::Changed,
         };
         rows.push((key.clone(), item.display_label(), change));
@@ -760,6 +779,11 @@ impl Workspace {
                     report.reused,
                     report.site.dir.join("index.html").display()
                 );
+                for item in &mut self.project.items {
+                    if report.site.photos.contains_key(&id(item.id)) {
+                        item.workflow_source = None;
+                    }
+                }
                 self.project.web.sites.push(report.site);
                 self.dirty = true;
             }

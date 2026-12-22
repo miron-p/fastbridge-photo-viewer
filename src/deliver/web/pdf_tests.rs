@@ -275,7 +275,39 @@ fn develop_copy_to_workflow_proof_preserves_local_pixels() {
     w.accept_site(draft, &ctx).unwrap();
     assert!(w.project.items[0].current(1600).unwrap().1 == expected);
     assert!(w.project.items[1].version.is_none());
+    // A project save/reopen must not silently approve a new file under
+    // the same name, even if its length and modification time match.
     w.project.web.id = "b".repeat(32);
+    let project_file = root.join("handoff.fbdelivery");
+    w.project.save(&project_file, None).unwrap();
+    w.project = Project::load(&project_file).unwrap().0;
+    let held = root.join("held.png");
+    let modified = fs::metadata(&portrait).unwrap().modified().unwrap();
+    fs::rename(&portrait, &held).unwrap();
+    fs::copy(&held, &portrait).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&portrait)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let error = prepare(
+        &w.project,
+        &dir,
+        &Default::default(),
+        &AtomicUsize::default(),
+        w.view,
+        w.workflow_folder_id,
+    )
+    .err()
+    .expect("replacement should invalidate the dry run");
+    assert!(
+        error.contains("portrait.png") && error.contains("dry run"),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::remove_file(&portrait).unwrap();
+    fs::rename(&held, &portrait).unwrap();
     let staged = prepare(
         &w.project,
         &dir,

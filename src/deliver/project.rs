@@ -37,6 +37,10 @@ pub(super) struct Item {
     pub copy_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_hash: Option<u64>,
+    // Keep Workflow's verified source through private project saves until
+    // the first successful site publication. Never include it in client HTML.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_source: Option<crate::metadata::PhotoId>,
     pub caption: String,
     pub published: Vec<Publication>,
 }
@@ -205,17 +209,18 @@ impl WorkflowRows<'_> {
 impl Project {
     // Workflow supplies validated, ordered slots. Avoid a quadratic search for
     // each version and never inherit a previous project's proof numbers.
-    pub(super) fn from_site_rows(rows: Vec<(PathBuf, Option<(String, CopyCheck)>)>) -> Self {
+    pub(super) fn from_site_rows(rows: Vec<super::workflow::SiteRow>) -> Self {
         let items: Vec<_> = rows
             .into_iter()
             .enumerate()
-            .map(|(index, (path, copy))| {
+            .map(|(index, (path, copy, identity))| {
                 let (version, copy_hash, copy_id) = match copy {
                     Some((name, check)) => (Some(name), Some(check.digest), check.id),
                     None => (None, None, None),
                 };
                 Item {
                     id: index as u64 + 1,
+                    workflow_source: Some(identity),
                     path,
                     version,
                     copy_id,
@@ -274,6 +279,7 @@ impl Project {
             id: self.next,
             path,
             version: Some(label),
+            workflow_source: None,
             copy_id: Some(id),
             copy_hash: Some(digest),
             caption: String::new(),
@@ -299,6 +305,7 @@ impl Project {
             let item = Item {
                 id: self.next,
                 path: source.path.clone(),
+                workflow_source: source.workflow_source,
                 caption: String::new(),
                 published: vec![],
                 version: None,
@@ -346,6 +353,7 @@ impl Project {
                         id,
                         path,
                         version: None,
+                        workflow_source: None,
                         copy_hash: None,
                         copy_id: None,
                         caption: String::new(),

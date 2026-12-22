@@ -2,12 +2,18 @@
 //! review and publish controls remain the only path to writing a website.
 use super::*;
 
+pub(super) type SiteRow = (
+    PathBuf,
+    Option<(String, CopyCheck)>,
+    crate::metadata::PhotoId,
+);
+
 #[derive(Clone, Debug)]
 pub(crate) struct SiteDraft {
     pub(crate) proof: bool,
     pub(crate) folder: PathBuf,
     pub(crate) folder_id: (u64, u64),
-    pub(crate) rows: Vec<(PathBuf, Option<(String, CopyCheck)>)>,
+    pub(crate) rows: Vec<SiteRow>,
 }
 
 impl SiteDraft {
@@ -22,7 +28,7 @@ impl SiteDraft {
         // recipe reads out of this UI handoff, even for removable drives.
         let mut names = HashSet::new();
         let mut ids = HashSet::new();
-        for (path, copy) in &self.rows {
+        for (path, copy, _) in &self.rows {
             if !path.is_absolute() || path.starts_with(&self.folder) {
                 return Err("Choose a site folder separate from the source photos.".into());
             }
@@ -162,8 +168,9 @@ mod tests {
                             id: Some("a".repeat(32)),
                         },
                     )),
+                    (1, 2, 3, 4),
                 ),
-                (path, None),
+                (path, None, (1, 2, 3, 4)),
             ],
         }
     }
