@@ -1148,7 +1148,11 @@ impl develop::Editor {
         }
         self.state
             .cancel_interrupted_mask_drag(ctx, &mut self.recipe);
-        if !ctx.wants_keyboard_input() && !self.exporting && !modal {
+        if self.state.advanced_ui.creating_mask() && !modal {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+                self.state.advanced_ui.dismiss_mask_picker();
+            }
+        } else if !ctx.wants_keyboard_input() && !self.exporting && !modal {
             ctx.input(|i| {
                 if i.key_pressed(Key::Escape) {
                     if self.state.advanced_ui.eyes.target.is_some() {

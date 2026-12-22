@@ -39,8 +39,9 @@ fn locate(rows: &[Row], selected: u64, fallback: usize) -> usize {
         .unwrap_or(fallback.min(rows.len() - 1))
 }
 
-#[derive(Clone, Copy)]
-enum Action {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Action {
+    Replace,
     New,
     Add,
     Subtract,
@@ -55,6 +56,7 @@ fn allowed(rows: &[Row], i: usize, action: Action) -> bool {
     let g = group(rows, i);
     let root = i == g.start;
     match action {
+        Action::Replace => rows[i].1.kind != Kind::Off,
         Action::New => rows.len() < MAX_LAYERS,
         Action::Add | Action::Subtract | Action::Intersect => {
             rows.len() < MAX_LAYERS && rows[g.start].1.kind != Kind::Off
@@ -88,6 +90,7 @@ fn apply(rows: &mut Vec<Row>, i: usize, action: Action, mut fresh: impl FnMut() 
     let root = i == g.start;
     let unit = if root { g.clone() } else { i..i + 1 };
     match action {
+        Action::Replace => i,
         Action::New | Action::Add | Action::Subtract | Action::Intersect => {
             let component = matches!(action, Action::Add | Action::Subtract | Action::Intersect);
             let item = Mask {
@@ -180,6 +183,206 @@ fn kind(m: &Mask) -> &'static str {
         Kind::Portrait => "Portrait",
         Kind::Wand => "Wand",
         Kind::Off => "Empty",
+    }
+}
+
+pub(super) const TOOLS: [(Kind, &str); 11] = [
+    (Kind::Brush, "Brush"),
+    (Kind::Wand, "Wand"),
+    (Kind::Eye, "Eye Assist"),
+    (Kind::Portrait, "Portrait"),
+    (Kind::Foreground, "Foreground"),
+    (Kind::Sky, "Sky"),
+    (Kind::Lasso, "Magnetic lasso"),
+    (Kind::Linear, "Linear"),
+    (Kind::Radial, "Radial"),
+    (Kind::Luminance, "Luminance"),
+    (Kind::Color, "Color"),
+];
+
+impl Controls {
+    pub(crate) fn creating_mask(&self) -> bool {
+        self.mask_picker.is_some()
+    }
+
+    pub(crate) fn open_mask_picker(&mut self) {
+        self.mask_picker = Some(Action::New);
+    }
+
+    pub(crate) fn dismiss_mask_picker(&mut self) {
+        self.mask_picker = None;
+    }
+}
+
+pub(super) fn shape_header(ui: &mut Ui, s: &mut Controls, m: &Mask) {
+    if ui.selectable_label(s.drawing(), kind(m)).clicked() {
+        s.drawing = true;
+        s.overlay_hidden = false;
+    }
+    if ui
+        .button("Replace shape…")
+        .on_hover_text("Change this shape and keep its adjustment. Use + for a separate shape.")
+        .clicked()
+    {
+        s.mask_picker = Some(Action::Replace);
+    }
+}
+
+pub(super) fn change_shape(m: &mut Mask, s: &mut Controls, tool: Kind) {
+    s.stop();
+    s.face_mode = 0;
+    s.guide = 0;
+    *m = Mask {
+        locked: true,
+        kind: tool,
+        center: if tool == Kind::Color { 0 } else { 50 },
+        hidden: m.hidden,
+        name: m.name,
+        operation: m.operation,
+        invert: m.invert,
+        exposure: m.exposure,
+        saturation: m.saturation,
+        local: m.local,
+        light: m.light,
+        radius: m.radius,
+        feather: m.feather,
+        range: m.range,
+        flow: m.flow,
+        ..Default::default()
+    };
+}
+
+fn create_shape(
+    a: &mut Advanced,
+    s: &mut Controls,
+    mut rows: Vec<Row>,
+    i: usize,
+    op: Action,
+    tool: Kind,
+) {
+    if !allowed(&rows, i, op)
+        || (!matches!(op, Action::New | Action::Replace) && rows[group(&rows, i).start].1.hidden)
+    {
+        return;
+    }
+    if op == Action::Replace {
+        let Some(slot) = a.layer_refs().position(|(id, _)| id == rows[i].0) else {
+            return;
+        };
+        if rows[i].1.kind != tool {
+            change_shape(&mut rows[i].1, s, tool);
+            *a.mask_mut(slot) = rows[i].1;
+        }
+        select(s, &rows[i]);
+        s.mask = slot;
+        return;
+    }
+    let next = apply(&mut rows, i, op, || a.new_id());
+    if rows[next].1.kind != tool {
+        change_shape(&mut rows[next].1, s, tool);
+    }
+    select(s, &rows[next]);
+    s.mask = next;
+    s.folded.remove(&rows[group(&rows, next).start].0);
+    a.replace_layers(rows);
+}
+
+// The pinned + opens this list without changing the recipe. A tool choice
+// inserts one complete row in one frame, including its group operation.
+pub(super) fn create_panel(
+    ui: &mut Ui,
+    a: &mut Advanced,
+    s: &mut Controls,
+    file: &std::path::Path,
+) {
+    let rows = a.layers();
+    let slots = visible(&rows);
+    let fallback = slots.iter().position(|&i| i == s.mask).unwrap_or(0);
+    let shown: Vec<_> = slots.iter().map(|&i| rows[i]).collect();
+    let i = locate(&shown, s.mask_id, fallback);
+    let replacing = s.mask_picker == Some(Action::Replace);
+    if !replacing && shown.len() >= MAX_LAYERS {
+        ui.label("Mask limit reached. Remove a mask or component first.");
+        return;
+    }
+    let root = &shown[group(&shown, i).start].1;
+    let components = root.kind != Kind::Off && !root.hidden;
+    let mut op = s.mask_picker.unwrap_or(Action::New);
+    if replacing {
+        ui.strong(format!("Replace {}", kind(&shown[i].1)));
+        ui.small("Choosing another tool clears this shape and keeps the adjustments.");
+    } else {
+        if !components {
+            op = Action::New;
+        }
+        ui.spacing_mut().item_spacing.x = 3.;
+        ui.spacing_mut().interact_size.y = 25.;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut op, Action::New, "New");
+            ui.add_enabled_ui(components, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut op, Action::Add, "Add");
+                    ui.selectable_value(&mut op, Action::Subtract, "Subtract");
+                    ui.selectable_value(&mut op, Action::Intersect, "Intersect");
+                });
+            });
+        });
+        s.mask_picker = Some(op);
+        ui.small(match op {
+            Action::Add => "Include another area in this mask.",
+            Action::Subtract => "Remove an area from this mask.",
+            Action::Intersect => "Keep only the overlapping area.",
+            _ if root.hidden => "Show the mask to edit its coverage.",
+            _ => "Create a mask with its own adjustments.",
+        });
+    }
+    ui.separator();
+    let mut tool = None;
+    let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.).floor();
+    for pair in [
+        [(Kind::Brush, "Brush"), (Kind::Wand, "Wand")],
+        [
+            (Kind::Linear, "Linear gradient"),
+            (Kind::Radial, "Radial gradient"),
+        ],
+        [(Kind::Luminance, "Luminance"), (Kind::Color, "Color range")],
+        [(Kind::Foreground, "Foreground"), (Kind::Sky, "Sky")],
+        [(Kind::Eye, "Eye Assist"), (Kind::Portrait, "Portrait")],
+        [
+            (Kind::Lasso, "Magnetic lasso"),
+            (Kind::Depth, "Depth range"),
+        ],
+    ] {
+        ui.horizontal(|ui| {
+            for (kind, label) in pair {
+                if kind == Kind::Depth && a.depth.empty() {
+                    continue;
+                }
+                if ui
+                    .add_sized(
+                        [width, 28.],
+                        egui::Button::new(label).selected(replacing && shown[i].1.kind == kind),
+                    )
+                    .clicked()
+                {
+                    tool = Some(kind);
+                }
+            }
+        });
+    }
+    if a.depth.empty()
+        && file
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| v.eq_ignore_ascii_case("heic") || v.eq_ignore_ascii_case("heif"))
+        && let Some(map) = s.depth_reader.button(ui, file)
+    {
+        a.depth = map;
+        tool = Some(Kind::Depth);
+    }
+    if let Some(tool) = tool {
+        create_shape(a, s, shown, i, op, tool);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -813,6 +1016,169 @@ mod tests {
         rows[4].1 = Mask::default();
         assert_eq!(visible(&rows), [4, 5]);
     }
+    #[test]
+    fn picker_commits_only_on_tool_click_and_preserves_sibling_geometry() {
+        for (operation, title, tool, expected) in [
+            (0, "New", "Brush", Kind::Brush),
+            (1, "Add", "Radial gradient", Kind::Radial),
+            (2, "Subtract", "Linear gradient", Kind::Linear),
+            (3, "Intersect", "Color range", Kind::Color),
+        ] {
+            let ctx = egui::Context::default();
+            let mut a = Advanced::default();
+            let mut rows = vec![row(7, 0), row(8, 1), row(9, 0)];
+            rows[0].1.exposure = 42;
+            assert!(rows[1].1.begin([1200, 2300], false));
+            a.replace_layers(rows.clone());
+            let mut s = Controls {
+                section: 4,
+                mask: 1,
+                mask_id: 8,
+                drawing: true,
+                ..Default::default()
+            };
+            s.open_mask_picker();
+            assert!(!s.drawing());
+            let frame = |events, a: &mut Advanced, s: &mut Controls| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(260., 270.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            if s.creating_mask() {
+                                create_panel(ui, a, s, std::path::Path::new("chart.png"));
+                            }
+                        });
+                    },
+                )
+            };
+            let click = |label: &str, a: &mut Advanced, s: &mut Controls| {
+                let out = frame(vec![], a, s);
+                let pos = out
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(shape.clip_rect.contains_rect(rect), "{label}");
+                            Some(rect.center())
+                        }
+                        _ => None,
+                    })
+                    .expect(label);
+                for pressed in [true, false] {
+                    let _ = frame(
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                        a,
+                        s,
+                    );
+                }
+            };
+            click(title, &mut a, &mut s);
+            assert_eq!(a.layers(), rows);
+            s.dismiss_mask_picker();
+            assert!(s.drawing());
+            assert_eq!((s.mask, s.mask_id), (1, 8));
+            s.open_mask_picker();
+            click(title, &mut a, &mut s);
+            click(tool, &mut a, &mut s);
+            assert!(!s.creating_mask() && s.drawing());
+            let mut after = a.layers();
+            let (id, added) = after.remove(2);
+            assert_eq!(after, rows);
+            assert_eq!((s.mask, s.mask_id), (2, id));
+            assert_eq!((added.operation, added.kind), (operation, expected));
+            assert_eq!(added.count, 0);
+            assert_eq!(added.center, if expected == Kind::Color { 0 } else { 50 });
+        }
+    }
+
+    #[test]
+    fn replace_keeps_legacy_slots_names_and_adjustments_and_clears_old_strokes() {
+        let mut a = Advanced::default();
+        *a.mask_mut(2) = row(3, 0).1;
+        let m = a.mask_mut(3);
+        *m = row(4, 2).1;
+        set_name(m, "Roof");
+        m.exposure = 83;
+        m.light[1] = -42;
+        assert!(m.begin([250, 1400], false));
+        let original = a.clone();
+        let mut s = Controls {
+            mask: 3,
+            mask_id: 4,
+            ..Default::default()
+        };
+        let rows = vec![a.layers()[2], a.layers()[3]];
+        create_shape(
+            &mut a,
+            &mut s,
+            rows.clone(),
+            1,
+            Action::Replace,
+            Kind::Brush,
+        );
+        assert!(a == original);
+        create_shape(&mut a, &mut s, rows, 1, Action::Replace, Kind::Radial);
+        assert_eq!((s.mask, s.mask_id), (3, 4));
+        assert_eq!(a.layers().len(), original.layers().len());
+        assert_eq!(a.mask_at(2), original.mask_at(2));
+        let m = a.mask_at(3);
+        assert_eq!((m.operation, m.kind, m.count), (2, Kind::Radial, 0));
+        assert_eq!(mask_name(m), "Roof");
+        assert_eq!((m.exposure, m.light[1]), (83, -42));
+        assert!(m.points.iter().all(|p| *p == [0, 0]));
+    }
+
+    #[test]
+    fn picker_protects_hidden_and_full_groups_and_reuses_the_empty_slot() {
+        let mut a = Advanced::default();
+        let mut s = Controls::default();
+        let mut rows = vec![row(7, 0), row(8, 1)];
+        rows[0].1.hidden = true;
+        a.replace_layers(rows.clone());
+        create_shape(
+            &mut a,
+            &mut s,
+            rows.clone(),
+            1,
+            Action::Subtract,
+            Kind::Brush,
+        );
+        assert!(a.layers() == rows);
+        let full = (7..7 + MAX_LAYERS as u64)
+            .map(|id| row(id, 0))
+            .collect::<Vec<_>>();
+        a.replace_layers(full.clone());
+        create_shape(&mut a, &mut s, full.clone(), 0, Action::New, Kind::Sky);
+        assert!(a.layers() == full);
+        a = Advanced::default();
+        create_shape(
+            &mut a,
+            &mut s,
+            vec![(1, Mask::default())],
+            0,
+            Action::New,
+            Kind::Radial,
+        );
+        assert_eq!(a.layers().len(), 1);
+        assert_eq!((s.mask, s.mask_id, a.mask_at(0).kind), (0, 1, Kind::Radial));
+    }
+
     #[test]
     fn full_brush_continues_in_order_without_replacing_adjustments() {
         for subtract in [false, true] {

@@ -2,12 +2,18 @@
 
 ## Try a local adjustment
 
-1. Open a photo in **Develop**. Select **Masking** and choose **+ Mask**. Name it, for example, Window.
-2. Select **Radial** and drag over the area. Lower Exposure on the main mask. Press **O** to toggle the overlay.
-3. Choose **Subtract** and brush over a foreground object to protect it. Use **Only selected component** to inspect the stroke. Hold Alt or Option while brushing to erase.
-4. To restrict the adjustment to bright areas, choose **Intersect**, select **Luminance**, sample the window and adjust Range. **Add** expands the region. Operations run from top to bottom. Invert applies to the selected shape.
+1. Open a photo in **Develop**. Select **Masking**, then use the pinned **+** beside **Mask list**. Choose **New** and **Radial gradient**.
+2. Drag over the area. Lower Exposure on the main mask. Press **O** to toggle the overlay. Use **Mask list** to name the mask, for example, Window.
+3. Choose **+ → Subtract → Brush** and paint over a foreground object to protect it. Use **Only selected component** to inspect the stroke. Hold Alt or Option while brushing to erase.
+4. To restrict the adjustment to bright areas, choose **+ → Intersect → Luminance**, sample the window and adjust Range. **Add** expands the region. Operations run from top to bottom. Invert applies to the selected shape.
 5. Select the main mask to hide, move, duplicate or delete the entire group. Select a child to edit it independently within its group. The main mask owns the adjustment sliders.
 6. Undo a change, redo it, press **Done**, reopen the photo and inspect it at 100% before export.
+
+## Choosing a shape
+
+The pinned **+** opens the tool picker even when you have scrolled down to the adjustment sliders. Choose **Back** or press **Escape** to leave the picker without changing the mask. Only **New** is available until the current mask has a tool and its parent is visible. The mask list still has direct buttons for starting a brush.
+
+Use **Replace shape** to change the selected shape while keeping its name, operation and adjustments. Choosing a different tool clears its geometry and brush strokes. Choosing the current tool keeps the shape. To retain both shapes, use **+ → Add** instead.
 
 ## Brush gestures and undo
 

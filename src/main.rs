@@ -939,6 +939,11 @@ impl Browser {
                                 editor.state.tab = 3;
                                 editor.state.advanced_ui.gradient_smoke(&mut editor.recipe.advanced, test == "corner-radial");
                             }
+                            "mask-picker" => {
+                                editor.state.tab = 3;
+                                editor.state.advanced_ui.gradient_smoke(&mut editor.recipe.advanced, false);
+                                editor.state.advanced_ui.open_mask_picker();
+                            }
                             "full-brush" => {
                                 editor.state.tab = 3;
                                 editor.state.advanced_ui.full_brush_smoke(&mut editor.recipe.advanced);

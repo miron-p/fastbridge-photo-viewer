@@ -876,6 +876,7 @@ pub struct Controls {
     brushes: picker::Brushes,
     folded: std::collections::BTreeSet<u64>,
     floating_masks: bool,
+    mask_picker: Option<groups_ui::Action>,
     thumbs: thumbnails::Strip,
     component_only: bool,
     mask_hist: bool,
@@ -1047,12 +1048,13 @@ impl Controls {
         self.painting = false;
     }
     pub fn drawing(&self) -> bool {
-        self.drawing
+        self.mask_picker.is_none() && self.drawing
     }
     pub fn dust(&self) -> bool {
         self.dust && self.section == 5
     }
     pub fn stop(&mut self) {
+        self.mask_picker = None;
         self.refit_eye = None;
         self.fit_note.clear();
         self.mask_press = None;
@@ -2008,6 +2010,10 @@ pub fn ui(
             }
         }
         _ => {
+            if s.mask_picker.is_some() {
+                groups_ui::create_panel(ui, a, s, file);
+                return;
+            }
             groups_ui::mask_list(ui, a, s);
             let mut next_brush = None;
             let mut draft = *a.mask_at(s.mask);
@@ -2017,39 +2023,23 @@ pub fn ui(
             {
                 s.toggle_overlay();
             }
+            let protected = m.count > 0 || matches!(m.kind, Kind::Color | Kind::Luminance | Kind::Depth);
             let chooser = ui.horizontal_wrapped(|ui| {
-                for (kind, label) in [
-                    (Kind::Brush, "Brush"),
-                    (Kind::Wand, "Wand"),
-                    (Kind::Eye, "Eye Assist"),
-                    (Kind::Portrait, "Portrait"),
-                    (Kind::Foreground, "Foreground"),
-                    (Kind::Sky, "Sky"),
-                    (Kind::Lasso, "Magnetic lasso"),
-                    (Kind::Linear, "Linear"),
-                    (Kind::Radial, "Radial"),
-                    (Kind::Luminance, "Luminance"),
-                    (Kind::Color, "Color"),
-                ] {
-                    if ui.selectable_label(m.kind == kind, label).clicked() {
+                if protected {
+                    groups_ui::shape_header(ui, s, m);
+                    return;
+                }
+                for (kind, label) in groups_ui::TOOLS {
+                    if ui.selectable_label(m.kind == kind, label)
+                        .on_hover_text(if m.kind == Kind::Off || m.kind == kind {
+                            "Use this tool on the photo"
+                        } else {
+                            "Replace this shape. Use + above to keep it and add another."
+                        })
+                        .clicked()
+                    {
                         if kind != m.kind {
-                            m.locked = true;
-                            m.kind = kind;
-                            s.fit_note.clear();
-                            s.face_mode = 0;
-                            s.refit_eye = None;
-                            m.portrait = Default::default();
-                            m.axis = 100;
-                            s.guide = 0;
-                            m.select = Default::default();
-                            m.center = if kind == Kind::Color { 0 } else { 50 };
-                            m.count = 0;
-                            m.points.fill([0; 2]);
-                            m.offset_v1 = Default::default();
-                            m.starts.fill(0);
-                            m.edge.fill(0);
-                            m.stroke_v1.fill([0; 2]);
-                            s.erase = false;
+                            groups_ui::change_shape(m, s, kind);
                         }
                         s.drawing = m.kind != Kind::Off;
                         s.reveal_tool = true;
@@ -2060,11 +2050,11 @@ pub fn ui(
             if std::mem::take(&mut s.reveal_tool) {
                 chooser.response.scroll_to_me(Some(egui::Align::Min));
             }
-            if file
+            if !protected && (file
                 .extension()
                 .and_then(|v| v.to_str())
                 .is_some_and(|v| v.eq_ignore_ascii_case("heic") || v.eq_ignore_ascii_case("heif"))
-                || !a.depth.empty()
+                || !a.depth.empty())
             {
                 let choose = if a.depth.empty() {
                     if let Some(map) = s.depth_reader.button(ui, file) {
@@ -2078,16 +2068,7 @@ pub fn ui(
                         .clicked()
                 };
                 if choose {
-                    m.kind = Kind::Depth;
-                    m.locked = true;
-                    m.count = 0;
-                    m.starts.fill(0);
-                    m.points.fill([0; 2]);
-                    m.offset_v1 = Default::default();
-                    m.edge.fill(0);
-                    m.stroke_v1.fill([0; 2]);
-                    m.center = 50;
-                    m.select = Default::default();
+                    groups_ui::change_shape(m, s, Kind::Depth);
                     s.drawing = true;
                     s.matte = None;
                 }
@@ -2368,7 +2349,7 @@ pub fn canvas(
     if s.section == 4 && !source.contains(&0) && !s.thumbs.requested.is_empty() {
         s.thumbs.refresh(ui.ctx(), r, source, original);
     }
-    if source.contains(&0) || !s.drawing || !image.is_positive() {
+    if source.contains(&0) || !s.drawing() || !image.is_positive() {
         s.matte = None;
         s.mask_base = None;
         return;

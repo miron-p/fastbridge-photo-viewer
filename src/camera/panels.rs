@@ -733,6 +733,21 @@ impl develop::Editor {
                     self.state.advanced_ui.stop();
                     crate::advanced::reset(&mut self.recipe.advanced, section);
                 }
+                if section == 4 {
+                    if self.state.advanced_ui.creating_mask() {
+                        if ui.button("Back").on_hover_text("Return to the active mask (Esc)").clicked() {
+                            self.state.advanced_ui.dismiss_mask_picker();
+                        }
+                        ui.add(egui::Label::new(Text::new(&scope).strong()).truncate()).on_hover_text(&scope);
+                        return;
+                    }
+                    if ui.add_enabled(ready, egui::Button::new("+").min_size(egui::vec2(24., 22.)))
+                        .on_hover_text("New mask, Add, Subtract or Intersect with a tool")
+                        .clicked()
+                    {
+                        self.state.advanced_ui.open_mask_picker();
+                    }
+                }
                 if ui
                     .small_button(if section == 4 {
                         "Mask list"
@@ -770,7 +785,7 @@ impl develop::Editor {
                 return;
             }
             let mut list = egui::ScrollArea::vertical()
-                .id_salt(("local-adjustments", section))
+                .id_salt(("local-adjustments", section, self.state.advanced_ui.creating_mask()))
                 .animated(false)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .auto_shrink([false, false]);
