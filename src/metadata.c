@@ -46,6 +46,16 @@ float grainstride_dng_baseline(const libraw_data_t *ctx) {
     return ev >= -4.f && ev <= 4.f ? ev : 0.f;
 }
 
+// Native inspection uses the 8-bit display path, separate from linear edits.
+void grainstride_display(libraw_data_t *ctx) {
+    // Match the neutral linear path with an sRGB transfer, without allocating
+    // a second 16-bit image for a full-resolution detail request.
+    ctx->params.gamm[0] = 1.0 / 2.4;
+    ctx->params.gamm[1] = 12.92;
+    ctx->params.no_auto_bright = 1;
+    ctx->params.use_camera_wb = 1;
+}
+
 void grainstride_linear(libraw_data_t *ctx, int recover, int camera_colour) {
     // Prefer a file-supplied camera matrix when available, otherwise LibRaw
     // uses its built-in camera calibration. Leave legacy defaults untouched.

@@ -138,6 +138,34 @@ peaked at 439.71 MB. The screenshot showed a warmer DNG loupe than its
 embedded preview. Investigate colour consistency separately from navigation.
 These synthetic keys do not validate physical pen or touch behaviour.
 
+### Unedited RAW detail colour
+
+The Pentax K-7 DNG exposed a strong orange cast in the 100% loupe.
+Full-resolution LibRaw output now requests as-shot white balance, disables
+automatic brightening and uses the sRGB transfer. This applies to 8-bit
+full decodes, including RAW fallback when there is no usable embedded
+preview. It leaves embedded JPEGs, saved edits and linear exports alone.
+
+The extended `decode::unchanged_pixels` test samples every 101st channel
+in the native image and compares it with neutral 16-bit linear RGB after
+the sRGB transfer and rounding to 8 bits. Both paths use LibRaw. This
+tests consistency within FastBridge, without establishing absolute colour
+accuracy, a match to another editor or equivalence to a camera JPEG.
+
+| Public sample | Mean absolute channel difference out of 255 |
+| --- | ---: |
+| Canon CR2 | 0.280 |
+| Nikon NEF | 0.172 |
+| Olympus ORF | 0.242 |
+| Pentax DNG | 0.126 |
+| Sony ARW | 0.315 |
+
+On the 960 by 600 Survey capture, the DNG loupe interior averaged RGB
+218/137/22 before and 121/101/85 after. The camera preview at the same
+approximate point averaged 149/120/97. The loupe is still darker. The final
+2,050-entry pass measured 287.11 MB after the Carousel switch, 447.68 MB
+peak and 265.63 MB on return to Browse.
+
 A separate automated test uses simulated touch and keyboard input with two 200% loupes. It retries an unavailable detail while the file is absent, provides a readable file, then presses R and checks the pinned reference, shortlist, active candidate, zoom and normal click-to-close behaviour. This does not establish physical display or removable drive behaviour.
 
 To reproduce, use an isolated data and cache profile with a writable target directory. Set GRAINSTRIDE_SMALL_TEST=1 and GRAINSTRIDE_DESK_TEST=survey and run fastbridge --smoke on a disposable folder with at least eleven visible entries. Use readable photos in the first two positions and the tenth position. Set GRAINSTRIDE_SURVEY_FROM_GRID=1 for the grid path or leave it unset for the full RAW warm-up. The fixture writes target/survey.png locally and emits survey-entry, survey-two-loupes and survey-back-in-browse metrics. Keep captures private when using personal photos. These observations cover rendering and navigation through the native application on one machine. Pen, touch, physical focus changes and mixed-DPI displays require separate verification.

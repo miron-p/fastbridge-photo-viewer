@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn grainstride_metadata(ctx: Handle, model: *mut u8, values: *mut f32) -> c_int;
     fn grainstride_as_shot(ctx: Handle, values: *mut f32);
     fn grainstride_lens(ctx: Handle, text: *mut u8, crop: *mut f32, nikon_id: *mut u64);
+    fn grainstride_display(ctx: Handle);
     fn grainstride_linear(ctx: Handle, recover: c_int, camera_colour: c_int);
     fn grainstride_headroom(ctx: Handle) -> f32;
     fn grainstride_dng_baseline(ctx: Handle) -> f32;
@@ -887,6 +888,11 @@ fn decode_file(
                 grainstride_as_shot(c, values.as_mut_ptr());
                 *slot = as_shot::estimate(&values);
             }
+            // Both the original and a reopened lossless wrapper arrive here.
+            // Match the camera balance used by Develop on the display path.
+            if !linear {
+                grainstride_display(c);
+            }
             check(libraw_dcraw_process(c))?;
             libraw_dcraw_make_mem_image(c, &mut err)
         };
@@ -1064,6 +1070,30 @@ fn unchanged_pixels() {
                 original == optimized,
                 "Pixel mismatch for {path:?} preview={preview}"
             );
+            if !preview {
+                drop(original);
+                let native = optimized.0.into_rgb8();
+                let neutral = linear(&path, &Default::default()).unwrap();
+                assert_eq!(native.dimensions(), neutral.dimensions());
+                let transfer = crate::develop::transfer();
+                let mut total = 0u64;
+                let mut samples = 0u64;
+                for (&display, &light) in native.as_raw().iter().zip(neutral.as_raw()).step_by(101)
+                {
+                    let expected = ((transfer[light as usize] as u32 + 128) / 257) as u8;
+                    total += u64::from(display.abs_diff(expected));
+                    samples += 1;
+                }
+                let mean = total as f64 / samples as f64;
+                println!(
+                    "{} native detail mean channel error {mean:.3}",
+                    extension(&path)
+                );
+                assert!(
+                    mean <= 2.,
+                    "Native detail differs from neutral RGB for {path:?}: {mean}"
+                );
+            }
         }
     }
 }
