@@ -1307,7 +1307,7 @@ pub(crate) struct WebTrial {
     start: Instant,
 }
 impl WebTrial {
-    pub(crate) fn begin(ctx: &egui::Context) -> Option<Box<Self>> {
+    pub(crate) fn begin(ctx: &egui::Context, index: usize) -> Option<Box<Self>> {
         let mode = std::env::var("FASTBRIDGE_BENCH_WEB").ok()?;
         let parallel = match mode.as_str() {
             "scheduled" => true,
@@ -1315,7 +1315,11 @@ impl WebTrial {
             _ => panic!("Unknown export trial"),
         };
         let home = PathBuf::from(std::env::var_os("GRAINSTRIDE_DATA_HOME").unwrap());
-        let root = home.join("web-output");
+        let root = if index == 0 {
+            home.join("web-output")
+        } else {
+            home.join(format!("web-output-{index}"))
+        };
         fs::create_dir(&root).unwrap();
         let batch = web_fixture(&home.join("web-input"), root);
         let tasks = (0..batch.files.len()).collect();

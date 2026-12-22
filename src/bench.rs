@@ -1,3 +1,4 @@
+use eframe::egui;
 use std::time::Instant;
 pub(crate) mod rendered;
 
@@ -5,6 +6,7 @@ pub(crate) mod rendered;
 pub struct Run {
     pub rendered: Option<Box<rendered::Check>>,
     pub web: Option<Box<crate::output::WebTrial>>,
+    pub web_cycles: Option<Box<WebCycles>>,
     pub endurance: Option<crate::endurance::Endurance>,
     pub started: Option<Instant>,
     pub scan: Option<Instant>,
@@ -106,6 +108,75 @@ impl Trace {
                 v.skipped_writes
             );
         }
+    }
+}
+
+// Allocated only for the explicit sustained web export benchmark.
+pub struct WebCycles {
+    count: usize,
+    completed: usize,
+    idle: Option<Instant>,
+    sampled: bool,
+}
+
+impl Run {
+    pub fn begin_web(&mut self, ctx: &egui::Context) {
+        self.web = crate::output::WebTrial::begin(ctx, 0);
+        if self.web.is_some()
+            && let Ok(value) = std::env::var("FASTBRIDGE_WEB_CYCLES")
+        {
+            let count = value.parse().unwrap();
+            assert!((1..=50).contains(&count));
+            self.web_cycles = Some(Box::new(WebCycles {
+                count,
+                completed: 0,
+                idle: None,
+                sampled: false,
+            }));
+        }
+    }
+
+    // Some(true) starts another sweep. Some(false) waits for work or idle recovery.
+    pub fn poll_web(&mut self, ctx: &egui::Context) -> Option<bool> {
+        use std::time::Duration;
+        if let Some(job) = &self.web {
+            if !job.finished() {
+                ctx.request_repaint_after(Duration::from_millis(10));
+                return Some(false);
+            }
+            job.report();
+            self.web = None;
+            let cycles = self.web_cycles.as_mut()?;
+            cycles.completed += 1;
+            if cycles.completed < cycles.count {
+                self.web = crate::output::WebTrial::begin(ctx, cycles.completed);
+                assert!(self.web.is_some());
+            } else {
+                cycles.idle = Some(Instant::now());
+            }
+        }
+        let cycles = self.web_cycles.as_mut()?;
+        if let Some(t) = cycles.idle {
+            let elapsed = t.elapsed();
+            let target = Duration::from_secs(if cycles.sampled { 15 } else { 7 });
+            if elapsed < target {
+                ctx.request_repaint_after(target - elapsed);
+                return Some(false);
+            }
+            sample("web_idle", elapsed.as_secs_f64() * 1000.);
+            if !cycles.sampled {
+                cycles.sampled = true;
+                ctx.request_repaint();
+                return Some(false);
+            }
+            self.web_cycles = None;
+        }
+        self.ready_ms.clear();
+        self.trace = self.trace.take().map(|_| Box::default());
+        self.step = 0;
+        self.frames = 0;
+        self.started = Some(Instant::now());
+        Some(true)
     }
 }
 

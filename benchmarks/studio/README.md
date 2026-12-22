@@ -493,3 +493,11 @@ Repeated the [same-process test](#same-process-browse-and-web-export) on Windows
 | Scheduled export | 6.339 | 12.011 | 587.35 | 4.663 | 632.23 |
 
 Keep scheduled export for this workload. The extra 175 MB over serial saved 6.22 seconds and added 0.79 ms to median navigation and 2.81 ms at p95. Ordinary Browse stayed below the 400 MB target. The test stops after export and does not measure subsequent idle recovery.
+
+### Repeated web export and idle recovery
+
+Run `python tools/web_browse.py target/release/fastbridge.exe --cycles 10` to keep one window open for ten scheduled five-photo batches. The test visits 128 cached paths during each batch, checks all 50 JPEGs against the first batch using the same profile timestamp exception, checks input hashes, waits 7 and 15 seconds after the last export and measures a final sweep. Peak working set and maximum explicit GPU wait are cumulative. Delivery and frame gaps are per sweep. Each batch must still be running at the last visit.
+
+On Windows x64 the ten-batch run completed in 4.62–4.72 seconds per batch. Within-batch median navigation ranged from 5.16 to 6.37 ms with p95 from 11.24 to 12.26 ms. Peak working set reached 638.66 MB, fell to 250.66 MB after seven seconds and 250.59 MB after fifteen seconds. Resuming Browse measured 4.56 ms median and 8.54 ms p95, ending at 305.91 MB. Maximum explicit GPU wait was 1.71 ms. These timings end at the application frame and exclude physical display latency.
+
+An earlier session failed the overlap condition at 128 visits. With `--visits 32 --cycles 10` it showed severe delays (34–78 ms sweep medians and a worst sweep p95 of 1,146 ms), a 721.90 MB peak and 299.95 MB after fifteen seconds. A three-batch repeat at 32 visits recovered to 4.26–5.05 ms medians. The cause remains open. Record system load and the new delivery, frame gap and wait diagnostics on recurrence. Avoid assuming that memory recovery alone guarantees interactive performance.

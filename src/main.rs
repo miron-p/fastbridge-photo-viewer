@@ -417,13 +417,15 @@ impl Browser {
             let n = self.paths.len();
             let count = run.selections.min(n);
             if run.step == count {
-                if let Some(job) = &run.web {
-                    if job.finished() {
-                        job.report();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    } else {
+                if run.web.is_some() || run.web_cycles.is_some() {
+                    if let Some(restart) = run.poll_web(ctx) {
+                        if restart {
+                            self.select(0);
+                            ctx.request_repaint();
+                        }
                         self.bench = Some(run);
-                        ctx.request_repaint_after(std::time::Duration::from_millis(10));
+                    } else {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 } else if self.measure_filters(ctx) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1206,7 +1208,7 @@ impl Browser {
             }
             bench::sample("empty", 0.);
             if run.selections > 0 {
-                run.web = output::WebTrial::begin(ctx);
+                run.begin_web(ctx);
             }
             if let Some(trace) = &mut run.trace {
                 trace.reset_visit();

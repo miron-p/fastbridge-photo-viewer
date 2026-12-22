@@ -62,10 +62,12 @@ def parse_trace(rows, visits):
         yield (*row[1:], round(int(metric[3]) / 1e6, 3))
 
 
-def trial(binary, folder, count, home, expected=2048, trace=None, backend=None,
-          web_mode=None, web_metrics=None):
+def visit_rows(binary, folder, count, home, trace, backend, web_mode, cycles=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
     env.pop("FASTBRIDGE_BENCH_WEB", None)
+    env.pop("FASTBRIDGE_WEB_CYCLES", None)
+    if cycles:
+        env["FASTBRIDGE_WEB_CYCLES"] = str(cycles)
     env.pop("FASTBRIDGE_FRAME_CHECK", None)
     if web_mode:
         env["FASTBRIDGE_BENCH_WEB"] = web_mode
@@ -79,13 +81,19 @@ def trial(binary, folder, count, home, expected=2048, trace=None, backend=None,
     result = subprocess.run([binary, folder], cwd=home, env=env, timeout=1800,
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode:
-        raise RuntimeError(f"Viewer exited with {result.returncode}")
+        raise RuntimeError(f"Viewer exited with {result.returncode}\n{result.stdout[-300:]}\n{result.stderr[-700:]}")
     rows = [line.split(",") for line in result.stdout.splitlines()]
+    if backend and not any(line.lower().endswith(backend) for line in result.stdout.splitlines()):
+        raise RuntimeError(f"Viewer did not select {backend}")
+    return rows
+
+
+def trial(binary, folder, count, home, expected=2048, trace=None, backend=None,
+          web_mode=None, web_metrics=None):
+    rows = visit_rows(binary, folder, count, home, trace, backend, web_mode)
     if web_mode:
         batch, = [r for r in rows if r[:2] == ["METRIC", "web_batch"]]
         web_metrics.extend([float(batch[2]) / 1000, int(batch[4]) / 1e6])
-    if backend and not any(line.lower().endswith(backend) for line in result.stdout.splitlines()):
-        raise RuntimeError(f"Viewer did not select {backend}")
     signature = next(r for r in rows if r[0] == "FILES")
     ready = next(r for r in rows if r[0] == "READY")
     scan = next(r[2] for r in rows if r[:2] == ["METRIC", "scan"])
