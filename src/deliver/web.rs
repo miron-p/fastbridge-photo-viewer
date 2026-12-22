@@ -79,7 +79,8 @@ fn within(dir: &Path, site: &Path) -> bool {
 impl Proof {
     pub(super) fn issued(&self, number: u64) -> bool {
         let key = id(number);
-        self.picks.contains_key(&key) || self.sites.iter().any(|site| site.photos.contains_key(&key))
+        self.picks.contains_key(&key)
+            || self.sites.iter().any(|site| site.photos.contains_key(&key))
     }
     pub fn contains_folder(&self, dir: &Path) -> bool {
         self.sites.iter().any(|site| within(dir, &site.dir))
@@ -902,11 +903,15 @@ impl Workspace {
         ui.strong("Local output");
         ui.horizontal_wrapped(|ui| {
             let folder = ui.button(if proof {
-                    "Proof folder…"
-                } else {
-                    "Gallery folder…"
-                });
-            crate::guidance::anchor(ui.ctx(), "Site folder", folder.rect.intersect(ui.clip_rect()));
+                "Proof folder…"
+            } else {
+                "Gallery folder…"
+            });
+            crate::guidance::anchor(
+                ui.ctx(),
+                "Site folder",
+                folder.rect.intersect(ui.clip_rect()),
+            );
             if folder.clicked()
                 && let Some(dir) = rfd::FileDialog::new().pick_folder()
             {
@@ -915,26 +920,33 @@ impl Workspace {
             }
             let import = proof.then(|| ui.button("Import favourites…"));
             if let Some(reply) = import {
-                crate::guidance::anchor(ui.ctx(), "Import favourites", reply.rect.intersect(ui.clip_rect()));
+                crate::guidance::anchor(
+                    ui.ctx(),
+                    "Import favourites",
+                    reply.rect.intersect(ui.clip_rect()),
+                );
                 if reply.clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("Client favourites", &["json"])
-                    .pick_file()
-            {
-                match self.project.web.import(&path) {
-                    Ok(reply) => {
-                        self.reply_review = Some(Box::new(ReplyReview::new(&self.project, reply)));
-                        ui.ctx().request_repaint();
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("Client favourites", &["json"])
+                        .pick_file()
+                {
+                    match self.project.web.import(&path) {
+                        Ok(reply) => {
+                            self.reply_review =
+                                Some(Box::new(ReplyReview::new(&self.project, reply)));
+                            ui.ctx().request_repaint();
+                        }
+                        Err(e) => self.note = e,
                     }
-                    Err(e) => self.note = e,
                 }
-                }
-                if ui.button("Paste choices…")
+                if ui
+                    .button("Paste choices…")
                     .on_hover_text("Review the JSON your client sent using Copy choices.")
                     .clicked()
                 {
                     self.reply_paste = Some(std::time::Instant::now());
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     ui.ctx().request_repaint();
                 }
             }
@@ -1222,11 +1234,18 @@ mod tests {
         p.web.sites.push(first.site);
         let reply =
             json!({"project":p.web.id,"revision":1,"picks":{"P0002":"private retouch request"}});
-        let incoming = p.web.read_reply(&serde_json::to_vec(&reply).unwrap()).unwrap();
-        assert_eq!(ReplyReview::new(&p, incoming).apply(&mut p).unwrap(),1);
+        let incoming = p
+            .web
+            .read_reply(&serde_json::to_vec(&reply).unwrap())
+            .unwrap();
+        assert_eq!(ReplyReview::new(&p, incoming).apply(&mut p).unwrap(), 1);
         let mut invalid = reply.clone();
         invalid["picks"]["P0333"] = "unknown".into();
-        assert!(p.web.read_reply(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        assert!(
+            p.web
+                .read_reply(&serde_json::to_vec(&invalid).unwrap())
+                .is_err()
+        );
         p.items.reverse();
         let project_path = lab.0.join("proof.fbdelivery");
         p.save(&project_path, None).unwrap();

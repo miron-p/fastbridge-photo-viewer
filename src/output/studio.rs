@@ -1370,7 +1370,11 @@ impl Dialog {
                 .map(String::as_str)
                 .unwrap_or("Working edit");
             let count = self.project_versions.len();
-            let noun = if count == 1 { "virtual copy" } else { "virtual copies" };
+            let noun = if count == 1 {
+                "virtual copy"
+            } else {
+                "virtual copies"
+            };
             ui.add(egui::Label::new(format!("{count} {noun} · Active edit · {active_version}")).truncate())
                 .on_hover_text("Saved edits include project versions. The active edit is fixed on entering Workflow. Other copies are captured during the dry run and kept for retries.");
         }

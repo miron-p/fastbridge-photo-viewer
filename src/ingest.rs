@@ -3,10 +3,10 @@
 mod camera;
 mod drive;
 pub(crate) use drive::directory_id;
+mod columns;
 #[cfg(test)]
 mod handoff;
 mod sheet;
-mod columns;
 mod shoot;
 mod storage;
 mod tether;
@@ -922,7 +922,9 @@ impl Dialog {
         self.open(false);
         self.auto_review = std::env::var_os("GRAINSTRIDE_IMPORT_REVIEW_TEST").is_some();
         self.settings.root = paths[0].parent().unwrap().to_path_buf();
-        if self.auto_review && let Some(home) = std::env::var_os("GRAINSTRIDE_DATA_HOME") {
+        if self.auto_review
+            && let Some(home) = std::env::var_os("GRAINSTRIDE_DATA_HOME")
+        {
             // Exercise the populated footer and both destination panels in smoke mode.
             self.settings.destination = Path::new(&home).join("Primary");
             self.settings.backup = Path::new(&home).join("Backup");
@@ -1246,7 +1248,9 @@ impl Dialog {
                 ui.separator();
             }
             ui.horizontal_wrapped(|ui| {
-                if !columns { ui.strong("1   Source"); }
+                if !columns {
+                    ui.strong("1   Source");
+                }
                 for card in &self.cards {
                     if ui
                         .selectable_label(self.settings.root == *card, card.display().to_string())
@@ -1364,10 +1368,12 @@ impl Dialog {
         let all = ui.button("Review all copies…")
             .on_hover_text("Compare every listed file, including unchecked rows, before deciding whether to repair.")
             .clicked();
-        let selected = ui.add_enabled(
-            self.files.iter().any(|e| e.selected),
-            egui::Button::new("Review selected copies…"),
-        ).clicked();
+        let selected = ui
+            .add_enabled(
+                self.files.iter().any(|e| e.selected),
+                egui::Button::new("Review selected copies…"),
+            )
+            .clicked();
         (all || selected).then_some(selected)
     }
 
@@ -1470,7 +1476,11 @@ impl Dialog {
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("import_files")
-                .max_height(if columns {ui.available_height().clamp(120.,760.)} else {280.})
+                .max_height(if columns {
+                    ui.available_height().clamp(120., 760.)
+                } else {
+                    280.
+                })
                 .show_rows(ui, 46., self.files.len(), |ui, range| {
                     for i in range {
                         let e = &mut self.files[i];
@@ -1573,7 +1583,9 @@ impl Dialog {
                 &mut self.auto_review,
                 "Open a Workflow dry run after successful import",
             )
-            .on_hover_text("Only new verified photos. Review before running. Originals stay on the card.")
+            .on_hover_text(
+                "Only new verified photos. Review before running. Originals stay on the card.",
+            )
             .changed()
             && self.auto_review
         {
@@ -1585,7 +1597,9 @@ impl Dialog {
         if self.auto_review {
             Self::workflow_picker(ui, &mut self.workflow_preset, &mut self.workflow_names);
             if !columns {
-                ui.small("Only new verified photos. Review before running. Originals stay on the card.");
+                ui.small(
+                    "Only new verified photos. Review before running. Originals stay on the card.",
+                );
             }
             if self.workflow_busy {
                 ui.small("An earlier export is open. If still open when copying finishes, review manually.");
@@ -1802,7 +1816,11 @@ fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
                 .on_hover_text(path.display().to_string());
         }
     };
-    if ui.available_width() < 320. { ui.vertical(row); } else { ui.horizontal(row); }
+    if ui.available_width() < 320. {
+        ui.vertical(row);
+    } else {
+        ui.horizontal(row);
+    }
     changed
 }
 #[cfg(test)]

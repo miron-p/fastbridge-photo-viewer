@@ -1093,8 +1093,14 @@ fn done_follows_the_active_member_without_discarding_a_shortlist() {
     assert_eq!(done_index(&paths, 0, &group, &paths[3]), 3);
     assert_eq!(done_index(&paths, 3, &group, &paths[1]), 3);
     assert_eq!(done_index(&paths, 0, &BTreeSet::new(), &paths[2]), 2);
-    assert_eq!(done_index(&paths, 1, &BTreeSet::new(), Path::new("gone.NEF")), 1);
-    assert_eq!(done_index(&paths, 0, &BTreeSet::from([paths[0].clone()]), &paths[1]), 1);
+    assert_eq!(
+        done_index(&paths, 1, &BTreeSet::new(), Path::new("gone.NEF")),
+        1
+    );
+    assert_eq!(
+        done_index(&paths, 0, &BTreeSet::from([paths[0].clone()]), &paths[1]),
+        1
+    );
 }
 
 fn output_selection(

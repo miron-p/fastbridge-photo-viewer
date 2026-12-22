@@ -151,7 +151,8 @@ pub(super) fn clean(
         return Err("Unable to verify removal of sensitive fields.".into());
     }
     // Keep private values out of the review text.
-    let mut diff = vec!["Privacy cleanup • local metadata and original photo unchanged".to_string()];
+    let mut diff =
+        vec!["Privacy cleanup • local metadata and original photo unchanged".to_string()];
     if before.base.is_some() {
         diff.push("Creates a separate sidecar. The shared XMP retains private fields.".into());
     }

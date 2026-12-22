@@ -25,7 +25,6 @@ mod ingest;
 mod map;
 mod merge;
 mod metadata;
-mod quick_exif;
 mod optics;
 mod order;
 mod organize;
@@ -36,6 +35,7 @@ mod portable;
 mod precision;
 mod presets;
 mod profiles;
+mod quick_exif;
 mod relink;
 mod rename;
 mod review;
@@ -718,7 +718,8 @@ impl Browser {
         if self.batch_progress(ctx) {
             return;
         }
-        if self.smoke && self.review_frames >= 5
+        if self.smoke
+            && self.review_frames >= 5
             && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("done-strip")
         {
             self.check_batch_cache();
@@ -745,7 +746,8 @@ impl Browser {
             );
             // Frame counts alone can capture translucent controls on fast GPUs.
             let opened = ctx.data_mut(|data| {
-                *data.get_temp_mut_or_insert_with(egui::Id::new("smoke-dialog-opened"), Instant::now)
+                *data
+                    .get_temp_mut_or_insert_with(egui::Id::new("smoke-dialog-opened"), Instant::now)
             });
             if !awaiting_sheet
                 && opened.elapsed() >= std::time::Duration::from_millis(350)
@@ -851,10 +853,10 @@ impl Browser {
                 run.longest_wait_ms = run.longest_wait_ms.max(t.elapsed().as_secs_f64() * 1000.);
             }
         }
-        let shared_layout = self.smoke
-            && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("shared-layout");
-        let done_strip = self.smoke
-            && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("done-strip");
+        let shared_layout =
+            self.smoke && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("shared-layout");
+        let done_strip =
+            self.smoke && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("done-strip");
         if self.editor.is_some() && !shared_layout {
             if done_strip && self.review_frames == 1 {
                 self.strip_key(ctx, egui::Key::PageDown);
@@ -950,31 +952,56 @@ impl Browser {
                 if editor.texture.is_some() {
                     let test = std::env::var("GRAINSTRIDE_RAW_TEST").unwrap_or_default();
                     if done_strip {
-                        assert!(self.nav.last_selection.elapsed().as_secs() < 60, "{}", editor.status);
+                        assert!(
+                            self.nav.last_selection.elapsed().as_secs() < 60,
+                            "{}",
+                            editor.status
+                        );
                         Self::done_strip_edit(editor, &self.paths, &mut self.review_frames);
                         ctx.request_repaint_after(std::time::Duration::from_millis(16));
                         return;
                     }
-                    if matches!(test.as_str(), "copy-deliver" | "copy-workflow" | "copy-proof") {
+                    if matches!(
+                        test.as_str(),
+                        "copy-deliver" | "copy-workflow" | "copy-proof"
+                    ) {
                         self.copy_smoke_step(ctx, &test);
                         return;
                     }
                     if test == "linked-review" && self.review_frames < 2 {
-                        assert!(self.nav.last_selection.elapsed().as_secs() < 60, "{}", editor.status);
+                        assert!(
+                            self.nav.last_selection.elapsed().as_secs() < 60,
+                            "{}",
+                            editor.status
+                        );
                         self.studio.review_smoke(editor, &mut self.review_frames);
                         ctx.request_repaint_after(std::time::Duration::from_millis(16));
                         return;
                     }
-                    if matches!(test.as_str(), "two-versions" | "linked-detail" | "recover-detail") {
-                        assert!(self.nav.last_selection.elapsed().as_secs() < 60, "{}", editor.status);
+                    if matches!(
+                        test.as_str(),
+                        "two-versions" | "linked-detail" | "recover-detail"
+                    ) {
+                        assert!(
+                            self.nav.last_selection.elapsed().as_secs() < 60,
+                            "{}",
+                            editor.status
+                        );
                         if self.review_frames == 3 {
                             self.nav.check_previous(&editor.file, "Dark", -1.);
                         }
-                        if test == "recover-detail" && self.review_frames == 2
-                            && ctx.data(|d| d.get_temp::<u8>(egui::Id::new("recover-develop"))) != Some(8)
+                        if test == "recover-detail"
+                            && self.review_frames == 2
+                            && ctx.data(|d| d.get_temp::<u8>(egui::Id::new("recover-develop")))
+                                != Some(8)
                         {
                             self.restore_smoke(ctx);
-                        } else if self.studio.copy_window_smoke(ctx, editor, &mut self.review_frames, test != "two-versions") {
+                        } else if self.studio.copy_window_smoke(
+                            ctx,
+                            editor,
+                            &mut self.review_frames,
+                            test != "two-versions",
+                        ) {
                             self.nav.check_previous(&editor.file, "Light", 0.75);
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -984,7 +1011,15 @@ impl Browser {
                     if self.review_frames == 0 {
                         editor.state.jump = matches!(
                             test.as_str(),
-                            "mask" | "full-brush" | "foreground" | "corner-linear" | "corner-radial" | "advanced" | "mixer" | "grading" | "split-toning"
+                            "mask"
+                                | "full-brush"
+                                | "foreground"
+                                | "corner-linear"
+                                | "corner-radial"
+                                | "advanced"
+                                | "mixer"
+                                | "grading"
+                                | "split-toning"
                         );
                         match test.as_str() {
                             "shared" => self.studio.open_shared_test(),
@@ -999,20 +1034,32 @@ impl Browser {
                             "export" => editor.output.open(&editor.defaults),
                             "corner-linear" | "corner-radial" => {
                                 editor.state.tab = 3;
-                                editor.state.advanced_ui.gradient_smoke(&mut editor.recipe.advanced, test == "corner-radial");
+                                editor.state.advanced_ui.gradient_smoke(
+                                    &mut editor.recipe.advanced,
+                                    test == "corner-radial",
+                                );
                             }
                             "mask-picker" => {
                                 editor.state.tab = 3;
-                                editor.state.advanced_ui.gradient_smoke(&mut editor.recipe.advanced, false);
+                                editor
+                                    .state
+                                    .advanced_ui
+                                    .gradient_smoke(&mut editor.recipe.advanced, false);
                                 editor.state.advanced_ui.open_mask_picker();
                             }
                             "full-brush" => {
                                 editor.state.tab = 3;
-                                editor.state.advanced_ui.full_brush_smoke(&mut editor.recipe.advanced);
+                                editor
+                                    .state
+                                    .advanced_ui
+                                    .full_brush_smoke(&mut editor.recipe.advanced);
                             }
                             "foreground" => {
                                 editor.state.tab = 3;
-                                editor.state.advanced_ui.foreground_smoke(&mut editor.recipe.advanced);
+                                editor
+                                    .state
+                                    .advanced_ui
+                                    .foreground_smoke(&mut editor.recipe.advanced);
                             }
                             "mask" => {
                                 editor.state.tab = 3;
@@ -1351,7 +1398,12 @@ impl Browser {
                     if done_strip {
                         if self.review_frames >= 4 {
                             assert!(self.desk.scroll > 0.);
-                            assert_eq!(ctx.data(|d| d.get_temp::<usize>(egui::Id::new("smoke-visible-row"))), Some(self.selected));
+                            assert_eq!(
+                                ctx.data(
+                                    |d| d.get_temp::<usize>(egui::Id::new("smoke-visible-row"))
+                                ),
+                                Some(self.selected)
+                            );
                             assert_eq!(self.selected, self.paths.len() - 1);
                             println!("DONE_GRID,{}", self.desk.scroll);
                             self.check_batch_cache();
@@ -1362,7 +1414,11 @@ impl Browser {
                     self.develop = false;
                     self.view_size(ctx);
                     self.raw_editor(ctx);
-                    assert!(self.editor.is_some(), "Develop failed: {}", self.desk.message);
+                    assert!(
+                        self.editor.is_some(),
+                        "Develop failed: {}",
+                        self.desk.message
+                    );
                     ctx.request_repaint();
                     return;
                 }
@@ -1476,7 +1532,11 @@ fn adapter_rank(kind: wgpu::DeviceType, backend: wgpu::Backend, vulkan: bool) ->
         Other => 3,
         Cpu => 4,
     };
-    let preferred = if vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Dx12 };
+    let preferred = if vulkan {
+        wgpu::Backend::Vulkan
+    } else {
+        wgpu::Backend::Dx12
+    };
     (rank, backend != preferred)
 }
 fn main() -> eframe::Result {
@@ -1627,7 +1687,8 @@ fn main() -> eframe::Result {
             return result;
         }
         eprintln!("Preferred graphics backend unavailable. Trying available adapters.");
-        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup
+        {
             setup.instance_descriptor.backends = backends;
             setup.native_adapter_selector = None;
         }
@@ -1645,10 +1706,16 @@ mod tests {
             Backend::{Dx12, Vulkan},
             DeviceType::{Cpu, DiscreteGpu, IntegratedGpu},
         };
-        assert!(adapter_rank(IntegratedGpu, Dx12, false) < adapter_rank(IntegratedGpu, Vulkan, false));
-        assert!(adapter_rank(DiscreteGpu, Vulkan, false) < adapter_rank(IntegratedGpu, Dx12, false));
+        assert!(
+            adapter_rank(IntegratedGpu, Dx12, false) < adapter_rank(IntegratedGpu, Vulkan, false)
+        );
+        assert!(
+            adapter_rank(DiscreteGpu, Vulkan, false) < adapter_rank(IntegratedGpu, Dx12, false)
+        );
         assert!(adapter_rank(IntegratedGpu, Vulkan, false) < adapter_rank(Cpu, Dx12, false));
-        assert!(adapter_rank(IntegratedGpu, Vulkan, true) < adapter_rank(IntegratedGpu, Dx12, true));
+        assert!(
+            adapter_rank(IntegratedGpu, Vulkan, true) < adapter_rank(IntegratedGpu, Dx12, true)
+        );
         assert!(adapter_rank(DiscreteGpu, Dx12, true) < adapter_rank(IntegratedGpu, Vulkan, true));
         assert!(!preview_pressure(false, 310.));
         assert!(preview_pressure(false, 321.));

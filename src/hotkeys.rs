@@ -121,7 +121,11 @@ impl Browser {
             || self.places.visible
             || self.migration.visible
             || self.editor.as_ref().is_some_and(|e| {
-                e.single_paste.is_some() || e.output.visible() || e.finishing || e.exporting || e.state.framing.is_some()
+                e.single_paste.is_some()
+                    || e.output.visible()
+                    || e.finishing
+                    || e.exporting
+                    || e.state.framing.is_some()
             })
             || self.files.visible()
             || self.ingest.visible()

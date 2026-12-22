@@ -2023,14 +2023,16 @@ pub fn ui(
             {
                 s.toggle_overlay();
             }
-            let protected = m.count > 0 || matches!(m.kind, Kind::Color | Kind::Luminance | Kind::Depth);
+            let protected =
+                m.count > 0 || matches!(m.kind, Kind::Color | Kind::Luminance | Kind::Depth);
             let chooser = ui.horizontal_wrapped(|ui| {
                 if protected {
                     groups_ui::shape_header(ui, s, m);
                     return;
                 }
                 for (kind, label) in groups_ui::TOOLS {
-                    if ui.selectable_label(m.kind == kind, label)
+                    if ui
+                        .selectable_label(m.kind == kind, label)
                         .on_hover_text(if m.kind == Kind::Off || m.kind == kind {
                             "Use this tool on the photo"
                         } else {
@@ -2050,11 +2052,10 @@ pub fn ui(
             if std::mem::take(&mut s.reveal_tool) {
                 chooser.response.scroll_to_me(Some(egui::Align::Min));
             }
-            if !protected && (file
-                .extension()
-                .and_then(|v| v.to_str())
-                .is_some_and(|v| v.eq_ignore_ascii_case("heic") || v.eq_ignore_ascii_case("heif"))
-                || !a.depth.empty())
+            if !protected
+                && (file.extension().and_then(|v| v.to_str()).is_some_and(|v| {
+                    v.eq_ignore_ascii_case("heic") || v.eq_ignore_ascii_case("heif")
+                }) || !a.depth.empty())
             {
                 let choose = if a.depth.empty() {
                     if let Some(map) = s.depth_reader.button(ui, file) {
@@ -2675,7 +2676,13 @@ pub fn canvas(
                 }
             }
         }
-        (press, release, input.pointer.interact_pos(), input.focused, moves)
+        (
+            press,
+            release,
+            input.pointer.interact_pos(),
+            input.focused,
+            moves,
+        )
     });
     let quick = press.is_some() && release.is_some() && response.hovered();
     if !focused {

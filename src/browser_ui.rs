@@ -1073,7 +1073,9 @@ impl Browser {
                         if i == self.selected && ui.is_rect_visible(r) {
                             self.desk.popup.anchor(r.center());
                             if self.smoke && ui.clip_rect().expand(1.).contains_rect(r) {
-                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("smoke-visible-row"), i));
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("smoke-visible-row"), i)
+                                });
                             }
                         }
                         if !touch.multi && response.secondary_clicked() {

@@ -22,7 +22,9 @@ pub(crate) fn prefer_vulkan() -> bool {
     struct Graphics {
         prefer_vulkan: bool,
     }
-    let Some(path) = catalog::location() else { return false };
+    let Some(path) = catalog::location() else {
+        return false;
+    };
     let Ok(db) = catalog::connect(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return false;
     };
@@ -855,7 +857,10 @@ impl Browser {
                     ui.selectable_value(&mut o.survey, true, "Survey");
                 });
                 ui.checkbox(&mut o.linked, "Link loupe panning");
-                ui.checkbox(&mut o.follow_loupe, "Follow selection with the candidate loupe");
+                ui.checkbox(
+                    &mut o.follow_loupe,
+                    "Follow selection with the candidate loupe",
+                );
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Loupe");
                     for (i, label) in ["100%", "200%", "400%"].into_iter().enumerate() {
@@ -1950,7 +1955,9 @@ impl Browser {
                                     &mut p.prefer_vulkan, "Prefer Vulkan after restart",
                                 )).on_hover_text("DirectX 12 is preferred by default. Memory use and speed vary by driver. FastBridge keeps hardware acceleration and prefers a dedicated GPU when available.");
                                 if manual {
-                                    ui.small("A graphics environment variable overrides this choice.");
+                                    ui.small(
+                                        "A graphics environment variable overrides this choice.",
+                                    );
                                 }
                             }
                             ui.add_enabled_ui(self.engine.is_some(), |ui| {

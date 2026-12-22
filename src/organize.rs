@@ -445,7 +445,11 @@ impl Organizer {
     }
     pub fn count(&self, n: usize) -> String {
         if let Some(all) = &self.all {
-            format!("{n} / {} photo{}", all.len(), if all.len() == 1 { "" } else { "s" })
+            format!(
+                "{n} / {} photo{}",
+                all.len(),
+                if all.len() == 1 { "" } else { "s" }
+            )
         } else {
             format!("{n} photo{}", if n == 1 { "" } else { "s" })
         }

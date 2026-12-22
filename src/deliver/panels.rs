@@ -161,17 +161,14 @@ impl Workspace {
             format!("Use {} selected", selection.len())
         } else {
             match base {
-                0 | 1 | 4 | views::BOOK => {
-
-                    match base {
-                        0 if !working => "Export via Workflow…",
-                        0 => "Export options…",
-                        1 => "Save contact sheet…",
-                        views::BOOK => "Save book PDF…",
-                        _ => "Save print PDF…",
-                    }
-                    .to_owned()
+                0 | 1 | 4 | views::BOOK => match base {
+                    0 if !working => "Export via Workflow…",
+                    0 => "Export options…",
+                    1 => "Save contact sheet…",
+                    views::BOOK => "Save book PDF…",
+                    _ => "Save print PDF…",
                 }
+                .to_owned(),
                 2 | 3 => self.web_action().to_owned(),
                 5 => if self.playing.is_some() {
                     "Pause"
@@ -400,7 +397,9 @@ impl Workspace {
             }
         }
         if !working && self.web_mode {
-            ui.weak("This site includes saved versions. Standalone galleries require working edits.");
+            ui.weak(
+                "This site includes saved versions. Standalone galleries require working edits.",
+            );
         }
         if base == 6 {
             for kind in [
@@ -629,9 +628,11 @@ impl Workspace {
                 self.reveal = self.page;
             }
         } else {
-            self.slide
-                .get_or_insert_with(Default::default)
-                .present(ui, &self.project.items[index], self.preview_cache.as_ref());
+            self.slide.get_or_insert_with(Default::default).present(
+                ui,
+                &self.project.items[index],
+                self.preview_cache.as_ref(),
+            );
         }
     }
 }

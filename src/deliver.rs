@@ -21,10 +21,10 @@ pub(crate) mod views;
 mod web;
 mod welcome;
 mod workflow;
-pub(crate) use project::{CopyCheck, resolve_copy};
-pub(crate) use workflow::SiteDraft;
 use project::*;
+pub(crate) use project::{CopyCheck, resolve_copy};
 use publish::{Job, Status};
+pub(crate) use workflow::SiteDraft;
 pub(crate) fn copy_hash(recipe: &develop::Recipe) -> Result<u64> {
     Ok(hash(&serde_json::to_vec(recipe).map_err(err)?))
 }
@@ -101,7 +101,11 @@ fn move_button(ui: &mut egui::Ui, enabled: bool, earlier: bool) -> bool {
         .clicked()
 }
 fn photo_count(count: usize) -> String {
-    if count == 1 { "1 photo".into() } else { format!("{count} photos") }
+    if count == 1 {
+        "1 photo".into()
+    } else {
+        format!("{count} photos")
+    }
 }
 impl Workspace {
     pub(crate) fn leave_view(&mut self) {
@@ -654,7 +658,8 @@ impl Browser {
         if let Some(action) = action {
             let favourites = matches!(action, Action::Favourites);
             let rows = d.project.workflow_rows(favourites);
-            let files = rows.items
+            let files = rows
+                .items
                 .iter()
                 .map(|i| i.path.clone())
                 .collect::<Vec<_>>();
@@ -683,7 +688,9 @@ impl Browser {
                                 .export_dialog
                                 .open_browser(&self.desk.output_defaults);
                             self.desk.export_dialog.project_unrated = project_unrated;
-                            self.desk.export_dialog.set_project_copies(rows.workflow_copies());
+                            self.desk
+                                .export_dialog
+                                .set_project_copies(rows.workflow_copies());
                             self.desk.export_dialog.client_favourites = favourites;
                             d.leave_view();
                             self.studio.project_flow();
