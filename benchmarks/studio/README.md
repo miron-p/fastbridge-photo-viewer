@@ -460,3 +460,16 @@ Two five-round Windows x64 DX12 comparisons started in opposite orders, alternat
 Reopened median improved in both comparisons. Reopened p95 and total were slightly higher. Fresh median changed direction between comparisons. The median time between preview readiness and the second frame moved from 5.02 to 4.99 ms fresh and 3.18 to 3.10 ms reopened. Treat the fresh-cache results cautiously because decode and storage latency dominate these visits.
 
 The final build passed 320 DX12 screenshot visits with the five public RAWs. Reopened median / p95 readback was 11.01 / 13.18 ms. Mean channel differences remained 1.27–3.41. CPU reference, small-window DX12 and Vulkan, independent edits and recovery from minimization and full screen also passed on this Windows machine.
+
+## Browse batch review and undo
+
+Run `python tools/done_strip.py target/release/fastbridge.exe --large` to exercise a compact native window in an isolated profile. The test creates 802 independent PNG files from 24 small test patterns. It edits the first and last in Develop, returns to the last in Browse and applies a relative +5 Shadows adjustment to the middle 800. It verifies those settings in the preview index, inspects the undo journal, restores the 800 and checks that the index, active preview, selection, grid position and all 802 original hashes are intact. The default 24-photo run also checks that only the two targeted thumbnail entries can be evicted.
+
+Five alternating Windows x64 trials per implementation used new profiles. Both builds used background work. The initial version queried each target recipe three times during review. The revised version validates the stored value directly and rechecks the approved targets inside the write transaction. Times span dispatch through the following UI update. The inspection step includes reaching an actionable review. Peaks are whole-process working sets through undo, in decimal MB.
+
+| Settings lookup | Review median ms | Apply median ms | Inspect undo median ms | Restore median ms | Peak MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Three reads | 190.37 | 115.09 | 48.02 | 71.04 | 202.78 |
+| Single read | 106.24 | 110.12 | 42.99 | 70.70 | 202.50 |
+
+This measures local settings transfers on previously unedited targets. RAW decoding, full photo exports, physical drive removal and network latency require separate measurements. The review dialog remains modal. Applying a reviewed paste with a detached editor open still checks reservations and writes synchronously. Quick Develop continues to apply small relative adjustments immediately.

@@ -681,6 +681,15 @@ impl Browser {
         }
         self.output_background(ctx);
         self.delivery.background(ctx);
+        if self.batch_progress(ctx) {
+            return;
+        }
+        if self.smoke && self.review_frames >= 5
+            && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("done-strip")
+        {
+            self.check_batch_cache();
+            return;
+        }
         if self.smoke
             && self.shown >= 7
             && (self.settings
@@ -1310,7 +1319,6 @@ impl Browser {
                             assert_eq!(self.selected, self.paths.len() - 1);
                             println!("DONE_GRID,{}", self.desk.scroll);
                             self.check_batch_cache();
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             return;
                         }
                         self.done_strip_start();

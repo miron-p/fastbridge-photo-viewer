@@ -1,5 +1,6 @@
 //! Staged, explicitly selected transfers. No thumbnail worker until Preview.
 use super::*;
+mod job;
 mod peer;
 mod transfer;
 mod undo;
@@ -237,7 +238,9 @@ impl Transfer {
     }
 }
 fn raw(db: &Connection, k: &[u8]) -> Result<Option<String>> {
-    db.query_row("SELECT v FROM recipes WHERE path=?", [k], |r| r.get(0))
+    db.prepare_cached("SELECT v FROM recipes WHERE path=?")
+        .map_err(err)?
+        .query_row([k], |r| r.get(0))
         .optional()
         .map_err(err)
 }
@@ -263,6 +266,16 @@ impl Plan {
         self.fields.active()
     }
     fn stage(&self, db: &Connection, files: &[PathBuf], src: &Recipe) -> Result<Box<Review>> {
+        self.stage_with(db, files, src, || Ok(()))
+    }
+
+    fn stage_with(
+        &self,
+        db: &Connection,
+        files: &[PathBuf],
+        src: &Recipe,
+        mut step: impl FnMut() -> Result<()>,
+    ) -> Result<Box<Review>> {
         if self.fields.pick[10] && src.advanced.uses_depth() {
             return Err("Depth maps belong to one file. Deselect Masks.".into());
         }
@@ -271,14 +284,14 @@ impl Plan {
         let mut first_error = None;
         let mut bytes = 0;
         for path in files {
+            step()?;
             let result = (|| -> Result<_> {
                 let identity = file_id(path)?;
                 let s = stamp(path)?;
                 let prior = raw(db, catalog::key(path))?;
-                let before = load(db, path, s)?;
-                if raw(db, catalog::key(path))? != prior {
-                    return Err("Changed during review".into());
-                }
+                // Validate exactly the value retained for the later conflict
+                // check. Apply re-reads it inside the write transaction.
+                let before = checked_record(prior.as_deref(), path, s)?.recipe;
                 let after = self.fields.merge(src, &before).validate()?;
                 if after == before {
                     return Ok(None);
@@ -444,6 +457,16 @@ impl Plan {
         .then_some(next)
     }
     pub(crate) fn panel(&mut self, ui: &mut egui::Ui, src: &Recipe, files: &[PathBuf]) {
+        self.panel_inner(ui, src, files, None);
+    }
+
+    fn panel_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        src: &Recipe,
+        files: &[PathBuf],
+        request: Option<&mut bool>,
+    ) {
         self.controls(ui, src);
         if self
             .review
@@ -460,6 +483,10 @@ impl Plan {
             )
             .clicked()
         {
+            if let Some(request) = request {
+                *request = true;
+                return;
+            }
             match desk::db().and_then(|db| self.stage(&db, files, src)) {
                 Ok(v) => {
                     self.review = Some(v);
@@ -573,6 +600,16 @@ impl Plan {
         }
     }
     pub(super) fn apply(&self, db: &Connection, files: &[PathBuf], source: &Recipe) -> Result<()> {
+        self.apply_with(db, files, source, || Ok(()))
+    }
+
+    fn apply_with(
+        &self,
+        db: &Connection,
+        files: &[PathBuf],
+        source: &Recipe,
+        mut step: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         if !self.active() {
             return Ok(());
         }
@@ -583,6 +620,7 @@ impl Plan {
             .ok_or("Review settings and include at least one target in Sync before saving.")?;
         undo::begin(db)?;
         for &i in &v.approved {
+            step()?;
             let row = &v.rows[i];
             transfer::check_target(&row.path, row.identity)?;
             let key = catalog::key(&row.path);
@@ -614,6 +652,7 @@ pub(crate) struct Paste {
     files: Vec<PathBuf>,
     plan: Plan,
     undo: Option<undo::Dialog>,
+    running: Option<job::Job>,
 }
 impl Paste {
     pub(crate) fn globals(source: Recipe, files: Vec<PathBuf>) -> Self {
@@ -664,6 +703,7 @@ impl Paste {
             plan: Default::default(),
             previous_label: None,
             undo: None,
+            running: None,
         }
     }
 }
@@ -696,6 +736,10 @@ impl Browser {
         // Preview cache keys include the recipe. Keep unrelated entries and
         // allow a return to the previous recipe to hit the cache immediately.
         self.update_saved(changed);
+        self.invalidate_batch(changed);
+    }
+
+    fn invalidate_batch(&mut self, changed: &[PathBuf]) {
         self.nav.tiles.invalidate(changed);
         self.ahead.cancel();
         self.desk.compare = Default::default();
@@ -721,6 +765,7 @@ impl Browser {
         };
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut commit = false;
+        let mut review = false;
         egui::CentralPanel::default().show(ctx, |ui| {
             crate::camera::reserve_scrollbar(ui);
             ui.vertical_centered(|ui| {
@@ -764,14 +809,22 @@ impl Browser {
                 if let Some(undo) = &mut p.undo {
                     undo.panel(ui, &mut p.plan.error);
                 } else {
-                    egui::ScrollArea::vertical()
-                        .show(ui, |ui| p.plan.panel(ui, &p.source, &p.files));
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        p.plan
+                            .panel_inner(ui, &p.source, &p.files, Some(&mut review))
+                    });
                 }
             });
         });
+        if !close && (review || (commit && !self.studio.editing_elsewhere())) {
+            // With a separate editor open, retain synchronous reservation
+            // checks so navigating its strip cannot race the write.
+            job::Job::start(p, ctx, review);
+            return true;
+        }
         if commit && !close {
             let result = (|| -> Result<()> {
-                if p.undo.is_some() && self.studio.editing_elsewhere() {
+                if p.undo.is_some() {
                     return Err(
                         "Finish editing in the other window before restoring a batch.".into(),
                     );
@@ -784,20 +837,13 @@ impl Browser {
                 }
                 let mut c = desk::db()?;
                 let tx = c.transaction().map_err(err)?;
-                if let Some(undo) = &p.undo {
-                    undo.restore(&tx)?;
-                } else {
-                    p.plan.apply(&tx, &p.files, &p.source)?;
-                }
+                p.plan.apply(&tx, &p.files, &p.source)?;
                 tx.commit().map_err(err)
             })();
             match result {
                 Ok(()) => {
                     close = true;
-                    let changed = match &p.undo {
-                        Some(undo) => undo.paths(),
-                        None => p.plan.approved_paths().collect(),
-                    };
+                    let changed = p.plan.approved_paths().collect::<Vec<_>>();
                     self.refresh_batch(&changed);
                 }
                 Err(e) => p.plan.error = e,

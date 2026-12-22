@@ -86,7 +86,8 @@ impl Browser {
     pub(crate) fn done_strip_start(&mut self) {
         let home = PathBuf::from(std::env::var_os("GRAINSTRIDE_DATA_HOME").unwrap());
         let folder = home.join("photos").canonicalize().unwrap();
-        assert_eq!(self.paths.len(), 24);
+        let large = std::env::var_os("FASTBRIDGE_BATCH_STRESS").is_some();
+        assert_eq!(self.paths.len(), if large { 802 } else { 24 });
         assert!(
             self.paths
                 .iter()
@@ -134,6 +135,6 @@ impl Browser {
             develop::Recipe::default()
         );
         assert!(!self.pending && self.photo.as_ref().unwrap().detail == "ADJUSTED");
-        println!("DONE_STRIP,24,2,adjusted");
+        println!("DONE_STRIP,{},2,adjusted", self.paths.len());
     }
 }

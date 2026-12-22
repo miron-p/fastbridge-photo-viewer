@@ -248,6 +248,9 @@ fn record(db: &rusqlite::Connection, p: &Path, s: Stamp) -> Result<Record> {
         )
         .optional()
         .map_err(err)?;
+    checked_record(value.as_deref(), p, s)
+}
+fn checked_record(value: Option<&str>, p: &Path, s: Stamp) -> Result<Record> {
     let Some(v) = value else {
         return Ok(Record {
             version: 1,
@@ -257,7 +260,7 @@ fn record(db: &rusqlite::Connection, p: &Path, s: Stamp) -> Result<Record> {
             history: vec![],
         });
     };
-    let rec: Record = serde_json::from_str(&v).map_err(|e| {
+    let rec: Record = serde_json::from_str(v).map_err(|e| {
         format!(
             "Cannot read settings or masks for {}. Original settings retained. {e}",
             name(p)

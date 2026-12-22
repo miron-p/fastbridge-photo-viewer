@@ -151,8 +151,16 @@ impl Review {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn restore(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
-        if self.blocked != 0 || Self::inspect(tx, &Default::default())? != *self {
+        self.restore_checked(tx, &Default::default())
+    }
+    fn restore_checked(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        cancel: &speed::Cancel,
+    ) -> Result<()> {
+        if self.blocked != 0 || Self::inspect(tx, cancel)? != *self {
             return Err("The batch or a photo changed. Nothing restored. Check again.".into());
         }
         tx.execute_batch(
@@ -201,11 +209,15 @@ impl Dialog {
     pub(super) fn ready(&self) -> bool {
         self.review.as_ref().is_some_and(|r| r.blocked == 0)
     }
-    pub(super) fn restore(&self, tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    pub(super) fn restore(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        cancel: &speed::Cancel,
+    ) -> Result<()> {
         self.review
             .as_ref()
             .ok_or("Check the batch before restoring.")?
-            .restore(tx)
+            .restore_checked(tx, cancel)
     }
     pub(super) fn panel(&mut self, ui: &mut egui::Ui, error: &mut String) {
         if let Some(rx) = &self.pending {
@@ -465,49 +477,100 @@ mod tests {
 }
 
 impl Browser {
-    // Runs only in the temporary 24-chart Done test after verifying the
+    // Runs only in the temporary Done test after verifying the
     // selected photo and its edits. Exercise a batch outside that selection.
     pub(crate) fn check_batch_cache(&mut self) {
-        let home = PathBuf::from(std::env::var_os("GRAINSTRIDE_DATA_HOME").unwrap());
-        let folder = home.join("photos").canonicalize().unwrap();
-        assert!(self.smoke && self.paths.len() == 24);
-        assert!(
-            self.paths
-                .iter()
-                .all(|p| p.canonicalize().unwrap().parent() == Some(&folder))
-        );
-        let selected = self.selected;
-        let preview = self.photo.as_ref().unwrap().img.clone();
-        let scroll = self.desk.scroll;
-        let tiles = self.nav.tiles.len();
-        let files = self.paths[1..3].to_vec();
-        let mut db = desk::db().unwrap();
-        let mut paste = Paste::relative(files.clone(), [0., 5., 0.]);
-        let changed = paste.quick(&mut db).unwrap();
-        self.refresh_batch(&changed);
-        assert_eq!(changed, files);
-        assert!(
-            files
-                .iter()
-                .all(|p| self.store.edits.get(p).unwrap().shadows == 5.)
-        );
-        let review = Review::inspect(&db, &Default::default()).unwrap();
-        assert_eq!(review.rows.len(), 2);
-        assert!(
-            review
-                .rows
-                .iter()
-                .all(|t| files.contains(&t.path) && t.reset)
-        );
-        let tx = db.transaction().unwrap();
-        review.restore(&tx).unwrap();
-        tx.commit().unwrap();
-        self.refresh_batch(&changed);
-        assert!(files.iter().all(|p| self.store.edits.get(p).is_none()));
-        assert_eq!(self.selected, selected);
-        assert_eq!(self.desk.scroll, scroll);
-        assert!(!self.pending && Arc::ptr_eq(&preview, &self.photo.as_ref().unwrap().img));
-        assert!(self.nav.tiles.len() >= tiles.saturating_sub(2));
-        println!("DONE_BATCH,{tiles},{}", self.nav.tiles.len());
+        let ctx = self.nav.ctx.clone();
+        let key = egui::Id::new("batch-cache-before");
+        let timer = egui::Id::new("batch-clock");
+        let start = || ctx.data_mut(|d| d.insert_temp(timer, Instant::now()));
+        let finish = |label| {
+            let time = ctx.data(|d| d.get_temp::<Instant>(timer)).unwrap();
+            crate::bench::sample(label, time.elapsed().as_secs_f64() * 1000.);
+        };
+        let large = std::env::var_os("FASTBRIDGE_BATCH_STRESS").is_some();
+        assert!(self.smoke && self.paths.len() == if large { 802 } else { 24 });
+        let files = &self.paths[1..if large { 801 } else { 3 }];
+        ctx.request_repaint();
+        match self.review_frames {
+            4 => {
+                let home = PathBuf::from(std::env::var_os("GRAINSTRIDE_DATA_HOME").unwrap());
+                let folder = home.join("photos").canonicalize().unwrap();
+                assert!(
+                    self.paths
+                        .iter()
+                        .all(|p| p.canonicalize().unwrap().parent() == Some(&folder))
+                );
+                let snapshot = (
+                    self.selected,
+                    self.photo.as_ref().unwrap().img.clone(),
+                    self.desk.scroll,
+                    self.nav.tiles.len(),
+                );
+                ctx.data_mut(|d| d.insert_temp(key, snapshot));
+                let mut paste = Box::new(Paste::relative(files.to_vec(), [0., 5., 0.]));
+                start();
+                job::Job::start(&mut paste, &ctx, true);
+                self.paste_plan = Some(paste);
+                self.review_frames = 5;
+            }
+            5 => {
+                finish("batch-review");
+                let paste = self.paste_plan.as_mut().unwrap();
+                assert_eq!(paste.plan.approved_paths().collect::<Vec<_>>(), files);
+                start();
+                job::Job::start(paste, &ctx, false);
+                self.review_frames = 6;
+            }
+            6 => {
+                finish("batch-apply");
+                assert!(self.paste_plan.is_none());
+                assert!(
+                    files
+                        .iter()
+                        .all(|p| self.store.edits.get(p).unwrap().shadows == 5.)
+                );
+                start();
+                self.request_restore();
+                self.review_frames = 7;
+            }
+            7 => {
+                let paste = self.paste_plan.as_mut().unwrap();
+                let undo = paste.undo.as_ref().unwrap();
+                if undo.pending.is_some() {
+                    self.paste_ui(&ctx);
+                    return;
+                }
+                finish("batch-inspect");
+                assert!(undo.ready(), "{}", undo.message);
+                let review = undo.review.as_ref().unwrap();
+                assert_eq!(review.rows.len(), files.len());
+                assert!(
+                    review
+                        .rows
+                        .iter()
+                        .all(|t| files.contains(&t.path) && t.reset)
+                );
+                start();
+                job::Job::start(paste, &ctx, false);
+                self.review_frames = 8;
+            }
+            8 => {
+                finish("batch-undo");
+                assert!(self.paste_plan.is_none());
+                let (selected, preview, scroll, tiles) = ctx
+                    .data(|d| d.get_temp::<(usize, Arc<image::RgbaImage>, f32, usize)>(key))
+                    .unwrap();
+                assert!(files.iter().all(|p| self.store.edits.get(p).is_none()));
+                assert_eq!(self.selected, selected);
+                assert_eq!(self.desk.scroll, scroll);
+                assert!(!self.pending && Arc::ptr_eq(&preview, &self.photo.as_ref().unwrap().img));
+                assert!(self.nav.tiles.len() >= tiles.saturating_sub(files.len()));
+                println!("DONE_BATCH,{tiles},{}", self.nav.tiles.len());
+                self.review_frames = 9;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => {}
+        }
     }
 }
