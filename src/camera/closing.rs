@@ -37,6 +37,7 @@ impl develop::Editor {
             && !self.output.busy()
             && !self.sync.active()
             && !self.state.dragging
+            && !self.state.advanced_ui.mask_drag_active()
             && self.state.touch_start.is_none()
     }
     pub(crate) fn quit_after_close(&self) -> bool {
@@ -53,6 +54,11 @@ impl develop::Editor {
             .intercept(ctx, self.finishing || self.exporting || self.output.busy())
         {
             return false;
+        }
+        self.roll.pending_page = None;
+        if self.state.cancel_mask_drag(&mut self.recipe) {
+            self.state.touch_start = None;
+            self.state.interrupted_mask = true;
         }
         let previous = self.state.close_prompt;
         let quitting = previous == Prompt::Quit;
@@ -79,7 +85,9 @@ impl develop::Editor {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(bg()))
             .show(ctx, |ui| {
-                if let Some(t) = &self.texture {
+                if !self.state.interrupted_mask
+                    && let Some(t) = &self.texture
+                {
                     ui.centered_and_justified(|ui| {
                         ui.add(
                             egui::Image::new(t)
@@ -99,6 +107,11 @@ impl develop::Editor {
                 "Leave Develop?"
             });
             ui.add_space(5.);
+            if self.state.interrupted_mask {
+                ui.label(
+                    "The unfinished mask stroke was cancelled. Earlier edits are still available.",
+                );
+            }
             if let Some(message) = blocked {
                 ui.label(message);
             } else if self.named.separate {
@@ -189,6 +202,9 @@ impl develop::Editor {
             };
         }
         if self.state.close_prompt != previous {
+            if !matches!(self.state.close_prompt, Prompt::Ask | Prompt::Quit) {
+                self.state.interrupted_mask = false;
+            }
             ctx.request_repaint();
         }
         true
@@ -281,6 +297,38 @@ fn close_actions_preserve_drafts_until_confirmed() {
         frame(e, false, vec![Event::PointerMoved(pos), button(true)]);
         frame(e, false, vec![button(false)]);
     };
+    for radial in [None, Some(false), Some(true)] {
+        let (state, moving, start, redo) =
+            gradient_history::active_mask(&ctx, editor.texture.as_ref().unwrap(), radial);
+        editor.state = state;
+        editor.recipe = moving;
+        editor.roll.pending_page = Some(Key::PageDown);
+        assert!(!editor.can_edit_shared());
+        frame(&mut editor, true, vec![]);
+        assert!(editor.state.interrupted_mask);
+        assert!(editor.roll.pending_page.is_none());
+        assert_eq!(editor.recipe, start);
+        assert!(editor.state.mask_gesture().is_none());
+        assert!(editor.state.undo.is_empty());
+        assert_eq!(editor.state.redo, [redo]);
+        frame(
+            &mut editor,
+            false,
+            vec![Event::PointerButton {
+                pos: Pos2::new(315., 160.),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            }],
+        );
+        click(&mut editor, "Done and return");
+        assert!(editor.roll.done && !editor.state.interrupted_mask);
+        assert_eq!(editor.recipe, start);
+        editor.roll.done = false;
+    }
+    editor.state = State::default();
+    editor.recipe = editor.initial.clone();
+    editor.recipe.exposure = 0.25;
     frame(&mut editor, true, vec![]);
     click(&mut editor, "Keep editing");
     assert_eq!(editor.state.close_prompt, Prompt::Closed);

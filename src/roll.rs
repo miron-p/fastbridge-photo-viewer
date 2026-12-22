@@ -13,6 +13,7 @@ pub struct Draft {
 }
 #[derive(Default)]
 pub struct Session {
+    pub(crate) pending_page: Option<egui::Key>,
     pub done: bool,
     pub close: bool,
     pub export: bool,
@@ -24,6 +25,33 @@ pub struct Session {
     pub pins: Vec<[f32; 2]>,
     pub hidden: bool,
     pub(crate) film: Option<Film>,
+}
+
+impl Session {
+    // Filmstrip input runs before the canvas. Let the release frame finish
+    // the stroke and its Undo entry before moving the recipe into a draft.
+    pub(crate) fn page_key(&mut self, ctx: &egui::Context, mask_active: bool) -> Option<egui::Key> {
+        if ctx.wants_keyboard_input()
+            || ctx.memory(|m| m.any_popup_open())
+            || ctx.input(|i| !i.focused || i.pointer.any_down())
+        {
+            self.pending_page = None;
+            return None;
+        }
+        let key = self.pending_page.take().or_else(|| {
+            ctx.input_mut(|input| {
+                [egui::Key::PageUp, egui::Key::PageDown]
+                    .into_iter()
+                    .find(|key| input.consume_key(egui::Modifiers::NONE, *key))
+            })
+        })?;
+        if mask_active {
+            self.pending_page = Some(key);
+            ctx.request_repaint();
+            return None;
+        }
+        Some(key)
+    }
 }
 
 // Keep the opening order even if Browse is sorting or navigating on another screen.
@@ -177,6 +205,7 @@ impl Browser {
             || e.finishing
             || e.state.framing.is_some()
         {
+            e.roll.pending_page = None;
             return;
         }
         let film = e
@@ -212,15 +241,10 @@ impl Browser {
         };
         let can_toggle = !film.selection.is_empty();
         let all = film.all;
-        if !ctx.wants_keyboard_input()
-            && !ctx.memory(|m| m.any_popup_open())
-            && ctx.input(|s| s.focused && !s.pointer.any_down())
-        {
-            if ctx.input_mut(|s| s.consume_key(egui::Modifiers::NONE, egui::Key::PageUp)) {
-                next = i.saturating_sub(1);
-            } else if ctx.input_mut(|s| s.consume_key(egui::Modifiers::NONE, egui::Key::PageDown)) {
-                next = (i + 1).min(n - 1);
-            }
+        match e.roll.page_key(ctx, e.state.advanced_ui.mask_drag_active()) {
+            Some(egui::Key::PageUp) => next = i.saturating_sub(1),
+            Some(egui::Key::PageDown) => next = (i + 1).min(n - 1),
+            _ => {}
         }
         self.nav.tiles.poll(ctx);
         egui::TopBottomPanel::bottom("develop-film")
@@ -499,6 +523,14 @@ impl Browser {
         };
         if p == e.file {
             return Switch::Ready;
+        }
+        if e.state.advanced_ui.mask_drag_active() {
+            // A linked window retries the current Browse selection on the
+            // next pass, after the canvas handles release or loss of focus.
+            if ctx.input(|i| !i.focused || !i.pointer.primary_down()) {
+                ctx.request_repaint();
+            }
+            return Switch::Deferred;
         }
         if e.named.branch.is_some()
             || e.output.visible()

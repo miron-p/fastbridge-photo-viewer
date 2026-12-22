@@ -36,6 +36,7 @@ use egui::{Align, Key, Layout, Rect, Sense, Ui, Vec2, vec2};
 #[derive(Default)]
 pub struct State {
     close_prompt: closing::Prompt,
+    interrupted_mask: bool,
     quick: quick::Quick,
     pub(crate) proof: crate::colour::proof::Proof,
     layout: panels::Layouts,

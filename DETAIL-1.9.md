@@ -30,6 +30,8 @@ While dragging a brush or gradient, release to finish or press **Esc** to restor
 
 Enable **Use pen pressure for brushes** in Camera Raw preferences or toggle pressure in the brush controls. With this option on, positive force samples vary the width of the brush or eraser along the stroke. The selected size is the maximum. Light pressure narrows the tip. Mouse input and devices without reported force use the ordinary brush size. This setting is off by default. Existing constant-width strokes retain their original appearance. Use this build or newer to reopen variable-width masks because older builds reject the new width markers. In an open mask with Expand / contract available, use Up and Down to change that value outside text input.
 
+Release the brush or gradient to commit one Undo step. Page Up or Page Down pressed at release waits for that last position. A detached Develop window following Browse also waits for the gesture to finish. Closing Develop while drawing cancels the unfinished stroke before offering the save choices. Earlier edits and history remain available if you choose **Keep editing**.
+
 ### Gradients near an edge
 
 In **Develop → Masking**, choose **Linear** or **Radial** and drag on the photo or in its grey margin. Choose **Redraw gradient** to start again while keeping the local adjustments.
