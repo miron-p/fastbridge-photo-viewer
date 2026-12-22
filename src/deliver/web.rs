@@ -1071,9 +1071,26 @@ mod tests {
         assert_eq!(first.reused, 0);
         p.web.sites.push(first.site);
         p.web.picks.insert(id(6), "private note".into());
+        p.web.picks.insert(id(401), "keep this one".into());
+        let revised = [1, 6, 70, 139, 202, 311, 400, 402, 511, 604, 702, 800].map(id);
+        // An older timestamp distinguishes genuine reuse from identical rewrites,
+        // even on filesystems with coarse timestamp resolution.
+        let marker = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        for (key, photo) in &p.web.sites[0].photos {
+            for file in photo.filenames(key) {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(dir.join(file))
+                    .unwrap()
+                    .set_modified(marker)
+                    .unwrap();
+            }
+        }
         let changed = image::RgbImage::from_pixel(150, 90, image::Rgb([220, 120, 100]));
-        for path in paths.iter().take(12) {
-            changed.save(path).unwrap();
+        for (i, path) in paths.iter().enumerate() {
+            if revised.contains(&id(i as u64 + 1)) {
+                changed.save(path).unwrap();
+            }
         }
         p.items.reverse();
         let token = speed::Cancel::default();
@@ -1105,12 +1122,25 @@ mod tests {
         let index = dir.join("index.html");
         let html = fs::read_to_string(&index).unwrap();
         assert!(!html.contains("private note") && !html.contains("confidential-source"));
+        assert!(!html.contains("keep this one"));
         assert_eq!(p.web.picked(6), Some("private note"));
+        assert_eq!(p.web.picked(401), Some("keep this one"));
         for (key, photo) in &next.site.photos {
             let previous = p.web.sites[0].photos[key].filenames(key);
             let now = photo.filenames(key);
-            assert_eq!(previous != now, key[1..].parse::<usize>().unwrap() <= 12);
-            assert!(now.iter().all(|file| html.contains(file)));
+            assert!(photo.matches(key, &dir));
+            for (file, old) in now.iter().zip(previous) {
+                assert!(html.contains(file));
+                if revised.contains(key) {
+                    assert_ne!(file, &old);
+                } else {
+                    assert_eq!(file, &old);
+                    assert_eq!(
+                        fs::metadata(dir.join(file)).unwrap().modified().unwrap(),
+                        marker
+                    );
+                }
+            }
         }
         p.web.sites[0] = next.site;
         fs::remove_file(&paths[799]).unwrap();
