@@ -35,6 +35,8 @@ Open several selected photos, then open **Sync** on the active image. Choose **C
 
 ### Review a new import
 
+On shorter screens, scanning opens **Choose files**. Switch between List and Contact sheet, set the destination, or return to **Source & destinations** for a backup location and naming options. Switching tabs keeps the checked photos. Changing the source requires a new scan.
+
 Before **Copy and verify**, select **Open a Workflow dry run after successful import**. Choose **Default export** or a saved workflow. The checkbox starts off for each import. After a clean transfer, **Batch Processing** previews the verified primary photos in transfer order. It excludes backups, sidecars and existing files. Both members of an imported RAW + JPEG pair are separate inputs here, even when Browse displays a collapsed stack.
 
 Check the destinations, conflicts and any placement warnings. Only **Run workflow** starts file output. The handoff leaves originals on the card.

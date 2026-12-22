@@ -118,7 +118,25 @@ fn run_handoff(scale: f32) {
             .unwrap();
     }
     let files = scan(&settings, &Work::default()).unwrap();
-    let report = transfer(&settings, files, &Work::default()).unwrap();
+    // The compact import tabs must retain the user's chosen subset.
+    let ctx = Context::default();
+    import.visible = true;
+    import.settings = settings.clone();
+    import.files = files.clone();
+    import.sheet.sort(&import.files, &import.settings);
+    let mut draw = |events| frame(&ctx, scale, events, |ctx| import.ui(ctx));
+    click("Select none", &mut draw);
+    click("Source & destinations", &mut draw);
+    assert!(import.setup_page && import.files.iter().all(|f| !f.selected));
+    let mut draw = |events| frame(&ctx, scale, events, |ctx| import.ui(ctx));
+    click("Choose files", &mut draw);
+    click("Contact sheet", &mut draw);
+    assert!(!import.setup_page && import.sheet.enabled && import.files.iter().all(|f| !f.selected));
+    click("Select all", |events| {
+        frame(&ctx, scale, events, |ctx| import.ui(ctx))
+    });
+    assert!(import.files.iter().all(|f| f.selected));
+    let report = transfer(&settings, import.files.clone(), &Work::default()).unwrap();
     assert!(report.ready_for_review());
     let expected: Vec<_> = report.workflow_photos().cloned().collect();
     for r in &report.receipts {

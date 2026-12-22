@@ -804,6 +804,7 @@ type Job = thread::JoinHandle<Result<Outcome>>;
 #[derive(Default)]
 pub struct Dialog {
     workflow_requested: bool,
+    setup_page: bool,
     auto_review: bool,
     workflow_preset: Option<String>,
     workflow_names: Option<Result<Vec<String>>>,
@@ -978,6 +979,7 @@ impl Dialog {
                 .unwrap_or_else(|_| Err("Worker stopped".into()))
             {
                 Ok(Outcome::Dates(files)) => {
+                    self.setup_page = false;
                     self.settings.template.capture = true;
                     self.presets.dates(&files, &mut self.settings);
                     self.sheet.enabled = true;
@@ -1011,6 +1013,7 @@ impl Dialog {
                     self.native.omitted = omitted;
                 }
                 Ok(Outcome::Camera(root, files)) => {
+                    self.setup_page = false;
                     #[cfg(windows)]
                     {
                         self.native = Default::default();
@@ -1025,6 +1028,7 @@ impl Dialog {
                     self.files = files;
                 }
                 Ok(Outcome::Files(files)) => {
+                    self.setup_page = false;
                     self.sheet.sort(&files, &self.settings);
                     let skipped = files.iter().filter(|e| e.existing.is_some()).count();
                     self.status = if skipped > 0 {
@@ -1127,19 +1131,33 @@ impl Dialog {
             }
             let mut ready = None;
             let actions = !self.review && self.report.is_none() && !self.files.is_empty();
-            let reserve = if !actions {
+            let compact = actions && ctx.screen_rect().height() < 850.;
+            if compact {
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.setup_page, true, "Source & destinations");
+                    ui.selectable_value(&mut self.setup_page, false, "Choose files");
+                    let root = self.settings.root.display().to_string();
+                    ui.add(egui::Label::new(&root).truncate()).on_hover_text(root);
+                });
+            }
+            let reserve = if !actions || (compact && self.setup_page) {
                 170.
             } else if ui.available_width() < 520. {
                 if self.auto_review { 274. } else { 228. }
             } else if self.auto_review { 226. } else { 198. };
             egui::ScrollArea::vertical()
-                .id_salt("import_options")
-                .max_height((ctx.screen_rect().height() - reserve).clamp(90., 720.))
+                .id_salt(("import_options", compact, self.setup_page, self.report.is_some()))
+                .max_height((ctx.screen_rect().height() - reserve - if compact { 22. } else { 0. }).clamp(90., 720.))
                 .show(ui, |ui| {
                     if self.report.is_some() {
                         self.results(ui)
                     } else {
-                        self.configure(ui, &mut ready)
+                        if !compact || self.setup_page {
+                            self.source_options(ui);
+                        }
+                        if self.job.is_none() && !self.files.is_empty() && (!compact || !self.setup_page) {
+                            self.choose_files(ui, &mut ready, compact);
+                        }
                     }
                 });
             if self.job.is_some() {
@@ -1172,7 +1190,7 @@ impl Dialog {
             self.reset()
         }
     }
-    fn configure(&mut self, ui: &mut egui::Ui, ready: &mut Option<(usize, bool)>) {
+    fn source_options(&mut self, ui: &mut egui::Ui) {
         let mut reset = false;
         let mut replan = false;
         if self.review {
@@ -1281,13 +1299,31 @@ impl Dialog {
                     }
                 },
             );
-            return;
         }
-        if self.files.is_empty() {
-            return;
+    }
+
+    fn choose_files(
+        &mut self,
+        ui: &mut egui::Ui,
+        ready: &mut Option<(usize, bool)>,
+        compact: bool,
+    ) {
+        if compact {
+            if folder(ui, "Destination\u{2026}", &mut self.settings.destination) {
+                for file in &mut self.files {
+                    file.existing = None;
+                }
+                self.sheet.sort(&self.files, &self.settings);
+            }
+            if !self.settings.backup.as_os_str().is_empty() {
+                let backup = format!("Second copy: {}", self.settings.backup.display());
+                ui.add(egui::Label::new(&backup).truncate())
+                    .on_hover_text(backup);
+            }
+        } else {
+            ui.separator();
+            ui.strong("3   Choose files");
         }
-        ui.separator();
-        ui.strong("3   Choose files");
         if let Some(summary) = self.presets.summary(&self.settings) {
             ui.add(egui::Label::new(&summary).truncate())
                 .on_hover_text(&summary);
@@ -1439,7 +1475,11 @@ impl Dialog {
         if ui
             .add_enabled(
                 !needs_dates && n > 0 && !destination_missing,
-                egui::Button::new(format!("Copy and verify {n} files")),
+                egui::Button::new(if n == 1 {
+                    "Copy and verify 1 file".to_owned()
+                } else {
+                    format!("Copy and verify {n} files")
+                }),
             )
             .on_disabled_hover_text(if destination_missing {
                 "Choose a destination first"
