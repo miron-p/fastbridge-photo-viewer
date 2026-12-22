@@ -12,6 +12,8 @@ For each tradeoff, record median and p95 interaction latency, total job time, ph
 
 These are development checkpoints. Hardware checks and release gates below remain open.
 
+- [x] [Verify clean installation, direct upgrades and removal](https://github.com/miron-p/fastbridge-photo-viewer/actions/runs/51079274342) for the 1.9.2 development packages at `48a07d3`. Windows x64 upgraded separately from 1.1.0 and 1.9.0. Windows ARM64 and Ubuntu amd64 and arm64 upgraded from the 1.2.0 preview. All four passed the installed RAW checks. Ubuntu x64 needed a retry after the public sample server was unreachable. Repeat for release candidates. See [package test scope](DISTRIBUTION.md#fastbridge-20-package-verification).
+
 - [x] Add compact module navigation, named views, version identification and the optional Deliver filmstrip. Exercise the Book cover, page spread and drag order on a laptop-sized window.
 - [x] Enable RAW and JPEG pairing by default. Check the original JPEG, saved RAW adjustment, reopened folder and original checksums.
 - [x] Implement carousel and Survey, reversible shortlisting, two movable loupes and linked pan. Test key and pointer events at 910 × 512, 1366 × 768 and 1920 × 1080 with simulated input.

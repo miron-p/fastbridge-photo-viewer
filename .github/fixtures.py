@@ -19,7 +19,8 @@ for row in rows:
     photo = directory / name
     if not photo.exists():
         subprocess.run(["curl", "--fail", "--location", "--proto", "=https",
-                        "--retry", "3", "--max-time", "180", "--output", str(photo),
+                        "--connect-timeout", "20", "--retry", "3", "--max-time", "180",
+                        "--output", str(photo),
                         quote(url, safe=":/")], check=True)
     if sha256(photo.read_bytes()).hexdigest() != row["SHA256"]:
         raise ValueError(f"Checksum mismatch: {name}")
