@@ -108,6 +108,7 @@ jobs:
           sudo apt-get install -y ./target/deb/*.deb
           xvfb-run -a bash linux/smoke.sh /usr/bin/fastbridge
           xvfb-run -a python3 tools/view_recall.py /usr/bin/fastbridge
+          xvfb-run -a python3 tools/pane_pairs.py /usr/bin/fastbridge
           sudo apt-get remove -y fastbridge
 
       - name: Check packages and generate SHA-256 manifest
