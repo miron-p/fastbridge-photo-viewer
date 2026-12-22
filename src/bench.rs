@@ -2,6 +2,7 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub struct Run {
+    pub web: Option<Box<crate::output::WebTrial>>,
     pub endurance: Option<crate::endurance::Endurance>,
     pub started: Option<Instant>,
     pub scan: Option<Instant>,

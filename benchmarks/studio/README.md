@@ -330,3 +330,22 @@ A separate Windows test ran the native browser against 2,048 temporary paths bac
 | Scheduled | 5.85 | 10.33 | 296.84 | 4.23 |
 
 Scheduled export increased median visit time by 0.34 ms and p95 by 0.79 ms versus serial export. Both exceed the 5% investigation threshold. Confirm with five alternating runs in a shared app process before deciding whether to reduce concurrency during active navigation. These measurements exclude the physical display and do not test contention for shared app resources.
+
+### Same-process Browse and web export
+
+Run `python tools/web_browse.py target/release/fastbridge.exe` on a desktop with the five public samples. The script primes 128 visits across 2,048 temporary paths, then rotates the order of Browse alone, serial export and scheduled export for five rounds. Each trial starts a fresh app process with the same temporary profile. The export worker starts just before the first timed selection. The benchmark fails if the worker has finished by the last visit, any visit requires rendering, the RAW input hashes change or any JPEG differs except for the validated profile timestamp. Reduce `--visits` on systems where export finishes too soon.
+
+The test uses the app's batch worker with the same five 2,048-pixel Screen-sharpened JPEGs as above. It skips interactive queue setup. Time includes polling for worker completion after navigation. Each trial measures visits through the second application frame, excluding physical presentation. Runs used Windows x64, DirectX 12 and 12 logical processors. Each build ran its own five-round block. The numbers are medians across the rounds, including the median of the process peaks. Memory includes export buffers.
+
+| Build and activity | Median visit ms | p95 visit ms | Export seconds | Peak MB |
+| --- | ---: | ---: | ---: | ---: |
+| Original waits, Browse only | 5.06 | 8.68 | — | 281 |
+| Original waits, serial | 5.47 | 9.32 | 10.82 | 464 |
+| Original waits, scheduled | 9.07 | 14.18 | 4.54 | 634 |
+| Adjusted waits, Browse only | 5.17 | 8.57 | — | 281 |
+| Adjusted waits, serial | 5.54 | 9.23 | 10.97 | 461 |
+| Adjusted waits, scheduled | 6.50 | 12.20 | 4.68 | 635 |
+
+Temporary CPU buffers can trigger the DirectX 12 wait for every grid frame. While at least two images are processing, Browse keeps the smaller preview cache and restricted lookahead but skips that wait below 700 MB. Full-screen, comparison and the editor retain their existing waits. The 700 MB threshold controls GPU synchronisation only. It is neither an allocation limit nor a new normal browsing target.
+
+This cut median visit time during scheduled export by 28% and p95 by 14%. Median batch time increased by 3%. The highest measured peak was 662 MB in the adjusted scheduled trial. Concurrent browsing still trails browsing alone. Repeat on other graphics hardware and larger mixed folders.

@@ -62,8 +62,12 @@ def parse_trace(rows, visits):
         yield (*row[1:], round(int(metric[3]) / 1e6, 3))
 
 
-def trial(binary, folder, count, home, expected=2048, trace=None, backend=None):
+def trial(binary, folder, count, home, expected=2048, trace=None, backend=None,
+          web_mode=None, web_metrics=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
+    env.pop("FASTBRIDGE_BENCH_WEB", None)
+    if web_mode:
+        env["FASTBRIDGE_BENCH_WEB"] = web_mode
     if backend:
         env["WGPU_BACKEND"] = backend
     env.pop("FASTBRIDGE_VISIT_TRACE", None)
@@ -76,6 +80,9 @@ def trial(binary, folder, count, home, expected=2048, trace=None, backend=None):
     if result.returncode:
         raise RuntimeError(f"Viewer exited with {result.returncode}")
     rows = [line.split(",") for line in result.stdout.splitlines()]
+    if web_mode:
+        batch, = [r for r in rows if r[:2] == ["METRIC", "web_batch"]]
+        web_metrics.extend([float(batch[2]) / 1000, int(batch[4]) / 1e6])
     if backend and not any(line.lower().endswith(backend) for line in result.stdout.splitlines()):
         raise RuntimeError(f"Viewer did not select {backend}")
     signature = next(r for r in rows if r[0] == "FILES")

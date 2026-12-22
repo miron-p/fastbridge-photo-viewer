@@ -655,6 +655,25 @@ struct Batch {
 fn lanes(cores: usize, count: usize) -> usize {
     (cores / 4).clamp(1, 3).min(count)
 }
+// This process-wide count follows actual image renders, including jobs from
+// detached windows. Drop restores normal presentation on cancellation or panic.
+static ACTIVE_IMAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+struct ActiveImage;
+impl ActiveImage {
+    fn enter() -> Self {
+        ACTIVE_IMAGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+impl Drop for ActiveImage {
+    fn drop(&mut self) {
+        ACTIVE_IMAGES.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+pub(crate) fn parallel_active() -> bool {
+    ACTIVE_IMAGES.load(std::sync::atomic::Ordering::Relaxed) >= 2
+}
+
 fn dispatch<T: Sync>(tasks: &[T], token: &speed::Cancel, work: impl Fn(&T) + Sync) {
     let workers = lanes(
         std::thread::available_parallelism().map_or(1, usize::from),
@@ -761,7 +780,6 @@ impl Batch {
         }
     }
 
-    #[cfg(test)]
     fn benchmark_fixture(folder: PathBuf, path: PathBuf, recipe: Recipe) -> Self {
         Self {
             placement: None,
@@ -918,6 +936,14 @@ impl Batch {
         Arc::new(self).run(ctx, tasks)
     }
     fn run(self: Arc<Self>, ctx: egui::Context, tasks: Vec<usize>) -> Result<Running> {
+        self.run_with_schedule(ctx, tasks, true)
+    }
+    fn run_with_schedule(
+        self: Arc<Self>,
+        ctx: egui::Context,
+        tasks: Vec<usize>,
+        parallel: bool,
+    ) -> Result<Running> {
         let batch = self.clone();
         let mut unfinished = vec![false; self.task_count()];
         for i in &tasks {
@@ -941,6 +967,7 @@ impl Batch {
                     let p = self.pdf.as_ref().unwrap_or(&self.files[i]);
                     shared.lock().unwrap().active = name(p);
                     ctx.request_repaint();
+                    let _active = self.pdf.is_none().then(ActiveImage::enter);
                     let result = self.render_one(i, &token, edits, |index| {
                         if !ready(&token, &paused) {
                             return Err("Stopped".into());
@@ -974,7 +1001,12 @@ impl Batch {
                     prepared,
                     &token,
                     &paused,
-                    |(i, edits)| edits.as_ref().ok().and_then(|r| self.parallel_key(*i, r)),
+                    |(i, edits)| {
+                        if !parallel {
+                            return None;
+                        }
+                        edits.as_ref().ok().and_then(|r| self.parallel_key(*i, r))
+                    },
                     process,
                 );
                 ctx.request_repaint();
@@ -1251,11 +1283,7 @@ fn sharpened_jpeg_scheduling_keeps_large_jobs_serial() {
     fs::remove_dir(root).unwrap();
 }
 
-#[test]
-fn sharpened_web_batch_reference() {
-    let Some(root) = std::env::var_os("FASTBRIDGE_WEB_BATCH").map(PathBuf::from) else {
-        return;
-    };
+fn web_fixture(inputs: &Path, root: PathBuf) -> Batch {
     let files = [
         "Canon EOS 350D.CR2",
         "Nikon D40X.NEF",
@@ -1263,18 +1291,70 @@ fn sharpened_web_batch_reference() {
         "Pentax K-7.DNG",
         "Sony ILCE-7SM2.ARW",
     ]
-    .map(|file| PathBuf::from("samples").join(file));
-    let token = speed::Cancel::default();
-    let mut batch = Batch::benchmark_fixture(root.clone(), files[0].clone(), Recipe::default());
+    .map(|file| inputs.join(file));
+    let mut batch = Batch::benchmark_fixture(root, files[0].clone(), Recipe::default());
     batch.files = files.to_vec().into();
     batch.prefs.resize = true;
     batch.prefs.edge = 2048;
     batch.prefs.sharpen = Sharpen::Screen;
     batch.prefs.numbering = Numbering::Append;
+    batch
+}
+
+// Only the explicit visit benchmark uses this isolated output directory.
+pub(crate) struct WebTrial {
+    job: Running,
+    start: Instant,
+}
+impl WebTrial {
+    pub(crate) fn begin(ctx: &egui::Context) -> Option<Box<Self>> {
+        let mode = std::env::var("FASTBRIDGE_BENCH_WEB").ok()?;
+        let parallel = match mode.as_str() {
+            "scheduled" => true,
+            "serial" => false,
+            _ => panic!("Unknown export trial"),
+        };
+        let home = PathBuf::from(std::env::var_os("GRAINSTRIDE_DATA_HOME").unwrap());
+        let root = home.join("web-output");
+        fs::create_dir(&root).unwrap();
+        let batch = web_fixture(&home.join("web-input"), root);
+        let tasks = (0..batch.files.len()).collect();
+        let start = Instant::now();
+        let job = Arc::new(batch)
+            .run_with_schedule(ctx.clone(), tasks, parallel)
+            .unwrap();
+        Some(Box::new(Self { job, start }))
+    }
+
+    pub(crate) fn finished(&self) -> bool {
+        assert!(self.start.elapsed() < Duration::from_secs(300));
+        self.job.thread.is_finished()
+    }
+
+    pub(crate) fn report(&self) {
+        let progress = self.job.progress.lock().unwrap();
+        assert_eq!(
+            progress.done,
+            self.job.batch.files.len(),
+            "{:?}",
+            progress.issues
+        );
+        crate::bench::sample("web_batch", self.start.elapsed().as_secs_f64() * 1000.);
+    }
+}
+
+#[test]
+fn sharpened_web_batch_reference() {
+    let Some(root) = std::env::var_os("FASTBRIDGE_WEB_BATCH").map(PathBuf::from) else {
+        return;
+    };
+    let batch = web_fixture(Path::new("samples"), root);
+    let count = batch.files.len();
+    let token = speed::Cancel::default();
     let parallel = std::env::var_os("FASTBRIDGE_SERIAL").is_none();
     let start = Instant::now();
     if parallel {
-        for i in 0..files.len() {
+        for i in 0..count {
             assert!(
                 batch
                     .parallel_key(i, &batch.recipe_for(i).unwrap())
@@ -1287,9 +1367,9 @@ fn sharpened_web_batch_reference() {
             std::thread::sleep(Duration::from_millis(2));
         }
         let progress = running.progress.lock().unwrap();
-        assert_eq!(progress.done, files.len(), "{:?}", progress.issues);
+        assert_eq!(progress.done, count, "{:?}", progress.issues);
     } else {
-        for i in 0..files.len() {
+        for i in 0..count {
             batch.one(i, &token).unwrap();
         }
     }

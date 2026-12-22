@@ -409,7 +409,15 @@ impl Browser {
             let n = self.paths.len();
             let count = run.selections.min(n);
             if run.step == count {
-                if self.measure_filters(ctx) {
+                if let Some(job) = &run.web {
+                    if job.finished() {
+                        job.report();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.bench = Some(run);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(10));
+                    }
+                } else if self.measure_filters(ctx) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
                     self.bench = Some(run);
@@ -444,7 +452,11 @@ impl Browser {
                 }
                 if run.step == count {
                     run.report_ready();
-                    if std::env::var_os("GRAINSTRIDE_FILTER_BENCH").is_some() {
+                    if let Some(job) = &run.web {
+                        assert!(!job.finished(), "Export ended before the last visit");
+                        self.bench = Some(run);
+                        ctx.request_repaint();
+                    } else if std::env::var_os("GRAINSTRIDE_FILTER_BENCH").is_some() {
                         self.bench = Some(run);
                         ctx.request_repaint();
                     } else {
@@ -743,6 +755,7 @@ impl Browser {
         if !self.desk.compare.reviewing() {
             self.custom_key(ctx);
         }
+        let mut wait_for_gpu = self.throttle;
         // Keep the configured cache as an upper bound. Only trim idle previews
         // under sustained pressure and resume speculative reads after recovery.
         #[cfg(any(windows, target_os = "linux"))]
@@ -758,6 +771,9 @@ impl Browser {
                 self.ahead.cancel();
             }
             self.throttle = throttle;
+            // Parallel export owns transient CPU buffers. Retain the small
+            // cache and cache-only prefetch without stalling every grid frame.
+            wait_for_gpu = throttle && drain_preview_gpu(mb, output::parallel_active());
             if pressure != self.pressure {
                 self.pressure = pressure;
                 self.store.resize(self.preview_budget());
@@ -765,7 +781,7 @@ impl Browser {
         }
         // On DX12, rapid full-screen or comparison redraws can accumulate large outstanding
         // presentation resources. Drain before rendering another full frame.
-        if (self.throttle || self.fullscreen || self.desk.compare.active() || self.editor.is_some())
+        if (wait_for_gpu || self.fullscreen || self.desk.compare.active() || self.editor.is_some())
             && let Some(rs) = frame.wgpu_render_state()
             && compact_dx12(&rs.adapter)
         {
@@ -1141,6 +1157,9 @@ impl Browser {
                 return;
             }
             bench::sample("empty", 0.);
+            if run.selections > 0 {
+                run.web = output::WebTrial::begin(ctx);
+            }
             if let Some(trace) = &mut run.trace {
                 trace.reset_visit();
             }
@@ -1331,6 +1350,10 @@ fn compact_dx12(adapter: &wgpu::Adapter) -> bool {
 #[cfg(any(windows, target_os = "linux"))]
 fn preview_pressure(previous: bool, working_mb: f64) -> bool {
     working_mb > 320. || (previous && working_mb >= 270.)
+}
+#[cfg(any(windows, target_os = "linux"))]
+fn drain_preview_gpu(working_mb: f64, parallel_export: bool) -> bool {
+    !parallel_export || working_mb >= 700.
 }
 #[cfg(any(windows, target_os = "linux"))]
 fn preview_throttle(previous: bool, working_mb: f64) -> bool {
@@ -1540,6 +1563,9 @@ mod tests {
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn trim_old_previews_before_stalling_the_gpu_and_prefetcher() {
+        assert!(drain_preview_gpu(390., false));
+        assert!(!drain_preview_gpu(600., true));
+        assert!(drain_preview_gpu(700., true));
         let mut trim = false;
         let mut stop = false;
         for (mb, expected) in [
