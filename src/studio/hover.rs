@@ -98,7 +98,7 @@ impl Peek {
         let (path, since) = self.target.as_ref()?;
         if let Some(result) = &self.ready {
             return Some((
-                format!("Pointer - {}  (middle-click thumbnail to lock)", name(path)),
+                format!("Pointer - {}", name(path)),
                 result
                     .as_ref()
                     .map(|img| Frame::Browse(img.clone(), !self.serial, 0.)),

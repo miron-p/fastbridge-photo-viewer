@@ -573,8 +573,10 @@ fn inspect_guarded(
         }
         // Imported batches keep their receipt identities through queue and
         // retry, including PDFs and branches without placement approvals.
-        let mut placement = if ids.is_empty() {
+        let placement = if !plan.conflicts.is_empty() {
             None
+        } else if ids.is_empty() {
+            Some(PlacementGuard::capture(&active, &files, canonical)?)
         } else {
             Some(PlacementGuard::imported(
                 &active,
@@ -592,9 +594,6 @@ fn inspect_guarded(
                 if develop::batch::global_only(&recipe) != recipe
                     && files.len() > usize::from(active_slot.is_some())
                 {
-                    if placement.is_none() && plan.conflicts.is_empty() {
-                        placement = Some(PlacementGuard::capture(&active, &files, canonical)?);
-                    }
                     for i in 0..files.len() {
                         if Some(i) != active_slot {
                             if recipe.advanced.uses_depth() {
@@ -1510,7 +1509,7 @@ impl Dialog {
                     .clicked()
                 {
                     let plan = s.plan.take().unwrap();
-                    if plan.placement.required() || self.imported_sources.is_some() {
+                    {
                         // Check the entire reviewed set before writing even the first output.
                         // Slow removable media must never block the UI during this scan.
                         let stop = speed::Cancel::default();
@@ -1526,8 +1525,6 @@ impl Dialog {
                             Ok(_) => s.pending = Some(Pending { stop,rx,launching:true }),
                             Err(e) => self.notice = err(e),
                         }
-                    } else {
-                        self.start_reviewed(&ctx, plan, &mut s);
                     }
                 }
             }

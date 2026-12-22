@@ -719,12 +719,20 @@ impl Browser {
                         .map(Frame::Develop)
                 }
             });
+            let path = if route == Source::Browse {
+                self.paths.get(self.selected).map(PathBuf::as_path)
+            } else {
+                editor.as_deref().map(|e| e.file.as_path())
+            };
+            let caption = self.studio.routing.caption(
+                route, path, peek.as_ref().map(|(title, _)| title.as_str()),
+            );
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("studio-live"),
                 egui::ViewportBuilder::default()
                     .with_title(format!(
                         "FastBridge · Live preview · {} · {}",
-                        if self.studio.routing.locked() { "Locked reference" } else { peek.as_ref().map_or(route.label(), |(title, _)| title.as_str()) },
+                        caption,
                         crate::guidance::BUILD
                     ))
                     .with_inner_size([850., 640.])

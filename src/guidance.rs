@@ -849,6 +849,9 @@ fn draw(ctx: &Context, s: &mut State) {
 }
 
 #[cfg(test)]
+mod tour_pointer;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

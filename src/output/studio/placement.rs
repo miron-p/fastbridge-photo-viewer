@@ -16,6 +16,7 @@ pub(in crate::output) struct PlacementGuard {
     source: Stamp,
     stamps: Vec<Stamp>,
     directory: PathBuf,
+    directory_id: (u64, u64),
 }
 impl PlacementGuard {
     pub(super) fn capture(active: &Path, files: &[PathBuf], directory: PathBuf) -> Result<Self> {
@@ -23,6 +24,7 @@ impl PlacementGuard {
             active: active.to_owned(),
             source: stamp(active)?,
             stamps: files.iter().map(|p| stamp(p)).collect::<Result<_>>()?,
+            directory_id: crate::ingest::directory_id(&directory).map_err(err)?,
             directory,
         })
     }
@@ -42,6 +44,7 @@ impl PlacementGuard {
             active: active.to_owned(),
             source: receipt(active)?,
             stamps: files.iter().map(|p| receipt(p)).collect::<Result<_>>()?,
+            directory_id: crate::ingest::directory_id(&directory).map_err(err)?,
             directory,
         })
     }
@@ -68,7 +71,9 @@ impl PlacementGuard {
                 folder.display()
             )
         })?;
-        if current != self.directory {
+        if current != self.directory
+            || crate::ingest::directory_id(&current).ok() != Some(self.directory_id)
+        {
             return Err("Destination changed. Repeat the dry run.".into());
         }
         Ok(())
@@ -105,9 +110,12 @@ pub(super) fn check_import(path: &Path, expected: crate::metadata::PhotoId) -> R
 
 pub(super) fn verify(batches: &VecDeque<Batch>, stop: &speed::Cancel) -> Result<()> {
     for batch in batches {
-        let Some(guard) = &batch.placement else {
-            continue;
-        };
+        // A reviewed workflow can also contain global-only or saved-edit jobs.
+        // Check those destinations before any of the approved jobs can write.
+        let guard = batch
+            .placement
+            .as_ref()
+            .ok_or("Missing workflow checks. Repeat the dry run.")?;
         guard.check_directory(&batch.folder)?;
         PlacementGuard::check_path(&guard.active, guard.source)?;
         for (i, p) in batch.files.iter().enumerate() {
@@ -149,6 +157,7 @@ impl Review {
     pub(super) fn ready(&self) -> bool {
         self.stale.is_none() && self.approved == self.targets.len()
     }
+    #[cfg(test)]
     pub(super) fn required(&self) -> bool {
         !self.targets.is_empty()
     }
@@ -344,7 +353,7 @@ fn global_and_local_workflow_branches_require_different_review() {
     assert_eq!(clean.crop, Recipe::default().crop);
     assert_eq!(clean.turns, 0);
     assert_eq!(plan.batches[1].recipe_for(1).unwrap(), recipe);
-    check_comparison(&mut plan.placement, &plan.batches);
+    check_comparison(&mut plan.placement, &plan.batches, false);
     assert!(plan.placement.ready());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -446,7 +455,7 @@ fn placement_is_per_output_and_rejects_replaced_files_before_run_and_retry() {
 }
 
 #[cfg(test)]
-fn check_comparison(review: &mut Review, batches: &VecDeque<Batch>) {
+fn check_comparison(review: &mut Review, batches: &VecDeque<Batch>, interrupt: bool) {
     let ctx = egui::Context::default();
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760., 460.));
     let frame = |r: &mut Review, events| {
@@ -529,6 +538,27 @@ fn check_comparison(review: &mut Review, batches: &VecDeque<Batch>) {
     click(review, "All edits");
     assert!(!review.comparing);
     click(review, "Approve placement");
+    if interrupt {
+        assert_eq!(review.approved, 1);
+        assert!(!review.ready() && review.open);
+        click(review, "Back to workflow");
+        assert!(!review.ready() && !review.open);
+        assert!(review.preview.is_none() && review.global.is_none());
+        for _ in 0..5 {
+            frame(review, vec![]);
+        }
+        click(review, "Review placement…  1 / 3");
+        assert!(review.open && review.approved == 1);
+        click(review, "Previous");
+        assert_eq!(review.approved, 0);
+        for i in 1..=3 {
+            assert!(!review.ready());
+            click(review, "Approve placement");
+            assert_eq!(review.approved, i);
+        }
+        assert!(review.ready() && !review.open);
+        return;
+    }
     assert!(review.ready() && review.preview.is_none() && review.global.is_none());
     click(review, "Undo last placement approval (1/1)");
     assert!(!review.ready() && review.open);
@@ -536,6 +566,106 @@ fn check_comparison(review: &mut Review, batches: &VecDeque<Batch>) {
         frame(review, vec![]);
     }
     click(review, "Approve placement");
+}
+
+#[test]
+fn interrupted_review_rechecks_three_targets_source_and_mixed_outputs() {
+    let dir = std::env::temp_dir().join(format!("fb-interrupted-{}", std::process::id()));
+    let print = dir.join("Print");
+    let web = dir.join("Web");
+    fs::create_dir(&dir).unwrap();
+    fs::create_dir(&print).unwrap();
+    fs::create_dir(&web).unwrap();
+    let files =
+        ["active", "portrait", "square", "landscape"].map(|stem| dir.join(format!("{stem}.png")));
+    for (p, (w, h)) in files.iter().zip([(72, 36), (32, 64), (48, 48), (64, 32)]) {
+        image::RgbImage::new(w, h).save(p).unwrap();
+    }
+    let token = speed::Cancel::default();
+    let recipe = Recipe {
+        exposure: 0.75,
+        turns: 1,
+        crop: [0.1, 0.2, 0.08, 0.09],
+        advanced: serde_json::from_value(serde_json::json!({
+            "masks":[{"kind":"Luminance","center":45,"exposure":40},{}],
+            "spots":[{"from":[11000,13000],"to":[15000,17000]}, {}, {}, {}, {}, {}]
+        }))
+        .unwrap(),
+        ..Default::default()
+    };
+    recipe.check_ranges().unwrap();
+    let dry_run = || {
+        inspect(
+            files
+                .iter()
+                .map(|path| Input {
+                    path: path.clone(),
+                    stars: 0,
+                    label: String::new(),
+                    version: None,
+                })
+                .collect(),
+            vec![
+                Branch {
+                    folder: Some(print.clone()),
+                    edits: flow::Edits::Active,
+                    ..Branch::proof()
+                },
+                Branch {
+                    folder: Some(web.clone()),
+                    edits: flow::Edits::Global,
+                    ..Branch::proof()
+                },
+            ],
+            dir.clone(),
+            files[0].clone(),
+            recipe.clone(),
+            &token,
+        )
+        .unwrap()
+    };
+    let mut plan = dry_run();
+    assert!(plan.conflicts.is_empty());
+    assert_eq!(plan.placement.targets, [(0, 1), (0, 2), (0, 3)]);
+    for i in 1..=3 {
+        assert_eq!(plan.batches[0].recipe_for(i).unwrap(), recipe);
+        assert_eq!(
+            plan.batches[1].recipe_for(i).unwrap(),
+            Recipe {
+                exposure: 0.75,
+                ..Default::default()
+            }
+        );
+    }
+    check_comparison(&mut plan.placement, &plan.batches, true);
+    verify(&plan.batches, &token).unwrap();
+    let collision = plan.batches[1].pdf.as_ref().unwrap();
+    fs::write(collision, b"existing").unwrap();
+    assert!(verify(&plan.batches, &token).is_err());
+    assert_eq!(fs::read(collision).unwrap(), b"existing");
+    fs::remove_file(collision).unwrap();
+    fs::rename(&web, dir.join("old-web")).unwrap();
+    fs::create_dir(&web).unwrap();
+    assert!(verify(&plan.batches, &token).is_err());
+    assert!(plan.batches[1].one(0, &token).is_err());
+    fs::remove_dir(&web).unwrap();
+    fs::rename(dir.join("old-web"), &web).unwrap();
+    verify(&plan.batches, &token).unwrap();
+    fs::rename(&print, dir.join("old-print")).unwrap();
+    fs::create_dir(&print).unwrap();
+    assert!(verify(&plan.batches, &token).is_err());
+    assert!(plan.batches[0].one(0, &token).is_err());
+    let mut restarted = dry_run();
+    assert_eq!(restarted.placement.approved, 0);
+    restarted.placement.approve(&restarted.batches);
+    assert_eq!(restarted.placement.approved, 1);
+    fs::write(&files[0], b"changed active source").unwrap();
+    restarted.placement.approve(&restarted.batches);
+    assert!(restarted.placement.stale.is_some() && !restarted.placement.ready());
+    assert!(verify(&restarted.batches, &token).is_err());
+    assert_eq!(fs::read_dir(&print).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(&web).unwrap().count(), 0);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

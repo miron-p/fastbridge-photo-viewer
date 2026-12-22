@@ -78,6 +78,7 @@ impl Shown {
 pub(super) struct Routing {
     frozen: Option<Frame>,
     shown: Option<Shown>,
+    caption: String,
     choice: Choice,
     last_detached: bool,
     tools: Option<Box<Tools>>,
@@ -191,6 +192,7 @@ impl Routing {
     pub(super) fn clear_reference(&mut self) {
         self.frozen = None;
         self.shown = None;
+        self.caption.clear();
     }
     pub(super) fn frame(&mut self, live: impl FnOnce() -> Option<Frame>) -> Option<Frame> {
         if let Some(frame) = &self.frozen {
@@ -200,6 +202,30 @@ impl Routing {
         self.shown = current.as_ref().map(Frame::weak);
         current
     }
+    // Keep the label of the displayed pixels when focus moves or the editor closes.
+    pub(super) fn caption(
+        &mut self,
+        route: Source,
+        path: Option<&Path>,
+        pointer: Option<&str>,
+    ) -> String {
+        if self.locked() {
+            return format!("Locked reference · {}", self.caption);
+        }
+        self.caption = if let Some(title) = pointer {
+            title.to_owned()
+        } else if let Some(path) = path {
+            format!("{} · {}", name(path), route.label())
+        } else {
+            route.label().to_owned()
+        };
+        if pointer.is_some() && self.shown.is_some() {
+            format!("{}  (middle-click thumbnail to lock)", self.caption)
+        } else {
+            self.caption.clone()
+        }
+    }
+
     pub(super) fn locked(&self) -> bool {
         self.frozen.is_some()
     }
@@ -398,9 +424,19 @@ fn locked_browse_preserves_pixels_generation_and_exposure_then_releases() {
     let pixels = Arc::new(image::RgbaImage::new(4, 3));
     let weak = Arc::downgrade(&pixels);
     drop(r.frame(|| Some(Frame::Browse(pixels.clone(), 42, -0.75))));
+    let pointer = r.caption(
+        Source::Browse,
+        Some(Path::new("other.jpg")),
+        Some("Pointer - second.jpg"),
+    );
+    assert!(pointer.contains("middle-click"));
     assert_eq!(Arc::strong_count(&pixels), 1);
     r.toggle();
     drop(pixels);
+    assert_eq!(
+        r.caption(Source::Main, Some(Path::new("other.jpg")), None),
+        "Locked reference · Pointer - second.jpg"
+    );
     let Some(Frame::Browse(still, generation, ev)) =
         r.frame(|| panic!("locked preview fetched another photo"))
     else {
@@ -411,6 +447,10 @@ fn locked_browse_preserves_pixels_generation_and_exposure_then_releases() {
     drop(still);
     r.toggle();
     assert!(weak.upgrade().is_none());
+    assert_eq!(
+        r.caption(Source::Main, Some(Path::new("other.jpg")), None),
+        "other.jpg · Main Develop"
+    );
     assert!(r.frame(|| None).is_none());
 }
 
