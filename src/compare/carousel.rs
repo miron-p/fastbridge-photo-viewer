@@ -6,6 +6,53 @@ mod gestures_test;
 mod lenses;
 use std::collections::HashMap;
 
+struct ReviewDrag {
+    advance: Vec2,
+    released: Option<Vec2>,
+}
+
+// Remember the widget that owns the press. A quick flick may finish before
+// egui reports a drag, and PointerGone clears latest_pos on touch release.
+// Cards use the total displacement on release, loupes consume each increment.
+fn review_drag(hit: &egui::Response, blocked: bool) -> Option<ReviewDrag> {
+    let ctx = &hit.ctx;
+    let down = hit.is_pointer_button_down_on();
+    if blocked || !(down || ctx.input(|i| i.pointer.primary_released())) {
+        return None;
+    }
+    let pass = ctx.cumulative_pass_nr();
+    let (origin, pos, released) = ctx.input(|i| {
+        let p = &i.pointer;
+        (p.press_origin(), p.interact_pos(), p.primary_released())
+    });
+    let pos = pos?;
+    let key = hit.id.with("review-drag");
+    let previous = ctx
+        .data(|d| d.get_temp::<(u64, Pos2, Pos2)>(key))
+        .filter(|(last, _, _)| last.checked_add(1) == Some(pass));
+    if released {
+        let (_, start, last) = previous?;
+        if hit.clicked()
+            || (!hit.drag_stopped()
+                && pos.distance(start) <= ctx.options(|o| o.input_options.max_click_dist))
+        {
+            return None;
+        }
+        return Some(ReviewDrag {
+            advance: pos - last,
+            released: Some(pos - start),
+        });
+    }
+    let start = origin?;
+    let last = previous.map_or(start, |(_, _, last)| last);
+    let moving = hit.dragged();
+    ctx.data_mut(|d| d.insert_temp(key, (pass, start, if moving { pos } else { last })));
+    moving.then_some(ReviewDrag {
+        advance: pos - last,
+        released: None,
+    })
+}
+
 #[derive(Default)]
 struct Shortlist {
     included: Vec<usize>,
@@ -780,40 +827,17 @@ fn review_frame(
                     ctx.request_repaint();
                 }
             }
-            if hit.drag_started() {
-                ui.data_mut(|d| d.remove::<Vec2>(hit.id));
-            }
-            if !blocked && hit.drag_stopped() && !s.carousel && touch.swipe != 0 {
-                target = s.list.grid().turn(touch.swipe as isize);
-            }
-            if !blocked
-                && hit.drag_stopped()
-                && s.carousel
-                && let Some(delta) = ctx
-                    .input(|i| {
-                        i.pointer
-                            .press_origin()
-                            .zip(i.pointer.latest_pos())
-                            .map(|(a, b)| b - a)
-                    })
-                    .or_else(|| ui.data(|d| d.get_temp::<Vec2>(hit.id)))
-            {
-                if delta.y > 64. && delta.y > delta.x.abs() {
+            if let Some(delta) = review_drag(&hit, blocked).and_then(|d| d.released) {
+                if !s.carousel {
+                    if touch.swipe != 0 {
+                        target = s.list.grid().turn(touch.swipe as isize);
+                    }
+                } else if delta.y > 64. && delta.y > delta.x.abs() {
                     target = Some(j);
                     hide = true
                 } else if delta.x.abs() > 42. && delta.x.abs() > delta.y.abs() {
                     step = if delta.x > 0. { -1 } else { 1 }
                 }
-            }
-            if hit.dragged()
-                && let Some(delta) = ctx.input(|i| {
-                    i.pointer
-                        .press_origin()
-                        .zip(i.pointer.latest_pos())
-                        .map(|(a, b)| b - a)
-                })
-            {
-                ui.data_mut(|d| d.insert_temp(hit.id, delta));
             }
             if let Some(rect) = image
                 && let Some(Ok((_, source))) = s.images.get(&i)

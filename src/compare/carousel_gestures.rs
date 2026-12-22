@@ -127,6 +127,54 @@ fn carousel_touch_swipes_act_once_and_cancel_safely() {
 }
 
 #[test]
+fn flick_uses_lift_position_even_between_frames() {
+    for size in SCREENS {
+        for carousel in [true, false] {
+            for separate_move in [true, false] {
+                let mut review = Review::new(size, carousel);
+                let from = review.center(review.survey.list.current());
+                review.frame(&[(1, Start, from)]);
+                if separate_move {
+                    review.frame(&[(1, Move, from + vec2(0., 72.))]);
+                }
+                let end = from - vec2(96., 0.);
+                review.frame(&[(1, Move, end), (1, End, end)]);
+                review.frame(&[]);
+                let list = &review.survey.list;
+                assert!(list.removed.is_empty());
+                if carousel {
+                    assert_eq!(list.current(), 1);
+                    assert!(!review.survey.lenses.active(0));
+                } else {
+                    assert_eq!(list.grid().page, 1);
+                    assert_eq!(list.pin, Some(0));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pinned_loupe_receives_last_motion_without_turning_page() {
+    for size in SCREENS {
+        let mut review = Review::new(size, false);
+        let from = review.center(0);
+        review.survey.lenses.toggle(0, Vec2::splat(0.5));
+        review.frame(&[]);
+        review.frame(&[(1, Start, from)]);
+        review.frame(&[(1, Move, from - vec2(16., 0.))]);
+        let middle = review.survey.lenses.position(0);
+        assert!(middle.x < 0.5);
+        review.frame(&[(1, End, from - vec2(68., 0.))]);
+        review.frame(&[]);
+        assert!(review.survey.lenses.position(0).x < middle.x);
+        assert_eq!(review.survey.list.grid().page, 0);
+        assert_eq!(review.survey.list.pin, Some(0));
+        assert_eq!(review.survey.list.current(), 1);
+    }
+}
+
+#[test]
 fn spread_opens_detail_without_turning_even_when_primary_lifts_last() {
     for size in SCREENS {
         for first in [1, 2] {

@@ -170,6 +170,18 @@ A separate automated test uses simulated touch and keyboard input with two 200% 
 
 To reproduce, use an isolated data and cache profile with a writable target directory. Set GRAINSTRIDE_SMALL_TEST=1 and GRAINSTRIDE_DESK_TEST=survey and run fastbridge --smoke on a disposable folder with at least eleven visible entries. Use readable photos in the first two positions and the tenth position. Set GRAINSTRIDE_SURVEY_FROM_GRID=1 for the grid path or leave it unset for the full RAW warm-up. The fixture writes target/survey.png locally and emits survey-entry, survey-two-loupes and survey-back-in-browse metrics. Keep captures private when using personal photos. These observations cover rendering and navigation through the native application on one machine. Pen, touch, physical focus changes and mixed-DPI displays require separate verification.
 
+### Touch release in Survey and Carousel
+
+Run `cargo test --release --locked gestures_test`. The Review UI receives
+synthetic contacts and matching pointer events at 910 x 512 and 1920 x 1080
+logical points. A drag moving down 72 points before finishing 96 points
+left used to hide the photo. The release now advances once and leaves the
+shortlist intact. The same test covers a move and release delivered together
+without an earlier drag frame. In Survey the pinned reference stays on the
+next page. A separate drag over its loupe moves the detail view through the
+last contact position without changing pages. Physical touch and pen testing
+remains outstanding.
+
 ### Native JPEG regions for Survey
 
 Repeated the same 960 by 600 grid route with two unedited Sony JPEG companions. Windows requests at most 1024 by 1024 pixels from WIC. Linux uses libjpeg with one full-width scanline plus the output patch. Both retain the compressed input during decoding. Edited images, unsupported JPEG encodings and RAW sources use the previous full-image route. EXIF orientation is inverted before requesting the rectangle. Colour conversion and display orientation apply to the patch.

@@ -132,6 +132,10 @@ impl Lenses {
             .is_some_and(|lens| lens.error.take().is_some())
     }
     #[cfg(test)]
+    pub(super) fn position(&self, index: usize) -> Vec2 {
+        self.lenses.iter().find(|l| l.index == index).unwrap().uv
+    }
+    #[cfg(test)]
     pub(super) fn failed(&self, index: usize) -> bool {
         self.lenses
             .iter()
@@ -356,10 +360,10 @@ impl Lenses {
             }
         }
         let scale = (1u8 << self.zoom) as f32 / ppp;
-        if !blocked && hit.dragged() {
+        if let Some(drag) = super::review_drag(&hit, blocked) {
             self.pan(
                 index,
-                hit.drag_delta() / image_rect.size(),
+                drag.advance / image_rect.size(),
                 ui.input(|i| i.modifiers.command),
             );
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
