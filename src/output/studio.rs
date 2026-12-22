@@ -779,7 +779,7 @@ impl Studio {
     }
     fn cards(&mut self, ui: &mut egui::Ui, defaults: &Defaults) {
         ui.strong("Output branches");
-        ui.small("Each output starts with the original. Drag a grip to reorder.");
+        ui.small("Each branch uses its own edit settings. Drag a grip to reorder.");
         let mut action = None;
         for (i, b) in self.branches.iter().enumerate() {
             ui.push_id(i, |ui| {
@@ -1387,8 +1387,10 @@ impl Dialog {
                 .get(&0)
                 .map(String::as_str)
                 .unwrap_or("Working edit");
-            ui.add(egui::Label::new(format!("{} virtual copies · Active: {active_version}",self.project_versions.len())).truncate())
-                .on_hover_text("Saved edits uses project versions. The active edit is fixed on entering Workflow. Other named copies are captured during the dry run and kept for retries.");
+            let count = self.project_versions.len();
+            let noun = if count == 1 { "virtual copy" } else { "virtual copies" };
+            ui.add(egui::Label::new(format!("{count} {noun} · Active edit · {active_version}")).truncate())
+                .on_hover_text("Saved edits include project versions. The active edit is fixed on entering Workflow. Other copies are captured during the dry run and kept for retries.");
         }
         if self.resumed_sources {
             ui.weak("Resumed the previous export selection. Finish the queue and return to Browse before starting a new selection.");

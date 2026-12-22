@@ -162,8 +162,9 @@ impl Workspace {
         } else {
             match base {
                 0 | 1 | 4 | views::BOOK => {
-                    enabled = base != 0 || working;
+
                     match base {
+                        0 if !working => "Export via Workflow…",
                         0 => "Export options…",
                         1 => "Save contact sheet…",
                         views::BOOK => "Save book PDF…",
@@ -193,11 +194,7 @@ impl Workspace {
         .min_size(vec2(ui.available_width(), 34.));
         let primary = ui
             .add_enabled(enabled, button)
-            .on_disabled_hover_text(if n == 0 {
-                "Select photos in Browse first."
-            } else {
-                "Choose working edits for every photo first."
-            });
+            .on_disabled_hover_text("Select photos in Browse first.");
         if self.web_mode && n > 0 && enabled {
             crate::guidance::anchor(
                 ui.ctx(),
@@ -212,6 +209,7 @@ impl Workspace {
                 return None;
             }
             match base {
+                0 if !working => return Some(Action::Workflow),
                 0 => return Some(Action::Export),
                 1 | 4 | views::BOOK => {
                     if let Err(e) = self.start_sheet(ui.ctx().clone()) {
@@ -313,7 +311,9 @@ impl Workspace {
             _ => "Local JPEGs",
         };
         ui.strong(section);
-        if count > 0 {
+        if count > 0 && base == 0 && !working {
+            ui.label("Choose the format and destination in Workflow. Review each named copy before running the export.");
+        } else if count > 0 {
             self.publishing(ui);
         } else {
             if base == 0 {
@@ -378,14 +378,14 @@ impl Workspace {
             return None;
         }
         ui.separator();
-        ui.strong(format!("{count} photos"));
-        if ui.button(if base == 3 { "Open all in Workflow…" } else { "Open in Workflow…" })
+        ui.strong(photo_count(count));
+        if (base != 0 || working) && ui.button(if base == 3 { "Open all in Workflow…" } else { "Open in Workflow…" })
             .on_hover_text("Use this project order and the first photo as the active edit. Review the flowchart before running.")
             .clicked()
         {
             action = Some(Action::Workflow);
         }
-        if base == 0 {
+        if base == 0 && working {
             ui.weak("Set the folder, naming and watermark before saving.");
         }
         if self.web_mode {
@@ -399,8 +399,8 @@ impl Workspace {
                 action = Some(Action::Gallery)
             }
         }
-        if !working && (base == 0 || self.web_mode) {
-            ui.weak("Use Open in Workflow for images with named copies. Direct export and standalone galleries require working edits.");
+        if !working && self.web_mode {
+            ui.weak("This site includes saved versions. Standalone galleries require working edits.");
         }
         if base == 6 {
             for kind in [

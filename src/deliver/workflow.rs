@@ -52,7 +52,7 @@ impl SiteDraft {
 }
 
 impl Workspace {
-    pub(crate) fn accept_site(&mut self, draft: SiteDraft, ctx: &egui::Context) -> Result<()> {
+    pub(crate) fn ready_for_handoff(&self) -> Result<()> {
         if self.closing
             || self.job.is_some()
             || self.web_job.is_some()
@@ -62,6 +62,60 @@ impl Workspace {
         {
             return Err("Finish the current job or review in Deliver first.".into());
         }
+        Ok(())
+    }
+
+    // Develop has committed this version. Output rechecks its identity and
+    // digest before rendering, just as for Project → Copy.
+    pub(crate) fn accept_copy(
+        &mut self,
+        path: PathBuf,
+        label: String,
+        check: CopyCheck,
+    ) -> Result<()> {
+        self.ready_for_handoff()?;
+        let id = check
+            .id
+            .filter(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            })
+            .ok_or("Save the named copy before sending it to Deliver.")?;
+        if !path.is_absolute() || label.trim().is_empty() || label.chars().any(char::is_control) {
+            return Err("Choose a saved photo and named copy first.".into());
+        }
+        if self
+            .web_destination
+            .as_ref()
+            .is_some_and(|dir| path.starts_with(dir))
+        {
+            return Err("Choose a site folder separate from the source photos.".into());
+        }
+        let count = self.project.items.len();
+        let (index, changed) = self.project.receive_copy(path, label, check.digest, id)?;
+        self.choose_frame(index);
+        self.slide = None;
+        self.copies = None;
+        if changed {
+            self.dirty = true;
+            self.proxies = None;
+            self.status.remove(&self.project.items[index].id);
+        }
+        self.note = if index == count {
+            "Added the saved copy to this project. Review before publishing."
+        } else if changed {
+            "Updated the saved copy. Review it before publishing again."
+        } else {
+            "Selected the saved copy already in this project."
+        }
+        .into();
+        Ok(())
+    }
+
+    pub(crate) fn accept_site(&mut self, draft: SiteDraft, ctx: &egui::Context) -> Result<()> {
+        self.ready_for_handoff()?;
         if self.dirty {
             return Err("Save the current project in Deliver before opening a new site.".into());
         }
@@ -112,6 +166,83 @@ mod tests {
                 (path, None),
             ],
         }
+    }
+
+    fn check(id: &str, digest: u64) -> CopyCheck {
+        CopyCheck {
+            id: Some(id.repeat(32)),
+            digest,
+        }
+    }
+
+    #[test]
+    fn develop_copy_keeps_project_order_and_follows_identity_across_rename() {
+        let lab = Lab::new();
+        let path = lab.0.join("photo.nef");
+        let mut w = Workspace::default();
+        w.include(vec![path.clone()], false);
+        w.project.items[0].caption = "Private caption".into();
+        w.accept_copy(path.clone(), "Print".into(), check("a", 1))
+            .unwrap();
+        assert_eq!((w.page, w.reveal), (Some(1), Some(1)));
+        assert!(w.dirty && w.project.items[0].version.is_none());
+        assert_eq!(w.project.items[0].caption, "Private caption");
+        w.project.web.picks.insert("P0002".into(), "Client".into());
+        w.dirty = false;
+        w.accept_copy(path.clone(), "Print".into(), check("a", 1))
+            .unwrap();
+        assert!(!w.dirty);
+        w.accept_copy(path.clone(), "New".into(), check("a", 2))
+            .unwrap();
+        assert!(w.dirty && w.note.contains("Review"));
+        assert_eq!(w.project.items.len(), 2);
+        assert_eq!(w.project.items[1].id, 2);
+        assert_eq!(w.project.items[1].copy_hash, Some(2));
+        assert_eq!(w.project.web.picks["P0002"], "Client");
+        w.accept_copy(path, "New".into(), check("b", 3)).unwrap();
+        assert_eq!(w.project.items[2].id, 3);
+        assert_eq!(w.project.items[1].copy_hash, Some(2));
+        let file = lab.0.join("copies.fbdelivery");
+        w.project.save(&file, None).unwrap();
+        let (project, _) = Project::load(&file).unwrap();
+        let copies = project.workflow_rows(false).workflow_copies();
+        assert!(copies[0].is_none());
+        for (index, id, digest) in [(1, "a", 2), (2, "b", 3)] {
+            let (label, check) = copies[index].as_ref().unwrap();
+            assert_eq!(label, "New");
+            let check = check.as_ref().unwrap();
+            assert_eq!(check.id, Some(id.repeat(32)));
+            assert_eq!(check.digest, digest);
+        }
+    }
+
+    #[test]
+    fn develop_copy_rejects_busy_or_unidentified_input_without_changing_draft() {
+        let lab = Lab::new();
+        let path = lab.0.join("photo.nef");
+        let mut w = Workspace::default();
+        w.confirm = Some(Confirm::Open);
+        assert!(
+            w.accept_copy(path.clone(), "A".into(), check("a", 1))
+                .is_err()
+        );
+        w.confirm = None;
+        assert!(
+            w.accept_copy(
+                path.clone(),
+                "A".into(),
+                CopyCheck {
+                    id: None,
+                    digest: 1
+                }
+            )
+            .is_err()
+        );
+        assert!(w.project.items.is_empty() && !w.dirty && w.page.is_none());
+        w.accept_copy(path, "A".into(), check("a", 1)).unwrap();
+        assert_eq!(w.project.items.len(), 1);
+        assert_eq!(w.project.items[0].id, 1);
+        assert_eq!(w.project.items[0].version.as_deref(), Some("A"));
     }
 
     #[test]

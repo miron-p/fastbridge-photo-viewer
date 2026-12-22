@@ -18,6 +18,14 @@ impl Drop for Slide {
     }
 }
 impl Slide {
+    pub(super) fn ready_for_capture(&self) -> bool {
+        match &self.image {
+            Some(Ok(_)) => true,
+            Some(Err(why)) => panic!("Deliver preview failed: {why}"),
+            None => false,
+        }
+    }
+
     pub(super) fn present(&mut self, ui: &mut egui::Ui, item: &Item) -> bool {
         if !self.key.as_ref().is_some_and(|(id, path, version)| {
             *id == item.id && path == &item.path && version == &item.version

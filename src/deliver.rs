@@ -98,6 +98,9 @@ fn move_button(ui: &mut egui::Ui, enabled: bool, earlier: bool) -> bool {
         })
         .clicked()
 }
+fn photo_count(count: usize) -> String {
+    if count == 1 { "1 photo".into() } else { format!("{count} photos") }
+}
 impl Workspace {
     pub(crate) fn leave_view(&mut self) {
         self.cancel_web_review();
@@ -277,7 +280,7 @@ impl Workspace {
         let count = self.project.items.len();
         ui.horizontal_wrapped(|ui| {
             if count > 0 {
-                ui.strong(format!("{count} photos"));
+                ui.strong(photo_count(count));
             }
             ui.add_enabled_ui(n > 0, |ui| {
                 if count == 0 {

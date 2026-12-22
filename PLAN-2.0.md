@@ -16,6 +16,7 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [x] Review saved and pasted client replies before merging notes. Inspect favourite proofs in project order and pass the chosen versions to Workflow without including private comments.
 - [x] Add local proof and gallery branches. Dry-run the conditions, preserve the selected versions, check source identities and folder availability again, then hand off to a new Deliver draft for explicit local publication.
 - [x] Check the destination directory identity in Workflow and Deliver. Simulate a missing drive and a different empty folder at the same path, including a swap after staging, rollback with identical file contents, and an explicit review after reconnecting.
+- [x] Send a named version from Develop to Workflow or Deliver. Check explicit save choices, stable identity and a local proof with mixed orientations, a crop and a radial adjustment.
 - [ ] Verify desktop handoff from Develop through Workflow and Deliver with virtual copies, mixed aspect ratios, local edits, interrupted writes and a disconnected destination.
 - [x] Stage and review Web Gallery and Client Proofing changes before writing. Exercise an 800-photo proof with 12 changed sources, a title-only refresh, cancellation, external changes and explicit approval in a simulated compact window.
 - [x] Preserve a local copy identity through a rename and check the approved edit digest in Deliver and Workflow. Keep legacy project checks and issue separate identities for duplicates and imports.

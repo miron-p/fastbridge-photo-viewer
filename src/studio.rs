@@ -1,6 +1,7 @@
 //! Workspace routing and native viewports. No secondary renderer or browser process.
 use super::*;
 use std::collections::BTreeSet;
+mod handoff;
 mod hover;
 mod layout;
 mod mirror;
@@ -22,6 +23,8 @@ pub(crate) struct Session {
     page: Page,
     views: views::Manager,
     after_editor: Option<Page>,
+    copy_prompt: Option<Page>,
+    copy_output: Option<Box<handoff::SavedCopy>>,
     clean_exit: bool,
     explicit_browse: bool,
     pub(crate) pending_zoom: Option<f32>,
@@ -87,6 +90,7 @@ impl Session {
     fn retain_route(&mut self, saved: bool, finishing: bool) {
         if !(saved && finishing) {
             self.after_editor = None;
+            self.copy_output = None;
         }
     }
 
@@ -228,7 +232,7 @@ impl Browser {
     ) {
         if current == Page::Browse {
             self.menu_bar(ctx, |ui| {
-                *inline = module_tabs(ui, current, target, detach, blocked, true)
+                *inline = module_tabs(ui, current, target, detach, blocked, false, true)
             });
             return;
         }
@@ -253,7 +257,17 @@ impl Browser {
                     let window = ui.menu_button("Window", |ui| self.studio_menu(ui));
                     guidance::anchor(ctx, "Windows", window.response.rect);
                     ui.menu_button("Help", |ui| guidance::help(ui));
-                    *inline = module_tabs(ui, current, target, detach, blocked, true);
+                    *inline = module_tabs(
+                        ui,
+                        current,
+                        target,
+                        detach,
+                        blocked,
+                        self.editor
+                            .as_ref()
+                            .is_some_and(|e| e.named.branch.is_some()),
+                        true,
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.menu_button("Displays", |ui| self.studio_menu(ui));
                         let panel_width = ctx.available_rect().width()
@@ -267,7 +281,14 @@ impl Browser {
                         }
                         if current == Page::Develop
                             && ui
-                                .add_enabled(blocked.is_none(), egui::Button::new("Detach"))
+                                .add_enabled(
+                                    blocked.is_none()
+                                        && self
+                                            .editor
+                                            .as_ref()
+                                            .is_none_or(|e| e.named.branch.is_none()),
+                                    egui::Button::new("Detach"),
+                                )
                                 .on_hover_text("Move Develop to a separate window")
                                 .clicked()
                         {
@@ -296,6 +317,14 @@ impl Browser {
         let Some(next) = self.studio.take_route(saved) else {
             return;
         };
+        if let Some(copy) = self.studio.copy_output.take() {
+            if copy.path == target {
+                self.open_saved_copy(ctx, next, *copy);
+            } else {
+                self.desk.message = "Saved copy changed. Reopen it before sending.".into();
+            }
+            return;
+        }
         if matches!(next, Page::Deliver | Page::Workflow) {
             // Develop's filmstrip moves independently of the Browse cursor.
             // Never route an unrelated Browse selection into a fresh output.
@@ -320,9 +349,24 @@ impl Browser {
             editor.is_some_and(|e| e.saved),
             editor.is_some_and(|e| e.finishing),
         );
-        if self.smoke || self.fullscreen || editor.is_some_and(|e| e.single_paste.is_some()) {
+        let copy_test = self.smoke
+            && editor.is_none()
+            && self.review_frames >= 2
+            && matches!(
+                std::env::var("GRAINSTRIDE_RAW_TEST").as_deref(),
+                Ok("copy-workflow" | "copy-deliver")
+            );
+        if (self.smoke && !copy_test)
+            || self.fullscreen
+            || editor.is_some_and(|e| e.single_paste.is_some())
+        {
             return false;
         }
+        let copy = editor.is_some_and(|e| e.named.branch.is_some());
+        if copy && let Some(page) = self.studio.copy_prompt {
+            return self.copy_handoff_prompt(ctx, page);
+        }
+        self.studio.copy_prompt = None;
         let current = if self.editor.is_some() {
             Page::Develop
         } else {
@@ -361,8 +405,8 @@ impl Browser {
                 Some("Finish the export first")
             } else if e.state.framing.is_some() {
                 Some("Apply or cancel the crop first")
-            } else if e.named.branch.is_some() {
-                Some("Finish the virtual copy first")
+            } else if copy && !e.can_send_copy() {
+                Some("Finish the current version review or wait for the preview first")
             } else if e.single_paste.is_some() || e.sync.approved() > 0 {
                 Some("Review the settings and use Done or Cancel first")
             } else {
@@ -384,12 +428,21 @@ impl Browser {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        module_tabs(ui, current, &mut target, &mut detach, blocked, false);
+                        module_tabs(ui, current, &mut target, &mut detach, blocked, copy, false);
                     });
                 });
         }
         detach |= std::mem::take(&mut self.studio.detach_requested);
         if blocked.is_none() && !self.studio.views.editing(false) && (target != current || detach) {
+            if copy {
+                if matches!(target, Page::Workflow | Page::Deliver) && !detach {
+                    self.studio.copy_prompt = Some(target);
+                    ctx.request_repaint();
+                } else if let Some(e) = self.editor.as_mut() {
+                    e.status = "Save or cancel this version before leaving Develop.".into();
+                }
+                return false;
+            }
             if detach && self.studio.child.is_some() {
                 ctx.send_viewport_cmd_to(viewport(), egui::ViewportCommand::Focus);
                 return false;
@@ -468,6 +521,9 @@ impl Browser {
                 }
             }
         }
+        if copy_test {
+            self.capture_copy_output(ctx);
+        }
         true
     }
 
@@ -499,13 +555,27 @@ impl Browser {
                         self.studio.page = Page::Browse;
                         ctx.request_repaint();
                     }
-                    ui.add(egui::Label::new(format!("Active photo · {}", name(first))).truncate());
+                    let versions = self.desk.export_dialog.workflow_versions();
+                    let active = match versions.get(&0) {
+                        Some(copy) => format!("Active copy · {copy} · {}", name(first)),
+                        None => format!("Active photo · {}", name(first)),
+                    };
+                    let heading = ui.add(egui::Label::new(&active).truncate());
+                    if versions.is_empty() {
+                        heading.on_hover_text(active);
+                    } else {
+                        heading.on_hover_text(format!(
+                            "{active}\nThumbnails show source photos. Copy names identify saved edits."
+                        ));
+                    }
                 });
                 if !shown {
                     return;
                 }
                 let width = if compact { 71. } else { 98. };
-                let height = width * 0.65;
+                let versions = self.desk.export_dialog.workflow_versions();
+                let caption = if versions.is_empty() { 0. } else { 16. };
+                let height = width * 0.65 + caption;
                 egui::ScrollArea::horizontal()
                     .id_salt(("workflow-strip", first))
                     .show_viewport(ui, |ui, visible| {
@@ -525,14 +595,16 @@ impl Browser {
                             if i == 0 {
                                 paint.rect_stroke(r, 2., (1.5, accent()), egui::StrokeKind::Inside);
                             }
+                            let mut image = r;
+                            image.max.y -= caption;
                             match tiles.get(path) {
                                 Some(Ok(t)) => {
                                     let size = t.size_vec2();
-                                    let fit =
-                                        ((r.width() - 4.) / size.x).min((r.height() - 4.) / size.y);
+                                    let fit = ((image.width() - 4.) / size.x)
+                                        .min((image.height() - 4.) / size.y);
                                     paint.image(
                                         t.id(),
-                                        egui::Rect::from_center_size(r.center(), size * fit),
+                                        egui::Rect::from_center_size(image.center(), size * fit),
                                         egui::Rect::from_min_max(
                                             egui::Pos2::ZERO,
                                             egui::pos2(1., 1.),
@@ -543,8 +615,35 @@ impl Browser {
                                 None if pending.is_none() => pending = Some(path),
                                 _ => {}
                             }
-                            ui.interact(r, id.with(i), egui::Sense::hover())
-                                .on_hover_text(name(path));
+                            let hit = ui.interact(r, id.with(i), egui::Sense::hover());
+                            if versions.is_empty() {
+                                hit.on_hover_text(name(path));
+                                continue;
+                            }
+                            // Two rows can use one source thumbnail but different saved edits.
+                            let copy = versions.get(&i);
+                            let label = copy.map_or("Working edit", String::as_str);
+                            let color = ui.visuals().text_color();
+                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                format!("{} · {label}", i + 1),
+                                egui::FontId::proportional(11.),
+                                color,
+                            );
+                            job.wrap.max_width = r.width() - 6.;
+                            job.wrap.max_rows = 1;
+                            job.wrap.break_anywhere = true;
+                            let text = paint.layout_job(job);
+                            let at = egui::pos2(r.left() + 3., image.bottom());
+                            paint.with_clip_rect(r).galley(at, text, color);
+                            hit.on_hover_ui(|ui| {
+                                ui.strong(format!("{} · {}", i + 1, name(path)));
+                                if let Some(copy) = copy {
+                                    ui.label(format!("Virtual copy · {copy}"));
+                                } else {
+                                    ui.label("Working edit");
+                                }
+                                ui.weak("Thumbnail shows the source photo");
+                            });
                         }
                     });
             });
@@ -938,6 +1037,7 @@ fn module_tabs(
     target: &mut Page,
     detach: &mut bool,
     blocked: Option<&str>,
+    copy: bool,
     inline: bool,
 ) -> bool {
     let ctx = &ui.ctx().clone();
@@ -950,6 +1050,9 @@ fn module_tabs(
     let old = ui.spacing().item_spacing.x;
     ui.spacing_mut().item_spacing.x = 5.;
     for page in [Page::Browse, Page::Develop, Page::Deliver, Page::Workflow] {
+        let blocked = blocked.or_else(|| {
+            (copy && page == Page::Browse).then_some("Save or cancel this version first")
+        });
         let r = ui
             .add_enabled_ui(blocked.is_none() || current == page, |ui| {
                 ui.add_sized(
@@ -973,7 +1076,9 @@ fn module_tabs(
         if r.clicked() {
             *target = page;
         }
-        if page == Page::Develop {
+        if copy && matches!(page, Page::Workflow | Page::Deliver) {
+            r.on_hover_text("Review and send this virtual copy");
+        } else if page == Page::Develop && !copy {
             r.on_hover_text("Develop selected photos   D / Ctrl+R")
                 .context_menu(|ui| {
                     if ui.button("Develop in New Window").clicked() {

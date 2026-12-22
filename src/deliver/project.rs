@@ -244,6 +244,45 @@ impl Project {
         }
     }
 
+    // A copy sent from Develop is a single explicit input. Never insert an
+    // implicit working row or bind a reused display name to an issued number.
+    pub(super) fn receive_copy(
+        &mut self,
+        path: PathBuf,
+        label: String,
+        digest: u64,
+        id: String,
+    ) -> Result<(usize, bool)> {
+        if let Some((index, row)) = self
+            .items
+            .iter_mut()
+            .enumerate()
+            .find(|(_, row)| row.path == path && row.copy_id.as_deref() == Some(id.as_str()))
+        {
+            if row.version.as_ref() == Some(&label) && row.copy_hash == Some(digest) {
+                return Ok((index, false));
+            }
+            row.version = Some(label);
+            row.copy_hash = Some(digest);
+            return Ok((index, true));
+        }
+        if self.next >= u32::MAX as u64 {
+            return Err("No proof numbers left in this project.".into());
+        }
+        let index = self.items.len();
+        self.items.push(Item {
+            id: self.next,
+            path,
+            version: Some(label),
+            copy_id: Some(id),
+            copy_hash: Some(digest),
+            caption: String::new(),
+            published: vec![],
+        });
+        self.next += 1;
+        Ok((index, true))
+    }
+
     pub fn choose(&mut self, index: usize, choice: Choice, alongside: bool) -> Result<usize> {
         let source = self.items.get(index).ok_or("Select a photo first.")?;
         if self.items.iter().any(|other| {

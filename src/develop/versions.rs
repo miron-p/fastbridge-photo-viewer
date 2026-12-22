@@ -429,6 +429,70 @@ impl Editor {
         }
     }
 
+    pub(crate) fn can_send_copy(&self) -> bool {
+        self.named.branch.is_some()
+            && !self.named.separate
+            && self.named.recovery.is_none()
+            && self.named.save_as.is_none()
+            && self.texture.is_some()
+            && !self.failed
+            && !self.sync.active()
+            && !self.output.visible()
+            && !self.exporting
+            && self.state.framing.is_none()
+            && !self.finishing
+            && !self.saved
+    }
+
+    pub(crate) fn pending_working_edits(&self) -> usize {
+        usize::from(
+            self.named
+                .branch
+                .as_ref()
+                .is_some_and(|b| b.master != self.initial),
+        ) + self
+            .roll
+            .drafts
+            .values()
+            .filter(|d| d.recipe != d.initial)
+            .count()
+    }
+
+    pub(crate) fn commit_output_copy(
+        &mut self,
+    ) -> Result<(String, crate::deliver::CopyCheck, Recipe)> {
+        if !self.can_send_copy() {
+            return Err("Finish the version review or wait for a valid preview.".into());
+        }
+        let label = self.named.editing_name().unwrap().to_owned();
+        let recipe = self.recipe.clone();
+        let digest = crate::deliver::copy_hash(&recipe)?;
+        let prior = self.named.book.as_ref().ok_or("Missing version book")?;
+        let expected = prior
+            .ids
+            .get(&label)
+            .cloned()
+            .ok_or("Reopen the saved version first.")?;
+        self.finish_branch(true);
+        if self.named.branch.is_some() {
+            return Err(self.status.clone());
+        }
+        // An unchanged branch may have been replaced in a different window.
+        let current = self.named.book.as_ref().ok_or("Missing saved copy")?;
+        if current.ids.get(&label) != Some(&expected) || current.items.get(&label) != Some(&recipe)
+        {
+            return Err("Version changed elsewhere. Reopen it before sending.".into());
+        }
+        Ok((
+            label,
+            crate::deliver::CopyCheck {
+                digest,
+                id: Some(expected),
+            },
+            recipe,
+        ))
+    }
+
     pub(crate) fn finish_branch(&mut self, save: bool) {
         let Some(branch) = self.named.branch.take() else {
             return;

@@ -158,3 +158,9 @@ The Windows x64 native test used a disposable Nikon D40X NEF with a 3900 by 2613
 To reproduce, copy the public Nikon sample into a photos folder inside a fresh isolated profile. Set both GRAINSTRIDE_DATA_HOME and GRAINSTRIDE_CACHE_HOME to that profile, GRAINSTRIDE_SMALL_TEST=1 and GRAINSTRIDE_RAW_TEST=linked-detail. Run fastbridge --smoke with the photos folder. The test saves disposable versions inside the profile and reports LINKED_DETAIL with x, y, width, height and full image dimensions.
 
 Additional egui tests simulate display scaling at 100%, 125%, 150% and 200%, a pointer drag on the second canvas, Fit, an aspect ratio change and focus reversal after clamping. Physical display transitions, monitor hot-plug and independent hardware colour profiles remain separate release checks.
+
+## Develop to Workflow and Deliver
+
+In an isolated profile, run the small-window test above with GRAINSTRIDE_RAW_TEST set to copy-workflow or copy-deliver. Use a fresh profile for each. Both routes save the Light version of a Nikon D40X NEF with +0.8 exposure and a horizontal crop. The first leaves the working edit empty and opens Flowchart with one named input. The second explicitly saves a pending -0.75 working edit and opens the Light version in Deliver. Check the original file hash before and after each run.
+
+The native tests call the send action directly. A separate simulated pointer test checks the compact confirmation dialog, including cancellation, blocked actions and both save choices. The local proof test sends a cropped version with a radial adjustment through Workflow to a temporary proofing site. It checks the output dimensions, brightness difference and untouched source files. No images are uploaded. These tests do not establish parity with Adobe rendering or cover physical drive removal.

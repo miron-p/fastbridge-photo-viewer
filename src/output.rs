@@ -1484,6 +1484,10 @@ pub struct Dialog {
     last: Option<PathBuf>,
 }
 impl Dialog {
+    pub(crate) fn workflow_versions(&self) -> &BTreeMap<usize, String> {
+        &self.project_versions
+    }
+
     // Slots follow the Deliver project order, including working edits.
     // Two rows may deliberately use the same path with different versions.
     pub(crate) fn set_project_copies(

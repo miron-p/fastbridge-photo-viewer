@@ -78,6 +78,20 @@ impl Proxies {
     }
 }
 impl Workspace {
+    pub(crate) fn copy_preview_ready(&self) -> bool {
+        if !self.slide.as_ref().is_some_and(|s| s.ready_for_capture()) {
+            return false;
+        }
+        self.proxies.as_ref().is_some_and(|p| {
+            for (key, result) in &p.ready {
+                if let Err(why) = result {
+                    panic!("Copy preview {key:?} failed: {why}");
+                }
+            }
+            p.pending.is_none() && !p.ready.is_empty()
+        })
+    }
+
     pub(super) fn proof(&mut self, ui: &mut egui::Ui, tiles: &mut crate::library::Thumbs) {
         let s = self.view.prefs;
         let web = self.web_mode;

@@ -863,6 +863,10 @@ impl Browser {
             } else if self.smoke && std::env::var_os("GRAINSTRIDE_RAW_TEST").is_some() {
                 if editor.texture.is_some() {
                     let test = std::env::var("GRAINSTRIDE_RAW_TEST").unwrap_or_default();
+                    if matches!(test.as_str(), "copy-deliver" | "copy-workflow") {
+                        self.copy_smoke_step(ctx, &test);
+                        return;
+                    }
                     if test == "linked-review" && self.review_frames < 2 {
                         assert!(self.nav.last_selection.elapsed().as_secs() < 60, "{}", editor.status);
                         self.studio.review_smoke(editor, &mut self.review_frames);

@@ -205,6 +205,20 @@ impl Advanced {
         self.spots = old.spots;
     }
 }
+#[cfg(test)]
+pub(crate) fn proof_test_mask(a: &mut Advanced) {
+    let mut m = Mask {
+        kind: Kind::Radial,
+        axis: 70,
+        exposure: 150,
+        count: 2,
+        ..Default::default()
+    };
+    m.points[0] = pack(vec2(0.5, 0.5));
+    m.points[1] = pack(vec2(0.68, 0.5));
+    a.masks[0] = m;
+}
+
 pub fn neutral(a: &Advanced) -> bool {
     *a == Advanced::default()
 }

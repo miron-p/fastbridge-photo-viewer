@@ -280,6 +280,40 @@ impl Studio {
 }
 
 impl Dialog {
+    #[cfg(test)]
+    pub(crate) fn proof_test_draft(
+        &self,
+        paths: &[PathBuf],
+        dir: &Path,
+        active: Recipe,
+    ) -> Result<SiteDraft> {
+        let inputs = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| Input {
+                path: path.clone(),
+                version: self.project_versions.get(&i).cloned(),
+                stars: 0,
+                label: String::new(),
+            })
+            .collect();
+        let mut branch = Branch::site(SiteKind::Proof);
+        branch.folder = Some(dir.to_owned());
+        let plan = inspect_project(
+            inputs,
+            vec![branch],
+            dir.to_owned(),
+            paths[0].clone(),
+            active,
+            &Default::default(),
+            &self.project_copy_checks,
+            None,
+        )?;
+        plan.check_sites()?;
+        plan.sites[0].verify(&Default::default())?;
+        Ok(plan.sites[0].draft())
+    }
+
     pub(crate) fn take_site(&mut self) -> Option<SiteDraft> {
         let plan = self.studio.as_mut()?.plan.as_mut()?;
         let i = plan.ready_site.take()?;
