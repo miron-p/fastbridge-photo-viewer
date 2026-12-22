@@ -114,18 +114,21 @@ impl Engine {
             img.height()
         };
         let capacity = u64::from(width) * u64::from(height) * 4;
+        // Frame::replace can refresh an existing preview on any backend,
+        // including frames initialized directly from the first image.
+        let usage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
         let pixels = if reuse {
             d.create_buffer(&BufferDescriptor {
                 label: None,
                 size: capacity,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                usage,
                 mapped_at_creation: false,
             })
         } else {
             d.create_buffer_init(&util::BufferInitDescriptor {
                 label: None,
                 contents: img.as_raw(),
-                usage: BufferUsages::STORAGE,
+                usage,
             })
         };
         let gain = d.create_buffer(&BufferDescriptor {
