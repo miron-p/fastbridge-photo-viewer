@@ -1356,7 +1356,7 @@ impl Browser {
                     self.develop = false;
                     self.view_size(ctx);
                     self.raw_editor(ctx);
-                    assert!(self.editor.is_some());
+                    assert!(self.editor.is_some(), "Develop failed: {}", self.desk.message);
                     ctx.request_repaint();
                     return;
                 }

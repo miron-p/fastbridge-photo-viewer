@@ -99,10 +99,25 @@ pub fn location() -> Option<PathBuf> {
         })?;
     Some(home.join("Grainstride").join("catalog.sqlite3"))
 }
+pub(crate) fn connect(path: &Path, flags: rusqlite::OpenFlags) -> rusqlite::Result<Connection> {
+    // Leave room for SQLite journal suffixes as well as the database itself.
+    #[cfg(windows)]
+    if path.as_os_str().len() >= 240 {
+        let extended = path
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .zip(path.file_name())
+            .map(|(dir, name)| dir.join(name))
+            .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_owned()))?;
+        return Connection::open_with_flags_and_vfs(extended, flags, "win32-longpath");
+    }
+    Connection::open_with_flags(path, flags)
+}
+
 pub fn open(path: &Path) -> Result<Connection, String> {
     std::fs::create_dir_all(path.parent().ok_or("Missing catalog directory")?)
         .map_err(|e| e.to_string())?;
-    let db = Connection::open(path).map_err(|e| e.to_string())?;
+    let db = connect(path, rusqlite::OpenFlags::default()).map_err(|e| e.to_string())?;
     db.execute_batch("PRAGMA cache_size=-2048; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;
  CREATE TABLE IF NOT EXISTS marks(path BLOB PRIMARY KEY,folder BLOB NOT NULL,stars INTEGER NOT NULL CHECK(stars BETWEEN 0 AND 5),reject INTEGER NOT NULL,label TEXT NOT NULL,keywords TEXT NOT NULL,collections TEXT NOT NULL,mask INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS browser04(k TEXT PRIMARY KEY,v TEXT NOT NULL); CREATE INDEX IF NOT EXISTS by_folder ON marks(folder);").map_err(|e|e.to_string())?;
@@ -249,4 +264,26 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn nested_profile_commits_and_reopens() {
+    let dir = std::env::temp_dir().join(format!("fb-db-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir
+        .join("Profiles".repeat(16))
+        .join("Desktop".repeat(18))
+        .join("catalog.sqlite3");
+    let db = open(&path).unwrap();
+    db.execute("INSERT INTO browser04 VALUES ('test', 'saved')", [])
+        .unwrap();
+    drop(db);
+    let db = connect(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let value: String = db
+        .query_row("SELECT v FROM browser04 WHERE k='test'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(value, "saved");
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

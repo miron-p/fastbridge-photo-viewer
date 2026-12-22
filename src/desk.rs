@@ -23,7 +23,7 @@ pub(crate) fn prefer_vulkan() -> bool {
         prefer_vulkan: bool,
     }
     let Some(path) = catalog::location() else { return false };
-    let Ok(db) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+    let Ok(db) = catalog::connect(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
         return false;
     };
     db.busy_timeout(std::time::Duration::ZERO).is_ok()
