@@ -62,6 +62,7 @@ impl Browser {
 impl Session {
     pub(crate) fn copy_window_smoke(
         &mut self,
+        ctx: &egui::Context,
         main: &mut develop::Editor,
         step: &mut u32,
         inspect: bool,
@@ -88,6 +89,26 @@ impl Session {
                     child.original.as_ref().unwrap()
                 ));
                 if *step == 1 {
+                    if let Ok(count) = std::env::var("GRAINSTRIDE_DUAL_GPU") {
+                        assert!(main.gpu && child.gpu, "Both editors need GPU previews");
+                        let key = egui::Id::new("dual-gpu-test");
+                        let (round, since) = ctx.data(|d| {
+                            d.get_temp::<(u32, std::time::Instant)>(key)
+                                .unwrap_or_else(|| (0, std::time::Instant::now()))
+                        });
+                        if round != 0 {
+                            bench::sample("dual-gpu", since.elapsed().as_secs_f64() * 1000.);
+                        }
+                        if round < count.parse::<u32>().unwrap().clamp(1, 256) {
+                            let delta = if round % 2 == 0 { 0.6 } else { -0.3 };
+                            main.recipe.exposure = delta;
+                            child.recipe.exposure = -delta;
+                            ctx.data_mut(|d| {
+                                d.insert_temp(key, (round + 1, std::time::Instant::now()))
+                            });
+                            return false;
+                        }
+                    }
                     if inspect {
                         self.linked_zoom = true;
                         main.state.native_focus_smoke();

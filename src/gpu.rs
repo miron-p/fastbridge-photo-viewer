@@ -2,6 +2,18 @@ use eframe::{egui, egui_wgpu::RenderState};
 use image::RgbaImage;
 use wgpu::{util::DeviceExt, *};
 
+// All windows share one device. wgpu-hal 24 on DX12 uses a single
+// auto-reset event for blocking fence waits. Overlapping waits can lose a
+// wake-up and block for the full 60 s timeout. Submissions and pixel work
+// stay parallel. Callbacks invoked by poll must not re-enter this helper.
+pub(crate) fn wait(device: &Device, mode: Maintain) {
+    #[cfg(windows)]
+    static WAITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[cfg(windows)]
+    let _guard = WAITER.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = device.poll(mode);
+}
+
 pub fn cpu(img: &RgbaImage, ev: f32) -> RgbaImage {
     let mut out = img.clone();
     let lut: [u8; 256] = std::array::from_fn(|i| {
@@ -57,7 +69,7 @@ impl Frame {
         // Reuse a single staging allocation. Only the previous photo copy must
         // finish, later compute and presentation can remain in flight.
         if let Some(copy) = self.upload.take() {
-            let _ = d.poll(Maintain::WaitForSubmissionIndex(copy));
+            crate::gpu::wait(d, Maintain::WaitForSubmissionIndex(copy));
         }
         let mut encoder = d.create_command_encoder(&Default::default());
         self.belt
@@ -244,7 +256,7 @@ impl Engine {
             buf.slice(..).map_async(MapMode::Read, move |r| {
                 let _ = tx.send(r);
             });
-            let _ = d.poll(Maintain::Wait);
+            crate::gpu::wait(d, Maintain::Wait);
             rx.recv()
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;

@@ -304,6 +304,32 @@ On a desktop with a window manager, add `--recover` to exercise **Bring windows 
 
 On Windows x64 four consecutive standalone runs completed both recoveries and returned the same two regions. One earlier attempt during a concurrent test build reached the 60-second timeout before requesting full screen. Two GPU preview timings were about 60 seconds. The cause remains unresolved. The unplug and taskbar cases at 150% use simulated viewport inputs. Physical disconnection still needs a multi-display test.
 
+## Concurrent Develop GPU previews
+
+Use `python tools/linked_detail.py target/release/fastbridge.exe --stress 192` on a GPU desktop. Both windows edit disposable versions of the same Nikon RAW. Each pair alternates opposing exposure values, waits for both full preview recipes to settle, and records the elapsed time including application frames. The test requires GPU previews, checks linked detail after the last edit and verifies both saved versions and the unchanged original. The 60-second application deadline includes launch, so reduce the pair count on slower machines.
+
+The original Windows x64 DX12 run sometimes stalled for about 60 seconds before the first pair completed, even without a concurrent build. The pinned wgpu-hal DX12 implementation uses one auto-reset event per device for blocking waits. Concurrent waits could miss a wake-up. FastBridge now allows one blocking wait at a time on Windows while keeping submissions and CPU work concurrent. This addresses a plausible cause. The precise stalled call was not captured.
+
+On AMD Radeon integrated graphics, five alternating runs per build compared whole texture replacement with in-place updates when the dimensions match. Both builds used the wait fix. All 1,920 pairs completed. Values are medians of the five runs except for the two worst-case columns.
+
+| Texture update | Pair median ms | Pair p95 ms | Slowest pair ms | Median peak MB | Highest peak MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Replace | 37.04 | 40.32 | 55.83 | 1233.0 | 1234.5 |
+| Reuse | 34.96 | 37.96 | 47.72 | 1001.2 | 1226.6 |
+
+A separate `--recover --stress 64` run during the fixture tests completed all 64 pairs (median 40.06 ms, maximum 53.01 ms), restored the detached window from both full screen and minimized states and verified both versions. This adds concurrent CPU load. It does not recreate the exact scheduling of the original timeout.
+
+The first 565 rows of the two 960 × 600 foreground mask captures matched exactly, including the photo, mask, guides and histogram. The excluded footer shows timing. The 400 MB target applies to ordinary Browse.
+
+Two five-round comparisons reversed the starting build on the 465-item paired folder. The original build used neither fix. Fresh median results varied with run order (34.26 vs 49.60 ms, then 42.38 vs 36.68 ms, original first in both comparisons). Pooling 1,280 visits per cache state per build gives the following. Both executables were named `fastbridge.exe`.
+
+| Browse | Mean ms | Median ms | p95 ms | Over 50 ms | Peak MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original fresh | 65.10 | 38.30 | 180.89 | 572 | 335.76 |
+| Updated fresh | 63.39 | 39.31 | 179.89 | 582 | 337.69 |
+| Original reopened | 6.13 | 4.77 | 10.41 | 0 | 294.54 |
+| Updated reopened | 5.81 | 4.58 | 10.35 | 0 | 298.25 |
+
 ## Native proof handoff
 
 From the repository root with a release build, use a fresh directory for each run.

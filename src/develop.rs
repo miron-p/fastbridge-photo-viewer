@@ -1927,7 +1927,13 @@ impl Editor {
                     self.displayed = Some(img.clone());
                     let img = self.display_pixels(img);
                     if let Some(t) = &mut self.texture {
-                        t.set(img, Default::default())
+                        // A full egui replacement allocates another GPU texture.
+                        // Update all pixels in place while the canvas size is stable.
+                        if t.size() == img.size() {
+                            t.set_partial([0, 0], img, Default::default());
+                        } else {
+                            t.set(img, Default::default());
+                        }
                     } else {
                         self.texture = Some(ctx.load_texture("develop", img, Default::default()));
                     }

@@ -786,7 +786,7 @@ impl Browser {
             && compact_dx12(&rs.adapter)
         {
             let start = self.bench.as_ref().map(|_| Instant::now());
-            let _ = rs.device.poll(wgpu::Maintain::Wait);
+            crate::gpu::wait(&rs.device, wgpu::Maintain::Wait);
             if let (Some(t), Some(run)) = (start, &mut self.bench) {
                 run.waits += 1;
                 run.longest_wait_ms = run.longest_wait_ms.max(t.elapsed().as_secs_f64() * 1000.);
@@ -906,7 +906,7 @@ impl Browser {
                             && ctx.data(|d| d.get_temp::<u8>(egui::Id::new("recover-develop"))) != Some(8)
                         {
                             self.restore_smoke(ctx);
-                        } else if self.studio.copy_window_smoke(editor, &mut self.review_frames, test != "two-versions") {
+                        } else if self.studio.copy_window_smoke(ctx, editor, &mut self.review_frames, test != "two-versions") {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         ctx.request_repaint_after(std::time::Duration::from_millis(16));

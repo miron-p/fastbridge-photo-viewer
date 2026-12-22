@@ -351,7 +351,7 @@ impl Adjust {
                 staging.slice(..).map_async(MapMode::Write, move |r| {
                     let _ = tx.send(r);
                 });
-                let _ = self.device.poll(Maintain::WaitForSubmissionIndex(copy));
+                crate::gpu::wait(&self.device, Maintain::WaitForSubmissionIndex(copy));
                 rx.recv_timeout(Duration::from_secs(3))
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
@@ -526,7 +526,7 @@ impl Adjust {
                 slice.map_async(MapMode::Read, move |r| {
                     let _ = tx.send(r);
                 });
-                let _ = d.poll(Maintain::WaitForSubmissionIndex(submission));
+                crate::gpu::wait(&d, Maintain::WaitForSubmissionIndex(submission));
                 rx.recv_timeout(Duration::from_secs(3))
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())?;
