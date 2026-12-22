@@ -113,11 +113,25 @@ jobs:
           FASTBRIDGE_RUNNER: ${{ runner.environment }}
         run: python .github/windows_install.py ${{ matrix.arch }}
 
-      - name: Build and exercise Ubuntu package
+      - name: Exercise Ubuntu installation, upgrade and removal
         if: runner.os == 'Linux'
+        env:
+          FASTBRIDGE_RUNNER: ${{ runner.environment }}
         run: |
+          set -euo pipefail
           bash linux/package.sh
+          test ! -e /usr/bin/fastbridge
           sudo apt-get install -y ./target/deb/*.deb
+          python3 .github/package_checks.py probe /usr/bin/fastbridge
+          sudo apt-get remove -y fastbridge
+          test ! -e /usr/bin/fastbridge
+          previous="fastbridge_1.2.0_$(dpkg --print-architecture).deb"
+          python3 .github/package_checks.py baseline "$previous"
+          sudo apt-get install -y "$RUNNER_TEMP/$previous"
+          test "$(dpkg-query -W -f='${Version}' fastbridge)" = 1.2.0
+          sudo apt-get install -y ./target/deb/*.deb
+          test "$(dpkg-query -W -f='${Version}' fastbridge)" = "$(dpkg-deb -f ./target/deb/*.deb Version)"
+          cmp target/release/fastbridge /usr/lib/fastbridge/fastbridge
           xvfb-run -a bash linux/smoke.sh /usr/bin/fastbridge
           xvfb-run -a python3 tools/view_recall.py /usr/bin/fastbridge
           xvfb-run -a python3 tools/pane_pairs.py /usr/bin/fastbridge
@@ -126,7 +140,13 @@ jobs:
           WGPU_BACKEND=vulkan xvfb-run -a python3 tools/done_strip.py /usr/bin/fastbridge --detached
           WGPU_BACKEND=vulkan xvfb-run -a python3 tools/rendered.py /usr/bin/fastbridge --rounds 1 --visits 5 --small
           WGPU_BACKEND=vulkan xvfb-run -a python3 tools/proof_smoke.py /usr/bin/fastbridge "$RUNNER_TEMP/proof-smoke"
+          WGPU_BACKEND=vulkan xvfb-run -a python3 tools/proof_smoke.py /usr/bin/fastbridge "$RUNNER_TEMP/proof-publish" --publish --large
           sudo apt-get remove -y fastbridge
+          test ! -e /usr/bin/fastbridge
+          test ! -e /usr/lib/fastbridge/fastbridge
+          test ! -e /usr/share/applications/fastbridge.desktop
+          test -s "$RUNNER_TEMP/proof-publish/proof/index.html"
+          test -s "$RUNNER_TEMP/proof-publish/Grainstride/catalog.sqlite3"
 
       - name: Check packages and generate SHA-256 manifest
         shell: pwsh

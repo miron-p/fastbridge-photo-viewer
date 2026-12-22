@@ -9,6 +9,20 @@ Start from v1.1.0. Keep Windows x64 supported throughout. Prioritize a native Wi
 | Ubuntu 24.04 x64 | x86_64-unknown-linux-gnu | Native binary and test .deb | amd64 .deb |
 | Ubuntu 24.04 ARM64 | aarch64-unknown-linux-gnu | Native binary and test .deb | arm64 .deb |
 
+## FastBridge 2.0 package verification
+
+The [native workflow](.github/workflows/native.yml) checks the current packages on disposable GitHub runners. Inspect the installation steps for the exact commit before counting a target as tested.
+
+| Target | Direct upgrade sources | Installed build checks |
+| --- | --- | --- |
+| Windows x64 | 1.1.0 and 1.9.0 independently | Clean install, each upgrade, removal, portable ZIP |
+| Windows ARM64 | 1.2.0 preview | Clean install, upgrade, removal, portable ZIP |
+| Ubuntu 24.04 amd64 and arm64 | Matching 1.2.0 preview | Clean install, upgrade, X11 exercises, removal |
+
+The [package checks](.github/package_checks.py) pin the public installer hashes and run the installed application from a temporary working directory on copies of the five CC0 samples. Each must produce an embedded preview and a RAW render without changing the original bytes. Windows also compares installed files with the ZIP and runs the extracted portable copy after uninstalling. Ubuntu verifies the upgraded executable against the release build and checks that a generated local proof and its profile remain after package removal.
+
+These checks cover package transitions. They do not prove migration of every historical setting or replace physical GPU, display and camera testing. The original 1.2 planning checklist follows.
+
 ## 1. Reproducible builds
 
 - [ ] Create a read-only pull-request build matrix using windows-2022, windows-11-arm, ubuntu-24.04 and ubuntu-24.04-arm. Verify installed toolchain architecture. Pin action revisions and Rust, use Cargo.lock, verify external downloads and key caches by OS, architecture, toolchain and dependency versions.

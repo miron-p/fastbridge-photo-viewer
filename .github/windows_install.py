@@ -1,17 +1,16 @@
 """Exercise the actual MSI only on disposable Windows GitHub runners."""
-import hashlib
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import tomllib
-import urllib.request
 import winreg
 import zipfile
 
+from package_checks import baseline, probe
+
 NAME = "FastBridge Photo Viewer"
-PREVIOUS = "FastBridge-Photo-Viewer-1.9.0-x64.msi"
-DIGEST = "e82572442f5b249f1b040f2fd85623a47b0f7e4c9ab39491533fe13d7e41d3a9"
 APP = Path(os.environ["LOCALAPPDATA"]) / "Programs" / NAME
 KEY = "Software\\" + NAME
 
@@ -57,25 +56,29 @@ def main(arch):
         raise RuntimeError("Requires a clean GitHub-hosted Windows runner")
     current = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     package = Path("target/installer") / f"FastBridge-Photo-Viewer-{current}-{arch}.msi"
-    # The public 1.9.0 release shipped only x64.
-    if arch == "x64":
-        old = Path(os.environ["RUNNER_TEMP"]) / PREVIOUS
-        url = "https://github.com/miron-p/fastbridge-photo-viewer/releases/download/v1.9.0/"
-        with urllib.request.urlopen(url + PREVIOUS, timeout=60) as response:
-            data = response.read()
-        if hashlib.sha256(data).hexdigest() != DIGEST:
-            raise ValueError("Unexpected public MSI")
-        old.write_bytes(data)
-        install(old, "baseline")
-        if version() != "1.9.0" or not (APP / "fastbridge.exe").is_file():
-            raise ValueError("Missing baseline installation")
-    install(package, "upgrade" if arch == "x64" else "clean")
-    if version() != current:
-        raise ValueError("Missing current registration")
-    verify_payload(package.with_suffix(".zip"))
-    install(package, "uninstall", remove=True)
-    if version() is not None or (APP.exists() and any(p.is_file() for p in APP.rglob("*"))):
-        raise ValueError("Uninstall left application files or registration behind")
+    portable = package.with_suffix(".zip")
+    releases = ("1.1.0", "1.9.0") if arch == "x64" else ("1.2.0",)
+    for previous in (None, *releases):
+        mode = f"upgrade-{previous}" if previous else "clean"
+        if previous:
+            old = baseline(f"FastBridge-Photo-Viewer-{previous}-{arch}.msi")
+            install(old, f"baseline-{previous}")
+            if version() != previous or not (APP / "fastbridge.exe").is_file():
+                raise ValueError("Missing baseline installation")
+        install(package, mode)
+        if version() != current:
+            raise ValueError("Missing current registration")
+        verify_payload(portable)
+        probe(APP / "fastbridge.exe")
+        install(package, mode + "-uninstall", remove=True)
+        if version() is not None or (APP.exists() and any(p.is_file() for p in APP.rglob("*"))):
+            raise ValueError("Uninstall left application files or registration behind")
+
+    # Run after removal to catch accidental dependencies on the installed copy.
+    with tempfile.TemporaryDirectory() as temp:
+        with zipfile.ZipFile(portable) as archive:
+            archive.extractall(temp)
+        probe(Path(temp) / portable.stem / "fastbridge.exe")
 
 
 if __name__ == "__main__":
