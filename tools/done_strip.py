@@ -24,13 +24,13 @@ def run(binary):
         result = subprocess.run([binary, "--smoke", folder], env=env, cwd=home,
                                 capture_output=True, timeout=100, text=True, errors="replace")
         events = [line for line in result.stdout.splitlines() if line.startswith("DONE_")]
-        if (result.returncode or len(events) < 2 or events[0] != "DONE_STRIP,24,2,adjusted"
-                or not events[1].startswith("DONE_GRID,")):
+        if (result.returncode or len(events) < 3 or events[0] != "DONE_STRIP,24,2,adjusted"
+                or not events[1].startswith("DONE_GRID,") or not events[2].startswith("DONE_BATCH,")):
             raise RuntimeError(f"{result.returncode} {result.stdout[-900:]} {result.stderr[-900:]}")
         if any(hashlib.sha256(p.read_bytes()).digest() != h for p, h in originals.items()):
             raise RuntimeError("Source chart changed")
-        print(*events[:2], sep="\n")
-        print("Both edits, selection, active preview, grid scroll and 24 original hashes verified")
+        print(*events[:3], sep="\n")
+        print("Both edits, selection, batch undo, retained preview, grid scroll and 24 original hashes verified")
 
 
 if __name__ == "__main__":

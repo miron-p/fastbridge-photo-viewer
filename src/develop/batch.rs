@@ -2,6 +2,7 @@
 use super::*;
 mod peer;
 mod transfer;
+mod undo;
 use rusqlite::{Connection, params};
 use std::collections::BTreeSet;
 pub(crate) use transfer::Decision;
@@ -189,6 +190,7 @@ impl Preview {
     }
 }
 struct Row {
+    identity: crate::metadata::PhotoId,
     path: PathBuf,
     s: Stamp,
     prior: Option<String>,
@@ -270,6 +272,7 @@ impl Plan {
         let mut bytes = 0;
         for path in files {
             let result = (|| -> Result<_> {
+                let identity = file_id(path)?;
                 let s = stamp(path)?;
                 let prior = raw(db, catalog::key(path))?;
                 let before = load(db, path, s)?;
@@ -290,6 +293,7 @@ impl Plan {
                     after.temperature
                 );
                 Ok(Some(Row {
+                    identity,
                     path: path.clone(),
                     s,
                     prior,
@@ -542,10 +546,11 @@ impl Plan {
         if ui.button("Preview result").clicked()
             && let Ok(before) = previous(row)
         {
-            v.preview = Some(Preview::new(
+            v.preview = Some(Preview::checked(
                 row.path.clone(),
                 self.fields.merge(src, &before),
                 ui.ctx().clone(),
+                Some(row.identity),
             ));
         }
         let seen = v.preview.as_mut().is_some_and(|p| p.show(ui));
@@ -576,9 +581,10 @@ impl Plan {
             .as_ref()
             .filter(|v| v.source == *source && v.files == files && !v.approved.is_empty())
             .ok_or("Review settings and include at least one target in Sync before saving.")?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS last_transfer(path BLOB PRIMARY KEY, prior TEXT, applied TEXT NOT NULL); DELETE FROM last_transfer;").map_err(err)?;
+        undo::begin(db)?;
         for &i in &v.approved {
             let row = &v.rows[i];
+            transfer::check_target(&row.path, row.identity)?;
             let key = catalog::key(&row.path);
             if raw(db, key)? != row.prior {
                 return Err(format!(
@@ -597,30 +603,17 @@ impl Plan {
                 params![key, row.prior, raw(db, key)?],
             )
             .map_err(err)?;
+            undo::track(db, key, row.identity)?;
         }
         Ok(())
     }
-}
-fn restore(db: &Connection) -> Result<usize> {
-    let conflicts:i64=db.query_row("SELECT count(*) FROM last_transfer t LEFT JOIN recipes r ON r.path=t.path WHERE r.v IS NOT t.applied",[],|r|r.get(0)).map_err(|_|"No settings batch to restore")?;
-    if conflicts > 0 {
-        return Err("Later edits found. Nothing was restored.".into());
-    }
-    let count = db
-        .execute(
-            "DELETE FROM recipes WHERE path IN (SELECT path FROM last_transfer)",
-            [],
-        )
-        .map_err(err)?;
-    db.execute_batch("INSERT INTO recipes(path,v) SELECT path,prior FROM last_transfer WHERE prior IS NOT NULL; DELETE FROM last_transfer;").map_err(err)?;
-    Ok(count)
 }
 pub(crate) struct Paste {
     pub(crate) previous_label: Option<String>,
     source: Recipe,
     files: Vec<PathBuf>,
     plan: Plan,
-    undo: bool,
+    undo: Option<undo::Dialog>,
 }
 impl Paste {
     pub(crate) fn globals(source: Recipe, files: Vec<PathBuf>) -> Self {
@@ -670,14 +663,14 @@ impl Paste {
             files,
             plan: Default::default(),
             previous_label: None,
-            undo: false,
+            undo: None,
         }
     }
 }
 impl Browser {
     pub(crate) fn request_restore(&mut self) {
         let mut p = Paste::new(Default::default(), vec![]);
-        p.undo = true;
+        p.undo = Some(undo::Dialog::start(self.nav.ctx.clone()));
         self.paste_plan = Some(Box::new(p));
     }
     pub(crate) fn quick_apply(&mut self, delta: [f32; 3]) -> Result<String> {
@@ -695,22 +688,33 @@ impl Browser {
             return Ok("Review large batches before applying.".into());
         }
         let changed = paste.quick(&mut desk::db()?)?;
-        self.update_saved(&changed);
-        self.nav.tiles.invalidate(&changed);
+        self.refresh_batch(&changed);
+        Ok(format!("Updated {} of {count}", changed.len()))
+    }
+
+    fn refresh_batch(&mut self, changed: &[PathBuf]) {
+        // Preview cache keys include the recipe. Keep unrelated entries and
+        // allow a return to the previous recipe to hit the cache immediately.
+        self.update_saved(changed);
+        self.nav.tiles.invalidate(changed);
         self.ahead.cancel();
-        if self
-            .paths
-            .get(self.selected)
-            .is_some_and(|p| changed.contains(p))
-        {
+        self.desk.compare = Default::default();
+        if self.paths.get(self.selected).is_some_and(|p| {
+            changed.contains(p)
+                || self
+                    .store
+                    .pairs
+                    .get(p)
+                    .is_some_and(|jpeg| changed.contains(jpeg))
+        }) {
             let reveal = self.nav.reveal;
             self.select(self.selected);
             self.nav.reveal = reveal;
             self.hist_cache = None;
         }
         self.nav.ctx.request_repaint();
-        Ok(format!("Updated {} of {count}", changed.len()))
     }
+
     pub(crate) fn paste_ui(&mut self, ctx: &egui::Context) -> bool {
         let Some(p) = &mut self.paste_plan else {
             return false;
@@ -721,7 +725,7 @@ impl Browser {
             crate::camera::reserve_scrollbar(ui);
             ui.vertical_centered(|ui| {
                 ui.set_max_width(660.);
-                ui.heading(if p.undo {
+                ui.heading(if p.undo.is_some() {
                     "Restore last batch across all folders?"
                 } else {
                     "Paste Develop Settings"
@@ -729,24 +733,24 @@ impl Browser {
                 if let Some(label) = &p.previous_label {
                     ui.label(format!("Previous · {label}"));
                 }
-                if !p.undo {
+                if p.undo.is_none() {
                     ui.small(format!(
                         "{} targets · Choose settings, then review below",
                         p.files.len()
                     ));
                 }
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Cancel").clicked() {
                         close = true;
                     }
                     if ui
                         .add_enabled(
-                            p.undo
+                            p.undo.as_ref().is_some_and(undo::Dialog::ready)
                                 || p.plan
                                     .review
                                     .as_ref()
                                     .is_some_and(|r| !r.approved.is_empty()),
-                            egui::Button::new(if p.undo {
+                            egui::Button::new(if p.undo.is_some() {
                                 "Restore previous settings"
                             } else {
                                 "Apply reviewed settings"
@@ -757,11 +761,8 @@ impl Browser {
                         commit = true;
                     }
                 });
-                if p.undo {
-                    ui.label(
-                        "Restores the last settings transfer only. Later edits block restoration.",
-                    );
-                    ui.label(&p.plan.error);
+                if let Some(undo) = &mut p.undo {
+                    undo.panel(ui, &mut p.plan.error);
                 } else {
                     egui::ScrollArea::vertical()
                         .show(ui, |ui| p.plan.panel(ui, &p.source, &p.files));
@@ -770,7 +771,7 @@ impl Browser {
         });
         if commit && !close {
             let result = (|| -> Result<()> {
-                if p.undo && self.studio.editing_elsewhere() {
+                if p.undo.is_some() && self.studio.editing_elsewhere() {
                     return Err(
                         "Finish editing in the other window before restoring a batch.".into(),
                     );
@@ -783,8 +784,8 @@ impl Browser {
                 }
                 let mut c = desk::db()?;
                 let tx = c.transaction().map_err(err)?;
-                if p.undo {
-                    restore(&tx)?;
+                if let Some(undo) = &p.undo {
+                    undo.restore(&tx)?;
                 } else {
                     p.plan.apply(&tx, &p.files, &p.source)?;
                 }
@@ -793,7 +794,11 @@ impl Browser {
             match result {
                 Ok(()) => {
                     close = true;
-                    self.edits_changed();
+                    let changed = match &p.undo {
+                        Some(undo) => undo.paths(),
+                        None => p.plan.approved_paths().collect(),
+                    };
+                    self.refresh_batch(&changed);
                 }
                 Err(e) => p.plan.error = e,
             }
@@ -844,7 +849,10 @@ mod tests {
         );
         assert!(partial.quick(&mut db).is_err());
         assert!((read(&db, 0).exposure + 0.4).abs() < 0.0001);
-        assert_eq!(restore(&db).unwrap(), 2);
+        let tx = db.transaction().unwrap();
+        let undo = undo::Review::inspect(&tx, &Default::default()).unwrap();
+        undo.restore(&tx).unwrap();
+        tx.commit().unwrap();
         assert_eq!((read(&db, 0).exposure, read(&db, 1).exposure), (-0.7, 0.4));
         let src = Recipe {
             exposure: 1.5,
@@ -894,7 +902,10 @@ mod tests {
             0.3
         );
         let tx = db.transaction().unwrap();
-        assert_eq!(restore(&tx).unwrap(), 2);
+        undo::Review::inspect(&tx, &Default::default())
+            .unwrap()
+            .restore(&tx)
+            .unwrap();
         tx.commit().unwrap();
         assert_eq!(
             load(&db, &files[0], stamp(&files[0]).unwrap()).unwrap(),
@@ -909,7 +920,14 @@ mod tests {
         plan.apply(&tx, &files, &src).unwrap();
         tx.commit().unwrap();
         persist(&db, &files[0], stamp(&files[0]).unwrap(), src.clone()).unwrap();
-        assert!(restore(&db).is_err());
+        let tx = db.transaction().unwrap();
+        assert!(
+            undo::Review::inspect(&tx, &Default::default())
+                .unwrap()
+                .restore(&tx)
+                .is_err()
+        );
+        drop(tx);
         assert_eq!(
             load(&db, &files[0], stamp(&files[0]).unwrap()).unwrap(),
             src

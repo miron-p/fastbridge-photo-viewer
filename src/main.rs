@@ -1309,6 +1309,7 @@ impl Browser {
                             assert_eq!(ctx.data(|d| d.get_temp::<usize>(egui::Id::new("smoke-visible-row"))), Some(self.selected));
                             assert_eq!(self.selected, self.paths.len() - 1);
                             println!("DONE_GRID,{}", self.desk.scroll);
+                            self.check_batch_cache();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             return;
                         }
