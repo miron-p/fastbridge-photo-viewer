@@ -1164,15 +1164,19 @@ impl Browser {
             if self.shown > 10000 {
                 panic!("Thumbnail timeout");
             }
-            if self.shown == 2 {
+            // Keep the full RAW warm-up as the default stress case. Also
+            // measure Review directly from the grid with no prior development.
+            let grid_survey = std::env::var("GRAINSTRIDE_DESK_TEST").as_deref() == Ok("survey")
+                && std::env::var_os("GRAINSTRIDE_SURVEY_FROM_GRID").is_some();
+            if self.shown == 2 && !grid_survey {
                 self.ev = 0.75;
                 self.refresh(ctx);
             }
-            if self.shown == 3 {
+            if self.shown == 3 && !grid_survey {
                 self.nav.focus = true;
                 self.view_size(ctx);
             }
-            if self.shown == 4 {
+            if self.shown == 4 && !grid_survey {
                 assert_eq!(self.store.edge, 2560);
                 assert_eq!(self.ev, 0.75);
                 self.nav.focus = false;

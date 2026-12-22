@@ -642,6 +642,7 @@ impl Browser {
                 bench::sample("survey-back-in-browse", 0.);
                 return true;
             }
+            bench::sample("survey-entry", 0.);
             self.develop = false;
             self.desk.multi = self.paths.iter().cloned().collect();
             self.begin_survey(ctx);

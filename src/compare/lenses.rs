@@ -5,6 +5,15 @@ use egui::{Color32, Rect, Ui, Vec2, vec2};
 use std::path::{Path, PathBuf};
 
 const EDGE: u32 = 1024;
+// Keep a border of the original visible on small cards. Only the extent
+// changes. Sampling at 100% remains one sensor pixel per display pixel.
+fn lens_size(image: Vec2, ppp: f32) -> Vec2 {
+    let edge = 176.0_f32.min(EDGE as f32 / ppp);
+    (image * 0.8)
+        .max(Vec2::splat(56.))
+        .min(image)
+        .min(Vec2::splat(edge))
+}
 struct Patch {
     dims: Vec2,
     area: Rect,
@@ -212,9 +221,7 @@ impl Lenses {
         }
         self.poll(ui.ctx());
         let ppp = ui.ctx().pixels_per_point();
-        let size = image_rect
-            .size()
-            .min(Vec2::splat(176.0_f32.min(EDGE as f32 / ppp)));
+        let size = lens_size(image_rect.size(), ppp);
         let bounds = |uv: Vec2| {
             let offset =
                 (uv * image_rect.size() - size * 0.5).clamp(Vec2::ZERO, image_rect.size() - size);
@@ -387,6 +394,13 @@ mod tests {
         lenses.pan(2, Vec2::splat(0.3), true);
         assert!(lenses.lenses.iter().all(|l| l.uv == Vec2::splat(0.5)));
         assert!(!lenses.linked);
+    }
+    #[test]
+    fn small_portrait_preserves_context_and_large_frames_keep_full_loupe() {
+        let size = lens_size(vec2(90., 135.), 1.5);
+        assert!(size.x >= 56. && size.x < 90. && size.y < 135.);
+        assert_eq!(lens_size(vec2(500., 300.), 2.), Vec2::splat(176.));
+        assert_eq!(lens_size(vec2(25., 40.), 1.), vec2(25., 40.));
     }
     #[test]
     fn native_crop_matches_converting_whole_frame_first() {
