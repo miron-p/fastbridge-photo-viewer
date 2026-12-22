@@ -645,7 +645,8 @@ impl Browser {
                 || self.metadata.visible())
         {
             self.review_frames += 1;
-            if self.review_frames >= 15 {
+            // Let the import modal finish fading in before sampling its controls.
+            if self.review_frames >= if self.ingest.visible() { 45 } else { 15 } {
                 if let Some(img) = ctx.input(|i| {
                     i.events.iter().find_map(|e| {
                         if let egui::Event::Screenshot { image, .. } = e {

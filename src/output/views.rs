@@ -9,6 +9,7 @@ pub(crate) const NAMES: &[&str] = &[
     "History",
     "Flowchart",
 ];
+pub(crate) const BATCH: usize = 2;
 pub(crate) const FLOW: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

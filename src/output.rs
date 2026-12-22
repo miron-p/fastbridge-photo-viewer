@@ -1447,7 +1447,8 @@ pub struct Dialog {
     view: views::View,
     studio: Option<Box<studio::Studio>>,
     resumed_sources: bool,
-    imported_sources: bool,
+    imported_sources: Option<studio::Receipts>,
+    import_review: bool,
     pub(crate) project_unrated: bool,
     pub(crate) project_versions: BTreeMap<PathBuf, String>,
     pub(crate) project_copy_hashes: BTreeMap<PathBuf, u64>,
@@ -1524,7 +1525,8 @@ impl Dialog {
             return;
         }
         self.resumed_sources = false;
-        self.imported_sources = false;
+        self.imported_sources = None;
+        self.import_review = false;
         self.project_unrated = false;
         self.project_versions.clear();
         self.project_copy_hashes.clear();
@@ -2411,6 +2413,8 @@ impl Dialog {
         }
     }
     fn release_inputs(&mut self) {
+        self.imported_sources = None;
+        self.import_review = false;
         self.project_versions.clear();
         self.project_copy_hashes.clear();
         self.retry = None;

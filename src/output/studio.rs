@@ -128,6 +128,8 @@ impl Plan {
         }
     }
 }
+pub(super) type Receipts = Arc<[(PathBuf, crate::metadata::PhotoId)]>;
+
 struct Input {
     version: Option<String>,
     path: PathBuf,
@@ -231,6 +233,7 @@ fn inspect(
         recipe,
         stop,
         &BTreeMap::new(),
+        None,
     )
 }
 
@@ -242,8 +245,26 @@ fn inspect_project(
     recipe: Recipe,
     stop: &speed::Cancel,
     hashes: &BTreeMap<PathBuf, u64>,
+    receipts: Option<&Receipts>,
 ) -> Result<Plan> {
-    inspect_with(
+    // Preserve the verified transfer order. Never substitute the current
+    // Browse selection or new files found in the destination.
+    let mut ids = BTreeMap::new();
+    if let Some(receipts) = receipts {
+        if inputs.len() != receipts.len() || inputs.first().is_none_or(|i| i.path != active) {
+            return Err("Selection changed after import. Start again from Browse.".into());
+        }
+        for (input, (path, id)) in inputs.iter().zip(receipts.iter()) {
+            if speed::cancelled(stop) {
+                return Err("Cancelled".into());
+            }
+            if input.path != *path || ids.insert(path.as_path(), *id).is_some() {
+                return Err("Selection changed after import. Start again from Browse.".into());
+            }
+            placement::check_import(path, *id)?;
+        }
+    }
+    inspect_guarded(
         inputs,
         branches,
         folder,
@@ -251,6 +272,7 @@ fn inspect_project(
         recipe,
         stop,
         project_resolver(hashes, develop::versions::delivery_versions),
+        &ids,
     )
 }
 
@@ -263,6 +285,7 @@ fn project_resolver<'a>(
     }
 }
 
+#[cfg(test)]
 fn inspect_with(
     inputs: Vec<Input>,
     branches: Vec<Branch>,
@@ -270,7 +293,29 @@ fn inspect_with(
     active: PathBuf,
     recipe: Recipe,
     stop: &speed::Cancel,
+    resolve: impl FnMut(&Path, &str) -> Result<Recipe>,
+) -> Result<Plan> {
+    inspect_guarded(
+        inputs,
+        branches,
+        folder,
+        active,
+        recipe,
+        stop,
+        resolve,
+        &BTreeMap::new(),
+    )
+}
+
+fn inspect_guarded(
+    inputs: Vec<Input>,
+    branches: Vec<Branch>,
+    folder: PathBuf,
+    active: PathBuf,
+    recipe: Recipe,
+    stop: &speed::Cancel,
     mut resolve: impl FnMut(&Path, &str) -> Result<Recipe>,
+    ids: &BTreeMap<&Path, crate::metadata::PhotoId>,
 ) -> Result<Plan> {
     let mut copies = BTreeMap::new();
     let mut shared_source = None;
@@ -473,7 +518,18 @@ fn inspect_with(
                 target.display()
             ));
         }
-        let mut placement = None;
+        // Imported batches keep their receipt identities through queue and
+        // retry, including PDFs and branches without placement approvals.
+        let mut placement = if ids.is_empty() {
+            None
+        } else {
+            Some(PlacementGuard::imported(
+                &active,
+                &files,
+                canonical.clone(),
+                ids,
+            )?)
+        };
         let (first, same) = match b.edits {
             flow::Edits::Saved | flow::Edits::Selective => {
                 ((files[0] == active).then(|| recipe.clone()), false)
@@ -483,7 +539,7 @@ fn inspect_with(
                 if develop::batch::global_only(&recipe) != recipe
                     && files.iter().any(|p| *p != active)
                 {
-                    if plan.conflicts.is_empty() {
+                    if placement.is_none() && plan.conflicts.is_empty() {
                         placement = Some(PlacementGuard::capture(&active, &files, canonical)?);
                     }
                     for (i, p) in files.iter().enumerate() {
@@ -943,14 +999,35 @@ impl Dialog {
         Ok(())
     }
 
-    pub(crate) fn imported_workflow(&mut self, destination: &Path) {
-        let s = self.studio.get_or_insert_with(Default::default);
-        self.imported_sources = true;
-        s.replace(
-            String::new(),
-            vec![Branch::new("Export", self.settings.clone())],
-        );
+    pub(crate) fn imported_workflow(
+        &mut self,
+        destination: &Path,
+        receipts: Vec<(PathBuf, crate::metadata::PhotoId)>,
+        preset: Option<&str>,
+        auto_review: bool,
+    ) -> Result<()> {
+        let prepared = if receipts.is_empty() {
+            Err("No verified photographs to review.".to_owned())
+        } else if let Some(title) = preset {
+            self.load_branch_recipe(title)
+        } else {
+            self.studio.get_or_insert_with(Default::default).replace(
+                String::new(),
+                vec![Branch::new("Export", self.settings.clone())],
+            );
+            Ok(())
+        };
+        if let Err(message) = prepared {
+            self.visible = false;
+            self.init = false;
+            self.release_inputs();
+            return Err(message);
+        }
+        views::apply(self, views::BATCH, "");
+        self.imported_sources = Some(receipts.into());
+        self.import_review = auto_review;
         self.folder = destination.to_owned();
+        Ok(())
     }
 
     pub(crate) fn leave_workflow(&mut self) {
@@ -1216,7 +1293,7 @@ impl Dialog {
                 |ui| s.library_ui(ui, &self.settings, &mut self.notice),
             );
         }
-        if self.imported_sources {
+        if self.imported_sources.is_some() {
             ui.weak("Newly copied photos only. Open their folder in Browse before using rating or label filters.");
         }
         if !self.project_versions.is_empty() {
@@ -1272,26 +1349,31 @@ impl Dialog {
                 }
             }
         }
+        // Consume once even when the recipe is unavailable for these inputs.
+        // Never start later as a side effect of editing a branch.
+        let review_import = std::mem::take(&mut self.import_review);
         ui.horizontal_wrapped(|ui| {
             if self.busy() {
                 ui.weak("Dry run available when the current queue finishes.");
             } else if let Some(pending) = &s.pending {
                 ui.spinner();
-                let action = if pending.launching { "Cancel placement checks" } else { "Cancel preview" };
+                let action = if pending.launching { "Cancel source checks" } else { "Cancel preview" };
                 if ui.button(action).clicked() {
                     s.invalidate();
                 }
-            } else if (!org.ready || self.imported_sources || self.project_unrated)
+            } else if (!org.ready || self.imported_sources.is_some() || self.project_unrated)
                 && s.branches
                     .iter()
                     .any(|b| !b.disconnected && (b.stars > 0 || !b.label.is_empty()))
             {
-                ui.weak(if self.project_unrated {
+                ui.weak(if self.imported_sources.is_some() {
+                    "Open the imported folder in Browse or remove rating and label conditions in Recipe Builder."
+                } else if self.project_unrated {
                     "This project includes photos outside the current Browse list. Open all inputs in Browse or remove rating and label conditions."
                 } else {
                     "Ratings and labels are unavailable. Wait for Browse to finish loading them."
                 });
-            } else if ui.button("Dry run workflow").clicked() {
+            } else if ui.button("Dry run workflow").clicked() || review_import {
                 s.invalidate();
                 self.notice.clear();
                 let inputs = std::iter::once(file)
@@ -1307,6 +1389,7 @@ impl Dialog {
                     })
                     .collect();
                 let hashes = self.project_copy_hashes.clone();
+                let receipts = self.imported_sources.clone();
                 let branches = s.branches.clone();
                 let folder = self.folder.clone();
                 let active = file.to_path_buf();
@@ -1318,7 +1401,7 @@ impl Dialog {
                     .name("workflow-review".into())
                     .spawn(move || {
                         speed::background_io();
-                        let _ = tx.send(inspect_project(inputs, branches, folder, active, recipe, &worker, &hashes));
+                        let _ = tx.send(inspect_project(inputs, branches, folder, active, recipe, &worker, &hashes, receipts.as_ref()));
                         wake.request_repaint();
                     }) {
                     Ok(_) => s.pending = Some(Pending { stop, rx, launching:false }),
@@ -1339,7 +1422,7 @@ impl Dialog {
                     .clicked()
                 {
                     let plan = s.plan.take().unwrap();
-                    if plan.placement.required() {
+                    if plan.placement.required() || self.imported_sources.is_some() {
                         // Check the entire reviewed set before writing even the first output.
                         // Slow removable media must never block the UI during this scan.
                         let stop = speed::Cancel::default();
@@ -1488,6 +1571,122 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn imported_photos_are_reviewed_without_writes_and_checked_again_on_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastbridge-import-review-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let paths = [dir.join("a.png"), dir.join("b.png")];
+        for path in &paths {
+            image::RgbImage::new(32, 24).save(path).unwrap();
+        }
+        let receipts: Vec<_> = paths
+            .iter()
+            .map(|p| (p.clone(), crate::metadata::safe_id(p).unwrap()))
+            .collect();
+        let mut dialog = Dialog::default();
+        views::apply(&mut dialog, 4, "");
+        dialog.visible = true;
+        dialog
+            .imported_workflow(&dir, receipts, None, true)
+            .unwrap();
+        assert_eq!(dialog.view.base, 2);
+        assert!(dialog.import_review && !dialog.busy());
+        // Drive the real UI and asynchronous preview, including a frame after
+        // invalidation. An automatic request must not repeat or start a job.
+        dialog.studio.as_mut().unwrap().loaded = true;
+        let ctx = egui::Context::default();
+        let org = crate::organize::Organizer::isolated(ctx.clone());
+        let draw = |dialog: &mut Dialog| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960., 520.),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    dialog.workflow_workspace(
+                        ui,
+                        &paths[0],
+                        &paths[1..],
+                        Recipe::default(),
+                        &mut String::new(),
+                        &org,
+                    );
+                });
+            });
+            assert!(!dialog.busy() && !dialog.import_review && dialog.queue.is_empty());
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            draw(&mut dialog);
+            let studio = dialog.studio.as_ref().unwrap();
+            if let Some(plan) = &studio.plan {
+                assert_eq!(plan.batches.len(), 1);
+                assert_eq!(plan.batches[0].task_count(), 2);
+                break;
+            }
+            assert!(
+                studio.pending.is_some() && std::time::Instant::now() < deadline,
+                "{}",
+                dialog.notice
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        dialog.studio.as_mut().unwrap().invalidate();
+        draw(&mut dialog);
+        let studio = dialog.studio.as_ref().unwrap();
+        assert!(studio.pending.is_none() && studio.plan.is_none());
+        let token = speed::Cancel::default();
+        let inspect_import = |indices: [usize; 2]| {
+            let inputs = indices.map(|i| Input {
+                path: paths[i].clone(),
+                stars: 0,
+                label: String::new(),
+                version: None,
+            });
+            inspect_project(
+                Vec::from(inputs),
+                vec![Branch::proof(), Branch::new("Export", Defaults::default())],
+                dir.clone(),
+                paths[0].clone(),
+                Recipe::default(),
+                &token,
+                &BTreeMap::new(),
+                dialog.imported_sources.as_ref(),
+            )
+        };
+        assert!(inspect_import([0, 0]).is_err());
+        let plan = inspect_import([0, 1]).unwrap();
+        assert!(plan.conflicts.is_empty() && !plan.placement.required());
+        assert_eq!(plan.batches.len(), 2);
+        placement::verify(&plan.batches, &token).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::rename(&paths[1], dir.join("old.png")).unwrap();
+        image::RgbImage::new(32, 24).save(&paths[1]).unwrap();
+        assert!(inspect_import([0, 1]).is_err());
+        assert!(placement::verify(&plan.batches, &token).is_err());
+        for (batch, index) in plan.batches.iter().zip([0, 1]) {
+            let error = batch
+                .render_one(index, &token, &Ok(Recipe::default()), |_| Ok(()))
+                .unwrap_err();
+            assert!(error.contains("changed since import"), "{error}");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        dialog.leave_workflow();
+        assert!(dialog.imported_sources.is_none() && !dialog.import_review);
+        dialog.visible = true;
+        dialog.init = true;
+        assert!(dialog.imported_workflow(&dir, vec![], None, true).is_err());
+        assert!(!dialog.retained() && !dialog.init);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn workflow_proof_checks_names_and_legacy_recipes() {
         let legacy: Branch = serde_json::from_str("{}").unwrap();

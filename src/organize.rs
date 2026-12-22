@@ -207,6 +207,10 @@ pub struct Organizer {
     previous: Option<PathBuf>,
 }
 impl Organizer {
+    #[cfg(test)]
+    pub(crate) fn isolated(ctx: egui::Context) -> Self {
+        Self::at(ctx, None)
+    }
     pub fn new(ctx: egui::Context) -> Self {
         Self::at(ctx, catalog::location())
     }

@@ -360,6 +360,15 @@ impl Browser {
         self.studio.views.active[0] = i;
         self.studio.views.applied[0] = true;
     }
+    pub(crate) fn show_import_review(&mut self) {
+        self.ensure_views();
+        self.studio.page = Page::Workflow;
+        // imported_workflow already applied the batch layout. A previously
+        // selected History or recipe view must not hide or replace the review.
+        let slot = Page::Workflow as usize;
+        self.studio.views.active[slot] = output::views::BATCH;
+        self.studio.views.applied[slot] = true;
+    }
     pub(super) fn ensure_views(&mut self) {
         if self.studio.views.shelf.is_some() {
             return;

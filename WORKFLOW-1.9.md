@@ -33,6 +33,14 @@ Open several selected photos, then open **Sync** on the active image. Choose **C
 
 ## Workflow in the 2.0 development build
 
+### Review a new import
+
+Before **Copy and verify**, select **Open a Workflow dry run after successful import**. Choose **Default export** or a saved workflow. The checkbox starts off for each import. After a clean transfer, **Batch Processing** previews the verified primary photos in transfer order. It excludes backups, sidecars and existing files. Both members of an imported RAW + JPEG pair are separate inputs here, even when Browse displays a collapsed stack.
+
+Check the destinations, conflicts and any placement warnings. Only **Run workflow** starts output. The handoff leaves originals on the card. If an import stops, reports a problem or finishes while another export is open, use **Review imported photos in Workflow…** on the results screen for the verified copies. A changed input requires a new review from Browse. For workflows that filter by rating or label, open the destination folder in Browse first.
+
+### Choose the edits to apply
+
 In **Workflow → Flowchart**, select the **Develop** step of a branch. Each branch can choose its own treatment. Start with **Each photo’s saved edits** to export the selection as edited. Choose **Sync selected settings** to match just the checked groups to the active photo. Light and Colour start checked. If the goal is matching exposure while preserving different white balances, leave only Light checked. Each target keeps its crop, masks and repairs. Any branch offsets apply after the transfer.
 
 | Choice | What happens in the output |

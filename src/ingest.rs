@@ -20,7 +20,7 @@ use std::{
     thread,
     time::Duration,
 };
-type Id = (u64, u64, u64, u64);
+type Id = crate::metadata::PhotoId;
 type Result<T> = std::result::Result<T, String>;
 fn err(e: impl ToString) -> String {
     e.to_string()
@@ -431,6 +431,9 @@ fn date(mut days: u64) -> String {
 }
 #[derive(Default)]
 struct Report {
+    transfer_root: Option<PathBuf>,
+    requested: usize,
+    stopped: bool,
     repair: Option<Box<storage::Review>>,
     receipts: Vec<Receipt>,
     lines: Vec<String>,
@@ -438,6 +441,37 @@ struct Report {
     eligible: bool,
 }
 impl Report {
+    fn ready_for_review(&self) -> bool {
+        self.transfer_root.is_some()
+            && !self.stopped
+            && self.lines.is_empty()
+            && self.checked == self.requested
+            && self.receipts.len() == self.requested
+            && self.workflow_photos().next().is_some()
+    }
+
+    fn verified_inputs(&self) -> Result<Vec<(PathBuf, Id)>> {
+        let root = self
+            .transfer_root
+            .as_ref()
+            .ok_or("Missing transfer destination")?;
+        let mut seen = std::collections::HashSet::new();
+        let mut inputs = Vec::new();
+        for (path, id) in self.receipts.iter().filter_map(|r| r.copies.first()) {
+            if !decode::supported(path) {
+                continue;
+            }
+            if !path.starts_with(root) || !seen.insert(path) {
+                return Err(format!(
+                    "Unexpected or duplicate import path • {}",
+                    path.display()
+                ));
+            }
+            inputs.push((path.clone(), *id));
+        }
+        Ok(inputs)
+    }
+
     // Transfer records the primary copy first. A sidecar, backup, collision
     // or partial copy must never become another export source.
     fn workflow_photos(&self) -> impl Iterator<Item = &PathBuf> {
@@ -488,7 +522,11 @@ fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Repor
     let dirs = targets(settings)?;
     storage::capacity(&dirs, settings, &files, work)?;
 
-    let mut report = Report::default();
+    let mut report = Report {
+        transfer_root: Some(dirs[0].clone()),
+        requested: files.len(),
+        ..Default::default()
+    };
     work.total.store(files.len(), Ordering::Relaxed);
     for e in files {
         if report.checked == 0 {
@@ -531,6 +569,7 @@ fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Repor
         work.tick();
     }
     if work.active().is_err() {
+        report.stopped = true;
         report.lines.insert(
             0,
             "Stopped • originals retained. Use Review all copies to check incomplete transfers."
@@ -744,9 +783,17 @@ enum Outcome {
     Report(Report),
 }
 type Job = thread::JoinHandle<Result<Outcome>>;
+#[derive(Clone, Copy)]
+enum ReviewRequest {
+    Manual,
+    AfterTransfer,
+}
 #[derive(Default)]
 pub struct Dialog {
-    workflow_requested: bool,
+    workflow_requested: Option<ReviewRequest>,
+    auto_review: bool,
+    workflow_preset: Option<String>,
+    workflow_names: Option<Result<Vec<String>>>,
     workflow_busy: bool,
     #[cfg(windows)]
     native: wpd::Native,
@@ -778,30 +825,54 @@ impl Drop for Dialog {
 }
 impl crate::Browser {
     pub(crate) fn import_frame(&mut self, ctx: &egui::Context) {
-        self.ingest.workflow_busy = self.desk.export_dialog.retained();
+        self.ingest.workflow_busy =
+            self.desk.export_dialog.retained() || self.desk.export_dialog.busy();
         self.ingest.ui(ctx);
-        if !std::mem::take(&mut self.ingest.workflow_requested)
-            || self.ingest.workflow_busy
-            || self.ingest.job.is_some()
-        {
+        let Some(request) = self.ingest.workflow_requested.take() else {
+            return;
+        };
+        if self.ingest.job.is_some() || self.ingest.clean != 0 {
+            return;
+        }
+        if self.ingest.workflow_busy {
+            self.ingest.status = "Finish the earlier export, then open Workflow manually.".into();
             return;
         }
         let Some(report) = self.ingest.report.as_ref() else {
             return;
         };
-        let mut files = report.workflow_photos().cloned();
-        let Some(first) = files.next() else { return };
+        let Some(destination) = &report.transfer_root else {
+            return;
+        };
+        let auto = matches!(request, ReviewRequest::AfterTransfer);
+        let inputs = match report.verified_inputs() {
+            Ok(inputs) => inputs,
+            Err(e) => {
+                self.ingest.status = e;
+                return;
+            }
+        };
+        let Some((first, _)) = inputs.first() else {
+            return;
+        };
+        let first = first.clone();
         match crate::develop::saved_recipe(&first) {
             Err(e) => self.ingest.status = e,
             Ok(recipe) => {
-                self.desk.export_job = Some((first, files.collect(), recipe));
-                self.desk
-                    .export_dialog
-                    .open_browser(&self.desk.output_defaults);
-                self.desk
-                    .export_dialog
-                    .imported_workflow(&self.ingest.settings.destination);
-                self.studio.show_workflow();
+                let preset = if auto {
+                    self.ingest.workflow_preset.as_deref()
+                } else {
+                    None
+                };
+                let dialog = &mut self.desk.export_dialog;
+                dialog.open_browser(&self.desk.output_defaults);
+                if let Err(e) = dialog.imported_workflow(destination, inputs, preset, auto) {
+                    self.ingest.status = e;
+                    return;
+                }
+                let others = report.workflow_photos().skip(1).cloned().collect();
+                self.desk.export_job = Some((first, others, recipe));
+                self.show_import_review();
                 self.ingest.reset();
                 ctx.request_repaint();
             }
@@ -812,6 +883,7 @@ impl Dialog {
     pub(crate) fn test_sheet(&mut self, paths: Vec<PathBuf>) {
         self.defaults.discover = false;
         self.open(false);
+        self.auto_review = std::env::var_os("GRAINSTRIDE_IMPORT_REVIEW_TEST").is_some();
         self.settings.root = paths[0].parent().unwrap().to_path_buf();
         let files = paths
             .into_iter()
@@ -942,6 +1014,11 @@ impl Dialog {
                     self.files = files
                 }
                 Ok(Outcome::Report(report)) => {
+                    // The configuration is frozen while a transfer is running.
+                    // Never defer an automatic switch until a later frame or job.
+                    if self.auto_review && self.work.active().is_ok() && report.ready_for_review() {
+                        self.workflow_requested = Some(ReviewRequest::AfterTransfer);
+                    }
                     self.status = if self.review {
                         format!(
                             "{} previews checked • {} findings",
@@ -1027,17 +1104,33 @@ impl Dialog {
                 }
                 return;
             }
+            let mut ready = None;
+            let actions = !self.review && self.report.is_none() && !self.files.is_empty();
+            let reserve = if !actions {
+                170.
+            } else if ui.available_width() < 520. {
+                if self.auto_review { 274. } else { 228. }
+            } else if self.auto_review { 226. } else { 198. };
             egui::ScrollArea::vertical()
                 .id_salt("import_options")
-                .max_height((ctx.screen_rect().height() - 170.).max(180.))
+                .max_height((ctx.screen_rect().height() - reserve).clamp(90., 720.))
                 .show(ui, |ui| {
                     if self.report.is_some() {
                         self.results(ui)
                     } else {
-                        self.configure(ui)
+                        self.configure(ui, &mut ready)
                     }
                 });
+            if self.job.is_some() {
+                return;
+            }
             ui.separator();
+            if let Some((n, needs_dates)) = ready {
+                ui.horizontal_wrapped(|ui| self.transfer_actions(ui, n, needs_dates));
+                if self.job.is_some() {
+                    return;
+                }
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Close").clicked() {
                     self.visible = false
@@ -1058,7 +1151,7 @@ impl Dialog {
             self.reset()
         }
     }
-    fn configure(&mut self, ui: &mut egui::Ui) {
+    fn configure(&mut self, ui: &mut egui::Ui, ready: &mut Option<(usize, bool)>) {
         let mut reset = false;
         let mut replan = false;
         if self.review {
@@ -1315,11 +1408,25 @@ impl Dialog {
                 }
             }
         }
+        if !self.review {
+            *ready = Some((n, needs_dates));
+        }
+    }
+
+    fn transfer_actions(&mut self, ui: &mut egui::Ui, n: usize, needs_dates: bool) {
+        let destination_missing = self.settings.destination.as_os_str().is_empty();
         if ui
             .add_enabled(
-                !needs_dates && n > 0 && !self.settings.destination.as_os_str().is_empty(),
+                !needs_dates && n > 0 && !destination_missing,
                 egui::Button::new(format!("Copy and verify {n} files")),
             )
+            .on_disabled_hover_text(if destination_missing {
+                "Choose a destination first"
+            } else if needs_dates {
+                "Read shoot dates before using this template"
+            } else {
+                "Select at least one file"
+            })
             .clicked()
         {
             let files = self.files.iter().filter(|e| e.selected).cloned().collect();
@@ -1327,7 +1434,44 @@ impl Dialog {
             self.thumbs.clear();
             self.run("Copying and verifying", move |w| {
                 transfer(&s, files, &w).map(Outcome::Report)
-            })
+            });
+            return;
+        }
+        if ui
+            .checkbox(
+                &mut self.auto_review,
+                "Open a Workflow dry run after successful import",
+            )
+            .changed()
+            && self.auto_review
+        {
+            self.workflow_preset = None;
+            self.workflow_names = Some(crate::output::Dialog::workflow_names());
+        }
+        if self.auto_review {
+            egui::ComboBox::from_id_salt("after_import_workflow")
+                .selected_text(self.workflow_preset.as_deref().unwrap_or("Default export"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.workflow_preset, None, "Default export");
+                    if let Some(Ok(names)) = &self.workflow_names {
+                        for name in names {
+                            ui.selectable_value(
+                                &mut self.workflow_preset,
+                                Some(name.clone()),
+                                name.as_str(),
+                            );
+                        }
+                    }
+                });
+            if let Some(Err(e)) = &self.workflow_names {
+                ui.colored_label(ui.visuals().warn_fg_color, e.as_str());
+            }
+            ui.small(
+                "Only new verified photos. Review before running. Originals stay on the card.",
+            );
+            if self.workflow_busy {
+                ui.small("An earlier export is open. If still open when copying finishes, review manually.");
+            }
         }
     }
     fn results(&mut self, ui: &mut egui::Ui) {
@@ -1391,6 +1535,9 @@ impl Dialog {
             return;
         }
         ui.label("Originals retained. Close to finish.");
+        if self.auto_review && !r.ready_for_review() {
+            ui.small("Automatic dry run skipped. Review any notices before continuing.");
+        }
         if r.workflow_photos().next().is_some() {
             if ui
                 .add_enabled(
@@ -1401,7 +1548,7 @@ impl Dialog {
                 .on_disabled_hover_text("Keep originals selected and finish or dismiss any earlier exports.")
                 .clicked()
             {
-                self.workflow_requested = true;
+                self.workflow_requested = Some(ReviewRequest::Manual);
                 return;
             }
         }
@@ -1481,6 +1628,66 @@ fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workflow_review_requires_a_clean_transfer_and_preserves_receipt_order() {
+        let mut dialog = Dialog::default();
+        assert!(!dialog.auto_review);
+        dialog.auto_review = true;
+        dialog.workflow_preset = Some("Proofs".into());
+        dialog.reset();
+        assert!(!dialog.auto_review && dialog.workflow_preset.is_none());
+
+        let receipt = |name: &str, id: u64| Receipt {
+            entry: Entry {
+                capture: Default::default(),
+                src: Path::new("card").join(name),
+                id: (0, id, 100, 1),
+                selected: true,
+                day: None,
+                existing: None,
+            },
+            copies: vec![
+                (Path::new("primary").join(name), (1, id, 100, 1)),
+                (Path::new("backup").join(name), (2, id, 100, 1)),
+            ],
+        };
+        let mut report = Report {
+            transfer_root: Some("primary".into()),
+            requested: 3,
+            checked: 3,
+            receipts: vec![
+                receipt("z.nef", 4),
+                receipt("z.xmp", 5),
+                receipt("a.jpg", 6),
+            ],
+            ..Default::default()
+        };
+        assert!(report.ready_for_review());
+        let inputs = report.verified_inputs().unwrap();
+        assert_eq!(
+            inputs,
+            vec![
+                (Path::new("primary").join("z.nef"), (1, 4, 100, 1)),
+                (Path::new("primary").join("a.jpg"), (1, 6, 100, 1)),
+            ]
+        );
+        report.stopped = true;
+        assert!(!report.ready_for_review());
+        report.stopped = false;
+        report.lines.push("Metadata warning".into());
+        assert!(!report.ready_for_review());
+        report.lines.clear();
+        report.receipts.pop();
+        assert!(!report.ready_for_review());
+        assert_eq!(report.verified_inputs().unwrap(), &inputs[..1]);
+        report.receipts.push(receipt("z.nef", 7));
+        assert!(report.verified_inputs().is_err());
+        report.receipts = vec![receipt("z.xmp", 5)];
+        report.requested = 1;
+        report.checked = 1;
+        assert!(!report.ready_for_review());
+    }
+
     #[test]
     fn import_keeps_sidecars_with_raw() {
         let file = |name: &str, day: u64| Entry {
@@ -1566,6 +1773,7 @@ mod tests {
         let mut stale = entries[0].clone();
         stale.id.2 += 1;
         let skipped = transfer(&s, vec![stale], &Work::default()).unwrap();
+        assert!(!skipped.ready_for_review());
         assert!(skipped.receipts.is_empty());
         assert_eq!(skipped.workflow_photos().count(), 0);
         assert!(!s.destination.join("test-photo.jpg").exists());
@@ -1583,6 +1791,11 @@ mod tests {
             fs::remove_file(link).unwrap();
         }
         let report = transfer(&s, entries.clone(), &w).unwrap();
+        assert!(report.ready_for_review());
+        assert_eq!(
+            report.verified_inputs().unwrap(),
+            &report.receipts[0].copies[..1]
+        );
         assert_eq!(
             report.workflow_photos().cloned().collect::<Vec<_>>(),
             vec![s.destination.canonicalize().unwrap().join("test-photo.jpg")]

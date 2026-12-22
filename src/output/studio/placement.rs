@@ -1,12 +1,16 @@
 //! Approvals belong to a single frozen dry run. The review holds one small
 //! cancellable preview and indices into the same batches used by the queue.
 use super::*;
-type Stamp = (u64, std::time::SystemTime);
+#[derive(Clone, Copy, PartialEq)]
+enum Stamp {
+    Edited(u64, std::time::SystemTime),
+    Imported(crate::metadata::PhotoId),
+}
 fn stamp(path: &Path) -> Result<Stamp> {
     let m = path
         .metadata()
         .map_err(|e| format!("{} · {e}. Repeat the dry run.", name(path)))?;
-    Ok((m.len(), m.modified().map_err(err)?))
+    Ok(Stamp::Edited(m.len(), m.modified().map_err(err)?))
 }
 
 // Keep only file identities. The actual recipe and branch adjustments already
@@ -26,7 +30,29 @@ impl PlacementGuard {
             directory,
         })
     }
+    pub(super) fn imported(
+        active: &Path,
+        files: &[PathBuf],
+        directory: PathBuf,
+        ids: &BTreeMap<&Path, crate::metadata::PhotoId>,
+    ) -> Result<Self> {
+        let receipt = |path: &Path| {
+            ids.get(path)
+                .copied()
+                .map(Stamp::Imported)
+                .ok_or_else(|| format!("Missing import receipt for {}", name(path)))
+        };
+        Ok(Self {
+            active: active.to_owned(),
+            source: receipt(active)?,
+            stamps: files.iter().map(|p| receipt(p)).collect::<Result<_>>()?,
+            directory,
+        })
+    }
     fn check_path(path: &Path, original: Stamp) -> Result<()> {
+        if let Stamp::Imported(expected) = original {
+            return check_import(path, expected);
+        }
         if stamp(path)? != original {
             return Err(format!(
                 "{} changed. Repeat the dry run and review placement again.",
@@ -53,6 +79,16 @@ impl PlacementGuard {
             self.check_file(batch, index)
         }
     }
+}
+
+pub(super) fn check_import(path: &Path, expected: crate::metadata::PhotoId) -> Result<()> {
+    if crate::metadata::safe_id(path)? != expected {
+        return Err(format!(
+            "{} changed since import. Inspect it in Browse before exporting.",
+            name(path)
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn verify(batches: &VecDeque<Batch>, stop: &speed::Cancel) -> Result<()> {
