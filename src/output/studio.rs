@@ -5,8 +5,10 @@ use super::*;
 use std::collections::{HashSet, VecDeque};
 mod flow;
 mod placement;
+mod sites;
 pub(super) use flow::Adjust;
 pub(super) use placement::PlacementGuard;
+use sites::{Site, SiteKind};
 
 const KEY: &str = "workflow-branches-2";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +21,8 @@ struct Branch {
     // None keeps the original per-image recipe format.
     #[serde(skip_serializing_if = "Option::is_none")]
     pdf: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    site: Option<SiteKind>,
     title: String,
     extension: String,
     stars: u8,
@@ -92,6 +96,8 @@ impl Drop for Pending {
     }
 }
 struct Plan {
+    sites: Vec<Site>,
+    ready_site: Option<usize>,
     placement: placement::Review,
     batches: VecDeque<Batch>,
     rows: Vec<String>,
@@ -183,6 +189,7 @@ fn portable(branches: &mut [Branch]) -> Result<()> {
     }
     for branch in branches {
         branch.folder = None;
+        branch.validate_site()?;
         if let Some(stem) = &branch.pdf {
             pdf_target(Path::new("."), stem)?;
             branch
@@ -273,6 +280,7 @@ fn inspect_project(
         stop,
         project_resolver(hashes, develop::versions::delivery_versions),
         &ids,
+        hashes,
     )
 }
 
@@ -304,6 +312,7 @@ fn inspect_with(
         stop,
         resolve,
         &BTreeMap::new(),
+        &BTreeMap::new(),
     )
 }
 
@@ -316,6 +325,7 @@ fn inspect_guarded(
     stop: &speed::Cancel,
     mut resolve: impl FnMut(usize, &Path, &str) -> Result<Recipe>,
     ids: &BTreeMap<&Path, crate::metadata::PhotoId>,
+    hashes: &BTreeMap<usize, crate::deliver::CopyCheck>,
 ) -> Result<Plan> {
     let mut copies = BTreeMap::new();
     let mut shared_source = None;
@@ -323,6 +333,8 @@ fn inspect_guarded(
     let active_version = active_index.and_then(|i| inputs[i].version.as_deref());
     let mut names = HashSet::new();
     let mut plan = Plan {
+        sites: vec![],
+        ready_site: None,
         placement: Default::default(),
         batches: VecDeque::new(),
         rows: vec![],
@@ -336,6 +348,7 @@ fn inspect_guarded(
                 .push(format!("{}    Disconnected · skipped", b.title));
             continue;
         }
+        b.validate_site()?;
         if !b.adjust.valid() {
             return Err(format!("Invalid adjustment settings for {}", b.title));
         }
@@ -368,6 +381,7 @@ fn inspect_guarded(
             .as_deref()
             .map(|stem| pdf_target(&dir, stem))
             .transpose()?;
+        let mut site = None;
         let mut files = vec![];
         let mut branch_copies = BTreeMap::new();
         let mut active_slot = None;
@@ -393,6 +407,21 @@ fn inspect_guarded(
                 &input.label,
                 cameras[i].as_deref().unwrap_or_default(),
             ) {
+                continue;
+            }
+            if let Some(kind) = b.site {
+                if site.is_none() {
+                    site = Some(Site::new(kind, &b, &dir)?);
+                }
+                let draft = site.as_mut().unwrap();
+                draft.add(input, hashes.get(&i), ids)?;
+                plan.rows.push(format!(
+                    "{} · #{} · {} · {}",
+                    kind.title(),
+                    draft.count(),
+                    name(&input.path),
+                    input.version.as_deref().unwrap_or("Working edit")
+                ));
                 continue;
             }
             if Some(i) == active_index {
@@ -503,6 +532,16 @@ fn inspect_guarded(
             });
             files.push(input.path.clone());
         }
+        if let Some(site) = site {
+            plan.rows.push(format!(
+                "{} · {} photos → {} · Review in Deliver",
+                b.title,
+                site.count(),
+                dir.display()
+            ));
+            plan.sites.push(site);
+            continue;
+        }
         if files.is_empty() {
             plan.rows.push(format!("{}    No matching photos", b.title));
             continue;
@@ -588,6 +627,7 @@ fn inspect_guarded(
             prefs: b.output,
         });
     }
+    plan.check_sites()?;
     Ok(plan)
 }
 impl Studio {
@@ -771,7 +811,9 @@ impl Studio {
                         } else {
                             ui.small(format!("{}   ·   {}", b.edits.title(), b.adjust.summary()));
                         }
-                        if let Some(stem) = &b.pdf {
+                        if let Some(kind) = b.site {
+                            ui.label(format!("{} · Review in Deliver", kind.title()));
+                        } else if let Some(stem) = &b.pdf {
                             ui.label(format!(
                                 "PDF  ·  {} photos per page  ·  {}",
                                 b.output.sheet.capacity(),
@@ -829,6 +871,21 @@ impl Studio {
                 self.selected = self.branches.len() - 1;
                 self.invalidate();
             }
+            for kind in [SiteKind::Proof, SiteKind::Gallery] {
+                if ui
+                    .add_enabled(
+                        self.branches.len() < 32,
+                        egui::Button::new(format!("+ {}", kind.title())),
+                    )
+                    .clicked()
+                {
+                    self.branches.push(Branch::site(kind));
+                    self.selected = self.branches.len() - 1;
+                    self.node = flow::Node::Output;
+                    self.reveal = true;
+                    self.invalidate();
+                }
+            }
             if ui
                 .add_enabled(
                     self.branches.len() < 32,
@@ -838,7 +895,9 @@ impl Studio {
             {
                 let mut b = self.branches[self.selected].clone();
                 b.title.push_str(" copy");
-                if let Some(stem) = &mut b.pdf {
+                if b.site.is_some() {
+                    b.folder = None;
+                } else if let Some(stem) = &mut b.pdf {
                     if stem.to_ascii_lowercase().ends_with(".pdf") {
                         stem.truncate(stem.len() - 4);
                     }
@@ -944,6 +1003,14 @@ impl Studio {
     fn inspector(&mut self, ui: &mut egui::Ui, base: &Path, file: &Path) {
         let b = &mut self.branches[self.selected];
         let before = b.clone();
+        if b.site.is_some() {
+            Self::site_settings(ui, b, base);
+            Self::filters(ui, b);
+            if before != *b {
+                self.invalidate();
+            }
+            return;
+        }
         Self::destination(ui, b, base);
         ui.separator();
         Self::filters(ui, b);
@@ -966,7 +1033,7 @@ impl Studio {
 }
 
 impl Dialog {
-    fn start_reviewed(&mut self, ctx: &egui::Context, mut plan: Plan) {
+    fn start_reviewed(&mut self, ctx: &egui::Context, mut plan: Plan, studio: &mut Studio) {
         if self.busy() || !plan.conflicts.is_empty() || !plan.placement.ready() {
             self.notice = "Queue or review changed. Repeat the dry run.".into();
             return;
@@ -977,7 +1044,14 @@ impl Dialog {
         match first.start(ctx.clone()) {
             Ok(job) => {
                 self.running = Some(job);
-                self.queue.extend(plan.batches);
+                self.queue.append(&mut plan.batches);
+                if !plan.sites.is_empty() {
+                    plan.placement = Default::default();
+                    plan.rows.clear();
+                    plan.rows
+                        .push("File jobs queued. Review each site separately in Deliver.".into());
+                    studio.plan = Some(plan);
+                }
                 self.notice.clear();
             }
             Err(e) => self.notice = e,
@@ -1303,7 +1377,10 @@ impl Dialog {
             ui.weak("Newly copied photos only. Open their folder in Browse before using rating or label filters.");
         }
         if self.client_favourites {
-            ui.strong(format!("Client favourites only · {} photos", 1 + others.len()));
+            ui.strong(format!(
+                "Client favourites only · {} photos",
+                1 + others.len()
+            ));
         }
         if !self.project_versions.is_empty() {
             let active_version = self
@@ -1339,7 +1416,7 @@ impl Dialog {
             match pending.rx.try_recv() {
                 Ok(Ok(plan)) => {
                     if pending.launching {
-                        self.start_reviewed(&ctx, plan);
+                        self.start_reviewed(&ctx, plan, &mut s);
                     } else {
                         s.plan = Some(plan);
                     }
@@ -1420,14 +1497,14 @@ impl Dialog {
             }
             if let Some(plan) = &mut s.plan {
                 let n = plan.batches.iter().map(Batch::task_count).sum::<usize>();
-                ui.label(format!("{n} files   •   {} conflicts", plan.conflicts.len())).on_hover_text("New files only. Originals and XMP sidecars stay unchanged.");
+                ui.label(format!("{n} files   •   {} sites   •   {} conflicts", plan.sites.len(),plan.conflicts.len())).on_hover_text("New files only. Originals and XMP sidecars stay unchanged.");
                 if !plan.conflicts.is_empty() {
                     ui.checkbox(&mut plan.only_conflicts, "Conflicts only").on_hover_text("Filters the report only. Resolve every conflict and repeat the dry run before starting.");
                 }
-                if ui
+                if n > 0 && ui
                     .add_enabled(
-                        !self.busy() && n > 0 && plan.conflicts.is_empty() && plan.placement.ready(),
-                        egui::Button::new("Run workflow"),
+                        !self.busy() && plan.conflicts.is_empty() && plan.placement.ready(),
+                        egui::Button::new(if plan.sites.is_empty() {"Run workflow"} else {"Run file outputs"}),
                     )
                     .clicked()
                 {
@@ -1449,11 +1526,12 @@ impl Dialog {
                             Err(e) => self.notice = err(e),
                         }
                     } else {
-                        self.start_reviewed(&ctx, plan);
+                        self.start_reviewed(&ctx, plan, &mut s);
                     }
                 }
             }
         });
+        s.site_actions(ui, self.busy(), &mut self.notice);
         if let Some(plan) = &mut s.plan
             && plan.conflicts.is_empty()
         {
@@ -1510,7 +1588,9 @@ impl Dialog {
                         ui.label(format!(
                             "{}   ·   {}",
                             b.title,
-                            if let Some(stem) = &b.pdf {
+                            if let Some(kind) = b.site {
+                                format!("{} · Review in Deliver", kind.title())
+                            } else if let Some(stem) = &b.pdf {
                                 format!("Contact sheet PDF   {stem}")
                             } else {
                                 b.output.summary()

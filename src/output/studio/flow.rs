@@ -151,9 +151,11 @@ pub(super) enum Node {
     Output,
 }
 impl Node {
-    fn path(pdf: bool) -> &'static [Self] {
+    fn path(b: &Branch) -> &'static [Self] {
         use Node::*;
-        if pdf {
+        if b.site.is_some() {
+            &[Branch, Filter, Develop, Output]
+        } else if b.pdf.is_some() {
             &[Branch, Filter, Develop, Adjust, Sheet, Output]
         } else {
             &[
@@ -161,7 +163,7 @@ impl Node {
             ]
         }
     }
-    fn title(self) -> &'static str {
+    fn title(self, b: &Branch) -> &'static str {
         match self {
             Self::Source => "Source",
             Self::Branch => "Branch",
@@ -173,6 +175,7 @@ impl Node {
             Self::Name => "File naming",
             Self::Metadata => "Metadata",
             Self::Sheet => "Contact sheet",
+            Self::Output if b.site.is_some() => "Review in Deliver",
             Self::Output => "Output",
         }
     }
@@ -230,9 +233,10 @@ impl Node {
             }
             .into(),
             Self::Sheet => format!("{} photos per page", o.sheet.capacity()),
-            Self::Output => match &b.pdf {
-                Some(stem) => format!("PDF · {stem}"),
-                None => format!("{} · {}", o.format.title(), o.space.name()),
+            Self::Output => match (b.site, &b.pdf) {
+                (Some(kind), _) => kind.title().to_owned(),
+                (_, Some(stem)) => format!("PDF · {stem}"),
+                _ => format!("{} · {}", o.format.title(), o.space.name()),
             },
         }
     }
@@ -339,7 +343,7 @@ impl Studio {
         let depth = self
             .branches
             .iter()
-            .map(|b| Node::path(b.pdf.is_some()).len())
+            .map(|b| Node::path(b).len())
             .max()
             .unwrap_or(1);
         let size = vec2(
@@ -377,7 +381,7 @@ impl Studio {
         }
         let bus = source.bottom() + 10.;
         if std::mem::take(&mut self.reveal) {
-            let nodes = Node::path(self.branches[self.selected].pdf.is_some());
+            let nodes = Node::path(&self.branches[self.selected]);
             let row = nodes
                 .iter()
                 .position(|node| *node == self.node)
@@ -440,7 +444,7 @@ impl Studio {
                 },
             );
             paint.circle_stroke(port, if hit.hovered() { 8. } else { 6. }, (1.5, rail));
-            for (row, &node) in Node::path(b.pdf.is_some()).iter().enumerate() {
+            for (row, &node) in Node::path(b).iter().enumerate() {
                 let top = bus + 24. + row as f32 * stride;
                 let rect =
                     Rect::from_min_size(pos2(center - width * 0.5, top), vec2(width, height));
@@ -465,7 +469,7 @@ impl Studio {
                         }
                     )
                 } else {
-                    node.title().to_string()
+                    node.title(b).to_string()
                 };
                 let color = if b.disconnected {
                     muted()
@@ -508,7 +512,7 @@ impl Studio {
 
     fn node_settings(&mut self, ui: &mut Ui, base: &Path, file: &Path, others: &[PathBuf]) {
         let b = &mut self.branches[self.selected];
-        if self.node != Node::Source && !Node::path(b.pdf.is_some()).contains(&self.node) {
+        if self.node != Node::Source && !Node::path(b).contains(&self.node) {
             self.node = Node::Branch;
         }
         if self.node == Node::Source {
@@ -527,7 +531,11 @@ impl Studio {
             return;
         }
         let before = b.clone();
-        ui.strong(format!("{}   ·   {}", self.selected + 1, self.node.title()));
+        ui.strong(format!(
+            "{}   ·   {}",
+            self.selected + 1,
+            self.node.title(b)
+        ));
         ui.add(egui::Label::new(&b.title).truncate());
         if b.disconnected {
             ui.weak("Disconnected · this branch will be skipped.");
@@ -537,6 +545,10 @@ impl Studio {
             Node::Source => unreachable!(),
             Node::Branch => Self::destination(ui, b, base),
             Node::Filter => Self::filters(ui, b),
+            Node::Develop if b.site.is_some() => {
+                ui.strong(Edits::Saved.title());
+                ui.small("Save edits in Develop first. Review each matched photo and named version in Deliver before publishing locally.");
+            }
             Node::Develop => b.edits.ui(ui, &mut b.sync_fields),
             Node::Adjust => b.adjust.ui(ui),
             Node::Resize => {
@@ -561,6 +573,7 @@ impl Studio {
                 Self::credits(ui, b);
             }
             Node::Sheet => Self::pdf_settings(ui, b, base, file),
+            Node::Output if b.site.is_some() => Self::site_settings(ui, b, base),
             Node::Output => {
                 if b.pdf.is_none() {
                     b.output.format_controls(ui);
@@ -594,6 +607,18 @@ impl Studio {
                     }
                 }
             });
+            if b.site.is_some() {
+                if ui.button("All conditions…").clicked() {
+                    focus = Some(Node::Filter);
+                }
+                if ui.button("Site settings…").clicked() {
+                    focus = Some(Node::Output);
+                }
+                if focus.is_some() {
+                    ui.close_menu();
+                }
+                return;
+            }
             ui.menu_button("Develop", |ui| {
                 for value in [
                     Edits::Saved,
@@ -749,7 +774,11 @@ impl Studio {
         let old = self.branches.len();
         self.branch_actions(ui, defaults);
         if old != self.branches.len() {
-            self.node = Node::Branch;
+            self.node = if self.branches[self.selected].site.is_some() {
+                Node::Output
+            } else {
+                Node::Branch
+            };
             self.reveal = true;
         }
         ui.horizontal_wrapped(|ui| {
@@ -831,6 +860,28 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_sites_show_only_reviewable_steps() {
+        let photo = Path::new("source.nef");
+        for kind in [SiteKind::Proof, SiteKind::Gallery] {
+            let branch = Branch {
+                site: Some(kind),
+                stars: 4,
+                ..Default::default()
+            };
+            assert_eq!(
+                Node::path(&branch),
+                &[Node::Branch, Node::Filter, Node::Develop, Node::Output]
+            );
+            assert_eq!(Node::Filter.detail(&branch, photo), "4+ stars");
+            assert_eq!(Node::Develop.detail(&branch, photo), Edits::Saved.title());
+            assert_eq!(Node::Output.detail(&branch, photo), kind.title());
+            assert_eq!(Node::Output.title(&branch), "Review in Deliver");
+        }
+        assert!(Node::path(&Branch::proof()).contains(&Node::Sheet));
+        assert!(Node::path(&Branch::default()).contains(&Node::Metadata));
+    }
 
     #[test]
     fn selective_sync_preserves_target_mask_crop_and_virtual_copy_through_export() {

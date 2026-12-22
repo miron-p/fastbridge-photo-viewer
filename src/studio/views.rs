@@ -781,6 +781,11 @@ impl Manager {
     }
 }
 impl Session {
+    pub(super) fn site_view(&mut self, proof: bool) {
+        self.page = Page::Deliver;
+        self.views.active[Page::Deliver as usize] = if proof { 3 } else { 2 };
+        self.views.entering(Page::Deliver);
+    }
     pub(crate) fn project_flow(&mut self) {
         self.page = Page::Workflow;
         self.views.active[Page::Workflow as usize] = output::views::FLOW;

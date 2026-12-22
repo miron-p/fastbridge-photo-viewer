@@ -20,7 +20,9 @@ mod tests;
 pub(crate) mod views;
 mod web;
 mod welcome;
+mod workflow;
 pub(crate) use project::{CopyCheck, resolve_copy};
+pub(crate) use workflow::SiteDraft;
 use project::*;
 use publish::{Job, Status};
 pub(crate) fn copy_hash(recipe: &develop::Recipe) -> Result<u64> {

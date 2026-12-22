@@ -450,6 +450,17 @@ impl Browser {
                         }
                     }
                 });
+                if let Some(draft) = self.desk.export_dialog.take_site() {
+                    let proof = draft.proof;
+                    match self.delivery.accept_site(draft, ctx) {
+                        Ok(()) => {
+                            self.desk.export_dialog.leave_workflow();
+                            self.studio.site_view(proof);
+                            ctx.request_repaint();
+                        }
+                        Err(why) => self.desk.export_dialog.site_error(why),
+                    }
+                }
             }
         }
         true

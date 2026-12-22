@@ -203,6 +203,35 @@ impl WorkflowRows<'_> {
     }
 }
 impl Project {
+    // Workflow supplies validated, ordered slots. Avoid a quadratic search for
+    // each version and never inherit a previous project's proof numbers.
+    pub(super) fn from_site_rows(rows: Vec<(PathBuf, Option<(String, CopyCheck)>)>) -> Self {
+        let items: Vec<_> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, (path, copy))| {
+                let (version, copy_hash, copy_id) = match copy {
+                    Some((name, check)) => (Some(name), Some(check.digest), check.id),
+                    None => (None, None, None),
+                };
+                Item {
+                    id: index as u64 + 1,
+                    path,
+                    version,
+                    copy_id,
+                    copy_hash,
+                    caption: String::new(),
+                    published: vec![],
+                }
+            })
+            .collect();
+        Self {
+            next: items.len() as u64 + 1,
+            items,
+            ..Default::default()
+        }
+    }
+
     // Filter once, before choosing the active edit or building the per-slot copy checks.
     pub fn workflow_rows(&self, favourites: bool) -> WorkflowRows<'_> {
         WorkflowRows {

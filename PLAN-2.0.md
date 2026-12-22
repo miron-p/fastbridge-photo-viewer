@@ -13,7 +13,8 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [ ] Check the carousel on a physical display with a large mixed selection and native-resolution loupes. Include pointer, pen, touch, degraded files, multi-screen focus and removal of the last candidate on a Survey page.
 - [x] Deliver multiple edits of one photo in a project. Check distinct published numbers, preserved client choices after reordering, stale edit detection, incremental proof updates and per-row rendering in PDF and Workflow.
 - [x] Review saved and pasted client replies before merging notes. Inspect favourite proofs in project order and pass the chosen versions to Workflow without including private comments.
-- [ ] Verify desktop handoff from Develop through Workflow and Deliver with virtual copies, mixed aspect ratios, local edits, interrupted writes and a disconnected destination. Add local proof branches.
+- [x] Add local proof and gallery branches. Dry-run the conditions, preserve the selected versions, check source identities and folder availability again, then hand off to a new Deliver draft for explicit local publication.
+- [ ] Verify desktop handoff from Develop through Workflow and Deliver with virtual copies, mixed aspect ratios, local edits, interrupted writes and a disconnected destination.
 - [x] Stage and review Web Gallery and Client Proofing changes before writing. Exercise an 800-photo proof with 12 changed sources, a title-only refresh, cancellation, external changes and explicit approval in a simulated compact window.
 - [x] Preserve a local copy identity through a rename and check the approved edit digest in Deliver and Workflow. Keep legacy project checks and issue separate identities for duplicates and imports.
 - [x] Offer an opt-in post-import dry run using verified primary copies in transfer order. Test one-shot review in Batch Processing, replaced inputs and retry checks. Require an explicit Run.

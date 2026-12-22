@@ -40,6 +40,12 @@ Save each look in **Develop → History → Named versions**. In Deliver, open *
 
 The project can include those versions in a web proof, gallery, book or contact sheet. Use **Open in Workflow** for individual JPEGs and select **Document Name + Serial** to keep their filenames distinct. Keep a backup of the project before opening it in an older build, since earlier builds reject repeated source paths.
 
+### Prepare a local site from Workflow
+
+In **Workflow → Flowchart**, add **+ Client Proofing** for client selections or **+ Web Gallery** for a portfolio. Select **Conditions** to filter by rating, label, file type or camera. Click **Review in Deliver** in the graph to choose a separate empty destination folder. Site branches use each photo’s saved edit or selected named version. They omit export-only adjustments and the private workflow name. Shared recipes omit local destinations.
+
+Choose **Dry run workflow**. For mixed workflows, run the image and PDF outputs first if needed. **Review … in Deliver** rechecks the matching files and opens one new private project. Save any existing project before switching. The handoff leaves originals and the destination untouched. Set a public title, check the desktop and phone layouts, then review and confirm local publication. Save the private project outside the site folder for client replies and subsequent updates. For further sites, return to Workflow and repeat the dry run. There is no automatic upload.
+
 ### Review a client's favourites
 
 Open the saved project in **Deliver → Client Proofing**. In Settings, choose **Import favourites** for the returned JSON file or **Paste choices** if the client used **Copy choices**. Check the proof numbers, version names and incoming notes before clicking **Merge selected**. New picks start checked. Select **Update note** to replace a saved note. An empty note keeps the old text. A later reply adds to previous selections and leaves unmentioned picks in place. Save the private project again.
