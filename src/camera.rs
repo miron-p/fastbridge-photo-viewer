@@ -1428,6 +1428,12 @@ impl develop::Editor {
             self.state.advanced_ui.eyes.clear();
             self.before = false;
         }
+        // The canvas may have started a gesture in this same input frame.
+        // Never save or export a partial mask before release or cancellation.
+        if self.state.advanced_ui.mask_drag_active() {
+            done = false;
+            export = false;
+        }
         if export && ready {
             self.state.ruler.clear();
             self.open_version_output();

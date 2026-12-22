@@ -2,6 +2,8 @@
 use super::*;
 use std::time::Instant;
 
+mod recovery;
+
 const N: usize = 100;
 
 pub(crate) fn prepare(s: &mut Controls, a: &mut Advanced) {
@@ -42,9 +44,17 @@ pub(crate) struct Trial {
     previous: Option<std::sync::Weak<egui::ColorImage>>,
     updates: usize,
     pressure: bool,
+    recovery: Option<recovery::Check>,
 }
 
 impl Trial {
+    pub(crate) fn verify_done(&self, file: &std::path::Path, photo: &crate::Photo) {
+        self.recovery
+            .as_ref()
+            .expect("Unexpected editor close")
+            .done(file, photo);
+    }
+
     fn point(&self, i: usize) -> egui::Pos2 {
         let r = self.area.unwrap();
         r.min + r.size() * vec2(0.1 + 0.008 * i as f32, 0.62 + 0.1 * (i as f32 * 0.12).sin())
@@ -78,6 +88,10 @@ impl Trial {
         // The native smoke window can be behind the user's active window.
         // Simulate focused input without taking Windows keyboard focus.
         input.focused = true;
+        if let Some(check) = &mut self.recovery {
+            check.input(input);
+            return;
+        }
         if !self.waiting {
             return;
         }
@@ -146,6 +160,11 @@ impl Trial {
     }
 
     pub(crate) fn draw(&mut self, editor: &crate::develop::Editor, ctx: &egui::Context) {
+        if let Some(check) = &mut self.recovery {
+            check.frame(editor);
+            ctx.request_repaint();
+            return;
+        }
         let area = editor.state.sample_rect.expect("Missing Develop preview");
         assert_eq!(*self.area.get_or_insert(area), area, "Preview moved");
         self.scale = ctx.pixels_per_point();
@@ -183,7 +202,11 @@ impl Trial {
             } else {
                 assert!(widths.iter().all(|v| *v <= 50));
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if std::env::var_os("FASTBRIDGE_BRUSH_RECOVERY").is_some() {
+                self.recovery = Some(recovery::Check::new(editor, area));
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         } else if !self.waiting {
             self.waiting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));

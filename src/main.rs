@@ -948,6 +948,11 @@ impl Browser {
                 // Workflow snapshots the active recipe and selection on entry.
                 // Finish updating Browse and the saved edit cache first.
                 self.editor_return(ctx, saved, &target);
+                if let Some(trial) = self.brush_trial.take() {
+                    assert!(saved && !self.pending);
+                    trial.verify_done(&target, self.photo.as_ref().unwrap());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 if done_strip {
                     self.done_strip_verify();
                     self.review_frames = 4;

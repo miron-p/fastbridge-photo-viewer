@@ -180,7 +180,8 @@ impl Editor {
         }
     }
     pub(crate) fn bars(&mut self, ctx: &egui::Context, i: usize, n: usize) {
-        let ready = self.texture.is_some() && !self.exporting;
+        let dragging_mask = self.state.advanced_ui.mask_drag_active();
+        let ready = self.texture.is_some() && !self.exporting && !dragging_mask;
         let frame = egui::Frame::NONE
             .fill(panel())
             .inner_margin(egui::Margin::symmetric(10, 4));
@@ -260,11 +261,16 @@ impl Editor {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let width = ui.available_width();
+                    let status = if dragging_mask {
+                        "Release to finish mask drag. Esc to cancel."
+                    } else {
+                        self.status.as_str()
+                    };
                     ui.add_sized(
                         [(width * 0.29).min(325.), 28.],
-                        egui::Label::new(Text::new(&self.status).small().color(muted())).truncate(),
+                        egui::Label::new(Text::new(status).small().color(muted())).truncate(),
                     )
-                    .on_hover_text(&self.status);
+                    .on_hover_text(status);
                     let free = ui.available_width();
                     if free > 315. {
                         let center_width = (width - 2. * (width - free)).max(70.);

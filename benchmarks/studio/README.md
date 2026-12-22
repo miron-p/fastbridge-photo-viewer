@@ -132,6 +132,32 @@ actual recipe. They cannot satisfy Done or the Browse handoff for a later
 edit. Subtract and intersect components of adjusted masks still invalidate
 the photo even if their own adjustments are neutral.
 
+### Interrupting an exposure stroke and returning to Browse
+
+Run `python tools/brush_trial.py target/release/fastbridge.exe --pressure --recovery`
+with `--size normal`, `--size small` and `--size compact`. Recovery enables
+local exposure and uses a separate temporary profile for each RAW copy.
+The harness checks the following in a native window using simulated input.
+
+1. Paint over the eight existing strokes and wait for a settled preview.
+   Ctrl+Z must remove one stroke and visibly change the unproofed pixels.
+   Ctrl+Y must restore the exact recipe and every settled pixel.
+2. Start another stroke. Press Enter and Ctrl+S at different points with
+   the pointer held. Neither should save or launch Export. Press Escape,
+   release the pointer and wait for the full preview. Check the recipe,
+   both history stacks and pixels against the state before this stroke.
+3. Press Enter for Done. Read the persisted recipe back from the temporary
+   database. Check that Browse immediately has the adjusted photo, with
+   identical pixels after applying the Browse size limit. Verify the input
+   file hash and that the photo folder contains only the original copy.
+
+Windows x64 DX12 passed all 15 combinations of the five RAW fixtures and
+three window sizes. The slowest per-photo p95 during the first stroke was
+17.78 ms at 1440 x 870, 13.96 ms at 960 x 600 and 10.51 ms at 760 x 420.
+The second interrupted stroke uses simulated pointer input, without pen
+force. This check covers in-process return to Browse and a database read,
+not a new process or a physical pen.
+
 ### Refinement after releasing the brush
 
 On the same Windows x64 machine, seven alternating runs of the brush frame test compared 7ea80ee with row-parallel overlay refinement. Each run uses 100 simulated updates, one release and eight existing strokes per layer, including erasers. The [individual measurements](brush-refinement.csv) are in milliseconds. Values below are medians across the seven runs.
