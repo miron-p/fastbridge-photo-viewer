@@ -1,6 +1,11 @@
 //! Opt-in release qualification. No saving or catalog edits.
 use crate::{Browser, bench, egui};
 use std::time::{Duration, Instant};
+#[derive(Clone, Copy)]
+enum Idle {
+    First(Instant),
+    Late(Instant),
+}
 pub(crate) struct Endurance {
     start: Instant,
     next: Instant,
@@ -16,7 +21,7 @@ pub(crate) struct Endurance {
     last_report: Instant,
     finished: bool,
     modules: bool,
-    cooling: bool,
+    idle: Option<Idle>,
     last_source: Option<std::sync::Weak<crate::develop::Linear>>,
     pub(crate) trip: Option<crate::studio::ModuleTrip>,
 }
@@ -57,7 +62,7 @@ impl Endurance {
             original: None,
             last_report: start,
             finished: false,
-            cooling: false,
+            idle: None,
             last_source: None,
             modules: number("GRAINSTRIDE_EDITOR_MODULES") == 1,
             trip: None,
@@ -125,6 +130,15 @@ impl Browser {
         } else {
             r.start.elapsed() >= r.elapsed_limit
         };
+        // Preserve the original seven-second measurement. A second reading
+        // distinguishes delayed driver retirement from a persistent allocation.
+        if let Some(Idle::Late(start)) = r.idle {
+            bench::sample("idle_late", start.elapsed().as_secs_f64() * 1000.);
+            r.finished = true;
+            println!("ENDURANCE_DONE,{},{}", r.visits, r.edits);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         if r.last_report.elapsed().as_secs() >= 15
             || done
             || r.visits == 0
@@ -136,7 +150,11 @@ impl Browser {
                 r.visits,
                 r.edits
             );
-            bench::sample(if r.cooling { "idle" } else { "settled" }, 0.);
+            if let Some(Idle::First(start)) = r.idle {
+                bench::sample("idle", start.elapsed().as_secs_f64() * 1000.);
+            } else {
+                bench::sample("settled", 0.);
+            }
             if let Some(report) = self
                 .engine
                 .as_ref()
@@ -149,7 +167,7 @@ impl Browser {
                     .count();
                 println!(
                     "{},{},{},{sensors}",
-                    if r.cooling {
+                    if r.idle.is_some() {
                         "IDLE_GPU"
                     } else {
                         "ENDURANCE_GPU"
@@ -160,17 +178,22 @@ impl Browser {
             }
             r.last_report = now;
         }
-        if done && r.modules && !r.cooling {
-            r.cooling = true;
+        if done && r.modules && r.idle.is_none() {
+            let start = Instant::now();
+            r.idle = Some(Idle::First(start));
             let delay = Duration::from_secs(7);
-            r.next = Instant::now() + delay;
+            r.next = start + delay;
             ctx.request_repaint_after(delay);
             return;
         }
-        if done && r.cooling {
+        if let Some(Idle::First(start)) = r.idle {
             let source = r.last_source.as_ref().expect("No decoded source observed");
             assert!(source.upgrade().is_none(), "Decoded source still retained");
             println!("ENDURANCE_SOURCE_RELEASED");
+            r.idle = Some(Idle::Late(start));
+            r.next = start + Duration::from_secs(15);
+            ctx.request_repaint_after(r.next.saturating_duration_since(Instant::now()));
+            return;
         }
         if done {
             r.finished = true;

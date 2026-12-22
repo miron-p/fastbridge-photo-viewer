@@ -67,15 +67,20 @@ def module_report(rows, count):
         print("Process memory unavailable on this platform")
         return
     print("Process peak working set MB", round(max(int(row[4]) for row in metrics) / 1e6, 2))
-    idle, = [row for row in metrics if row[1] == "idle"]
-    print("Browse after seven seconds, working set MB", round(int(idle[3]) / 1e6, 2))
+    private = "private commit" if sys.platform == "win32" else "anonymous RSS"
+    for label, seconds in (("idle", 7), ("idle_late", 15)):
+        idle, = [row for row in metrics if row[1] == label]
+        elapsed = float(idle[2]) / 1000
+        if elapsed < seconds:
+            raise RuntimeError(f"Early {label} measurement at {elapsed} s")
+        print(f"Browse after {elapsed:.2f} s, working set / {private} MB",
+              round(int(idle[3]) / 1e6, 2), round(int(idle[5]) / 1e6, 2))
     for row in rows:
         if row[0] == "IDLE_GPU":
             print("Idle GPU allocated / reserved MB", round(int(row[1]) / 1e6, 2),
                   round(int(row[2]) / 1e6, 2), "sensor textures", row[3])
             if int(row[3]):
                 raise RuntimeError("Unused sensor texture retained")
-    private = "private commit" if sys.platform == "win32" else "anonymous RSS"
     for label, series in samples.items():
         for column, name in [(3, "working set"), (5, private)]:
             values = [int(row[column]) / 1e6 for row in series]

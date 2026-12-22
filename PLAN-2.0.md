@@ -41,7 +41,7 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [ ] Measure input through display presentation on real devices, assess selection quality, colour accuracy, export consistency and inactive resource use. Texture generation timings cover only part of the interaction.
 - [x] Run [50 four-module cycles](benchmarks/studio/README.md) with and without grouped masks on five RAWs. Measure peak and idle memory and verify Undo and source hashes.
 - [x] Measure [Windows graphics backends](benchmarks/studio/README.md#graphics-backends-on-windows) on the paired folder and after 50 RAW cycles per profile. Verify the Vulkan preference, driver retry and release of the last decoded photo.
-- [ ] Reduce retained memory after RAW editing on DirectX 12. Seven-second Browse readings improved to 464 MB and 474 MB. Vulkan measured 270 MB and 278 MB, with slower median browsing in this folder. Repeat on other hardware.
+- [ ] Reduce retained memory after RAW editing on DirectX 12. [Dual idle samples](benchmarks/studio/README.md#directx-12-memory-after-returning-to-browse) showed 455 MB and 445 MB at seven seconds and 329 MB and 316 MB at fifteen seconds. Check active navigation during that interval. Vulkan measured 270 MB and 278 MB, with slower median browsing in this folder. Repeat on other hardware.
 - [ ] Run the complete release evidence matrix below. Keep browsing performance first, track the 400 MB soft target and avoid adding any AI or background image analysis.
 
 ## Navigation and named views

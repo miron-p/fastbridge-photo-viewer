@@ -230,6 +230,21 @@ The next tests used the Windows default and the saved **Prefer Vulkan after rest
 
 Immediate memory is the median of the final ten return samples. Idle memory is one sample seven seconds after the last cycle. Each run checked Undo, original hashes, and release of the final decoded image via a weak reference. DirectX reported zero idle sensor textures. The allocator report was unavailable on Vulkan. The default backend remained above 400 MB after heavy editing even though it met the browsing target in the folder test. Vulkan used less idle memory in this test but had higher median latency in the separate folder benchmark. These are device-specific observations.
 
+### DirectX 12 memory after returning to Browse
+
+The four-module command above now records the original seven-second sample and a second sample at fifteen seconds. Both use elapsed time from the final settled Browse frame. The module benchmark checks the release of the decoded source and counts sensor textures at seven seconds. No additional polling runs in normal use.
+
+On Windows x64 with integrated Radeon graphics, each profile completed 50 RAW cycles, including Undo. All amounts are decimal MB. Peak covers the entire editing session. The last two columns report working set and private commit respectively.
+
+| Saved edits | Median edit and undo ms | Median return ms | Peak MB | 7 s working / private MB | 15 s working / private MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 1490.03 | 3.24 | 768.46 | 455.30 / 417.92 | 329.22 / 291.59 |
+| Grouped masks | 1556.00 | 3.23 | 805.21 | 444.75 / 403.90 | 315.66 / 274.51 |
+
+Both profiles exceeded the 400 MB browsing target at seven seconds and fell below it by fifteen seconds. The GPU allocator reported zero sensor textures at seven seconds. A separate six-cycle diagnostic observed a 120.25 MiB private region disappear between the eight- and ten-second samples. Its size matches the reusable sensor surface. The timing suggests delayed memory release on this machine. It does not establish which driver component held the memory or predict behaviour while actively browsing.
+
+A trial with a 2.5-second texture reuse window measured 444.51 and 562.68 MB at seven seconds, with median edit and undo times of 1550.98 and 1662.96 ms. That change was discarded. FastBridge retains the five-second reuse window. Repeat on other hardware and measure active navigation immediately after editing before closing the memory checkpoint.
+
 ## Pinned Develop filmstrip
 
 Use an isolated profile and cache, set `GRAINSTRIDE_DESK_TEST=pinned-strip` and run the Windows release binary with `--smoke` on a folder of at least five disposable photos. Keep the first three files readable and distinct. The smoke check detaches Develop and turns off Follow Browse. It sets exposure to +0.875 EV, substitutes a different visible Browse list for the keyboard input passes and sends Page Down and Page Up through the detached filmstrip. It verifies the other photo, the saved in-memory draft, the restored exposure and the unchanged Browse selection.
