@@ -32,6 +32,31 @@ struct Pixels {
     crop: image::RgbaImage,
 }
 impl Pixels {
+    #[cfg(any(windows, target_os = "linux"))]
+    fn region(path: &Path, cancel: &speed::Cancel, uv: Vec2) -> Option<Self> {
+        let mut dims = Vec2::ZERO;
+        let mut area = Rect::NOTHING;
+        let crop = crate::decode::jpeg_detail::read(path, cancel, |w, h| {
+            dims = vec2(w as f32, h as f32);
+            area = window(dims, uv, Vec2::splat(EDGE as f32));
+            [
+                area.left() as u32,
+                area.top() as u32,
+                area.width() as u32,
+                area.height() as u32,
+            ]
+        })?;
+        Some(Self {
+            dims,
+            area,
+            crop: crop.into_rgba8(),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    fn region(_: &Path, _: &speed::Cancel, _: Vec2) -> Option<Self> {
+        None
+    }
+
     fn extract(img: image::DynamicImage, uv: Vec2) -> Self {
         let dims = vec2(img.width() as f32, img.height() as f32);
         let area = window(dims, uv, Vec2::splat(EDGE as f32));
@@ -182,10 +207,13 @@ impl Lenses {
             return;
         };
         let uv = lens.uv;
-        self.worker
-            .update_with(ctx, &lens.path, owner as u64, move |img| {
-                Pixels::extract(img, uv)
-            });
+        self.worker.update_with(
+            ctx,
+            &lens.path,
+            owner as u64,
+            move |p, c| Pixels::region(p, c, uv),
+            move |img| Pixels::extract(img, uv),
+        );
         if let Some(img) = self.worker.img.take() {
             lens.patch = Some(img.upload(ctx));
         } else if let Some(error) = self.worker.error.take() {
@@ -293,10 +321,13 @@ impl Lenses {
                 self.owner = Some(index);
                 self.worker.edits = store.edits.clone();
                 let uv = lens.uv;
-                self.worker
-                    .update_with(ui.ctx(), path, index as u64, move |img| {
-                        Pixels::extract(img, uv)
-                    });
+                self.worker.update_with(
+                    ui.ctx(),
+                    path,
+                    index as u64,
+                    move |p, c| Pixels::region(p, c, uv),
+                    move |img| Pixels::extract(img, uv),
+                );
             }
             let message = if lens.error.is_some() {
                 "Detail unavailable"

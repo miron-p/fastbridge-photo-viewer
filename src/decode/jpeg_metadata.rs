@@ -4,6 +4,14 @@ pub(super) fn prefix(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.len() < 256 * 1024 || !bytes.starts_with(&[0xff, 0xd8]) {
         return None;
     }
+    header(bytes, false)
+}
+
+pub(super) fn header(bytes: &[u8], require_baseline: bool) -> Option<&[u8]> {
+    if !bytes.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut baseline = false;
     let mut pos = 2;
     for _ in 0..512 {
         let marker = bytes.get(pos..pos + 4)?;
@@ -14,9 +22,26 @@ pub(super) fn prefix(bytes: &[u8]) -> Option<&[u8]> {
         if len < 2 {
             return None;
         }
+        if require_baseline
+            && matches!(marker[1],0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf)
+        {
+            if marker[1] != 0xc0
+                || baseline
+                || len != 17
+                || *bytes.get(pos + 4)? != 8
+                || *bytes.get(pos + 9)? != 3
+            {
+                return None;
+            }
+            baseline = true;
+        }
         pos += 2 + len;
         // Advance over whole segments, including embedded EXIF thumbnails.
         if marker[1] == 0xda {
+            if require_baseline && (!baseline || len != 12 || bytes.get(pos - len + 2) != Some(&3))
+            {
+                return None;
+            }
             return bytes.get(..pos).filter(|s| s.len() < bytes.len());
         }
     }

@@ -107,3 +107,15 @@ Windows x64, DX12, release build 00ed36e. The 960 by 600 native window opened 46
 The paired JPEGs supplied detail for these unedited photos. The native screenshots from the grid and RAW warm-up paths matched byte for byte. A separate mixed set of 17 entries included five RAW families, PNGs and a deliberately damaged JPEG. The damaged card showed Unavailable, both native RAW loupes rendered and the working set at capture was 391.34 MB. The mixed-set peak was 551.38 MB. The 400 MB target remains open for transient peaks and workflows involving full RAW development.
 
 To reproduce, use an isolated data and cache profile with a writable target directory. Set GRAINSTRIDE_SMALL_TEST=1 and GRAINSTRIDE_DESK_TEST=survey and run fastbridge --smoke on a disposable folder with at least eleven visible entries. Use readable photos in the first two positions and the tenth position. Set GRAINSTRIDE_SURVEY_FROM_GRID=1 for the grid path or leave it unset for the full RAW warm-up. The fixture writes target/survey.png locally and emits survey-entry, survey-two-loupes and survey-back-in-browse metrics. Keep captures private when using personal photos. These observations cover rendering and navigation through the native application on one machine. Pen, touch, physical focus changes and mixed-DPI displays require separate verification.
+
+### Native JPEG regions for Survey
+
+Repeated the same 960 by 600 grid route with two unedited Sony JPEG companions. Windows requests at most 1024 by 1024 pixels from WIC. Linux uses libjpeg with one full-width scanline plus the output patch. Both retain the compressed input during decoding. Edited images, unsupported JPEG encodings and RAW sources use the previous full-image route. EXIF orientation is inverted before requesting the rectangle. Colour conversion and display orientation apply to the patch.
+
+| Entry path | At entry | Two loupes | Back in Browse | Peak at entry | Peak by return |
+|---|---:|---:|---:|---:|---:|
+| Grid, pass 1 | 282.73 | 353.37 | 336.45 | 291.12 | 356.99 |
+| Grid, pass 2 | 277.98 | 348.75 | 331.82 | 286.56 | 352.35 |
+| Mixed RAW after warm-up | 369.16 | 382.73 | 425.84 | 491.41 | 542.82 |
+
+The grid peak fell by about 26% across the two runs. Working set with both loupes already visible was slightly higher. The initial prototype peaked at 481.32 MB because the files had 31,599 and 26,442 trailing zero bytes respectively. Removing only trailing zeros before checking for the final JPEG end marker allowed both files through. Tests include a zero-padded truncated scan, all eight EXIF orientations and an embedded Adobe RGB profile. The two grid PNGs and the separate mixed RAW capture matched their respective pre-change PNGs byte for byte. This verifies those frames only. The mixed RAW route still exceeds 400 MB. Release test compilation ran concurrently with these checks, so these runs support no latency claim.

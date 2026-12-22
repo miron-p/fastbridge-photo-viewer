@@ -1,4 +1,4 @@
-//! JPEG browsing only. WIC can reduce JPEGs before expanding full-size RGB.
+//! WIC JPEG previews and unscaled loupe regions. Export uses the regular decoder.
 use image::{DynamicImage, RgbaImage};
 use std::ptr::null;
 use windows::Win32::{Graphics::Imaging::*, System::Com::*};
@@ -16,6 +16,58 @@ pub fn jpeg(data: &[u8], w: u32, h: u32, edge: u32) -> Option<DynamicImage> {
     let ratio = f64::from(edge) / f64::from(w.max(h));
     let width = ((w as f64 * ratio).round() as u32).max(1);
     let height = ((h as f64 * ratio).round() as u32).max(1);
+    with_frame(data, w, h, |factory, frame| unsafe {
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(frame, width, height, WICBitmapInterpolationModeFant)
+            .ok()?;
+        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &scaler).ok()?;
+        let mut pixels = RgbaImage::new(width, height);
+        source.CopyPixels(null(), width * 4, pixels.as_mut()).ok()?;
+        Some(DynamicImage::ImageRgba8(pixels))
+    })
+}
+
+pub(crate) fn jpeg_patch(
+    data: &[u8],
+    w: u32,
+    h: u32,
+    [x, y, width, height]: [u32; 4],
+) -> Option<DynamicImage> {
+    if width.min(height) == 0
+        || width.max(height) > 1024
+        || w.max(h) > 20000
+        || x.checked_add(width)? > w
+        || y.checked_add(height)? > h
+    {
+        return None;
+    }
+    with_frame(data, w, h, |_, frame| {
+        let region = WICRect {
+            X: x as i32,
+            Y: y as i32,
+            Width: width as i32,
+            Height: height as i32,
+        };
+        let mut pixels = image::RgbImage::new(width, height);
+        // SAFETY: the decoder's validated 24-bit BGR output fits this exact
+        // three-byte stride and CopyPixels is synchronous.
+        unsafe {
+            frame.CopyPixels(&region, width * 3, pixels.as_mut()).ok()?;
+        }
+        for pixel in pixels.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
+        Some(DynamicImage::ImageRgb8(pixels))
+    })
+}
+
+fn with_frame(
+    data: &[u8],
+    w: u32,
+    h: u32,
+    read: impl FnOnce(&IWICImagingFactory, &IWICBitmapFrameDecode) -> Option<DynamicImage>,
+) -> Option<DynamicImage> {
     // The memory stream borrows data. All COM objects are local to this
     // worker, released before the slice and the apartment guard expire.
     unsafe {
@@ -37,13 +89,6 @@ pub fn jpeg(data: &[u8], w: u32, h: u32, edge: u32) -> Option<DynamicImage> {
         if (fw, fh) != (w, h) || frame.GetPixelFormat().ok()? != GUID_WICPixelFormat24bppBGR {
             return None;
         }
-        let scaler = factory.CreateBitmapScaler().ok()?;
-        scaler
-            .Initialize(&frame, width, height, WICBitmapInterpolationModeFant)
-            .ok()?;
-        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &scaler).ok()?;
-        let mut pixels = RgbaImage::new(width, height);
-        source.CopyPixels(null(), width * 4, pixels.as_mut()).ok()?;
-        Some(DynamicImage::ImageRgba8(pixels))
+        read(&factory, &frame)
     }
 }

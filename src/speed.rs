@@ -554,7 +554,13 @@ impl<T> Default for Inspection<T> {
 }
 impl Inspection {
     pub fn update(&mut self, ctx: &egui::Context, path: &Path, generation: u64) {
-        self.update_with(ctx, path, generation, image::DynamicImage::into_rgba8);
+        self.update_with(
+            ctx,
+            path,
+            generation,
+            |_, _| None,
+            image::DynamicImage::into_rgba8,
+        );
     }
 }
 impl<T: Send + 'static> Inspection<T> {
@@ -573,6 +579,7 @@ impl<T: Send + 'static> Inspection<T> {
         ctx: &egui::Context,
         path: &Path,
         generation: u64,
+        region: impl FnOnce(&Path, &Cancel) -> Option<T> + Send + 'static,
         finish: impl FnOnce(image::DynamicImage) -> T + Send + 'static,
     ) {
         if let Some((id, c, rx)) = &self.job {
@@ -609,6 +616,10 @@ impl<T: Send + 'static> Inspection<T> {
         std::thread::spawn(move || {
             let img = if let Some(r) = edits.get(&path) {
                 crate::develop::edited_image(&path, r, u32::MAX, &token)
+            } else if let Some(detail) = region(&path, &token) {
+                let _ = tx.send(Ok(detail));
+                ctx.request_repaint();
+                return;
             } else {
                 decode::controlled(&path, false, &token).map(|(i, _)| i)
             }

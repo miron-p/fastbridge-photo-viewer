@@ -196,6 +196,8 @@ fn standard(
 
 #[cfg(any(windows, target_os = "linux"))]
 mod jpeg_metadata;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) mod jpeg_detail;
 
 fn standard_input(
     input: &[u8],
