@@ -1355,20 +1355,29 @@ fn display(img: &Linear, q: &Request, mut hist: Option<&mut Histogram>) -> egui:
         pixels,
     }
 }
+struct SharedSource {
+    pixels: Arc<Linear>,
+    white: Option<decode::as_shot::Reading>,
+}
 fn worker(
     p: PathBuf,
+    shared: Option<SharedSource>,
     mut sensor_settings: decode::RawSettings,
     rs: Option<(eframe::egui_wgpu::RenderState, adjust::Slot)>,
     token: speed::Cancel,
     jobs: mpsc::Receiver<Job>,
     reply: impl Fn(Reply),
 ) {
-    let mut white = None;
-    let src = match decode::editor_source(&p, &token, sensor_settings, Some(&mut white)) {
-        Ok(i) => i,
-        Err(e) => {
-            reply(Reply::Failed(e));
-            return;
+    let (mut src, white) = if let Some(shared) = shared {
+        (shared.pixels, shared.white)
+    } else {
+        let mut white = None;
+        match decode::editor_source(&p, &token, sensor_settings, Some(&mut white)) {
+            Ok(i) => (Arc::new(i), white),
+            Err(e) => {
+                reply(Reply::Failed(e));
+                return;
+            }
         }
     };
     if speed::cancelled(&token) {
@@ -1388,7 +1397,6 @@ fn worker(
             }
         }
     });
-    let mut src = Arc::new(src);
     reply(Reply::Ready(gpu.is_some(), src.clone(), white));
     let trace = std::env::var_os("GRAINSTRIDE_RAW_TEST").is_some();
     while let Ok(job) = jobs.recv() {
@@ -1498,8 +1506,25 @@ impl Editor {
         prefs: &desk::CameraPrefs,
         defaults: &output::Defaults,
     ) -> Result<Self> {
+        Self::open_document(file, ctx, rs, others, prefs, defaults, None)
+    }
+
+    fn open_document(
+        file: PathBuf,
+        ctx: egui::Context,
+        rs: Option<(eframe::egui_wgpu::RenderState, adjust::Slot)>,
+        others: Vec<PathBuf>,
+        prefs: &desk::CameraPrefs,
+        defaults: &output::Defaults,
+        version: Option<(&Editor, &Recipe)>,
+    ) -> Result<Self> {
         let photo_id = file_id(&file)?;
         let s = stamp(&file)?;
+        if let Some((owner, _)) = version
+            && (owner.file != file || owner.photo_id != photo_id || owner.stamp != s)
+        {
+            return Err("The source changed. Reopen it before comparing versions.".into());
+        }
         let db = desk::db()?;
         let rec = record(&db, &file, s)?;
         let defaulted = if rec.recipe == Recipe::default() && rec.history.is_empty() {
@@ -1512,9 +1537,18 @@ impl Editor {
         let cancel = speed::Cancel::default();
         let token = cancel.clone();
         let p = file.clone();
-        let sensor_settings = decode::RawSettings::from(&defaulted);
+        let sensor_settings = decode::RawSettings::from(version.map_or(&defaulted, |(_, r)| r));
+        let shared = version.and_then(|(owner, _)| {
+            if owner.sensor_settings != sensor_settings && decode::raw(&file) {
+                return None;
+            }
+            Some(SharedSource {
+                pixels: owner.original.clone()?,
+                white: owner.state.as_shot.clone(),
+            })
+        });
         std::thread::spawn(move || {
-            worker(p, sensor_settings, rs, token, jobs, move |r| {
+            worker(p, shared, sensor_settings, rs, token, jobs, move |r| {
                 let _ = send.send(r);
                 ctx.request_repaint();
             })
@@ -1631,6 +1665,9 @@ impl Editor {
         paths
     }
     pub fn save(&mut self) -> Result<()> {
+        if self.named.separate || self.named.branch.is_some() {
+            return Err("Use Save version to keep changes to this copy.".into());
+        }
         if self.failed || self.texture.is_none() {
             return Err("Wait for a valid preview".into());
         }

@@ -838,6 +838,14 @@ impl Browser {
             } else if self.smoke && std::env::var_os("GRAINSTRIDE_RAW_TEST").is_some() {
                 if editor.texture.is_some() {
                     let test = std::env::var("GRAINSTRIDE_RAW_TEST").unwrap_or_default();
+                    if test == "two-versions" {
+                        assert!(self.nav.last_selection.elapsed().as_secs() < 60, "{}", editor.status);
+                        if self.studio.copy_window_smoke(editor, &mut self.review_frames) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        return;
+                    }
                     if self.review_frames == 0 {
                         editor.state.jump = matches!(
                             test.as_str(),

@@ -1153,6 +1153,7 @@ impl develop::Editor {
         close |= std::mem::take(&mut self.roll.close);
         export |= std::mem::take(&mut self.roll.export);
         let previous = self.recipe.clone();
+        let was_version = self.named.branch.is_some();
         if self.roll.command == Some(8) {
             self.roll.command = None;
             automatic = ready;
@@ -1310,6 +1311,13 @@ impl develop::Editor {
                 rect.intersect(self.state.canvas_bounds.unwrap_or(ctx.screen_rect())),
             );
         }
+        if !was_version && self.named.branch.is_some() {
+            // Entering a virtual copy switches histories. It is not a slider gesture.
+            self.state.dragging = false;
+            self.state.advanced_ui.eyes.clear();
+            ctx.request_repaint();
+            return false;
+        }
         self.sync_chart(&previous);
         if self.recipe != previous {
             self.state.advanced_ui.eyes.clear();
@@ -1327,7 +1335,7 @@ impl develop::Editor {
         }
         if self.named.branch.is_some() && (close || (done && ready)) {
             self.finish_branch(done && ready);
-            return false;
+            return self.named.separate && self.named.branch.is_none();
         }
         if done && ready {
             match self.save() {

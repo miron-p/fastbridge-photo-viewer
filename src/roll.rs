@@ -436,7 +436,7 @@ impl Browser {
         {
             return;
         }
-        if self.studio.reserved(&p) {
+        if self.studio.working_reserved(&p) {
             e.status = "Already open in another Develop window".into();
             return;
         }

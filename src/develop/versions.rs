@@ -4,6 +4,8 @@ use super::*;
 use crate::colour::proof::Paper;
 use std::collections::BTreeMap;
 use std::io::Read;
+mod merge;
+mod windows;
 const MAX: usize = 32;
 const MAX_FILE: usize = 8 << 20;
 
@@ -144,15 +146,7 @@ impl Book {
         }
         let key = Self::key(path, s);
         let mut db = desk::db()?;
-        let tx = db.transaction().map_err(err)?;
-        if &Self::load(&tx, &key)? != prior {
-            return Err("Versions changed in another window. Reopen this photo.".into());
-        }
-        self.assign_ids(&tx)?;
-        desk::put(&tx, &key, &self.items)?;
-        desk::put(&tx, &format!("proof19/{key}"), &self.papers)?;
-        desk::put(&tx, &format!("copy20/{key}"), &self.ids)?;
-        tx.commit().map_err(err)
+        self.commit_changes(&mut db, &key, prior)
     }
     // Retain a named backup in the same transaction. No silent eviction even
     // when the user has filled every slot. A print version keeps its profile.
@@ -256,6 +250,12 @@ pub(crate) struct Branch {
 }
 #[derive(Default)]
 pub(crate) struct Named {
+    pub(crate) separate: bool,
+    pub(crate) window_request: Option<String>,
+    peer: Option<String>,
+    refresh_after_branch: bool,
+    recovery: Option<(String, String)>,
+    save_as: Option<String>,
     book: Option<Book>,
     paste: Option<Box<(String, Recipe, batch::Plan)>>,
     error: Option<String>,
@@ -300,6 +300,21 @@ impl Editor {
             egui::TopBottomPanel::top("editing_variant").show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong(format!("Editing version “{}”", branch.name));
+                    if !self.named.separate && ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+                        let current = &branch.name;
+                        if let Some(book) = &self.named.book
+                            && book.items.len() > 1
+                        {
+                            ui.menu_button("Compare in New Window", |ui| {
+                                for name in book.items.keys().filter(|n| *n != current) {
+                                    if ui.button(name).clicked() {
+                                        self.named.window_request = Some(name.clone());
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
+                    }
                     if ui
                         .add_enabled(
                             !self.output.visible() && !self.exporting && self.texture.is_some(),
@@ -321,8 +336,43 @@ impl Editor {
                     if ui.button("Export…").clicked() {
                         self.roll.export = true;
                     }
-                    ui.label(&self.status);
+                    if self.named.recovery.is_none() {
+                        ui.label(&self.status);
+                    }
                 });
+                if let Some((error, name)) = &mut self.named.recovery {
+                    ui.colored_label(ui.visuals().warn_fg_color, error.as_str());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(name)
+                                .char_limit(64)
+                                .desired_width(160.),
+                        );
+                        let label = name.trim();
+                        let available = valid_name(label)
+                            && self
+                                .named
+                                .book
+                                .as_ref()
+                                .is_some_and(|b| !b.items.contains_key(label));
+                        if ui
+                            .add_enabled(
+                                available
+                                    && !self.output.visible()
+                                    && !self.exporting
+                                    && self.texture.is_some(),
+                                egui::Button::new("Save as new version"),
+                            )
+                            .clicked()
+                        {
+                            self.named.save_as = Some(label.to_owned());
+                            self.roll.done = true;
+                        }
+                        if !available {
+                            ui.small("Choose an unused name.");
+                        }
+                    });
+                }
             });
         }
         let Some(reference) = &mut self.named.reference else {
@@ -382,10 +432,18 @@ impl Editor {
         let Some(branch) = self.named.branch.take() else {
             return;
         };
+        let save_as = self.named.save_as.take();
         if save {
             let prior = self.named.book.as_ref().unwrap();
             let mut next = prior.clone();
-            next.items.insert(branch.name.clone(), self.recipe.clone());
+            let label = save_as.as_ref().unwrap_or(&branch.name);
+            if save_as.is_some() && (!valid_name(label) || prior.items.contains_key(label)) {
+                self.named.recovery =
+                    Some(("Choose an unused version name.".into(), label.clone()));
+                self.named.branch = Some(branch);
+                return;
+            }
+            next.items.insert(label.clone(), self.recipe.clone());
             if let Some(old) = next.papers.get(&branch.name) {
                 let Some(paper) = self
                     .state
@@ -397,14 +455,26 @@ impl Editor {
                     self.named.branch = Some(branch);
                     return;
                 };
-                next.papers.insert(branch.name.clone(), paper);
+                next.papers.insert(label.clone(), paper);
             }
             if let Err(e) = next.commit(prior, &self.file, self.stamp, self.photo_id) {
+                let suggested = save_as.unwrap_or_else(|| {
+                    (1..=MAX + 1)
+                        .map(|i| format!("Recovered {i}"))
+                        .find(|name| !prior.items.contains_key(name))
+                        .unwrap()
+                });
+                self.named.recovery = Some((e.clone(), suggested));
+                self.named.refresh_after_branch = true;
                 self.named.branch = Some(branch);
                 self.status = e;
                 return;
             }
             self.named.book = Some(next);
+        }
+        self.named.recovery = None;
+        if std::mem::take(&mut self.named.refresh_after_branch) && !save {
+            self.named.book = None;
         }
         self.recipe = branch.master;
         self.state.proof = branch.proof;
@@ -428,6 +498,20 @@ impl Editor {
         self.named_action(Action::Edit(name.into())).unwrap();
     }
     fn named_action(&mut self, a: Action) -> Result<()> {
+        if let Some(peer) = self.named.peer.as_ref() {
+            match &a {
+                Action::Edit(k)
+                | Action::Remove(k)
+                | Action::Rename(k, true)
+                | Action::StartPaste(k)
+                | Action::Paste(k, _)
+                    if k == peer =>
+                {
+                    return Err(format!("“{k}” is open in the second Develop window."));
+                }
+                _ => {}
+            }
+        }
         let prior = self.named.book.as_ref().unwrap();
         let name = self.named.name.trim();
         let mut next = prior.clone();
@@ -652,8 +736,16 @@ impl Editor {
                         self.recipe = v.clone();
                         self.before = false;
                     }
+                    let open_elsewhere = self.named.peer.as_ref() == Some(k);
+                    if ui.ctx().viewport_id() == egui::ViewportId::ROOT
+                        && ui.small_button(if open_elsewhere {"Show window"} else {"New window"})
+                            .on_hover_text("Edit this copy in a second Develop window. Your current edit stays here.")
+                            .clicked()
+                    {
+                        self.named.window_request = Some(k.clone());
+                    }
                     if ui
-                        .small_button("Edit copy")
+                        .add_enabled(!open_elsewhere, egui::Button::new("Edit copy").small())
                         .on_hover_text("Edit this named version independently of the working edit")
                         .clicked()
                     {

@@ -199,6 +199,7 @@ pub(crate) struct Plan {
 pub(crate) struct Transfer {
     pub(crate) source: Recipe,
     pub(crate) origin: Option<PathBuf>,
+    pub(crate) versions: [Option<String>; 2],
     pub(crate) plan: Plan,
     showing_target: bool,
 }
@@ -207,6 +208,7 @@ impl Transfer {
         Box::new(Self {
             source: source.clone(),
             origin,
+            versions: Default::default(),
             plan: Plan::default(),
             showing_target: false,
         })

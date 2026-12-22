@@ -21,6 +21,10 @@ Use **Window → Second Content panel** to browse another folder alongside the f
 
 With RAW + JPEG pairing enabled, the second pane can expand a pair while the main grid keeps it collapsed. Click the stack badge or press **Ctrl+Right** to expand and **Ctrl+Left** to collapse. A collapsed pair shows the JPEG until the RAW is edited. Press **Enter** to open the pair in main Browse, then **D** to develop the RAW. Copying a collapsed pair includes both files. Expand first to copy only one.
 
+To try two edits of one photo, open **Develop → History → Named versions**. Give each starting point a name and choose **Save now**. Choose **Edit copy** for one version and **Compare in New Window** for the other. You can also keep the working edit visible and choose **Window → Open version in New Window**. The second editor stays on that copy. Each window has its own adjustments, undo history and save action. Close the second window to save or discard just its changes. If another editor saved the same version, use **Save as new version** to keep both edits.
+
+For two views of a single edit, choose **Window → Preview source → Edit in live preview**. Both views then share adjustments and undo history.
+
 On a narrow screen, docking the second grid temporarily hides the inspector, then the folder sidebar if needed. Widen the window, detach the grid or close it to restore the saved panel widths.
 
 * **Browse** a folder, select photos and press **D** to edit the selection. Space opens a preview. Select multiple photos and press **Ctrl+B** for the [Review carousel](WORKFLOW-1.9.md#review-and-shortcuts). Press **G** for Survey, click two images to compare detail and use **Link pan** to move both loupes. **Delete** hides a candidate, **Backspace** restores it and **Enter** selects the finalists.

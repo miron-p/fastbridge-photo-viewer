@@ -34,10 +34,12 @@ fn action(ui: &mut egui::Ui, label: &str, from: &Editor, to: &Editor) -> bool {
 }
 
 fn begin(from: &Editor, to: &mut Editor) {
-    to.single_paste = Some(develop::batch::Transfer::new(
-        &from.recipe,
-        Some(from.file.clone()),
-    ));
+    let mut review = develop::batch::Transfer::new(&from.recipe, Some(from.file.clone()));
+    if from.named.branch.is_some() || to.named.branch.is_some() {
+        review.versions = [from.named.editing_name(), to.named.editing_name()]
+            .map(|v| Some(v.unwrap_or("Working edit").to_owned()));
+    }
+    to.single_paste = Some(review);
 }
 
 #[test]

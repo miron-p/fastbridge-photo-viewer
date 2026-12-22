@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 mod layout;
 mod mirror;
 mod transfer;
+mod versions;
 mod views;
 mod zoom;
 
@@ -133,7 +134,7 @@ impl Browser {
         if self
             .paths
             .get(self.selected)
-            .is_some_and(|p| self.studio.reserved(p))
+            .is_some_and(|p| self.studio.working_reserved(p))
         {
             ctx.send_viewport_cmd_to(viewport(), egui::ViewportCommand::Focus);
             return true;
@@ -194,6 +195,13 @@ impl Browser {
         {
             self.studio.detach_requested = true;
             ui.close_menu();
+        }
+        if let Some(editor) = self.editor.as_mut()
+            && self.studio.child.is_none()
+        {
+            ui.menu_button("Open version in New Window", |ui| {
+                editor.version_window_menu(ui)
+            });
         }
         ui.checkbox(&mut self.studio.mirror, "Live preview");
         self.studio.routing.menu(ui, &mut self.studio.mirror);
@@ -532,6 +540,7 @@ impl Browser {
     }
     pub(super) fn studio_windows(&mut self, ctx: &egui::Context) {
         self.apply_layout(ctx);
+        self.open_requested_copy(ctx);
         self.detached_browse(ctx);
         let mut detached_focus = false;
         if self.studio.child.is_some() {
@@ -647,6 +656,15 @@ impl Browser {
         let Some(child) = self.studio.child.take() else {
             return;
         };
+        let copy = child.named.separate;
+        let title = match child.named.editing_name() {
+            Some(label) => format!(
+                "FastBridge · Develop · {} · {label} · {}",
+                name(&child.file),
+                crate::guidance::BUILD
+            ),
+            None => format!("FastBridge · Develop · {}", crate::guidance::BUILD),
+        };
         let mut root = self.editor.replace(*child);
         if let Some(e) = &root {
             self.studio.root_busy.insert(e.file.clone(), e.photo_id);
@@ -660,7 +678,7 @@ impl Browser {
         ctx.show_viewport_immediate(
             viewport(),
             egui::ViewportBuilder::default()
-                .with_title(format!("FastBridge · Develop · {}", crate::guidance::BUILD))
+                .with_title(title)
                 .with_inner_size([1152., 780.])
                 .with_min_inner_size([860., 530.]),
             |ctx, _| {
@@ -690,10 +708,11 @@ impl Browser {
                                 editor.state.link_view(&other.state);
                             }
                             transfer::buttons(ui, other, editor);
-                        } else if ui
-                            .toggle_value(&mut self.studio.follow, "Follow Browse")
-                            .on_hover_text("Turn off to pin this photo while browsing")
-                            .changed()
+                        } else if !copy
+                            && ui
+                                .toggle_value(&mut self.studio.follow, "Follow Browse")
+                                .on_hover_text("Turn off to pin this photo while browsing")
+                                .changed()
                         {
                             self.studio.last = None;
                         }
@@ -701,7 +720,7 @@ impl Browser {
                         self.studio.routing.menu(ui, &mut self.studio.mirror);
                         if ui
                             .add_enabled(
-                                root.is_none() && self.studio.page == Page::Browse,
+                                !copy && root.is_none() && self.studio.page == Page::Browse,
                                 egui::Button::new("Dock"),
                             )
                             .clicked()
@@ -712,7 +731,8 @@ impl Browser {
                 });
                 self.view_bar(ctx, Page::Develop, true);
 
-                if root.is_none()
+                if !copy
+                    && root.is_none()
                     && !self.studio.views.editing(true)
                     && self.studio.follow
                     && let Some(path) = self.paths.get(self.selected)
@@ -765,6 +785,10 @@ impl Browser {
         if !closed {
             self.studio.child = Some(child);
             return;
+        }
+        if copy && let Some(main) = &mut self.editor {
+            main.named.set_peer(None);
+            main.status = child.status.clone();
         }
         self.studio.child_multi.clear();
         self.studio.linked_zoom = false;

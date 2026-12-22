@@ -29,13 +29,25 @@ impl Transfer {
                     ui.heading("Paste editing settings");
                     ui.separator();
                     let w = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
-                    for (label, file) in [("From", self.origin.as_deref()), ("To", Some(path))] {
+                    for (i, (label, file)) in [("From", self.origin.as_deref()), ("To", Some(path))]
+                        .into_iter()
+                        .enumerate()
+                    {
                         ui.allocate_ui(egui::vec2(w, ui.spacing().interact_size.y), |ui| {
                             ui.weak(label);
                             let title = file.map(name).unwrap_or_else(|| "Copied settings".into());
+                            let version = self.versions[i].as_deref();
+                            let title = match version {
+                                Some(v) => format!("{v} · {title}"),
+                                None => title,
+                            };
                             let response = ui.add(egui::Label::new(title).truncate());
                             if let Some(p) = file {
-                                response.on_hover_text(p.display().to_string());
+                                response.on_hover_text(format!(
+                                    "{}{}",
+                                    version.map(|v| format!("{v}\n")).unwrap_or_default(),
+                                    p.display()
+                                ));
                             }
                         });
                     }

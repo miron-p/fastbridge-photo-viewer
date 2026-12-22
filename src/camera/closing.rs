@@ -21,7 +21,7 @@ impl Prompt {
 }
 impl develop::Editor {
     pub(crate) fn can_transfer_settings(&self) -> bool {
-        self.can_edit_shared() && self.named.branch.is_none()
+        self.can_edit_shared() && !self.before
     }
     pub(crate) fn can_edit_shared(&self) -> bool {
         self.texture.is_some()
@@ -60,7 +60,7 @@ impl develop::Editor {
             Some("Close Save Options before leaving Develop.")
         } else if self.state.framing.is_some() {
             Some("Apply or cancel the current framing tool first.")
-        } else if self.named.branch.is_some() {
+        } else if self.named.branch.is_some() && !self.named.separate {
             Some("Finish or cancel the virtual copy first.")
         } else if self.single_paste.is_some() {
             Some("Finish or cancel the settings review first.")
@@ -91,7 +91,9 @@ impl develop::Editor {
             });
         let response = egui::Modal::new("camera_close_confirm".into()).show(ctx, |ui| {
             ui.set_width(410.);
-            ui.heading(if quitting {
+            ui.heading(if self.named.separate {
+                "Close version window?"
+            } else if quitting {
                 "Quit FastBridge?"
             } else {
                 "Leave Develop?"
@@ -99,6 +101,20 @@ impl develop::Editor {
             ui.add_space(5.);
             if let Some(message) = blocked {
                 ui.label(message);
+            } else if self.named.separate {
+                ui.label(self.named.editing_name().unwrap_or_default());
+                ui.small("This only closes the selected version.");
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(self.texture.is_some(), egui::Button::new("Save version"))
+                        .clicked()
+                    {
+                        choice = Some(true);
+                    }
+                    if ui.button("Discard version changes").clicked() {
+                        choice = Some(false);
+                    }
+                });
             } else {
                 ui.label(if quitting {
                     "This closes the entire application."
@@ -284,5 +300,24 @@ fn close_actions_preserve_drafts_until_confirmed() {
     assert!(!editor.quit_after_close());
     frame(&mut editor, true, vec![]);
     click(&mut editor, "Discard and return");
+    assert!(editor.roll.close && !editor.quit_after_close() && !editor.saved);
+    editor.roll.close = false;
+    editor.start_test_copy("Proof", develop::Recipe::default());
+    editor.named.separate = true;
+    editor.texture = Some(ctx.load_texture(
+        "proof",
+        egui::ColorImage::new([2, 2], C::BLACK),
+        Default::default(),
+    ));
+    frame(&mut editor, true, vec![]);
+    click(&mut editor, "Keep editing");
+    assert!(!editor.roll.close && !editor.roll.done);
+    assert_eq!(editor.named.editing_name(), Some("Proof"));
+    frame(&mut editor, true, vec![]);
+    click(&mut editor, "Save version");
+    assert!(editor.roll.done && !editor.quit_after_close());
+    editor.roll.done = false;
+    frame(&mut editor, true, vec![]);
+    click(&mut editor, "Discard version changes");
     assert!(editor.roll.close && !editor.quit_after_close() && !editor.saved);
 }
