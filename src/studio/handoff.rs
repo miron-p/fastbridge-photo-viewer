@@ -272,8 +272,12 @@ impl Browser {
                             .is_none()
                     );
                     ctx.data_mut(|d| d.insert_temp(egui::Id::new("proof-finished"), true));
-                    self.delivery = Default::default();
                     println!("PROOF_DELIVER_REVIEW,2,unpublished");
+                    if std::env::var("GRAINSTRIDE_PROOF_PUBLISH").as_deref() == Ok("1") {
+                        self.delivery
+                            .proof_smoke_publish(&proof_home().join("proof"));
+                    }
+                    self.delivery = Default::default();
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {

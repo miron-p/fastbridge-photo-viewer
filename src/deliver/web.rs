@@ -288,7 +288,11 @@ fn render(
     }
     let pixels = develop::edited_pixels(&item.path, recipe, 1600, cancel)?;
     let view = image::DynamicImage::ImageRgba8(pixels);
-    let thumb = jpeg(&view.thumbnail(560, 560), 82)?;
+    let thumb = if view.width().max(view.height()) <= 560 {
+        jpeg(&view, 82)?
+    } else {
+        jpeg(&view.thumbnail(560, 560), 82)?
+    };
     let preview = jpeg(&view, 88)?;
     if speed::cancelled(cancel) || item.current(1600)?.0 != revision {
         return Err("Cancelled or changed during render".into());
@@ -619,6 +623,42 @@ impl Build {
     }
 }
 impl Workspace {
+    pub(crate) fn proof_smoke_publish(&mut self, dir: &Path) {
+        let staged = self.web_job.take().unwrap().review.take().unwrap();
+        assert_eq!(staged.dir, dir);
+        let report = staged
+            .install(&self.project, &Default::default(), &AtomicUsize::default())
+            .unwrap();
+        let html = fs::read_to_string(dir.join("index.html")).unwrap();
+        for (index, item) in self.project.items.iter().enumerate() {
+            let key = id(item.id);
+            let asset = &report.site.photos[&key];
+            assert!(asset.matches(&key, dir));
+            let [small, preview] = asset.filenames(&key);
+            let (vw, vh) = image::image_dimensions(dir.join(&preview)).unwrap();
+            for file in [small, preview] {
+                assert!(html.contains(&file));
+                let img = image::open(dir.join(&file)).unwrap().into_rgb8();
+                let (w, h) = img.dimensions();
+                assert!(w <= vw && h <= vh);
+                // Both charts have a vertical green ramp. Only the virtual
+                // copy should be brighter in the centre of a horizontal row.
+                let green = |x: u32| i32::from(img.get_pixel(x, h / 2)[1]);
+                let lift = green(w / 2) - (green(w / 10) + green(w * 9 / 10)) / 2;
+                println!("PROOF_PIXEL,{index},{w},{h},{lift}");
+                let aspect = w as f32 / h as f32;
+                if index == 0 {
+                    assert!((aspect - 384. / 360.).abs() < 0.01);
+                    assert!(lift > 20);
+                } else {
+                    assert!((aspect - 320. / 480.).abs() < 0.01);
+                    assert!(lift.abs() < 10);
+                }
+            }
+        }
+        println!("PROOF_LOCAL_PUBLISH,2,verified");
+    }
+
     pub(crate) fn proof_smoke_review(&mut self, ctx: &egui::Context, dir: &Path) -> bool {
         assert_eq!(self.web_destination.as_deref(), Some(dir));
         assert_eq!(self.view.base, 3);
