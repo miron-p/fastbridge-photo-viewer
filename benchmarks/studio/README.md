@@ -43,6 +43,19 @@ Set `FASTBRIDGE_BRUSH_BENCH=1` and run `cargo test --release --locked brush_fram
 
 A separate test compares 48,471 coverage samples with the scalar renderer bit for bit across three aspect ratios, including erasers, per-stroke feather and flow, colour affinity, inversion and repeated points.
 
+### Refinement after releasing the brush
+
+On the same Windows x64 machine, seven alternating runs of the brush frame test compared 7ea80ee with row-parallel overlay refinement. Each run uses 100 simulated updates, one release and eight existing strokes per layer, including erasers. The [individual measurements](brush-refinement.csv) are in milliseconds. Values below are medians across the seven runs.
+
+| Layers | Live median before / after | Live p95 before / after | Release before / after |
+| --- | ---: | ---: | ---: |
+| 1 | 0.633 / 0.595 | 0.780 / 0.737 | 9.849 / 5.470 |
+| 2 | 0.828 / 0.801 | 1.050 / 1.012 | 12.422 / 6.094 |
+
+Live updates retain the same 144-pixel limit and run on one thread. At 65,536 overlay pixels and above, the refined pass divides rows between at most four threads including the caller. Each writes directly to a separate region of the existing texture buffer. The histogram combines per-band integer totals. A regression test compares every pixel and bin for two, three and four bands against a scalar pass on odd, square and very small grids.
+
+In one additional run per build, the five-camera foreground test produced median release times of 18.14–19.86 ms before and 12.28–13.75 ms after with texture matching off. With texture matching on, the ranges were 19.10–23.56 and 13.22–15.38 ms. These measurements end at CPU texture preparation. Physical input, GPU upload and monitor presentation remain unmeasured.
+
 ## Foreground selection
 
 Windows x64, Ryzen 5 PRO 5650GE, release mode. Run `cargo test --release --locked foreground_camera_frames -- --ignored --nocapture --test-threads=1` with the five public samples in samples.csv. Each row is a single sequence of simulated gestures on a 540 by 360 logical canvas. Timings in milliseconds run from egui input processing through CPU texture generation after decoding. Each sequence includes seven live updates and five refined releases. A final tap must leave the mask unchanged without another texture upload.

@@ -51,6 +51,80 @@ pub(super) fn reusable(
         && (!needs_base || unmasked(old) == unmasked(current))
 }
 
+// Live brush textures are small. Split only the refined overlay into
+// disjoint rows, keeping integer histograms local until all pixels are ready.
+pub(super) fn raster(
+    pixels: &mut [C],
+    width: usize,
+    sample: impl Fn(usize, usize, &mut [u32; 32]) -> C + Sync,
+) -> [u32; 32] {
+    let bands = if pixels.len() < 65_536 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+    };
+    raster_bands(pixels, width, bands, sample)
+}
+
+fn raster_bands(
+    pixels: &mut [C],
+    width: usize,
+    bands: usize,
+    sample: impl Fn(usize, usize, &mut [u32; 32]) -> C + Sync,
+) -> [u32; 32] {
+    let rows = (pixels.len() / width).div_ceil(bands);
+    let fill = |index: usize, band: &mut [C], bins: &mut [u32; 32]| {
+        for (dy, row) in band.chunks_exact_mut(width).enumerate() {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                *pixel = sample(x, index * rows + dy, bins);
+            }
+        }
+    };
+    let mut total = [0; 32];
+    if bands == 1 {
+        fill(0, pixels, &mut total);
+        return total;
+    }
+    let mut partial = [[0; 32]; 4];
+    std::thread::scope(|scope| {
+        let mut jobs = pixels
+            .chunks_mut(rows * width)
+            .zip(&mut partial)
+            .enumerate();
+        let (_, (first, bins)) = jobs.next().unwrap();
+        let fill = &fill;
+        for (index, (band, bins)) in jobs {
+            scope.spawn(move || fill(index, band, bins));
+        }
+        fill(0, first, bins);
+    });
+    for bins in partial {
+        for (sum, n) in total.iter_mut().zip(bins) {
+            *sum += n;
+        }
+    }
+    total
+}
+
+#[test]
+fn bands_preserve_overlay_and_histogram_across_odd_boundaries() {
+    let sample = |x: usize, y: usize, bins: &mut [u32; 32]| {
+        bins[(x + y) % 32] += ((x * y) % 101) as u32;
+        C::from_rgb(x as u8, y as u8, (x ^ y) as u8)
+    };
+    for (width, height) in [(511, 341), (339, 511), (512, 512), (3, 2)] {
+        let mut expected = vec![C::TRANSPARENT; width * height];
+        let reference = raster_bands(&mut expected, width, 1, sample);
+        for n in 2..=4 {
+            let mut actual = vec![C::TRANSPARENT; width * height];
+            assert_eq!(raster_bands(&mut actual, width, n, sample), reference);
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

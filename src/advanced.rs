@@ -2958,7 +2958,6 @@ pub fn canvas(
         .iter()
         .map(|m| selection::Prepared::new(m, &r.advanced, projection.aspect(), original, None))
         .collect();
-    let mut bins = [0u32; 32];
     let (histogram, clip) = (s.mask_hist, s.mask_clip);
     let raw = original.filter(|_| s.mask_hist || group.iter().any(|m| m.needs_source()));
     let base = if needs_base {
@@ -2974,37 +2973,34 @@ pub fn canvas(
         .max(Vec2::splat(1.));
     let size = [dims.x as usize, dims.y as usize];
     let mut matte = egui::ColorImage::new(size, C::TRANSPARENT);
-    for (y, row) in matte.pixels.chunks_exact_mut(size[0]).enumerate() {
-        for (x, pixel) in row.iter_mut().enumerate() {
-            let pos = area.min + area.size() * vec2(x as f32 + 0.5, y as f32 + 0.5) / dims;
-            let p = sensor(pos);
-            let c = base
-                .map(|src| base_color(src, (pos - image.min) / image.size()))
-                .unwrap_or([0.; 3]);
-            let rgb = raw.map(|v| source_color(v, p)).unwrap_or(c);
-            let w = overlay_colors(&group, &fields, p, projection.aspect(), c, rgb);
-            if histogram && w > 0. {
-                let bin = (luma(rgb) * 31.).round() as usize;
-                bins[bin.min(31)] += (w * 100.).round() as u32;
-                if clip {
-                    *pixel = if rgb.iter().any(|&v| v >= 0.9999) {
-                        C::RED
-                    } else if rgb.iter().all(|&v| v < 0.001) {
-                        C::BLUE
-                    } else {
-                        C::TRANSPARENT
-                    };
-                    continue;
-                }
+    let aspect = projection.aspect();
+    s.bins = matte::raster(&mut matte.pixels, size[0], |x, y, bins| {
+        let pos = area.min + area.size() * vec2(x as f32 + 0.5, y as f32 + 0.5) / dims;
+        let p = sensor(pos);
+        let c = base
+            .map(|src| base_color(src, (pos - image.min) / image.size()))
+            .unwrap_or([0.; 3]);
+        let rgb = raw.map(|v| source_color(v, p)).unwrap_or(c);
+        let w = overlay_colors(&group, &fields, p, aspect, c, rgb);
+        if histogram && w > 0. {
+            let bin = (luma(rgb) * 31.).round() as usize;
+            bins[bin.min(31)] += (w * 100.).round() as u32;
+            if clip {
+                return if rgb.iter().any(|&v| v >= 0.9999) {
+                    C::RED
+                } else if rgb.iter().all(|&v| v < 0.001) {
+                    C::BLUE
+                } else {
+                    C::TRANSPARENT
+                };
             }
-            *pixel = if blue {
-                C::from_rgba_unmultiplied(40, 150, 255, (w * 100.) as u8)
-            } else {
-                C::from_rgba_unmultiplied(255, 45, 38, (w * 100.) as u8)
-            };
         }
-    }
-    s.bins = bins;
+        if blue {
+            C::from_rgba_unmultiplied(40, 150, 255, (w * 100.) as u8)
+        } else {
+            C::from_rgba_unmultiplied(255, 45, 38, (w * 100.) as u8)
+        }
+    });
     if s.overlay == 3 && !(s.mask_hist && s.mask_clip) {
         let copy = matte.pixels.clone();
         for (i, pixel) in matte.pixels.iter_mut().enumerate() {
