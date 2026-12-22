@@ -54,7 +54,8 @@ def run(binary, recover, stress):
             steps = [line for line in lines if line.startswith("RECOVERY,")]
             if steps != ["RECOVERY,requested", "RECOVERY,fullscreen",
                          "RECOVERY,restored", "RECOVERY,visible",
-                         "RECOVERY,minimized", "RECOVERY,restored", "RECOVERY,visible"]:
+                         "RECOVERY,minimized", "RECOVERY,restored", "RECOVERY,visible",
+                         "RECOVERY,layout,10", "RECOVERY,layout,13"]:
                 raise RuntimeError(f"Unexpected full-screen recovery events {steps}")
             print(*steps, sep="\n")
         if hashlib.sha256(raw.read_bytes()).digest() != original:
@@ -67,7 +68,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--recover", action="store_true",
-                        help="Exercise Bring windows here with a full-screen and minimized editor")
+                        help="Exercise Bring windows here and layout recall with a full-screen and minimized editor")
     parser.add_argument("--stress", nargs="?", const=32, type=int, metavar="PAIRS",
                         help="Measure concurrent GPU exposure updates (default 32 pairs)")
     args = parser.parse_args()

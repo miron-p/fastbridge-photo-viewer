@@ -67,7 +67,7 @@ When two Develop windows are open, use **Sync from main** or **Sync to main** in
 
 By default, Sync takes a snapshot. If you edit the source during review, **Refresh source** takes a new snapshot while keeping your selected groups and offsets. Turn on **Follow edits** to do this after each completed change. An open Result preview updates automatically. Check the refreshed result before applying spatial edits. Switching photos, leaving the source copy or closing its window ends the link. You can still apply the last snapshot or cancel. The destination changes only when you choose **Apply settings**.
 
-**Window → Window layouts** saves positions and views. Windows and Linux X11 can target displays and recover an off-screen studio window when another studio window is active. X11 needs RandR monitor support. On Wayland, window placement follows the compositor.
+**Window → Window layouts** saves positions and views. Recalling a layout brings its minimized or full-screen companion windows back to their saved sizes. Other open editors stay open. Windows and Linux X11 can target displays and recover an off-screen studio window when another studio window is active. X11 needs RandR monitor support. On Wayland, window placement follows the compositor.
 
 After undocking, use **Window → Bring windows here** to restore minimized companion windows, exit full screen on secondary windows and gather them beside the main window. Automatic recovery leaves minimized windows alone and keeps a full-screen companion in place if any part is still visible.
 

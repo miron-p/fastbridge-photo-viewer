@@ -20,6 +20,23 @@ pub(super) struct Layout {
     #[serde(default)]
     views: Option<[String; 5]>,
 }
+// Repaint frequency varies with decoding and monitor refresh. Give the
+// window manager real time to map a new or previously hidden companion.
+pub(super) struct Recall {
+    layout: Layout,
+    until: Option<std::time::Instant>,
+    requested: [bool; 4],
+}
+impl Recall {
+    fn new(layout: Layout) -> Self {
+        Self {
+            layout,
+            until: None,
+            requested: [false; 4],
+        }
+    }
+}
+
 const LIBRARY: &str = "studio-layouts-v2";
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -316,6 +333,30 @@ fn fit(mut requested: Bounds, target: Screen, scale: f32, chrome: [f32; 2]) -> B
     }
     requested
 }
+// A new editor can be taller than a scaled laptop desktop. Let the OS
+// account for taskbars and borders. Never fight a later manual resize.
+pub(super) fn fit_on_open(ctx: &egui::Context) {
+    if ctx.cumulative_pass_nr() != 0 {
+        return;
+    }
+    let oversized = ctx.input(|i| {
+        let v = i.viewport();
+        if v.minimized == Some(true) || v.maximized == Some(true) || v.fullscreen == Some(true) {
+            return false;
+        }
+        let Some(screen) = v.monitor_size else {
+            return false;
+        };
+        let Some(rect) = v.outer_rect.or(v.inner_rect) else {
+            return false;
+        };
+        screen.min_elem() > 0. && (rect.width() > screen.x || rect.height() > screen.y)
+    });
+    if oversized {
+        ctx.send_viewport_cmd(Cmd::Maximized(true));
+    }
+}
+
 fn move_to(ctx: &egui::Context, id: ViewportId, [x, y]: [f32; 2]) {
     let scale = ctx.input(|i| {
         i.raw
@@ -584,7 +625,8 @@ impl Browser {
                                         // Keep live editors, even when restoring a single-screen layout.
                                         self.studio.mirror |= layout.windows[2].is_some();
                                         self.extra.browse_detached |= layout.windows[3].is_some();
-                                        self.studio.pending_layout = Some((layout.clone(), 6));
+                                        self.studio.pending_layout =
+                                            Some(Recall::new(layout.clone()));
                                         ctx.request_repaint();
                                         ui.close_menu();
                                     }
@@ -709,6 +751,47 @@ impl Browser {
                 assert!(visible(window.origin, &display_list(ctx)));
                 println!("RECOVERY,visible");
             }
+            8 => ctx.send_viewport_cmd_to(id, Cmd::Fullscreen(true)),
+            11 => ctx.send_viewport_cmd_to(id, Cmd::Minimized(true)),
+            9 | 12
+                if (step == 9 && fullscreen == Some(true))
+                    || (step == 12
+                        && ctx.input(|i| i.raw.viewports.get(&id).and_then(|v| v.minimized))
+                            == Some(true)) =>
+            {
+                let mut layout = self.capture_layout(ctx);
+                layout.windows = [None; 4];
+                layout.windows[1] = Some(Bounds {
+                    origin: fallback(1, &display_list(ctx)).unwrap_or([56., 56.]),
+                    size: if step == 9 {
+                        [800., 440.]
+                    } else {
+                        [880., 550.]
+                    },
+                    maximized: false,
+                });
+                self.studio.pending_layout = Some(Recall::new(layout));
+            }
+            10 | 13 if self.studio.pending_layout.is_none() && self.studio.fits[1].is_none() => {
+                let Some(window) = bounds(ctx, id) else {
+                    return;
+                };
+                let expected = if step == 10 {
+                    [800., 440.]
+                } else {
+                    [880., 550.]
+                };
+                if !window
+                    .size
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() <= 2.)
+                {
+                    return;
+                }
+                assert!(visible(window.origin, &display_list(ctx)));
+                println!("RECOVERY,layout,{}", step);
+            }
             _ => return,
         }
         ctx.data_mut(|d| d.insert_temp(phase, step + 1));
@@ -721,7 +804,7 @@ impl Browser {
         if self.studio.fits.iter().any(Option::is_some) {
             self.finish_moves(ctx);
         }
-        let Some((mut layout, remaining)) = self.studio.pending_layout.take() else {
+        let Some(mut recall) = self.studio.pending_layout.take() else {
             #[cfg(any(windows, target_os = "linux"))]
             self.recover_windows(ctx);
             return;
@@ -729,11 +812,13 @@ impl Browser {
         let displays = display_list(ctx);
         #[cfg(target_os = "linux")]
         if x11::waiting(ctx) {
-            self.studio.pending_layout = Some((layout, remaining));
+            self.studio.pending_layout = Some(recall);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
-        if remaining == 6 {
+        let layout = &mut recall.layout;
+        if recall.until.is_none() {
+            recall.until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
             if layout.windows[1].is_some() {
                 self.studio.follow = layout.follow;
                 self.studio.linked_zoom = layout.linked;
@@ -747,7 +832,17 @@ impl Browser {
             let Some(saved) = layout.windows[index] else {
                 continue;
             };
-            let Some(window) = bounds(ctx, id) else {
+            let Some(window) = bounds(ctx, id).filter(|b| b.size.iter().all(|n| *n > 0.)) else {
+                // A named layout is an explicit request. Only restore companions
+                // represented in it. Wait for normal bounds before fitting.
+                if index != 0
+                    && !recall.requested[index]
+                    && request_restore(ctx, id, saved.origin, None).is_some()
+                {
+                    recall.requested[index] = true;
+                    self.studio.fits[index] = None;
+                    self.studio.restoring[index] = None;
+                }
                 continue;
             };
             let [w, h] = saved.size;
@@ -779,9 +874,22 @@ impl Browser {
             }
             layout.windows[index] = None;
         }
-        if remaining > 0 && layout.windows.iter().any(Option::is_some) {
-            self.studio.pending_layout = Some((layout, remaining - 1));
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        if layout.windows.iter().any(Option::is_some) {
+            if recall
+                .until
+                .is_some_and(|end| std::time::Instant::now() < end)
+            {
+                self.studio.pending_layout = Some(recall);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            } else {
+                let missing = layout
+                    .windows
+                    .iter()
+                    .zip(NAMES)
+                    .filter_map(|(b, n)| b.map(|_| n))
+                    .collect::<Vec<_>>();
+                self.desk.message = format!("Could not restore {}", missing.join(", "));
+            }
         }
     }
 }
@@ -910,4 +1018,40 @@ fn recover_only_stranded_fullscreen_windows_unless_explicitly_requested() {
     assert_eq!(run(true, false, None), (restored, true, false));
     assert_eq!(run(true, true, None), (restored, true, true));
     assert_eq!(run(false, true, None), (restored, false, true));
+}
+
+#[test]
+fn scaled_laptop_fits_the_minimum_and_maximizes_only_at_launch() {
+    let saved = Bounds {
+        size: [1440., 870.],
+        ..Default::default()
+    };
+    for scale in [1., 1.25, 1.5] {
+        let fit = fit(saved, [0, 0, 1366, 708], scale, [16., 40.]);
+        assert!(fit.size.into_iter().zip(MIN_WORKSPACE).all(|(a, b)| a >= b));
+    }
+    for (size, expected) in [
+        ([1440., 870.], true),
+        ([1152., 780.], true),
+        (MIN_WORKSPACE, false),
+    ] {
+        let ctx = egui::Context::default();
+        for first in [true, false] {
+            let mut input = egui::RawInput::default();
+            let v = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+            v.monitor_size = Some(egui::vec2(1366., 768.) / 1.5);
+            v.outer_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::from(size) + egui::vec2(16., 40.),
+            ));
+            let out = ctx.run(input, fit_on_open);
+            assert_eq!(
+                out.viewport_output[&ViewportId::ROOT]
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, Cmd::Maximized(true))),
+                expected && first
+            );
+        }
+    }
 }

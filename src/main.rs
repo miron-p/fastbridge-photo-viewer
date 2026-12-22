@@ -994,7 +994,7 @@ impl Browser {
                         if test == "recover-detail"
                             && self.review_frames == 2
                             && ctx.data(|d| d.get_temp::<u8>(egui::Id::new("recover-develop")))
-                                != Some(8)
+                                != Some(14)
                         {
                             self.restore_smoke(ctx);
                         } else if self.studio.copy_window_smoke(
@@ -1376,6 +1376,27 @@ impl Browser {
                 self.develop = true;
                 self.select(self.selected);
             }
+            // A compact viewport can show fewer than five tiles. The smoke
+            // harness needs all five fixtures even when the grid correctly
+            // defers off-screen work. Use its existing single decoder.
+            if self.shown >= 7
+                && self.nav.tiles.len() < n.min(5)
+                && !self.nav.tiles.busy()
+                && std::env::var("GRAINSTRIDE_SMALL_TEST").as_deref() == Ok("compact")
+                && let Some(path) = self
+                    .paths
+                    .iter()
+                    .take(5)
+                    .find(|path| self.nav.tiles.get(path).is_none())
+            {
+                println!(
+                    "COMPACT,loading deferred tile after {}",
+                    self.nav.tiles.len()
+                );
+                self.nav
+                    .tiles
+                    .request(ctx, path.clone(), self.store.disk.clone());
+            }
             if self.shown >= 7 && self.nav.tiles.len() >= n.min(5) && !self.nav.tiles.busy() {
                 if let Ok(mode) = std::env::var("GRAINSTRIDE_DIALOG_TEST") {
                     let paths = self.paths.iter().take(5).cloned().collect::<Vec<_>>();
@@ -1607,12 +1628,17 @@ fn main() -> eframe::Result {
                 if (smoke || std::env::var_os("GRAINSTRIDE_DATA_HOME").is_some())
                     && std::env::var_os("GRAINSTRIDE_SMALL_TEST").is_some()
                 {
-                    [960., 600.]
+                    if smoke && std::env::var("GRAINSTRIDE_SMALL_TEST").as_deref() == Ok("compact")
+                    {
+                        studio::MIN_WORKSPACE
+                    } else {
+                        [960., 600.]
+                    }
                 } else {
                     [1440., 870.]
                 },
             )
-            .with_min_inner_size([960., 600.]),
+            .with_min_inner_size(studio::MIN_WORKSPACE),
         ..Default::default()
     };
     if cfg!(windows) && std::env::var_os("GRAINSTRIDE_VSYNC").is_none() {

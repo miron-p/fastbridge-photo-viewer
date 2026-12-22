@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 mod handoff;
 mod hover;
 mod layout;
+// Leave room for window borders and the taskbar on 1366x768 at 150%.
+pub(crate) const MIN_WORKSPACE: [f32; 2] = [760., 420.];
 mod mirror;
 mod module_trip;
 mod strip_check;
@@ -74,7 +76,7 @@ pub(crate) struct Session {
     mirror_cache: Option<Box<Mirror>>,
     fits: [Option<layout::PendingFit>; 4],
     restoring: [Option<layout::Restore>; 4],
-    pending_layout: Option<(layout::Layout, u8)>,
+    pending_layout: Option<layout::Recall>,
     detach_requested: bool,
 }
 #[derive(Default)]
@@ -408,7 +410,10 @@ impl Browser {
                 std::env::var("GRAINSTRIDE_RAW_TEST").as_deref(),
                 Ok("copy-workflow" | "copy-deliver" | "copy-proof")
             );
-        if (self.smoke && !copy_test)
+        // Keep the full menu and module rows in laptop-size UI checks.
+        if (self.smoke
+            && !copy_test
+            && std::env::var("GRAINSTRIDE_SMALL_TEST").as_deref() != Ok("compact"))
             || self.fullscreen
             || editor.is_some_and(|e| e.single_paste.is_some())
         {
@@ -736,6 +741,7 @@ impl Browser {
     }
 
     pub(super) fn studio_windows(&mut self, ctx: &egui::Context) {
+        layout::fit_on_open(ctx);
         self.apply_layout(ctx);
         self.open_requested_copy(ctx);
         self.detached_browse(ctx);
@@ -792,6 +798,7 @@ impl Browser {
                     .with_inner_size([850., 640.])
                     .with_min_inner_size([540., 325.]),
                 |ctx, _| {
+                    layout::fit_on_open(ctx);
                     if ctx.input(|i| {
                         i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)
                     }) {
@@ -895,8 +902,9 @@ impl Browser {
             egui::ViewportBuilder::default()
                 .with_title(title)
                 .with_inner_size([1152., 780.])
-                .with_min_inner_size([860., 530.]),
+                .with_min_inner_size(MIN_WORKSPACE),
             |ctx, _| {
+                layout::fit_on_open(ctx);
                 *detached_focus = ctx.input(|i| i.focused);
                 let (_restore, changed) = self.studio.profile.enter(ctx);
                 let editor = self.editor.as_mut().unwrap();

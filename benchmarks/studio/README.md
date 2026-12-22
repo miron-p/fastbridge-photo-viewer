@@ -233,6 +233,23 @@ To reproduce, copy the public Nikon sample into a photos folder inside a fresh i
 
 Additional egui tests simulate display scaling at 100%, 125%, 150% and 200%, a pointer drag on the second canvas, Fit, an aspect ratio change and focus reversal after clamping. Physical display transitions, monitor hot-plug and independent hardware colour profiles remain separate release checks.
 
+### Compact laptop and saved-layout recovery
+
+On Windows x64, `python tools/linked_detail.py <binary> --recover` verified
+the two requested inner sizes with a detached editor returning from full
+screen and minimization. A simulated 1366 by 768 laptop with a 708-pixel
+work area and 16 by 40 points of window borders fits the 760 by 420 minimum
+at 100%, 125% and 150%. Physical monitor changes still need testing.
+
+For a native compact smoke run use `GRAINSTRIDE_SMALL_TEST=compact` with
+`--smoke` and a temporary profile. The compact mode keeps the actual module
+and menu rows. With five public RAWs the grid requested four tiles, so
+the smoke harness explicitly requested the remaining tile before checking
+the import window. `GRAINSTRIDE_RAW_TEST=full-brush` showed the photo,
+brush controls and Done and Cancel at 760 by 420. The histogram was absent
+at that height with the filmstrip open. Check access to scopes in short
+windows separately.
+
 ## Develop to Workflow and Deliver
 
 In an isolated profile, run the small-window test above with GRAINSTRIDE_RAW_TEST set to copy-workflow or copy-deliver. Use a fresh profile for each. Both routes save the Light version of a Nikon D40X NEF with +0.8 exposure and a horizontal crop. The first leaves the working edit empty and opens Flowchart with one named input. The second explicitly saves a pending -0.75 working edit and opens the Light version in Deliver. Check the original file hash before and after each run.
@@ -359,7 +376,7 @@ Run `python tools/linked_detail.py target/release/fastbridge.exe` on Windows wit
 
 The Windows x64 run on a 3900 × 2613 image returned 566 × 528 and 758 × 676 regions. Both centred on (1560, 1568).
 
-On a desktop with a window manager, add `--recover` to exercise **Bring windows here** twice while both edits are pending. The app enters full screen in the detached editor, restores it, minimizes it, and restores it again. It checks the reported window state, scheduled resize and visible origin before continuing the linked detail and save checks. The test invokes the same action as the menu directly. The Ubuntu package jobs keep the unmanaged Xvfb check and run `bash linux/window-recovery.sh /usr/bin/fastbridge` separately. That script starts Openbox on a private 1366 x 768 X11 display, waits for the window manager to claim it, then exercises both recovery paths with the installed application.
+On a desktop with a window manager, add `--recover` to exercise **Bring windows here** twice while both edits are pending. The app enters full screen in the detached editor, restores it, minimizes it, and restores it again. It checks the reported window state, scheduled resize and visible origin before continuing the linked detail and save checks. The test invokes the same action as the menu directly. The test then recalls a saved layout while the detached editor is full screen and again while minimized. It waits for the actual client area to reach 800 by 440 and 880 by 550 points respectively. Both edits stay open for the linked zoom, save and master-file checks. The Ubuntu package jobs keep the unmanaged Xvfb check and run `bash linux/window-recovery.sh /usr/bin/fastbridge` separately. That script starts Openbox on a private 1366 x 768 X11 display, waits for the window manager to claim it, then exercises both recovery paths with the installed application.
 
 On Windows x64 four consecutive standalone runs completed both recoveries and returned the same two regions. One earlier attempt during a concurrent test build reached the 60-second timeout before requesting full screen. Two GPU preview timings were about 60 seconds. The cause remains unresolved. The unplug and taskbar cases at 150% use simulated viewport inputs. Physical disconnection still needs a multi-display test.
 
