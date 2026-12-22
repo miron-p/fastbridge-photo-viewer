@@ -20,7 +20,8 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [x] Check opt-in filter and zoom recall with a preconfigured local view, a native restart and a changed folder. Exercise private criteria exclusion from shared views. Repeat on actual touch and mixed-DPI displays before release.
 - [x] Give docked and detached Browse 2 independent named layouts, defaults and pair expansion. Share a bounded thumbnail cache with distinct entries for paired covers and individual RAWs.
 - [ ] Finish version-aware shared document state and linked edit review. Exercise display recovery on actual Windows and Linux X11 monitors, including unplugging. Leave Wayland placement to the compositor.
-- [ ] Improve mask tree access and overlay reuse, then measure gesture latency, selection quality, colour accuracy, export consistency and inactive resource use.
+- [x] Reuse mask overlay textures across tone edits and update only affected coverage thumbnails. Check 64 adjustment changes, subtraction, projection, adjusted colour sampling and release of inactive overlays.
+- [ ] Improve mask tree access, then measure gesture latency, selection quality, colour accuracy, export consistency and inactive resource use. Texture upload counts alone do not measure input latency.
 - [ ] Run the complete release evidence matrix below. Keep browsing performance first, track the 400 MB soft target and avoid adding any AI or background image analysis.
 
 ## Navigation and named views

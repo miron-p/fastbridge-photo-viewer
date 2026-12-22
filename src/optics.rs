@@ -10,6 +10,10 @@ pub struct Lens {
 
 impl Lens {
     pub fn new(r: Recipe, w: f32, h: f32) -> Self {
+        Self::borrowed(&r, w, h)
+    }
+
+    pub(crate) fn borrowed(r: &Recipe, w: f32, h: f32) -> Self {
         let x = r.horizontal * 0.002;
         let y = r.vertical * 0.002;
         // Inverse mapping: positive correction samples inward at the edges

@@ -1,6 +1,8 @@
 //! Display-referred adjustments. Brush and gradient positions are stored
 //! in the uncropped sensor frame, shared by fit, native and export paths.
 mod brush;
+mod matte;
+use matte::{same_coverage, same_geometry};
 mod depth;
 mod groups;
 mod groups_ui;
@@ -281,6 +283,9 @@ struct Projection {
 }
 impl Projection {
     fn new(r: Recipe, source: [u32; 2]) -> Self {
+        Self::borrowed(&r, source)
+    }
+    fn borrowed(r: &Recipe, source: [u32; 2]) -> Self {
         let size = vec2(source[0].max(1) as f32, source[1].max(1) as f32);
         let oriented = if r.turns % 2 == 1 {
             vec2(size.y, size.x)
@@ -299,7 +304,7 @@ impl Projection {
             cos,
             crop: vec2(l, t),
             extent: vec2(1. - l - a, 1. - t - b),
-            lens: Lens::new(r, size.x, size.y),
+            lens: Lens::borrowed(r, size.x, size.y),
         }
     }
     fn map(&self, p: Vec2) -> Vec2 {
@@ -811,6 +816,10 @@ fn grade_weights(y: f32, balance: i8, blend: i8) -> [f32; 3] {
 #[derive(PartialEq)]
 struct MatteKey {
     recipe: Recipe,
+    view: MatteView,
+}
+#[derive(PartialEq)]
+struct MatteView {
     image: Rect,
     area: Rect,
     source: usize,
@@ -2256,9 +2265,11 @@ pub fn canvas(
         s.thumbs.refresh(ui.ctx(), r, source, original);
     }
     if source.contains(&0) || !s.drawing || !image.is_positive() {
+        s.matte = None;
+        s.mask_base = None;
         return;
     }
-    let projection = Projection::new(r.clone(), source);
+    let projection = Projection::borrowed(r, source);
     if matches!(s.section, 0 | 1 | 6) {
         let click = response.clicked();
         let pressed =
@@ -2482,10 +2493,6 @@ pub fn canvas(
     }
 
     let sensor = |p: egui::Pos2| projection.map((p - image.min) / image.size());
-    let mut sample_recipe = r.clone();
-    sample_recipe.advanced.groups = None;
-    sample_recipe.advanced.masks = Default::default();
-    sample_recipe.advanced.more = Default::default();
     if let Some(i) = r.advanced.layer_refs().position(|(id, _)| id == s.mask_id) {
         s.mask = i;
     } else if s.mask_id != 0 || s.mask >= r.advanced.layer_refs().count() {
@@ -2676,7 +2683,7 @@ pub fn canvas(
                             source_color(src, sensor(start))
                         } else {
                             base_color(
-                                s.adjusted_base(src, sample_recipe.clone()),
+                                s.adjusted_base(src, matte::unmasked(r)),
                                 (start - image.min) / image.size(),
                             )
                         };
@@ -2735,6 +2742,7 @@ pub fn canvas(
                     let px = ((end - image.min) / image.size() * dims)
                         .floor()
                         .min(dims - Vec2::splat(1.));
+                    let mut sample_recipe = matte::unmasked(r);
                     let mut sample = develop::render_part(
                         src,
                         sample_recipe.clone(),
@@ -2782,15 +2790,12 @@ pub fn canvas(
         );
     }
     if s.overlay_mode() == 2 {
-        return;
-    }
-    let group = overlay_group(&r.advanced, s.mask, s.component_only);
-    if group.is_empty() {
+        s.matte = None;
+        s.mask_base = None;
         return;
     }
     let blue = s.overlay == 1;
-    let key = MatteKey {
-        recipe: r.clone(),
+    let view = MatteView {
         image,
         area,
         source: original.map_or(0, |v| v.as_ptr() as usize),
@@ -2805,8 +2810,29 @@ pub fn canvas(
     };
     let uv = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
     if let Some((old, texture)) = &s.matte
-        && **old == key
+        && old.view == view
+        && old.recipe == *r
     {
+        painter.image(texture.id(), area, uv, C::WHITE);
+        return;
+    }
+    let group = overlay_group(&r.advanced, s.mask, s.component_only);
+    if group.is_empty() {
+        s.matte = None;
+        s.mask_base = None;
+        return;
+    }
+    let needs_base = original.is_some() && group
+        .iter()
+        .any(|m| !m.locked && (!m.spatial() || m.edge.iter().any(|&v| v != 0)));
+    if !needs_base {
+        s.mask_base = None;
+    }
+    if let Some((old, texture)) = &mut s.matte
+        && old.view == view
+        && matte::reusable(&old.recipe, r, &view, &group, needs_base)
+    {
+        old.recipe.clone_from(r);
         painter.image(texture.id(), area, uv, C::WHITE);
         return;
     }
@@ -2823,11 +2849,8 @@ pub fn canvas(
     let mut bins = [0u32; 32];
     let (histogram, clip) = (s.mask_hist, s.mask_clip);
     let raw = original.filter(|_| s.mask_hist || group.iter().any(|m| m.needs_source()));
-    let base = if group
-        .iter()
-        .any(|m| !m.locked && (!m.spatial() || m.edge.iter().any(|&v| v != 0)))
-    {
-        original.map(|src| s.adjusted_base(src, sample_recipe))
+    let base = if needs_base {
+        original.map(|src| s.adjusted_base(src, matte::unmasked(r)))
     } else {
         None
     };
@@ -2846,16 +2869,9 @@ pub fn canvas(
             let c = base
                 .map(|src| base_color(src, (pos - image.min) / image.size()))
                 .unwrap_or([0.; 3]);
-            let w = overlay_colors(
-                &group,
-                &fields,
-                p,
-                projection.aspect(),
-                c,
-                raw.map(|v| source_color(v, p)).unwrap_or(c),
-            );
+            let rgb = raw.map(|v| source_color(v, p)).unwrap_or(c);
+            let w = overlay_colors(&group, &fields, p, projection.aspect(), c, rgb);
             if histogram && w > 0. {
-                let rgb = raw.map(|v| source_color(v, p)).unwrap_or(c);
                 let bin = (luma(rgb) * 31.).round() as usize;
                 bins[bin.min(31)] += (w * 100.).round() as u32;
                 if clip {
@@ -2890,11 +2906,17 @@ pub fn canvas(
             };
         }
     }
-    let texture = ui
-        .ctx()
-        .load_texture("mask coverage", matte, egui::TextureOptions::LINEAR);
-    painter.image(texture.id(), area, uv, C::WHITE);
-    s.matte = Some((Box::new(key), texture));
+    let options = egui::TextureOptions::LINEAR;
+    let key = MatteKey { recipe: r.clone(), view };
+    if let Some((old, texture)) = &mut s.matte {
+        texture.set(matte, options);
+        **old = key;
+        painter.image(texture.id(), area, uv, C::WHITE);
+    } else {
+        let texture = ui.ctx().load_texture("mask coverage", matte, options);
+        painter.image(texture.id(), area, uv, C::WHITE);
+        s.matte = Some((Box::new(key), texture));
+    }
 }
 
 #[cfg(test)]
