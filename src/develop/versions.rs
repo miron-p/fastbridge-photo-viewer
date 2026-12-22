@@ -242,6 +242,7 @@ pub(crate) struct Reference {
     zoom: f32,
 }
 pub(crate) struct Branch {
+    pub(super) session: Arc<()>,
     name: String,
     master: Recipe,
     proof: colour::proof::Proof,
@@ -568,6 +569,7 @@ impl Editor {
                 }
                 let r = prior.items[&k].clone();
                 self.named.branch = Some(Branch {
+                    session: Arc::new(()),
                     name: k,
                     proof,
                     master: std::mem::replace(&mut self.recipe, r),

@@ -39,7 +39,27 @@ fn begin(from: &Editor, to: &mut Editor) {
         review.versions = [from.named.editing_name(), to.named.editing_name()]
             .map(|v| Some(v.unwrap_or("Working edit").to_owned()));
     }
+    review.watch(from);
     to.single_paste = Some(review);
+}
+
+impl Session {
+    pub(crate) fn review_smoke(&mut self, main: &mut Editor, step: &mut u32) {
+        if !main.settled_for_test() {
+            return;
+        }
+        if *step == 0 {
+            main.start_window_smoke();
+        } else {
+            let other = self.child.as_mut().expect("Second version did not open");
+            if !other.settled_for_test() {
+                return;
+            }
+            begin(other, main);
+            other.recipe.exposure = -1.;
+        }
+        *step += 1;
+    }
 }
 
 #[test]
@@ -264,6 +284,49 @@ fn compact_transfer_review_isolates_keys_and_target_history() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    click(&mut target, "Follow edits");
+    source.recipe.temperature = 36.;
+    target.single_paste.as_mut().unwrap().observe(Some(&source));
+    frame(&mut target, Modifiers::NONE, vec![]);
+    let review = target.single_paste.as_mut().unwrap();
+    assert_eq!(review.source.temperature, 36.);
+    assert!(
+        review.result_size().is_some(),
+        "Unchecked colour invalidated a crop-only result"
+    );
+    source.recipe.crop = [0.08, 0.12, 0.09, 0.06];
+    source.exporting = true;
+    target.single_paste.as_mut().unwrap().observe(Some(&source));
+    click(&mut target, "Apply settings");
+    assert!(target.single_paste.is_some() && target.recipe == applied);
+    source.exporting = false;
+    target.single_paste.as_mut().unwrap().observe(Some(&source));
+    assert!(
+        target
+            .single_paste
+            .as_mut()
+            .unwrap()
+            .result_size()
+            .is_none()
+    );
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        frame(&mut target, Modifiers::NONE, vec![]);
+        if target
+            .single_paste
+            .as_mut()
+            .unwrap()
+            .result_size()
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "Updated placement never rendered"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     click(&mut target, "Current");
     click(&mut target, "Apply settings");
     assert!(target.single_paste.is_some() && target.recipe == applied);
@@ -271,8 +334,70 @@ fn compact_transfer_review_isolates_keys_and_target_history() {
     click(&mut target, "Apply settings");
     assert!(target.single_paste.is_none());
     assert_eq!(target.recipe.crop, source.recipe.crop);
+    assert_eq!(target.recipe.temperature, draft.temperature);
     key(&mut target, Key::Z, command);
     assert!(target.recipe == applied);
     key(&mut target, Key::Z, command);
     assert!(target.recipe == draft);
+
+    // A changed source stays frozen until explicitly refreshed. Revisiting
+    // the same name in another editor session must not reconnect the review.
+    begin(&source, &mut target);
+    click(&mut target, "Light");
+    source.recipe.exposure = 0.85;
+    target.single_paste.as_mut().unwrap().observe(Some(&source));
+    assert_eq!(target.single_paste.as_ref().unwrap().source.exposure, -1.);
+    click(&mut target, "Refresh source");
+    target.single_paste.as_mut().unwrap().observe(Some(&source));
+    assert_eq!(target.single_paste.as_ref().unwrap().source.exposure, 0.85);
+    assert!(target.single_paste.as_ref().unwrap().plan.active());
+    click(&mut target, "Follow edits");
+    let other = sample_editor(&ctx, "samples/Canon EOS 350D.CR2");
+    target.single_paste.as_mut().unwrap().observe(Some(&other));
+    source.recipe.exposure = 1.5;
+    target.single_paste.as_mut().unwrap().observe(Some(&source));
+    assert_eq!(target.single_paste.as_ref().unwrap().source.exposure, 0.85);
+    click(&mut target, "Apply settings");
+    assert_eq!(target.recipe.exposure, 0.85);
+    key(&mut target, Key::Z, command);
+    assert!(target.recipe == draft);
+
+    source.start_test_copy("Daylight", original.clone());
+    source.texture = other.texture.clone();
+    begin(&source, &mut target);
+    click(&mut target, "Follow edits");
+    source.finish_branch(false);
+    source.start_test_copy("Daylight", draft.clone());
+    source.texture = other.texture.clone();
+    target.single_paste.as_mut().unwrap().observe(Some(&source));
+    assert!(target.single_paste.as_ref().unwrap().source == original);
+    target.single_paste.as_mut().unwrap().observe(None);
+    key(&mut target, Key::Escape, Modifiers::NONE);
+    assert!(target.recipe == draft && target.single_paste.is_none());
+
+    begin(&other, &mut target);
+    click(&mut target, "Follow edits");
+    drop(other);
+    let review = target.single_paste.as_mut().unwrap();
+    let frozen = review.source.clone();
+    review.observe(None);
+    review.observe(Some(&source));
+    assert!(review.source == frozen);
+    let output = frame(&mut target, Modifiers::NONE, vec![]);
+    assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Source closed or switched"))));
+    key(&mut target, Key::Escape, Modifiers::NONE);
+    assert!(target.recipe == draft);
+
+    // Replacing a file after opening the editor cannot redirect an Apply.
+    source.recipe.exposure = 1.25;
+    begin(&source, &mut target);
+    let id = target.photo_id;
+    target.photo_id = source.photo_id;
+    click(&mut target, "Light");
+    click(&mut target, "Apply settings");
+    assert!(target.single_paste.is_some() && target.recipe == draft);
+    let output = frame(&mut target, Modifiers::NONE, vec![]);
+    assert!(output.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Destination changed"))));
+    target.photo_id = id;
+    key(&mut target, Key::Escape, Modifiers::NONE);
 }

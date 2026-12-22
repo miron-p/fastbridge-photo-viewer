@@ -615,6 +615,7 @@ impl eframe::App for Browser {
         if guide {
             guidance::begin(ctx);
         }
+        self.observe_main_review();
         self.root_frame(ctx, frame);
         if guide {
             guidance::show(ctx);
@@ -838,6 +839,12 @@ impl Browser {
             } else if self.smoke && std::env::var_os("GRAINSTRIDE_RAW_TEST").is_some() {
                 if editor.texture.is_some() {
                     let test = std::env::var("GRAINSTRIDE_RAW_TEST").unwrap_or_default();
+                    if test == "linked-review" && self.review_frames < 2 {
+                        assert!(self.nav.last_selection.elapsed().as_secs() < 60, "{}", editor.status);
+                        self.studio.review_smoke(editor, &mut self.review_frames);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        return;
+                    }
                     if test == "two-versions" {
                         assert!(self.nav.last_selection.elapsed().as_secs() < 60, "{}", editor.status);
                         if self.studio.copy_window_smoke(editor, &mut self.review_frames) {

@@ -1001,7 +1001,13 @@ impl develop::Editor {
     }
     pub fn ui(&mut self, ctx: &egui::Context) -> bool {
         if let Some(review) = &mut self.single_paste {
-            let action = review.show(ctx, &self.file, &self.recipe, self.texture.as_ref());
+            let action = review.show(
+                ctx,
+                &self.file,
+                self.photo_id,
+                &self.recipe,
+                self.texture.as_ref(),
+            );
             if !matches!(action, develop::batch::Decision::Pending) {
                 self.single_paste = None;
                 if let develop::batch::Decision::Apply(next) = action {

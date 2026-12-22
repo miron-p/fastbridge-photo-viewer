@@ -549,6 +549,12 @@ impl Browser {
             tiles.request(ctx, path.clone(), self.store.disk.clone());
         }
     }
+    pub(super) fn observe_main_review(&mut self) {
+        if let Some(review) = self.editor.as_mut().and_then(|e| e.single_paste.as_mut()) {
+            review.observe(self.studio.child.as_deref());
+        }
+    }
+
     pub(super) fn studio_windows(&mut self, ctx: &egui::Context) {
         self.apply_layout(ctx);
         self.open_requested_copy(ctx);
@@ -702,7 +708,8 @@ impl Browser {
                 if editor.guard_window_close(ctx) {
                     return;
                 }
-                if editor.single_paste.is_some() {
+                if let Some(review) = editor.single_paste.as_mut() {
+                    review.observe(root.as_ref());
                     closed = editor.tick(ctx);
                     return;
                 }

@@ -7,6 +7,16 @@ pub(crate) enum Decision {
     Apply(Box<Recipe>),
 }
 
+pub(super) fn check_target(path: &Path, id: crate::metadata::PhotoId) -> Result<()> {
+    if file_id(path).ok() != Some(id) {
+        return Err(
+            "Destination changed or is offline. Restore the original file or cancel and reopen."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 impl Transfer {
     #[cfg(test)]
     pub(crate) fn result_size(&mut self) -> Option<[usize; 2]> {
@@ -17,6 +27,7 @@ impl Transfer {
         &mut self,
         ctx: &egui::Context,
         path: &Path,
+        id: crate::metadata::PhotoId,
         target: &Recipe,
         texture: Option<&egui::TextureHandle>,
     ) -> Decision {
@@ -26,7 +37,11 @@ impl Transfer {
         egui::CentralPanel::default()
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading("Paste editing settings");
+                    ui.heading(if self.peer.is_some() {
+                        "Sync editing settings"
+                    } else {
+                        "Paste editing settings"
+                    });
                     ui.separator();
                     let w = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
                     for (i, (label, file)) in [("From", self.origin.as_deref()), ("To", Some(path))]
@@ -52,6 +67,7 @@ impl Transfer {
                         });
                     }
                 });
+                let can_apply = self.source_bar(ui);
                 ui.separator();
                 let body = ui.available_rect_before_wrap();
                 let split = body.left() + (body.width() * 0.43).clamp(265., 355.);
@@ -67,7 +83,7 @@ impl Transfer {
                 });
                 let right = egui::Rect::from_min_max(egui::pos2(split + 12., body.top()), body.max);
                 let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(right));
-                self.panel(&mut panel, path, target, texture)
+                self.panel(&mut panel, path, id, target, texture, can_apply)
             })
             .inner
     }
@@ -76,8 +92,10 @@ impl Transfer {
         &mut self,
         ui: &mut egui::Ui,
         path: &Path,
+        id: crate::metadata::PhotoId,
         target: &Recipe,
         texture: Option<&egui::TextureHandle>,
+        can_apply: bool,
     ) -> Decision {
         let candidate = self.plan.candidate(&self.source, target);
         let next = candidate
@@ -86,6 +104,21 @@ impl Transfer {
             .and_then(Option::as_ref)
             .filter(|r| *r != target);
         let spatial = self.plan.fields.spatial();
+        if let Some(at) = self.refresh_preview {
+            if let Some(recipe) = next {
+                let wait = at.saturating_duration_since(std::time::Instant::now());
+                if wait.is_zero() {
+                    self.plan
+                        .preview(ui.ctx(), path, &self.source, target, recipe, Some(id));
+                    self.showing_target = false;
+                    self.refresh_preview = None;
+                } else {
+                    ui.ctx().request_repaint_after(wait);
+                }
+            } else {
+                self.refresh_preview = None;
+            }
+        }
         if self.plan.one.is_none() {
             self.showing_target = true;
         }
@@ -98,11 +131,17 @@ impl Transfer {
                 .clicked()
                 && let Some(recipe) = next
             {
+                self.refresh_preview = None;
                 self.plan
-                    .preview(ui.ctx(), path, &self.source, target, recipe);
+                    .preview(ui.ctx(), path, &self.source, target, recipe, Some(id));
                 self.showing_target = false;
             }
-            ui.selectable_value(&mut self.showing_target, true, "Current");
+            if ui
+                .selectable_value(&mut self.showing_target, true, "Current")
+                .clicked()
+            {
+                self.refresh_preview = None;
+            }
             ui.add_enabled_ui(self.plan.one.is_some(), |ui| {
                 ui.selectable_value(&mut self.showing_target, false, "Result");
             });
@@ -138,18 +177,32 @@ impl Transfer {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    next.is_some() && (!spatial || seen),
+                    can_apply
+                        && self.refresh_preview.is_none()
+                        && next.is_some()
+                        && (!spatial || seen),
                     egui::Button::new("Apply settings"),
                 )
                 .clicked()
                 && let Ok(Some(recipe)) = candidate.as_ref()
             {
-                decision = Decision::Apply(Box::new(recipe.clone()));
+                match check_target(path, id) {
+                    Ok(()) => decision = Decision::Apply(Box::new(recipe.clone())),
+                    Err(error) => {
+                        self.plan.one = None;
+                        self.plan.error = error;
+                        self.showing_target = true;
+                    }
+                }
             }
             if ui.button("Cancel").clicked() {
                 decision = Decision::Cancel;
             }
         });
+        if !self.plan.error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &self.plan.error);
+            return decision;
+        }
         match candidate {
             Err(why) => {
                 ui.colored_label(ui.visuals().error_fg_color, why);

@@ -1,5 +1,6 @@
 //! Staged, explicitly selected transfers. No thumbnail worker until Preview.
 use super::*;
+mod peer;
 mod transfer;
 use rusqlite::{Connection, params};
 use std::collections::BTreeSet;
@@ -121,16 +122,31 @@ impl Preview {
         self.image.as_mut().map(|img| img.get().size())
     }
     pub(crate) fn new(path: PathBuf, r: Recipe, ctx: egui::Context) -> Self {
+        Self::checked(path, r, ctx, None)
+    }
+    fn checked(
+        path: PathBuf,
+        r: Recipe,
+        ctx: egui::Context,
+        id: Option<crate::metadata::PhotoId>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancel = speed::Cancel::default();
         let token = cancel.clone();
         std::thread::spawn(move || {
-            let img = edited_pixels(&path, r, 640, &token).map(|p| {
-                egui::ColorImage::from_rgba_unmultiplied(
-                    [p.width() as usize, p.height() as usize],
-                    p.as_raw(),
-                )
-            });
+            let verify = || match id {
+                Some(expected) => transfer::check_target(&path, expected),
+                None => Ok(()),
+            };
+            let img = verify()
+                .and_then(|_| edited_pixels(&path, r, 640, &token))
+                .and_then(|p| verify().map(|_| p))
+                .map(|p| {
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [p.width() as usize, p.height() as usize],
+                        p.as_raw(),
+                    )
+                });
             let _ = tx.send(img);
             ctx.request_repaint();
         });
@@ -202,6 +218,8 @@ pub(crate) struct Transfer {
     pub(crate) versions: [Option<String>; 2],
     pub(crate) plan: Plan,
     showing_target: bool,
+    peer: Option<peer::Peer>,
+    refresh_preview: Option<std::time::Instant>,
 }
 impl Transfer {
     pub(crate) fn new(source: &Recipe, origin: Option<PathBuf>) -> Box<Self> {
@@ -211,6 +229,8 @@ impl Transfer {
             versions: Default::default(),
             plan: Plan::default(),
             showing_target: false,
+            peer: None,
+            refresh_preview: None,
         })
     }
 }
@@ -380,11 +400,13 @@ impl Plan {
         source: &Recipe,
         target: &Recipe,
         next: &Recipe,
+        id: Option<crate::metadata::PhotoId>,
     ) {
+        self.error.clear();
         self.one = Some((
             source.clone(),
             target.clone(),
-            Preview::new(path.to_owned(), next.clone(), ctx.clone()),
+            Preview::checked(path.to_owned(), next.clone(), ctx.clone(), id),
         ));
     }
     pub(crate) fn single(
@@ -404,7 +426,7 @@ impl Plan {
             }
         };
         if ui.button("Preview result").clicked() {
-            self.preview(ui.ctx(), path, source, target, &next);
+            self.preview(ui.ctx(), path, source, target, &next, None);
         }
         let seen = self.one.as_mut().is_some_and(|(_, _, p)| p.show(ui));
         if self.fields.spatial() {
