@@ -1255,14 +1255,14 @@ impl develop::Editor {
             self.copied = Some(self.recipe.clone());
             self.status = "Editing settings copied".into();
         }
-        if std::mem::take(&mut self.state.quick.paste) {
-            if self.copied.is_some() {
-                self.single_paste = Some(Box::default());
+        if std::mem::take(&mut self.state.quick.paste) && self.single_paste.is_none() {
+            if let Some(src) = &self.copied {
+                self.single_paste = Some(develop::batch::Transfer::new(src, None));
             } else {
                 self.status = "Copy settings from a photo or version first.".into();
             }
         }
-        if let (Some(plan), Some(src)) = (&mut self.single_paste, &self.copied) {
+        if let Some(transfer) = &mut self.single_paste {
             let mut open = true;
             let mut next = None;
             egui::Window::new("Paste editing settings")
@@ -1270,7 +1270,14 @@ impl develop::Editor {
                 .default_width(345.)
                 .vscroll(true)
                 .show(ctx, |ui| {
-                    next = plan.single(ui, src, &self.recipe, &self.file);
+                    if let Some(path) = &transfer.origin {
+                        ui.add(egui::Label::new(format!("From   {}", name(path))).truncate())
+                            .on_hover_text(path.display().to_string());
+                        ui.add(egui::Label::new(format!("To       {}", name(&self.file))).truncate())
+                            .on_hover_text(self.file.display().to_string());
+                        ui.small("Snapshot from the other window. Only checked groups will change.");
+                    }
+                    next = transfer.plan.single(ui, &transfer.source, &self.recipe, &self.file);
                 });
             if let Some(r) = next {
                 self.recipe = r;

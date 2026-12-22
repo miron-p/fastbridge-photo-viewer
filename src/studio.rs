@@ -3,6 +3,7 @@ use super::*;
 use std::collections::BTreeSet;
 mod layout;
 mod mirror;
+mod transfer;
 mod views;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -640,7 +641,7 @@ impl Browser {
                 egui::TopBottomPanel::top("develop-link").show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.strong("Develop");
-                        if let Some(other) = root.as_ref() {
+                        if let Some(other) = root.as_mut() {
                             if ui
                                 .toggle_value(&mut self.studio.linked_zoom, "Link zoom and pan")
                                 .changed()
@@ -648,27 +649,7 @@ impl Browser {
                             {
                                 editor.state.link_view(&other.state);
                             }
-                            ui.add_enabled_ui(
-                                editor.texture.is_some()
-                                    && editor.single_paste.is_none()
-                                    && !editor.exporting
-                                    && editor.state.framing.is_none()
-                                    && !editor.output.visible()
-                                    && other.texture.is_some(),
-                                |ui| {
-                                    if ui
-                                        .button("Sync from main…")
-                                        .on_hover_text(format!(
-                                            "Review settings from {}",
-                                            name(&other.file)
-                                        ))
-                                        .clicked()
-                                    {
-                                        editor.copied = Some(other.recipe.clone());
-                                        editor.single_paste = Some(Box::default());
-                                    }
-                                },
-                            );
+                            transfer::buttons(ui, other, editor);
                         } else if ui
                             .toggle_value(&mut self.studio.follow, "Follow Browse")
                             .on_hover_text("Turn off to pin this photo while browsing")

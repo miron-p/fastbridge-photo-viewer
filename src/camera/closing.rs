@@ -20,6 +20,21 @@ impl Prompt {
     }
 }
 impl develop::Editor {
+    pub(crate) fn can_transfer_settings(&self) -> bool {
+        self.texture.is_some()
+            && self.state.close_prompt == Prompt::Closed
+            && self.single_paste.is_none()
+            && !self.exporting
+            && !self.finishing
+            && !self.saved
+            && !self.roll.close
+            && !self.roll.done
+            && self.state.framing.is_none()
+            && !self.output.visible()
+            && !self.output.busy()
+            && !self.sync.active()
+            && self.named.branch.is_none()
+    }
     pub(crate) fn quit_after_close(&self) -> bool {
         self.state.close_prompt == Prompt::QuitAfterExit
     }

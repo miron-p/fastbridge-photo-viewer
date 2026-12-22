@@ -188,6 +188,21 @@ pub(crate) struct Plan {
     review: Option<Box<Review>>,
     error: String,
 }
+/// Keep the source immutable even if the other window changes or closes.
+pub(crate) struct Transfer {
+    pub(crate) source: Recipe,
+    pub(crate) origin: Option<PathBuf>,
+    pub(crate) plan: Plan,
+}
+impl Transfer {
+    pub(crate) fn new(source: &Recipe, origin: Option<PathBuf>) -> Box<Self> {
+        Box::new(Self {
+            source: source.clone(),
+            origin,
+            plan: Plan::default(),
+        })
+    }
+}
 fn raw(db: &Connection, k: &[u8]) -> Result<Option<String>> {
     db.query_row("SELECT v FROM recipes WHERE path=?", [k], |r| r.get(0))
         .optional()

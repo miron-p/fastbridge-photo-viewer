@@ -1301,7 +1301,7 @@ pub struct Editor {
     pub(crate) sync: batch::Plan,
     pub(crate) sync_from: Option<Box<Recipe>>,
     pub(crate) copied: Option<Recipe>,
-    pub(crate) single_paste: Option<Box<batch::Plan>>,
+    pub(crate) single_paste: Option<Box<batch::Transfer>>,
     pub dimensions: [u32; 2],
     pub region: Option<[u32; 4]>,
     pub detail: Option<([u32; 4], egui::TextureHandle)>,
