@@ -99,7 +99,7 @@ The [native build workflow](https://github.com/miron-p/fastbridge-photo-viewer/a
 
 On Windows, **Preferences → Performance** shows the graphics adapter and backend in use. FastBridge tries DirectX 12 first. To try Vulkan, enable **Prefer Vulkan after restart**, apply the setting and restart FastBridge. If the preferred backend cannot initialize before the app opens, FastBridge tries the available adapters again. Driver performance varies by device. See the [Browse and Develop measurements](benchmarks/studio/README.md#graphics-backends-on-windows).
 
-On touchscreens, pinch the thumbnail grid to resize images. Swipe left or right at Fit in Review, pinch to zoom, drag while enlarged and double-tap to switch between Fit and 100%. The editor and comparison views accept two-finger gestures. Enable **Preferences → Appearance → Larger controls for touchscreens** for bigger controls. Physical pen, touch and GPU behavior still needs checking on individual laptops.
+On touchscreens, pinch the thumbnail grid to resize images. In the Review carousel or Survey, swipe sideways on a card to navigate and spread two fingers to open a loupe. In the single-photo preview, swipe left or right at Fit, pinch to zoom, drag while enlarged and double-tap to switch between Fit and 100%. The editor and comparison views accept two-finger gestures. Enable **Preferences → Appearance → Larger controls for touchscreens** for bigger controls. Physical pen, touch and GPU behavior still needs checking on individual laptops.
 
 ## Browsing measurements for 1.9
 

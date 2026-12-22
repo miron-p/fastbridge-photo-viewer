@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(test)]
+#[path = "carousel_gestures.rs"]
+mod gestures_test;
 #[path = "lenses.rs"]
 mod lenses;
 use std::collections::HashMap;
@@ -162,6 +165,7 @@ pub(super) struct Survey {
     images: HashMap<usize, Result<(colour::Preview, PathBuf), String>>,
     job: Option<Job>,
     motion: Option<(f64, i32)>,
+    pinch: Option<lenses::PinchTrack>,
 }
 impl Drop for Survey {
     fn drop(&mut self) {
@@ -377,6 +381,7 @@ impl Browser {
             images: Default::default(),
             job: None,
             motion: None,
+            pinch: None,
         }));
         ctx.request_repaint();
     }
@@ -586,7 +591,13 @@ fn review_frame(
                 }
             });
             if !s.lenses.active(current) {
-                ui.weak(if s.carousel {
+                ui.weak(if ui.input(|i| i.has_touch_screen()) {
+                    if s.carousel {
+                        "Swipe to turn  ·  Spread for detail"
+                    } else {
+                        "Swipe for pages  ·  Spread for detail"
+                    }
+                } else if s.carousel {
                     "Drag to turn  ·  ↓ to hide  ·  Click for detail"
                 } else {
                     "Click for detail  ·  G for carousel"
@@ -603,6 +614,23 @@ fn review_frame(
         let area = ui.available_rect_before_wrap().shrink(4.);
         if area.width() < 32. || area.height() < 32. {
             return;
+        }
+        let touch = crate::touch::gesture(ui, area, "shortlist");
+        let cancelled = ui.input(|input| {
+            !input.focused
+                || input.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Touch {
+                            phase: egui::TouchPhase::Cancel,
+                            ..
+                        }
+                    )
+                })
+        });
+        let blocked = touch.multi || cancelled;
+        if touch.pinch.is_none() || cancelled {
+            s.pinch = None;
         }
         let slots = s.list.slots(s.carousel, area.width() > 840.);
         let visible: Vec<_> = slots.iter().map(|&(j, _)| s.list.included[j]).collect();
@@ -654,6 +682,11 @@ fn review_frame(
             let mut photo = r.shrink(4.);
             photo.max.y -= 24.;
             let mut image = None;
+            let unavailable = s.images.get(&i).is_some_and(Result::is_err);
+            let retry = unavailable
+                && (front || !s.carousel)
+                && photo.width() >= 68.
+                && photo.height() >= 56.;
             if let Some(Ok((preview, _))) = s.images.get_mut(&i) {
                 let t = preview.get();
                 let dim = t.size_vec2();
@@ -670,9 +703,9 @@ fn review_frame(
                 image = Some(rect);
             } else {
                 p.text(
-                    photo.center(),
+                    photo.center() - vec2(0., if retry { 16. } else { 0. }),
                     egui::Align2::CENTER_CENTER,
-                    if s.images.contains_key(&i) {
+                    if unavailable {
                         "Unavailable"
                     } else {
                         "Loading…"
@@ -686,7 +719,22 @@ fn review_frame(
                 ui.id().with(("review-card", i)),
                 egui::Sense::click_and_drag(),
             );
-            if hit.clicked() {
+            let retry_clicked = if retry {
+                let button = Rect::from_center_size(photo.center() + vec2(0., 11.), vec2(66., 28.));
+                ui.put(button, egui::Button::new("Retry"))
+                    .on_hover_text("Reload this photo after reconnecting a drive  ·  R")
+                    .clicked()
+            } else {
+                false
+            };
+            if unavailable && ((!blocked && retry_clicked) || (front && key(Key::R))) {
+                // Leave the shortlist, pinned reference and other previews intact.
+                // The normal single worker will load this card on the next pass.
+                s.images.remove(&i);
+                target = Some(j);
+                ctx.request_repaint();
+            }
+            if !blocked && hit.clicked() {
                 target = Some(j);
                 if (front || !s.carousel)
                     && let Some(rect) = image
@@ -704,7 +752,11 @@ fn review_frame(
             if hit.drag_started() {
                 ui.data_mut(|d| d.remove::<Vec2>(hit.id));
             }
-            if hit.drag_stopped()
+            if !blocked && hit.drag_stopped() && !s.carousel && touch.swipe != 0 {
+                target = s.list.grid().turn(touch.swipe as isize);
+            }
+            if !blocked
+                && hit.drag_stopped()
                 && s.carousel
                 && let Some(delta) = ctx
                     .input(|i| {
@@ -718,7 +770,7 @@ fn review_frame(
                 if delta.y > 64. && delta.y > delta.x.abs() {
                     target = Some(j);
                     hide = true
-                } else if delta.x.abs() > 42. {
+                } else if delta.x.abs() > 42. && delta.x.abs() > delta.y.abs() {
                     step = if delta.x > 0. { -1 } else { 1 }
                 }
             }
@@ -735,7 +787,15 @@ fn review_frame(
             if let Some(rect) = image
                 && let Some(Ok((_, source))) = s.images.get(&i)
             {
-                s.lenses.draw(ui, i, source, rect, store)
+                if !cancelled
+                    && (front || !s.carousel)
+                    && let Some(pinch) = touch.pinch
+                    && s.lenses.pinch(&mut s.pinch, i, rect, pinch)
+                {
+                    target = Some(j);
+                    ctx.request_repaint();
+                }
+                s.lenses.draw(ui, i, source, rect, store, blocked)
             }
             if front || s.list.pin == Some(i) {
                 p.rect_stroke(
@@ -761,7 +821,7 @@ fn review_frame(
                     egui::FontId::proportional(17.),
                     C::LIGHT_GRAY,
                 );
-                if remove.clicked() {
+                if !blocked && remove.clicked() {
                     target = Some(j);
                     hide = true;
                 }

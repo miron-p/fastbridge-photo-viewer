@@ -92,6 +92,12 @@ struct Lens {
     patch: Option<Patch>,
     error: Option<String>,
 }
+// A pinch stays with the first photo it touched, even when fingers move
+// across a neighbouring card. Accumulate small per-frame changes in log space.
+pub(super) struct PinchTrack {
+    index: usize,
+    amount: f32,
+}
 #[derive(Default)]
 pub(super) struct Lenses {
     lenses: Vec<Lens>,
@@ -171,6 +177,42 @@ impl Lenses {
             }
         }
     }
+    pub(super) fn pinch(
+        &mut self,
+        track: &mut Option<PinchTrack>,
+        index: usize,
+        rect: Rect,
+        pinch: crate::touch::Pinch,
+    ) -> bool {
+        if track.is_none() && rect.contains(pinch.center) {
+            *track = Some(PinchTrack { index, amount: 0. });
+        }
+        let Some(t) = track.as_mut().filter(|t| t.index == index) else {
+            return false;
+        };
+        t.amount += pinch.factor.log2();
+        if self.active(index) {
+            if t.amount >= 0.5 {
+                self.zoom = (self.zoom + 1).min(2);
+                t.amount = 0.;
+            } else if t.amount <= -0.5 {
+                self.zoom = self.zoom.saturating_sub(1);
+                t.amount = 0.;
+            }
+            if pinch.delta != Vec2::ZERO {
+                self.pan(index, pinch.delta / rect.size(), false);
+            }
+            true
+        } else if t.amount >= 0.25 {
+            self.place(index, (pinch.center - rect.min) / rect.size(), false);
+            t.amount = 0.;
+            true
+        } else {
+            t.amount = t.amount.max(0.);
+            false
+        }
+    }
+
     pub(super) fn controls(&mut self, ui: &mut Ui) {
         if self.lenses.is_empty() {
             return;
@@ -231,6 +273,7 @@ impl Lenses {
         path: &Path,
         image_rect: Rect,
         store: &speed::Store,
+        blocked: bool,
     ) {
         let Some(slot) = self.lenses.iter().position(|l| l.index == index) else {
             return;
@@ -262,12 +305,12 @@ impl Lenses {
                 egui::Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::Grab);
-        if hit.clicked() {
+        if !blocked && hit.clicked() {
             self.toggle(index, Vec2::ZERO);
             ui.ctx().request_repaint();
             return;
         }
-        if hit.hovered() {
+        if !blocked && hit.hovered() {
             let wheel = ui.input(|i| i.raw_scroll_delta.y);
             if wheel != 0. {
                 self.zoom = if wheel > 0. {
@@ -279,7 +322,7 @@ impl Lenses {
             }
         }
         let scale = (1u8 << self.zoom) as f32 / ppp;
-        if hit.dragged() {
+        if !blocked && hit.dragged() {
             self.pan(
                 index,
                 hit.drag_delta() / image_rect.size(),
@@ -355,6 +398,39 @@ impl Lenses {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pinch_accumulates_and_tracks_only_the_original_card() {
+        let mut lenses = Lenses::default();
+        let mut track = None;
+        let photo = Rect::from_min_size(egui::Pos2::ZERO, vec2(200., 100.));
+        let other = photo.translate(vec2(200., 0.));
+        let movement = |center, factor, delta| crate::touch::Pinch {
+            center,
+            factor,
+            delta,
+        };
+        let spread = movement(photo.center(), 1.1, Vec2::ZERO);
+        assert!(!lenses.pinch(&mut track, 3, photo, spread));
+        assert!(lenses.pinch(&mut track, 3, photo, spread));
+        assert_eq!(lenses.zoom, 0);
+        let across = movement(other.center(), 1.5, vec2(10., 0.));
+        assert!(!lenses.pinch(&mut track, 4, other, across));
+        assert!(lenses.pinch(&mut track, 3, photo, across));
+        assert_eq!(lenses.zoom, 1);
+        assert_eq!(lenses.lenses[0].uv, vec2(0.55, 0.5));
+        assert!(!lenses.active(4));
+        for _ in 0..4 {
+            lenses.pinch(&mut track, 3, photo, across);
+        }
+        assert_eq!(lenses.zoom, 2);
+        let shrink = movement(photo.center(), 0.5, Vec2::ZERO);
+        for _ in 0..4 {
+            lenses.pinch(&mut track, 3, photo, shrink);
+        }
+        assert_eq!(lenses.zoom, 0);
+        assert!(lenses.active(3));
+    }
+
     #[test]
     fn bounded_loupes_move_independently_or_together() {
         let mut lenses = Lenses::default();
