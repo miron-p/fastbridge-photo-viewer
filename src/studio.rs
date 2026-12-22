@@ -1019,6 +1019,7 @@ impl Browser {
             return;
         }
         let mut child = Box::new(self.editor.take().unwrap());
+        self.nav.collect_saved_settings(&mut child);
         self.editor = root;
         if !closed {
             self.studio.child = Some(child);
@@ -1035,7 +1036,6 @@ impl Browser {
             let changed = child.changed_paths();
             let prime = child.browser_preview(self.store.edge);
             self.update_saved(&changed);
-            self.remember_developed(&child.file);
             self.nav.tiles.invalidate(&changed);
             self.ahead.cancel();
             if self

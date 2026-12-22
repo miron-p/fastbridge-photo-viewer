@@ -252,6 +252,7 @@ pub(crate) struct Branch {
 #[derive(Default)]
 pub(crate) struct Named {
     pub(crate) separate: bool,
+    pub(crate) saved_for_quick: Option<Box<(String, Recipe)>>,
     pub(crate) window_request: Option<String>,
     peer: Option<String>,
     refresh_after_branch: bool,
@@ -535,6 +536,7 @@ impl Editor {
                 self.status = e;
                 return;
             }
+            self.named.saved_for_quick = Some(Box::new((label.clone(), self.recipe.clone())));
             self.named.book = Some(next);
         }
         self.named.recovery = None;

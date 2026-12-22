@@ -616,6 +616,7 @@ fn restore(db: &Connection) -> Result<usize> {
     Ok(count)
 }
 pub(crate) struct Paste {
+    pub(crate) previous_label: Option<String>,
     source: Recipe,
     files: Vec<PathBuf>,
     plan: Plan,
@@ -633,6 +634,19 @@ impl Paste {
         let mut paste = Self::new(Recipe::default(), files);
         paste.plan.fields.delta = delta;
         paste
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_previous_plan(&self, targets: &[PathBuf], ev: f32) {
+        assert_eq!(self.files, targets);
+        assert!(self.plan.review.is_none());
+        assert!(!self.plan.fields.spatial());
+        let target = Recipe {
+            turns: 2,
+            ..Default::default()
+        };
+        let merged = self.plan.fields.merge(&self.source, &target);
+        assert_eq!((merged.exposure, merged.turns), (ev, 2));
     }
 
     fn quick(&mut self, db: &mut Connection) -> Result<Vec<PathBuf>> {
@@ -655,6 +669,7 @@ impl Paste {
             source,
             files,
             plan: Default::default(),
+            previous_label: None,
             undo: false,
         }
     }
@@ -711,6 +726,9 @@ impl Browser {
                 } else {
                     "Paste Develop Settings"
                 });
+                if let Some(label) = &p.previous_label {
+                    ui.label(format!("Previous · {label}"));
+                }
                 if !p.undo {
                     ui.small(format!(
                         "{} targets · Choose settings, then review below",
@@ -808,12 +826,13 @@ mod tests {
             };
             persist(&db, p, stamp(p).unwrap(), recipe).unwrap();
         }
-        let mut paste = Paste::relative(files.clone(), [0.3, 0., 5.]);
+        let mut paste = Paste::relative(files.clone(), [0.3, -5., 5.]);
         assert_eq!(paste.quick(&mut db).unwrap(), files);
         for i in 0..2 {
             let recipe = read(&db, i);
             assert!((recipe.exposure - [-0.4, 0.7][i]).abs() < 0.0001);
             assert_eq!(recipe.temperature, [-10., 100.][i]);
+            assert_eq!(recipe.shadows, -5.);
             assert_eq!(recipe.turns, 1);
         }
         let mut partial = Paste::relative(

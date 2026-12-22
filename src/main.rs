@@ -837,6 +837,7 @@ impl Browser {
             if save_test && editor.detail.is_some() {
                 editor.save().unwrap();
             }
+            self.nav.collect_saved_settings(editor);
             if done || editor.saved && !editor.finishing {
                 let saved = editor.saved;
                 let quit = editor.quit_after_close();
@@ -849,7 +850,6 @@ impl Browser {
                 self.editor = None;
                 if saved {
                     self.update_saved(&changed);
-                    self.remember_developed(&target);
                     self.nav.tiles.invalidate(&changed);
                     self.ahead.cancel();
                     self.desk.compare = Default::default();
@@ -924,11 +924,15 @@ impl Browser {
                     }
                     if matches!(test.as_str(), "two-versions" | "linked-detail" | "recover-detail") {
                         assert!(self.nav.last_selection.elapsed().as_secs() < 60, "{}", editor.status);
+                        if self.review_frames == 3 {
+                            self.nav.check_previous(&editor.file, "Dark", -1.);
+                        }
                         if test == "recover-detail" && self.review_frames == 2
                             && ctx.data(|d| d.get_temp::<u8>(egui::Id::new("recover-develop"))) != Some(8)
                         {
                             self.restore_smoke(ctx);
                         } else if self.studio.copy_window_smoke(ctx, editor, &mut self.review_frames, test != "two-versions") {
+                            self.nav.check_previous(&editor.file, "Light", 0.75);
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         ctx.request_repaint_after(std::time::Duration::from_millis(16));

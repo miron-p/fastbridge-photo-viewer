@@ -193,6 +193,7 @@ fn independent_copy_windows_share_decode_and_save_in_both_orders() {
         assert_eq!(child.recipe.exposure, -0.25);
         main.recipe.exposure = 1.25;
         child.recipe.exposure = -1.5;
+        let mut nav = crate::browser_ui::Navigation::new(ctx.clone());
         let save_main = |e: &mut Editor| {
             e.roll.done = true;
             assert!(!tick(&ctx, e));
@@ -206,11 +207,19 @@ fn independent_copy_windows_share_decode_and_save_in_both_orders() {
         };
         if child_first {
             save_child(&mut child);
+            nav.collect_saved_settings(&mut child);
+            nav.check_previous(&path, "Cool", -1.5);
             main.named.set_peer(None);
             save_main(&mut main);
+            nav.collect_saved_settings(&mut main);
+            nav.check_previous(&path, "Warm", 1.25);
         } else {
             save_main(&mut main);
+            nav.collect_saved_settings(&mut main);
+            nav.check_previous(&path, "Warm", 1.25);
             save_child(&mut child);
+            nav.collect_saved_settings(&mut child);
+            nav.check_previous(&path, "Cool", -1.5);
             main.named.set_peer(None);
         }
         let stored =
@@ -228,6 +237,7 @@ fn independent_copy_windows_share_decode_and_save_in_both_orders() {
             .unwrap();
         main.finish_branch(true);
         assert!(main.named.recovery.is_some());
+        assert!(main.named.saved_for_quick.is_none());
         assert_eq!(main.named.editing_name(), Some("Warm"));
         main.named.save_as = Some("Cool".into());
         main.finish_branch(true);
@@ -241,6 +251,17 @@ fn independent_copy_windows_share_decode_and_save_in_both_orders() {
         assert_eq!(final_book.items["Cool"].exposure, -1.5);
         assert_eq!(final_book.items["Recovered"].exposure, 0.75);
         assert_ne!(final_book.ids["Warm"], final_book.ids["Recovered"]);
+        nav.collect_saved_settings(&mut main);
+        nav.check_previous(&path, "Recovered", 0.75);
+        main.named_action(Action::Edit("Warm".into())).unwrap();
+        main.recipe.exposure = -2.;
+        main.finish_branch(false);
+        nav.collect_saved_settings(&mut main);
+        nav.check_previous(&path, "Recovered", 0.75);
+        main.initial = main.recipe.clone();
+        main.saved = true;
+        nav.collect_saved_settings(&mut main);
+        nav.check_previous(&path, "Recovered", 0.75);
         assert!(main.recipe == master);
         assert!(saved_recipe(&path).unwrap() == Recipe::default());
         assert!(std::fs::read(&path).unwrap() == sample);
