@@ -2,6 +2,7 @@
 //! preference survives closing the dialog or starting another transfer.
 mod camera;
 mod drive;
+pub(crate) use drive::directory_id;
 #[cfg(test)]
 mod handoff;
 mod sheet;

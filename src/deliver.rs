@@ -50,6 +50,7 @@ pub(crate) struct Workspace {
     reply_review: Option<Box<web::ReplyReview>>,
     reply_paste: Option<std::time::Instant>,
     web_destination: Option<PathBuf>,
+    workflow_folder_id: Option<(u64, u64)>,
     web_mode: bool,
     destination: Option<PathBuf>,
     copies: Option<(u64, Vec<(String, u64, String)>)>,

@@ -42,6 +42,7 @@ impl Gallery {
             &Default::default(),
             &AtomicUsize::default(),
             self.view,
+            None,
         )
         .unwrap();
         let actual: Vec<_> = staged.rows.iter().map(|r| r.2).collect();
@@ -178,9 +179,33 @@ fn web_worker_waits_for_explicit_publish_and_disposes_abandoned_review() {
     let g = Gallery::new(3);
     let ctx = egui::Context::default();
     let mut w = Workspace::default();
-    w.activate(g.view);
-    w.project = g.project.clone();
-    w.web_destination = Some(g.dir.clone());
+    let folder_id = crate::ingest::directory_id(&g.dir).unwrap();
+    w.accept_site(
+        crate::deliver::SiteDraft {
+            proof: true,
+            folder: g.dir.clone(),
+            folder_id,
+            rows: g
+                .project
+                .items
+                .iter()
+                .map(|i| (i.path.clone(), None))
+                .collect(),
+        },
+        &ctx,
+    )
+    .unwrap();
+    let detached = g.lab.0.join("detached");
+    let replace = || {
+        fs::rename(&g.dir, &detached).unwrap();
+        fs::create_dir(&g.dir).unwrap();
+    };
+    let restore = || {
+        assert!(g.snapshot().is_empty());
+        assert_eq!(fs::read_dir(&detached).unwrap().count(), 0);
+        fs::remove_dir(&g.dir).unwrap();
+        fs::rename(&detached, &g.dir).unwrap();
+    };
     let wait = |w: &mut Workspace, review: bool| {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
         loop {
@@ -193,6 +218,13 @@ fn web_worker_waits_for_explicit_publish_and_disposes_abandoned_review() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     };
+    // A replacement drive at the same path must not inherit Workflow approval.
+    replace();
+    w.start_web(g.dir.clone(), ctx.clone()).unwrap();
+    wait(&mut w, false);
+    assert!(w.note.contains("folder changed"), "{}", w.note);
+    assert!(w.dirty && w.project.items.len() == 2);
+    restore();
     w.start_web(g.dir.clone(), ctx.clone()).unwrap();
     wait(&mut w, true);
     w.leave_view();
@@ -214,33 +246,45 @@ fn web_worker_waits_for_explicit_publish_and_disposes_abandoned_review() {
             },
         )
     };
-    for _ in 0..4 {
-        frame(&mut w, vec![]);
-    }
-    let pos = frame(&mut w, vec![])
-        .shapes
-        .iter()
-        .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == "Publish local proof" => {
-                Some(t.pos + t.galley.size() * 0.5)
-            }
-            _ => None,
-        })
-        .unwrap();
-    assert!(g.snapshot().is_empty() && w.project.web.sites.is_empty());
-    frame(&mut w, vec![egui::Event::PointerMoved(pos)]);
-    for pressed in [true, false] {
-        frame(
-            &mut w,
-            vec![egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            }],
-        );
-    }
-    wait(&mut w, false);
+    let publish = |w: &mut Workspace| {
+        for _ in 0..4 {
+            frame(w, vec![]);
+        }
+        let pos = frame(w, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Publish local proof" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(g.snapshot().is_empty() && w.project.web.sites.is_empty());
+        frame(w, vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                w,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+        wait(w, false);
+    };
+    // Disconnect after rendering, before approving the staged proof.
+    replace();
+    publish(&mut w);
+    assert!(w.note.contains("folder changed"), "{}", w.note);
+    assert!(w.dirty && w.project.items.len() == 2 && w.project.web.sites.is_empty());
+    assert_eq!(w.workflow_folder_id, Some(folder_id));
+    restore();
+    w.start_web(g.dir.clone(), ctx.clone()).unwrap();
+    wait(&mut w, true);
+    publish(&mut w);
     assert!(g.dir.join("index.html").is_file(), "{}", w.note);
     assert!(w.dirty && w.project.web.sites.len() == 1);
 }

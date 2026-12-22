@@ -8,7 +8,7 @@ pub(super) struct Root {
 }
 
 #[cfg(unix)]
-fn directory_id(path: &Path) -> io::Result<(u64, u64)> {
+pub(crate) fn directory_id(path: &Path) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let m = path.symlink_metadata()?;
     if !m.is_dir() {
@@ -18,7 +18,7 @@ fn directory_id(path: &Path) -> io::Result<(u64, u64)> {
 }
 
 #[cfg(windows)]
-fn directory_id(path: &Path) -> io::Result<(u64, u64)> {
+pub(crate) fn directory_id(path: &Path) -> io::Result<(u64, u64)> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::*;
     let handle = File::options()

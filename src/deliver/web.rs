@@ -158,13 +158,22 @@ fn jpeg(image: &image::DynamicImage, q: u8) -> Result<Vec<u8>> {
 }
 // Keep new derivatives outside the site until every photo has rendered.
 // One private sequential spool bounds memory regardless of gallery size.
-#[derive(Default)]
 struct PendingAssets {
+    folder_id: (u64, u64),
     spool: Option<fs::File>,
     entries: Vec<(PathBuf, usize, u64)>,
     installed: Vec<(PathBuf, u64)>,
 }
 impl PendingAssets {
+    fn new(folder_id: (u64, u64)) -> Self {
+        Self {
+            folder_id,
+            spool: None,
+            entries: Vec::new(),
+            installed: Vec::new(),
+        }
+    }
+
     fn open_spool() -> Result<fs::File> {
         let tick = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -226,6 +235,7 @@ impl PendingAssets {
             if hash(&bytes) != digest {
                 return Err("Staged proof asset did not verify".into());
             }
+            verify_folder(path.parent().ok_or("Missing site folder")?, self.folder_id)?;
             stage(&path, &bytes, None)?;
             self.installed.push((path.clone(), digest));
             if fingerprint(&path)? != digest {
@@ -239,7 +249,11 @@ impl Drop for PendingAssets {
     fn drop(&mut self) {
         // Only roll back files created by this transaction and still unchanged.
         for (path, digest) in &self.installed {
-            if fingerprint(path) == Ok(*digest) {
+            if path
+                .parent()
+                .is_some_and(|p| verify_folder(p, self.folder_id).is_ok())
+                && fingerprint(path) == Ok(*digest)
+            {
                 let _ = fs::remove_file(path);
             }
         }
@@ -307,12 +321,23 @@ struct Staged {
     reused: usize,
 }
 
+fn verify_folder(dir: &Path, expected: (u64, u64)) -> Result<()> {
+    if crate::ingest::directory_id(dir).ok() != Some(expected) {
+        return Err(
+            "Web folder changed or disconnected. Reconnect it or choose a folder and review again."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn prepare(
     p: &Project,
     dir: &Path,
     token: &speed::Cancel,
     progress: &AtomicUsize,
     view: views::View,
+    expected: Option<(u64, u64)>,
 ) -> Result<Staged> {
     if p.items.is_empty() || p.items.len() > 5000 {
         return Err("Choose 1–5000 photos".into());
@@ -324,6 +349,13 @@ fn prepare(
     if !dir.is_dir() || crate::library::is_link(dir) {
         return Err("Choose a local folder without links".into());
     }
+    let folder_id = match expected {
+        Some(id) => {
+            verify_folder(dir, id)?;
+            id
+        }
+        None => crate::ingest::directory_id(dir).map_err(err)?,
+    };
     let canonical = dir.canonicalize().map_err(err)?;
     let old = p.web.sites.iter().find(|s| s.dir == dir);
     if old.is_none() && p.web.contains_folder(dir) {
@@ -352,7 +384,7 @@ fn prepare(
     let mut thumbs = Vec::new();
     let mut photos = BTreeMap::new();
     let mut reused = 0;
-    let mut pending = PendingAssets::default();
+    let mut pending = PendingAssets::new(folder_id);
     for item in &p.items {
         if speed::cancelled(token) {
             return Err("Cancelled · Existing proof unchanged".into());
@@ -413,6 +445,7 @@ fn prepare(
 
 impl Staged {
     fn check_destination(&self) -> Result<()> {
+        verify_folder(&self.dir, self.pending.folder_id)?;
         if crate::library::is_link(&self.dir)
             || self.dir.canonicalize().map_err(err)? != self.canonical
         {
@@ -489,6 +522,7 @@ impl Staged {
         if speed::cancelled(token) {
             return Err("Cancelled · Existing proof unchanged".into());
         }
+        verify_folder(&self.dir, self.pending.folder_id)?;
         let index = self.dir.join("index.html");
         let digest = hash(self.html.as_bytes());
         if self.index_changed {
@@ -517,7 +551,7 @@ fn build(
     progress: &AtomicUsize,
     view: views::View,
 ) -> Result<Report> {
-    prepare(p, dir, token, progress, view)?.install(p, token, &AtomicUsize::default())
+    prepare(p, dir, token, progress, view, None)?.install(p, token, &AtomicUsize::default())
 }
 enum Finished {
     Review(Box<Staged>),
@@ -648,11 +682,12 @@ impl Workspace {
             progress: progress.clone(),
             rx,
         });
+        let expected = self.workflow_folder_id;
         self.note.clear();
         std::thread::spawn(move || {
             speed::background_io();
             let _ = tx.send(
-                prepare(&p, &dir, &token, &progress, view)
+                prepare(&p, &dir, &token, &progress, view, expected)
                     .map(Box::new)
                     .map(Finished::Review),
             );
@@ -763,6 +798,7 @@ impl Workspace {
             if folder.clicked()
                 && let Some(dir) = rfd::FileDialog::new().pick_folder()
             {
+                self.workflow_folder_id = None;
                 self.web_destination = Some(dir)
             }
             let import = proof.then(|| ui.button("Import favourites…"));
@@ -863,7 +899,7 @@ mod tests {
         let b = lab.0.join("b.jpg");
         let c = lab.0.join("c.jpg");
         {
-            let mut pending = PendingAssets::default();
+            let mut pending = PendingAssets::new(crate::ingest::directory_id(&lab.0).unwrap());
             for path in [&a, &b, &c] {
                 pending
                     .add(path.clone(), b"preview", hash(b"preview"))
@@ -878,6 +914,27 @@ mod tests {
         assert!(!a.exists());
         assert_eq!(fs::read(b).unwrap(), b"external edit");
         assert_eq!(fs::read(c).unwrap(), b"other job");
+    }
+
+    #[test]
+    fn rollback_leaves_an_identical_asset_on_a_replacement_volume_alone() {
+        let lab = super::super::tests::Lab::new();
+        let dir = lab.0.join("client");
+        let original = lab.0.join("disconnected");
+        fs::create_dir(&dir).unwrap();
+        let photo = dir.join("preview.jpg");
+        let bytes = b"identical preview";
+        {
+            let mut pending = PendingAssets::new(crate::ingest::directory_id(&dir).unwrap());
+            pending.add(photo.clone(), bytes, hash(bytes)).unwrap();
+            pending.install(&Default::default()).unwrap();
+            fs::rename(&dir, &original).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(&photo, bytes).unwrap();
+        }
+        // Digest equality cannot prove that the file belongs to this job.
+        assert_eq!(fs::read(photo).unwrap(), bytes);
+        assert_eq!(fs::read(original.join("preview.jpg")).unwrap(), bytes);
     }
 
     #[test]
@@ -948,7 +1005,7 @@ mod tests {
         }
         p.items.reverse();
         let token = speed::Cancel::default();
-        let staged = prepare(&p, &dir, &token, &AtomicUsize::default(), w.view).unwrap();
+        let staged = prepare(&p, &dir, &token, &AtomicUsize::default(), w.view, None).unwrap();
         assert_eq!(
             staged
                 .rows

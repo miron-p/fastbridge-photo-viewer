@@ -6,6 +6,7 @@ use super::*;
 pub(crate) struct SiteDraft {
     pub(crate) proof: bool,
     pub(crate) folder: PathBuf,
+    pub(crate) folder_id: (u64, u64),
     pub(crate) rows: Vec<(PathBuf, Option<(String, CopyCheck)>)>,
 }
 
@@ -68,6 +69,7 @@ impl Workspace {
         let mut fresh = Self {
             project: Project::from_site_rows(draft.rows),
             web_destination: Some(draft.folder),
+            workflow_folder_id: Some(draft.folder_id),
             dirty: true,
             ..Default::default()
         };
@@ -91,9 +93,11 @@ mod tests {
 
     fn draft(dir: &Path) -> SiteDraft {
         let path = dir.join("portrait.nef");
+        fs::create_dir(dir.join("web")).unwrap();
         SiteDraft {
             proof: true,
             folder: dir.join("web"),
+            folder_id: crate::ingest::directory_id(&dir.join("web")).unwrap(),
             rows: vec![
                 (
                     path.clone(),
@@ -121,7 +125,6 @@ mod tests {
         w.file = Some((file.clone(), w.project.save(&file, None).unwrap()));
         let before = fs::read(&file).unwrap();
         let mut d = draft(&lab.0);
-        fs::create_dir(&d.folder).unwrap();
         for proof in [true, false] {
             d.proof = proof;
             w.accept_site(d.clone(), &ctx).unwrap();

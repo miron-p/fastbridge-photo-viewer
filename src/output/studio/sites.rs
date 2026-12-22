@@ -69,6 +69,7 @@ pub(super) struct Site {
     label: String,
     folder: PathBuf,
     canonical: PathBuf,
+    folder_id: (u64, u64),
     rows: Vec<Row>,
 }
 
@@ -91,6 +92,7 @@ impl Site {
             label: branch.title.clone(),
             folder: folder.into(),
             canonical,
+            folder_id: crate::ingest::directory_id(folder).map_err(err)?,
             rows: Vec::new(),
         })
     }
@@ -132,7 +134,9 @@ impl Site {
         self.rows.len()
     }
     fn verify(&self, stop: &speed::Cancel) -> Result<()> {
-        if empty_destination(&self.folder)? != self.canonical {
+        if empty_destination(&self.folder)? != self.canonical
+            || crate::ingest::directory_id(&self.folder).ok() != Some(self.folder_id)
+        {
             return Err("Site destination changed. Repeat the dry run.".into());
         }
         for row in &self.rows {
@@ -150,6 +154,7 @@ impl Site {
         SiteDraft {
             proof: self.kind == SiteKind::Proof,
             folder: self.folder.clone(),
+            folder_id: self.folder_id,
             rows: self
                 .rows
                 .iter()
@@ -416,6 +421,14 @@ mod tests {
         assert!(dialog.take_site().is_none());
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
         let site = &dialog.studio.as_ref().unwrap().plan.as_ref().unwrap().sites[0];
+        let detached = root.join("detached");
+        fs::rename(&folder, &detached).unwrap();
+        assert!(site.verify(&Default::default()).is_err());
+        fs::create_dir(&folder).unwrap();
+        assert!(site.verify(&Default::default()).is_err());
+        fs::remove_dir(&folder).unwrap();
+        fs::rename(&detached, &folder).unwrap();
+        site.verify(&Default::default()).unwrap();
         let outside = folder.join("private.txt");
         fs::write(&outside, b"external").unwrap();
         assert!(site.verify(&Default::default()).is_err());
