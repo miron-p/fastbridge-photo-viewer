@@ -5,6 +5,7 @@ mod layout;
 mod mirror;
 mod transfer;
 mod views;
+mod zoom;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -544,9 +545,9 @@ impl Browser {
                 ctx.input(|i| i.focused),
                 detached_focus,
             );
-            let editor = match route {
-                Source::Main => self.editor.as_ref(),
-                Source::Detached => self.studio.child.as_deref(),
+            let mut editor = match route {
+                Source::Main => self.editor.as_mut(),
+                Source::Detached => self.studio.child.as_deref_mut(),
                 _ => None,
             };
             let source = self.studio.routing.frame(|| {
@@ -556,6 +557,7 @@ impl Browser {
                         .map(|p| Frame::Browse(p.img.clone(), self.generation, self.ev))
                 } else {
                     editor
+                        .as_deref()
                         .and_then(develop::Editor::mirror_source)
                         .map(Frame::Develop)
                 }
@@ -568,19 +570,31 @@ impl Browser {
                         if self.studio.routing.locked() { "Locked reference" } else { route.label() },
                         crate::guidance::BUILD
                     ))
-                    .with_inner_size([850., 640.]),
+                    .with_inner_size([850., 640.])
+                    .with_min_inner_size([540., 325.]),
                 |ctx, _| {
                     if ctx.input(|i| {
                         i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)
                     }) {
-                        self.studio.close_mirror();
+                        self.studio.mirror = false;
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                         return;
                     }
                     fullscreen_key(ctx);
+                    let editing = self.studio.routing.show_controls(ctx, route, editor.as_deref_mut());
+                    if self.smoke && editing && self.review_frames == 6 {
+                        assert!(matches!(source, Some(Frame::Develop(_))));
+                        bench::sample("shared-editor", 0.);
+                    }
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE.fill(C::BLACK))
                         .show(ctx, |ui| {
+                            if editing && let Some(Frame::Develop(image)) = source.as_ref() {
+                                self.studio.preview = None;
+                                let t = self.studio.mirror_cache.get_or_insert_with(Default::default).image(ctx, image);
+                                self.studio.routing.zoom_image(ui, &t);
+                                return;
+                            }
                             self.studio.routing.shortcuts(ui);
                             ui.centered_and_justified(|ui| {
                                 if let Some(Frame::Develop(image)) = source.as_ref() {
@@ -623,7 +637,8 @@ impl Browser {
                         });
                 },
             );
-        } else {
+        }
+        if !self.studio.mirror {
             self.studio.close_mirror();
         }
     }

@@ -619,7 +619,9 @@ impl eframe::App for Browser {
         if guide {
             guidance::show(ctx);
         }
-        self.studio_windows(ctx);
+        if !self.smoke || std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() != Ok("shared-layout") {
+            self.studio_windows(ctx);
+        }
     }
 }
 impl Browser {
@@ -738,19 +740,25 @@ impl Browser {
                 run.longest_wait_ms = run.longest_wait_ms.max(t.elapsed().as_secs_f64() * 1000.);
             }
         }
-        if self.editor.is_some() {
+        let shared_layout = self.smoke
+            && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("shared-layout");
+        if self.editor.is_some() && !shared_layout {
             self.edit_film(ctx);
         }
         if let Some(editor) = &mut self.editor {
             let save_test = self.smoke
                 && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("save")
                 && std::env::var_os("GRAINSTRIDE_DATA_HOME").is_some();
-            let done = editor.tick(ctx)
-                || self
-                    .bench
-                    .as_mut()
-                    .and_then(|b| b.endurance.as_mut())
-                    .is_some_and(|test| test.editor_tick(editor, ctx));
+            let done = if shared_layout && editor.texture.is_some() {
+                self.studio.capture_shared_layout(ctx, editor);
+                false
+            } else {
+                editor.tick(ctx)
+            } || self
+                .bench
+                .as_mut()
+                .and_then(|b| b.endurance.as_mut())
+                .is_some_and(|test| test.editor_tick(editor, ctx));
             if save_test && editor.detail.is_some() {
                 editor.save().unwrap();
             }
@@ -836,6 +844,7 @@ impl Browser {
                             "mask" | "advanced" | "mixer" | "grading" | "split-toning"
                         );
                         match test.as_str() {
+                            "shared" => self.studio.open_shared_test(),
                             "transfer" => {
                                 let mut source = editor.recipe.clone();
                                 source.exposure = 0.75;

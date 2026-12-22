@@ -644,6 +644,30 @@ impl View {
         }
     }
 
+    // A second viewport borrows the document. Stage only numeric values here
+    // so repainting a magnified view never clones the brush and mask history.
+    pub(super) fn shared_sliders(&self, ui: &mut egui::Ui, recipe: &Recipe) -> Option<Recipe> {
+        let mut next = None;
+        for (label, start, end) in RANGES {
+            egui::CollapsingHeader::new(label)
+                .default_open(start < 10)
+                .show(ui, |ui| {
+                    for &index in &self.order[start..end] {
+                        let item = &SLIDERS[index];
+                        let saved = (item.read)(recipe);
+                        let mut value = saved;
+                        super::slider(
+                            ui, item.label, &mut value, item.min, item.max, item.step, true,
+                        );
+                        if value != saved {
+                            *(item.field)(next.get_or_insert_with(|| recipe.clone())) = value;
+                        }
+                    }
+                });
+        }
+        next
+    }
+
     pub(super) fn sliders(
         &self,
         ui: &mut egui::Ui,

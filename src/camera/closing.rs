@@ -21,6 +21,9 @@ impl Prompt {
 }
 impl develop::Editor {
     pub(crate) fn can_transfer_settings(&self) -> bool {
+        self.can_edit_shared() && self.named.branch.is_none()
+    }
+    pub(crate) fn can_edit_shared(&self) -> bool {
         self.texture.is_some()
             && self.state.close_prompt == Prompt::Closed
             && self.single_paste.is_none()
@@ -33,7 +36,8 @@ impl develop::Editor {
             && !self.output.visible()
             && !self.output.busy()
             && !self.sync.active()
-            && self.named.branch.is_none()
+            && !self.state.dragging
+            && self.state.touch_start.is_none()
     }
     pub(crate) fn quit_after_close(&self) -> bool {
         self.state.close_prompt == Prompt::QuitAfterExit

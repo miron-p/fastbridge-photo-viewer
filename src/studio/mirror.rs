@@ -78,9 +78,111 @@ pub(super) struct Routing {
     shown: Option<Shown>,
     choice: Choice,
     last_detached: bool,
+    tools: Option<Box<Tools>>,
+}
+
+#[derive(Default)]
+struct Tools {
+    owner: Option<egui::Id>,
+    zoom: zoom::Zoom,
+    gesture: bool,
+    wait_release: bool,
 }
 
 impl Routing {
+    fn edit_toggle(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut enabled = self.tools.is_some();
+        if ui.checkbox(&mut enabled, "Edit in live preview")
+            .on_hover_text("Use the same adjustments and Undo history in both windows. Save or discard in Develop.")
+            .changed()
+        {
+            self.tools = enabled.then(Box::default);
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            return enabled;
+        }
+        false
+    }
+
+    pub(super) fn zoom_image(&mut self, ui: &mut egui::Ui, texture: &egui::TextureHandle) {
+        self.lock_key(ui);
+        if let Some(tools) = &mut self.tools {
+            tools.zoom.image(ui, texture);
+        }
+    }
+
+    pub(super) fn show_controls(
+        &mut self,
+        ctx: &egui::Context,
+        route: Source,
+        editor: Option<&mut develop::Editor>,
+    ) -> bool {
+        if self.locked() || editor.is_none() {
+            if let Some(tools) = &mut self.tools {
+                tools.gesture = false;
+                tools.owner = None;
+            }
+            return false;
+        }
+        let Some(tools) = self.tools.as_mut() else {
+            return false;
+        };
+        let editor = editor.unwrap();
+        let version = editor.named.editing_name();
+        let owner = egui::Id::new((route.label(), &editor.file, editor.photo_id, version));
+        if tools.owner != Some(owner) {
+            tools.owner = Some(owner);
+            tools.gesture = false;
+            tools.wait_release = true;
+            tools.zoom = Default::default();
+            ctx.request_repaint();
+        }
+        let waiting = tools.wait_release;
+        tools.wait_release &= ctx.input(|i| i.pointer.any_down());
+        let mut hide = false;
+        let mut lock = false;
+        egui::TopBottomPanel::top("shared-preview-tools").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                tools.zoom.toolbar(ui);
+                ui.separator();
+                lock = ui
+                    .button("Lock")
+                    .on_hover_text("Freeze this frame and pause adjustments (L)")
+                    .clicked();
+                hide = ui.button("Hide tools").clicked();
+                let title = format!(
+                    "{} · {} · {}",
+                    route.label(),
+                    name(&editor.file),
+                    version.unwrap_or("Working edit")
+                );
+                ui.add(egui::Label::new(&title).truncate())
+                    .on_hover_text(title);
+            });
+        });
+        if hide || lock {
+            if lock {
+                self.toggle();
+            } else {
+                self.tools = None;
+            }
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            return false;
+        }
+        egui::SidePanel::right("live-adjustments")
+            .default_width(290.)
+            .width_range(268.0..=380.)
+            .show(ctx, |ui| {
+                ui.push_id(owner, |ui| {
+                    ui.strong("Shared adjustments");
+                    ui.small("Save or discard in Develop.");
+                    if !waiting {
+                        editor.shared_adjustments(ui, &mut tools.gesture);
+                    }
+                });
+            });
+        true
+    }
+
     pub(super) fn clear_reference(&mut self) {
         self.frozen = None;
         self.shown = None;
@@ -117,7 +219,7 @@ impl Routing {
             ui.close_menu();
         }
     }
-    pub(super) fn shortcuts(&mut self, ui: &mut egui::Ui) {
+    fn lock_key(&mut self, ui: &mut egui::Ui) {
         if !ui.ctx().wants_keyboard_input()
             && ui.input(|i| {
                 i.events.iter().any(|e| {
@@ -130,17 +232,26 @@ impl Routing {
             self.toggle();
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
+    }
+    pub(super) fn shortcuts(&mut self, ui: &mut egui::Ui) {
+        self.lock_key(ui);
         ui.interact(
             ui.max_rect(),
             ui.id().with("preview-lock"),
             egui::Sense::click(),
         )
-        .context_menu(|ui| self.lock_button(ui));
+        .context_menu(|ui| {
+            self.lock_button(ui);
+            self.edit_toggle(ui);
+        });
     }
 
     pub(super) fn menu(&mut self, ui: &mut egui::Ui, open: &mut bool) {
         ui.menu_button("Preview source", |ui| {
             self.lock_button(ui);
+            if self.edit_toggle(ui) {
+                *open = true;
+            }
             ui.separator();
             for choice in [Choice::Follow, Choice::Main, Choice::Detached] {
                 if ui
@@ -187,9 +298,36 @@ impl Routing {
 }
 
 impl Session {
+    // eframe 0.31 does not forward screenshot requests from immediate viewports.
+    // Render the same controls on the capture surface for the separate layout check.
+    pub(crate) fn capture_shared_layout(
+        &mut self,
+        ctx: &egui::Context,
+        editor: &mut develop::Editor,
+    ) {
+        self.routing.tools.get_or_insert_with(Default::default);
+        let source = editor.mirror_source().expect("Develop frame");
+        self.routing.show_controls(ctx, Source::Main, Some(editor));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(C::BLACK))
+            .show(ctx, |ui| {
+                let t = self
+                    .mirror_cache
+                    .get_or_insert_with(Default::default)
+                    .image(ctx, &source);
+                self.routing.zoom_image(ui, &t);
+            });
+    }
+
+    pub(crate) fn open_shared_test(&mut self) {
+        self.mirror = true;
+        self.routing.tools = Some(Box::default());
+    }
+
     pub(super) fn close_mirror(&mut self) {
         self.mirror = false;
         self.routing.clear_reference();
+        self.routing.tools = None;
         self.preview = None;
         self.mirror_cache = None;
     }
@@ -290,4 +428,139 @@ fn unavailable_or_expired_frame_cannot_lock_another_photo() {
     drop(r.frame(|| None));
     r.toggle();
     assert!(!r.locked());
+}
+
+#[test]
+#[ignore = "Use an isolated profile and the public camera samples"]
+fn shared_view_gesture_is_one_edit_and_owner_switch_is_safe() {
+    if std::env::var_os("GRAINSTRIDE_DATA_HOME").is_none() {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let mut a = super::transfer::sample_editor(&ctx, "samples/Nikon D40X.NEF");
+    let mut b = super::transfer::sample_editor(&ctx, "samples/Canon EOS 350D.CR2");
+    let mut routing = Routing {
+        tools: Some(Box::default()),
+        ..Default::default()
+    };
+    let frame = |r: &mut Routing, e: &mut develop::Editor, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(760., 460.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                r.show_controls(ctx, Source::Main, Some(e));
+                egui::CentralPanel::default().show(ctx, |_| {});
+            },
+        )
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let find = |out: egui::FullOutput, label: &str| {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"))
+    };
+    // Switching versions rebuilds the display texture from the decoded frame.
+    // Wait for that frame instead of keeping the toolbar fixture's placeholder.
+    a.texture = None;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while a.mirror_source().is_none() {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(760., 460.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                assert!(!a.tick(ctx));
+            },
+        );
+        assert!(std::time::Instant::now() < until, "{}", a.status);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    a.recipe.exposure = 0.427;
+    let old = a.recipe.clone();
+    let other = b.recipe.clone();
+    for _ in 0..5 {
+        frame(&mut routing, &mut a, vec![]);
+    }
+    assert!(a.recipe == old && a.state.undo.is_empty());
+    let label = find(frame(&mut routing, &mut a, vec![]), "Exposure");
+    let start = label + egui::vec2(128., 0.);
+    frame(&mut routing, &mut a, vec![egui::Event::PointerMoved(start)]);
+    frame(&mut routing, &mut a, vec![button(start, true)]);
+    for dx in [15., 24., 32., 40.] {
+        frame(
+            &mut routing,
+            &mut a,
+            vec![egui::Event::PointerMoved(start + egui::vec2(dx, 0.))],
+        );
+    }
+    let end = start + egui::vec2(40., 0.);
+    frame(&mut routing, &mut a, vec![button(end, false)]);
+    assert_ne!(a.recipe.exposure, old.exposure);
+    assert_eq!(a.state.undo.len(), 1);
+    let edited = a.recipe.clone();
+    // Undo in the original window and redo in the linked viewport.
+    a.state.step(&mut a.recipe, false);
+    assert!(a.recipe == old);
+    let redo = find(frame(&mut routing, &mut a, vec![]), "Redo");
+    frame(&mut routing, &mut a, vec![egui::Event::PointerMoved(redo)]);
+    frame(&mut routing, &mut a, vec![button(redo, true)]);
+    frame(&mut routing, &mut a, vec![button(redo, false)]);
+    assert!(a.recipe == edited && a.state.undo.len() == 1);
+    let owner = routing.tools.as_ref().unwrap().owner;
+    a.start_test_copy("Proof", other.clone());
+    for _ in 0..4 {
+        frame(&mut routing, &mut a, vec![]);
+    }
+    assert_ne!(routing.tools.as_ref().unwrap().owner, owner);
+    assert!(a.recipe == other && a.state.undo.is_empty());
+    let exposure = find(frame(&mut routing, &mut a, vec![]), "Exposure");
+    let point = exposure + egui::vec2(144., 0.);
+    frame(&mut routing, &mut a, vec![egui::Event::PointerMoved(point)]);
+    frame(&mut routing, &mut a, vec![button(point, true)]);
+    frame(&mut routing, &mut a, vec![button(point, false)]);
+    assert_ne!(a.recipe.exposure, other.exposure);
+    assert_eq!(a.state.undo.len(), 1);
+    a.finish_branch(false);
+    for _ in 0..4 {
+        frame(&mut routing, &mut a, vec![]);
+    }
+    assert_eq!(routing.tools.as_ref().unwrap().owner, owner);
+    assert!(a.recipe == edited && a.state.undo.len() == 1);
+    frame(&mut routing, &mut a, vec![egui::Event::PointerMoved(start)]);
+    frame(&mut routing, &mut a, vec![button(start, true)]);
+    frame(&mut routing, &mut b, vec![egui::Event::PointerMoved(end)]);
+    frame(&mut routing, &mut b, vec![button(end, false)]);
+    frame(&mut routing, &mut b, vec![]);
+    assert!(b.recipe == other && b.state.undo.is_empty());
+    routing.frozen = Some(Frame::Develop(Arc::new(egui::ColorImage::new(
+        [2, 2],
+        C::BLACK,
+    ))));
+    let out = frame(&mut routing, &mut b, vec![]);
+    assert!(
+        !out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Exposure"))
+    );
 }

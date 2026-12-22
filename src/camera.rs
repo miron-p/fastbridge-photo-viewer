@@ -12,6 +12,7 @@ pub(crate) mod eyes;
 mod histogram;
 mod panels;
 pub(crate) mod scope;
+mod shared;
 pub(crate) mod views;
 use super::*;
 use crate::auto::{Axis, Diagnostic};
@@ -44,6 +45,8 @@ pub struct State {
     pub(crate) undo: Vec<Recipe>,
     pub(crate) redo: Vec<Recipe>,
     dragging: bool,
+    pub(crate) second_drag: bool,
+    second_alt: Option<Diagnostic>,
     touch_start: Option<Box<Recipe>>,
     zoom: f32,
     pan: Vec2,
@@ -538,6 +541,30 @@ fn diagnostic(label: &str) -> Option<Diagnostic> {
         _ => return None,
     })
 }
+// egui's pointer click count is shared across widgets. A quick move from
+// another button or panel to this track must not reset its adjustment.
+fn slider_reset(ui: &Ui, hit: &egui::Response, label: &str) -> bool {
+    let primary = egui::PointerButton::Primary;
+    if !ui.is_enabled()
+        || !hit.contains_pointer()
+        || !ui.input(|i| i.pointer.button_clicked(primary))
+    {
+        return false;
+    }
+    let Some(pos) = ui.input(|i| i.pointer.interact_pos()) else {
+        return false;
+    };
+    let (time, double) = ui.input(|i| (i.time, i.pointer.button_double_clicked(primary)));
+    let last = egui::Id::new(("last-slider-click", ui.ctx().viewport_id()));
+    let widget = hit.id.with(label);
+    ui.ctx().data_mut(|data| {
+        let prior = data.get_temp::<(egui::Id, egui::Pos2, f64)>(last);
+        data.insert_temp(last, (widget, pos, time));
+        double
+            && prior
+                .is_some_and(|(id, at, t)| id == widget && at.distance(pos) < 8. && time - t < 0.5)
+    })
+}
 fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f64, compact: bool) {
     let number = |ui: &mut Ui, value: &mut f32| {
         ui.add_sized(
@@ -549,16 +576,15 @@ fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f
         );
     };
     let title = |ui: &mut Ui, value: &mut f32| {
-        if ui
+        let hit = ui
             .add_sized(
                 [85., 18.],
                 egui::Label::new(label)
                     .halign(Align::Min)
                     .sense(Sense::click()),
             )
-            .on_hover_text("Double-click the name to reset")
-            .double_clicked()
-        {
+            .on_hover_text("Double-click the name to reset");
+        if slider_reset(ui, &hit, label) {
             *value = reset_value(label);
         }
     };
@@ -577,6 +603,9 @@ fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f
             (ui.available_width() - if compact { 58. } else { 0. }).max(60.);
         let response = ui.add(
             egui::Slider::new(value, min..=max)
+                // Imported and automatic edits can be more precise than a UI step.
+                // Always-clamping sliders also round on an idle repaint.
+                .clamping(egui::SliderClamping::Edits)
                 .step_by(step)
                 .trailing_fill(false)
                 .show_value(false),
@@ -610,13 +639,7 @@ fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f
                 (1., crate::bg()),
             ));
         }
-        // egui sliders use Sense::drag, so they do not emit Response::double_clicked.
-        if response.contains_pointer()
-            && ui.input(|i| {
-                i.pointer
-                    .button_double_clicked(egui::PointerButton::Primary)
-            })
-        {
+        if slider_reset(ui, &response, label) {
             *value = reset_value(label);
         }
         let help = if let Some(mode) = diagnostic(label) {
@@ -1186,7 +1209,9 @@ impl develop::Editor {
         } else if self.before {
             Diagnostic::Normal
         } else if self.alt_preview {
-            diagnostic.unwrap_or(self.state.preview)
+            diagnostic
+                .or(self.state.second_alt.take())
+                .unwrap_or(self.state.preview)
         } else {
             self.state.preview
         };
@@ -1345,6 +1370,26 @@ mod tests {
         assert!(matches!(diagnostic("Blacks"), Some(Diagnostic::Blacks)));
         assert!(matches!(diagnostic("Masking"), Some(Diagnostic::Masking)));
     }
+    #[test]
+    fn opening_controls_preserves_precise_edits() {
+        let ctx = egui::Context::default();
+        for compact in [true, false] {
+            let mut exposure = 0.427;
+            let mut shadows = -17.63;
+            let mut radius = 1.152;
+            for _ in 0..4 {
+                let _ = ctx.run(Default::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        slider(ui, "Exposure", &mut exposure, -5., 5., 0.05, compact);
+                        slider(ui, "Shadows", &mut shadows, -100., 100., 1., compact);
+                        slider(ui, "Radius", &mut radius, 0.5, 3., 0.1, compact);
+                    });
+                });
+                assert_eq!([exposure, shadows, radius], [0.427, -17.63, 1.152]);
+            }
+        }
+    }
+
     #[test]
     fn alt_drag_and_track_double_click() {
         let ctx = egui::Context::default();

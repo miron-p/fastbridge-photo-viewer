@@ -121,7 +121,7 @@ fn both_directions_preserve_clipboards_and_freeze_source() {
 }
 
 #[cfg(test)]
-fn sample_editor(ctx: &egui::Context, file: &str) -> Editor {
+pub(super) fn sample_editor(ctx: &egui::Context, file: &str) -> Editor {
     let mut editor = Editor::new(
         file.into(),
         ctx.clone(),

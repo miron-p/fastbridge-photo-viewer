@@ -268,6 +268,10 @@ pub(crate) struct Named {
     pub(crate) target: Option<f32>,
 }
 impl Named {
+    pub(crate) fn editing_name(&self) -> Option<&str> {
+        self.branch.as_ref().map(|branch| branch.name.as_str())
+    }
+
     pub(super) fn new() -> Self {
         Self {
             label: "Original".into(),
@@ -415,6 +419,13 @@ impl Editor {
             "Discarded version changes"
         }
         .into();
+    }
+    #[cfg(test)]
+    pub(crate) fn start_test_copy(&mut self, name: &str, settings: Recipe) {
+        let mut book = Book::default();
+        book.items.insert(name.into(), settings);
+        self.named.book = Some(book);
+        self.named_action(Action::Edit(name.into())).unwrap();
     }
     fn named_action(&mut self, a: Action) -> Result<()> {
         let prior = self.named.book.as_ref().unwrap();

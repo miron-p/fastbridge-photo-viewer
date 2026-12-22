@@ -1994,8 +1994,9 @@ impl Editor {
         {
             self.eye_frame = None;
         }
+        let second_drag = std::mem::take(&mut self.state.second_drag);
         if !self.busy && !self.exporting && !self.failed && self.ready {
-            let held = ctx.input(|i| i.pointer.primary_down());
+            let held = second_drag || ctx.input(|i| i.pointer.primary_down());
             let mut q = Request {
                 eye: None,
                 baseline: self.named.baseline.clone(),
