@@ -634,6 +634,9 @@ impl Browser {
 
 impl Browser {
     pub fn desk_smoke(&mut self, ctx: &egui::Context, mode: &str) -> bool {
+        if mode == "pinned-strip" {
+            return self.pinned_strip_smoke(ctx);
+        }
         if mode == "survey" {
             if self.review_frames == 3 {
                 assert!(!self.desk.compare.reviewing());

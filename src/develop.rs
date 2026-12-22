@@ -1497,10 +1497,10 @@ impl Editor {
         prefs: &desk::CameraPrefs,
         defaults: &output::Defaults,
     ) -> Result<Self> {
-        Self::open_document(file, ctx, rs, others, prefs, defaults, None)
+        Self::open_document(file, ctx, rs, others, prefs, defaults, None, None)
     }
 
-    fn open_document(
+    pub(crate) fn open_document(
         file: PathBuf,
         ctx: egui::Context,
         rs: Option<(eframe::egui_wgpu::RenderState, adjust::Slot)>,
@@ -1508,6 +1508,7 @@ impl Editor {
         prefs: &desk::CameraPrefs,
         defaults: &output::Defaults,
         version: Option<(&Editor, &Recipe)>,
+        previous: Option<&Editor>,
     ) -> Result<Self> {
         let photo_id = file_id(&file)?;
         let s = stamp(&file)?;
@@ -1518,6 +1519,26 @@ impl Editor {
         }
         let db = desk::db()?;
         let rec = record(&db, &file, s)?;
+        // A rejected switch must not launch a RAW worker or consume the draft.
+        if let Some(e) = previous {
+            if same_photo(e.photo_id, photo_id)
+                || e.roll
+                    .drafts
+                    .iter()
+                    .any(|(path, d)| path != &file && same_photo(d.photo_id, photo_id))
+            {
+                return Err("This photo is already open under another filename.".into());
+            }
+            if e.roll
+                .drafts
+                .get(&file)
+                .is_some_and(|d| d.photo_id != photo_id || d.stamp != s || d.initial != rec.recipe)
+            {
+                return Err(
+                    "File changed since editing. Check the original before continuing.".into(),
+                );
+            }
+        }
         let defaulted = if rec.recipe == Recipe::default() && rec.history.is_empty() {
             crate::profiles::initial(&db, &file).unwrap_or_default()
         } else {

@@ -345,6 +345,9 @@ impl Organizer {
         !self.ready && self.error.is_empty()
             || self.import.is_some() && self.filter != Filter::default()
     }
+    pub(crate) fn folder_generation(&self) -> u64 {
+        self.generation
+    }
     pub(crate) fn editable(&self) -> bool {
         self.ready
     }

@@ -229,3 +229,11 @@ The next tests used the Windows default and the saved **Prefer Vulkan after rest
 | Vulkan | Grouped masks | 1541.56 | 1.93 | 851.45 | 463.74 | 278.22 |
 
 Immediate memory is the median of the final ten return samples. Idle memory is one sample seven seconds after the last cycle. Each run checked Undo, original hashes, and release of the final decoded image via a weak reference. DirectX reported zero idle sensor textures. The allocator report was unavailable on Vulkan. The default backend remained above 400 MB after heavy editing even though it met the browsing target in the folder test. Vulkan used less idle memory in this test but had higher median latency in the separate folder benchmark. These are device-specific observations.
+
+## Pinned Develop filmstrip
+
+Use an isolated profile and cache, set `GRAINSTRIDE_DESK_TEST=pinned-strip` and run the Windows release binary with `--smoke` on a folder of at least five disposable photos. Keep the first three files readable and distinct. The smoke check detaches Develop and turns off Follow Browse. It sets exposure to +0.875 EV, substitutes a different visible Browse list for the keyboard input passes and sends Page Down and Page Up through the detached filmstrip. It verifies the other photo, the saved in-memory draft, the restored exposure and the unchanged Browse selection.
+
+The Windows x64 run used 17 mixed entries and stepped from Nikon D40X NEF to Olympus E-P3 ORF and back. The process peaked at 658.78 MB across Browse and Develop, including RAW decoding. The process exited successfully and all 17 input hashes matched. The test uses simulated key events and focus on a real detached window. Physical keyboards, display removal, independent DPI changes and navigating a different drive still need hands-on verification.
+
+An earlier five-round trace of the 519d923 production code used the same 465 grouped photos as the previous browsing study, with 128 visits per pass. The median of visit medians was 63.86 ms fresh and 4.97 ms reopened. Maximum working sets were 330.35 and 297.40 MB respectively. All 640 reopened visits read the disk cache and took less than 50 ms. The occasional delays in the previous alternating comparison did not recur, leaving their cause unresolved.

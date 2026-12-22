@@ -31,6 +31,8 @@ pub struct Session {
 #[derive(Default)]
 pub(crate) struct Film {
     selection: Vec<PathBuf>,
+    pinned: Option<Vec<PathBuf>>,
+    ratings: Option<(u64, PathBuf, bool)>,
     sync: BTreeSet<PathBuf>,
     all: bool,
     position: usize,
@@ -59,8 +61,44 @@ impl Film {
         film
     }
 
+    fn pin(&mut self, paths: &[PathBuf], file: &Path) {
+        if self.pinned.is_some() {
+            return;
+        }
+        let folder = if paths.iter().any(|p| p == file) {
+            paths.to_vec()
+        } else if self.selection.iter().any(|p| p == file) {
+            self.selection.clone()
+        } else {
+            vec![file.to_owned()]
+        };
+        self.pinned = Some(folder);
+    }
+    fn folder<'a>(&'a self, paths: &'a [PathBuf]) -> &'a [PathBuf] {
+        self.pinned.as_deref().unwrap_or(paths)
+    }
+    fn can_rate(&mut self, paths: &[PathBuf], file: &Path, generation: u64) -> bool {
+        if self.all && self.pinned.is_none() {
+            return true;
+        }
+        if let Some((g, p, available)) = &self.ratings
+            && *g == generation
+            && p == file
+        {
+            return *available;
+        }
+        // The metadata store follows Browse. Do not write an empty rating record
+        // over another folder's metadata when the filmstrip stays behind.
+        let available = paths.iter().any(|p| p == file);
+        self.ratings = Some((generation, file.to_owned(), available));
+        available
+    }
     fn locate(&mut self, paths: &[PathBuf], file: &Path) -> Option<usize> {
-        let list = if self.all { paths } else { &self.selection };
+        let list = if self.all {
+            self.folder(paths)
+        } else {
+            &self.selection
+        };
         if !list.get(self.position).is_some_and(|p| p == file) {
             self.position = list.iter().position(|p| p == file)?;
         }
@@ -108,6 +146,26 @@ impl Session {
         }
     }
 }
+#[derive(Debug, PartialEq)]
+pub(crate) enum Switch {
+    Ready,
+    Deferred,
+    Failed(String),
+}
+impl Editor {
+    pub(crate) fn pin_strip(&mut self, paths: &[PathBuf], hint: usize, pin: bool) {
+        if pin {
+            self.roll
+                .film
+                .get_or_insert_with(|| Film::open(paths, &self.file, &self.others, hint))
+                .pin(paths, &self.file);
+        } else if let Some(film) = &mut self.roll.film
+            && film.pinned.take().is_some()
+        {
+            film.ratings = None;
+        }
+    }
+}
 impl Browser {
     pub fn edit_film(&mut self, ctx: &egui::Context) {
         let Some(e) = self.editor.as_mut() else {
@@ -136,8 +194,9 @@ impl Browser {
             e.bars(ctx, 0, 1);
             return;
         };
+        let ratings = film.can_rate(&self.paths, &e.file, self.org.folder_generation());
         let n = if film.all {
-            self.paths.len()
+            film.folder(&self.paths).len()
         } else {
             film.selection.len()
         };
@@ -147,7 +206,7 @@ impl Browser {
         e.bars(ctx, i, n);
         let film = e.roll.film.take().unwrap();
         let paths = if film.all {
-            &self.paths
+            film.folder(&self.paths)
         } else {
             &film.selection
         };
@@ -325,7 +384,11 @@ impl Browser {
                             && all;
                         toggle_scope |= ui
                             .selectable_label(all, "All")
-                            .on_hover_text("Show all visible photos in Browse")
+                            .on_hover_text(if film.pinned.is_some() {
+                                "Show all photos in the pinned strip"
+                            } else {
+                                "Show all visible photos in Browse"
+                            })
                             .clicked()
                             && !all;
                     }
@@ -346,7 +409,7 @@ impl Browser {
                     }
                     let mut m = self.org.mark(&e.file).cloned().unwrap_or_default();
                     let old = m.clone();
-                    ui.add_enabled_ui(self.org.editable(), |ui| {
+                    ui.add_enabled_ui(ratings && self.org.editable(), |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 1.;
                             for r in 1..=5 {
@@ -365,7 +428,11 @@ impl Browser {
                         })
                     })
                     .response
-                    .on_hover_text("Ratings and rejection save immediately");
+                    .on_hover_text(if ratings {
+                        "Ratings and rejection save immediately"
+                    } else {
+                        "Return to this folder in Browse to change ratings"
+                    });
                     if old != m {
                         self.org.save(&e.file, Some(m), true);
                     }
@@ -394,7 +461,11 @@ impl Browser {
             e.sync_count = e.others.len();
         }
         if toggle_scope {
-            let list = if all { &film.selection } else { &self.paths };
+            let list = if all {
+                &film.selection
+            } else {
+                film.folder(&self.paths)
+            };
             if list.contains(&e.file) {
                 film.all = !all;
             } else if let Some(p) = list
@@ -411,20 +482,24 @@ impl Browser {
             self.switch_to_file(ctx, p, all);
         }
     }
-    pub(crate) fn switch_editor(&mut self, ctx: &egui::Context, next: usize) {
+    pub(crate) fn switch_editor(&mut self, ctx: &egui::Context, next: usize) -> Switch {
         if let Some(p) = self.paths.get(next) {
             let all = self
                 .editor
                 .as_ref()
                 .and_then(|e| e.roll.film.as_ref())
                 .is_none_or(|f| f.all || !f.selection.contains(p));
-            self.switch_to_file(ctx, p.clone(), all);
+            return self.switch_to_file(ctx, p.clone(), all);
         }
+        Switch::Deferred
     }
-    fn switch_to_file(&mut self, ctx: &egui::Context, p: PathBuf, all: bool) {
+    fn switch_to_file(&mut self, ctx: &egui::Context, p: PathBuf, all: bool) -> Switch {
         let Some(e) = self.editor.as_mut() else {
-            return;
+            return Switch::Deferred;
         };
+        if p == e.file {
+            return Switch::Ready;
+        }
         if e.named.branch.is_some()
             || e.output.visible()
             || e.finishing
@@ -432,13 +507,12 @@ impl Browser {
             || e.state.framing.is_some()
             || e.single_paste.is_some()
             || e.sync.active()
-            || p == e.file
         {
-            return;
+            return Switch::Deferred;
         }
         if self.studio.working_reserved(&p) {
             e.status = "Already open in another Develop window".into();
-            return;
+            return Switch::Failed(e.status.clone());
         }
         let others = e
             .roll
@@ -450,34 +524,22 @@ impl Browser {
             .as_ref()
             .filter(|_| !self.cpu && self.desk.camera.gpu)
             .map(|g| (g.rs.clone(), g.sensor.clone()));
-        let mut new = match Editor::new(
+        let mut new = match Editor::open_document(
             p.clone(),
             ctx.clone(),
             rs,
             others,
             &self.desk.camera,
             &self.desk.output_defaults,
+            None,
+            Some(e),
         ) {
             Ok(e) => e,
             Err(msg) => {
-                e.status = msg;
-                return;
+                e.status = msg.clone();
+                return Switch::Failed(msg);
             }
         };
-        if develop::same_photo(e.photo_id, new.photo_id)
-            || e.roll.drafts.iter().any(|(path, draft)| {
-                path != &p && develop::same_photo(draft.photo_id, new.photo_id)
-            })
-        {
-            e.status = "This photo is already open under another filename.".into();
-            return;
-        }
-        if e.roll.drafts.get(&p).is_some_and(|d| {
-            d.photo_id != new.photo_id || d.stamp != new.stamp || d.initial != new.initial
-        }) {
-            e.status = "File changed since editing. Cancel and reopen.".into();
-            return;
-        }
         let drafts = &mut e.roll.drafts;
         if e.recipe != e.initial
             || !e.state.undo.is_empty()
@@ -522,6 +584,7 @@ impl Browser {
         }
         self.editor = Some(new);
         ctx.request_repaint();
+        Switch::Ready
     }
 }
 
@@ -556,6 +619,24 @@ impl Editor {
 #[cfg(test)]
 mod history_tests {
     use super::*;
+    #[test]
+    fn pinned_strip_survives_folder_changes_without_overwriting_other_metadata() {
+        let paths = ["first/a", "first/b", "first/c"].map(PathBuf::from);
+        let other = ["other/c", "other/b"].map(PathBuf::from);
+        let mut f = Film::open(&paths, &paths[1], &[], 1);
+        assert!(f.pinned.is_none());
+        f.pin(&paths, &paths[1]);
+        f.pin(&other, &paths[1]);
+        let i = f.locate(&other, &paths[1]).unwrap();
+        assert_eq!(f.folder(&other)[i + 1], paths[2]);
+        assert!(f.can_rate(&paths, &paths[1], 7));
+        assert!(!f.can_rate(&other, &paths[1], 8));
+        assert!(f.can_rate(&paths, &paths[1], 9));
+        f.pinned = None;
+        assert_eq!(f.folder(&other), other);
+        f.pin(&other, &paths[1]);
+        assert_eq!(f.folder(&other), &paths[1..2]);
+    }
     #[test]
     fn selection_is_in_browse_order_and_independent_of_sync_and_folder_changes() {
         let paths = ["z", "b", "c", "a", "m"].map(PathBuf::from);

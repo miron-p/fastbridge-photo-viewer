@@ -6,6 +6,7 @@ mod hover;
 mod layout;
 mod mirror;
 mod module_trip;
+mod strip_check;
 pub(crate) use module_trip::ModuleTrip;
 mod transfer;
 mod versions;
@@ -21,6 +22,34 @@ enum Page {
     Workflow,
 }
 #[derive(Default)]
+struct FollowState {
+    last: Option<PathBuf>,
+    error: Option<String>,
+}
+impl FollowState {
+    fn needs_switch(&mut self, path: &Path) -> bool {
+        if self.last.as_deref() == Some(path) {
+            return false;
+        }
+        // A new selection re-arms a failed attempt even if it is only briefly highlighted.
+        if self.error.is_some() {
+            *self = Self::default();
+        }
+        true
+    }
+    fn failed(&self, path: &Path) -> bool {
+        self.error.is_some() && self.last.as_deref() == Some(path)
+    }
+    fn record(&mut self, target: PathBuf, result: roll::Switch) {
+        self.error = match result {
+            roll::Switch::Ready => None,
+            roll::Switch::Deferred => return,
+            roll::Switch::Failed(reason) => Some(reason),
+        };
+        self.last = Some(target);
+    }
+}
+#[derive(Default)]
 pub(crate) struct Session {
     page: Page,
     views: views::Manager,
@@ -33,7 +62,7 @@ pub(crate) struct Session {
     child: Option<Box<develop::Editor>>,
     child_multi: BTreeSet<PathBuf>,
     follow: bool,
-    last: Option<PathBuf>,
+    tracking: FollowState,
     mirror: bool,
     routing: mirror::Routing,
     hover: Option<Box<hover::Peek>>,
@@ -178,7 +207,10 @@ impl Browser {
             self.raw_editor(ctx);
         }
         if let Some(editor) = self.editor.take() {
-            self.studio.last = self.paths.get(self.selected).cloned();
+            self.studio.tracking = FollowState {
+                last: Some(editor.file.clone()),
+                error: None,
+            };
             self.studio.follow = true;
             self.studio.child_multi = self.desk.multi.clone();
             self.studio.views.detach();
@@ -725,7 +757,9 @@ impl Browser {
                 editor.as_deref().map(|e| e.file.as_path())
             };
             let caption = self.studio.routing.caption(
-                route, path, peek.as_ref().map(|(title, _)| title.as_str()),
+                route,
+                path,
+                peek.as_ref().map(|(title, _)| title.as_str()),
             );
             ctx.show_viewport_immediate(
                 egui::ViewportId::from_hash_of("studio-live"),
@@ -819,7 +853,11 @@ impl Browser {
                 name(&child.file),
                 crate::guidance::BUILD
             ),
-            None => format!("FastBridge · Develop · {}", crate::guidance::BUILD),
+            None => format!(
+                "FastBridge · Develop · {} · {}",
+                name(&child.file),
+                crate::guidance::BUILD
+            ),
         };
         let mut root = self.editor.replace(*child);
         if let Some(e) = &root {
@@ -872,7 +910,7 @@ impl Browser {
                                 .on_hover_text("Turn off to pin this photo while browsing")
                                 .changed()
                         {
-                            self.studio.last = None;
+                            self.studio.tracking = FollowState::default();
                         }
                         ui.checkbox(&mut self.studio.mirror, "Live preview");
                         self.studio.routing.menu(ui, &mut self.studio.mirror);
@@ -886,6 +924,18 @@ impl Browser {
                             dock = true;
                         }
                     });
+                    if self.studio.follow && root.is_none() && !copy
+                        && let Some(path) = self.paths.get(self.selected)
+                        && self.studio.tracking.failed(path) {
+                        ui.horizontal(|ui|{
+                            if ui.button("Retry").clicked() {
+                                self.studio.tracking = FollowState::default();
+                            } else if let Some(reason) = &self.studio.tracking.error {
+                                let message = format!("Still editing {} · Could not open {} · {reason}",name(&editor.file), name(path));
+                                ui.add(egui::Label::new(egui::RichText::new(&message).color(ui.visuals().warn_fg_color)).truncate()).on_hover_text(message);
+                            }
+                        });
+                    }
                 });
                 self.view_bar(ctx, Page::Develop, true);
 
@@ -894,18 +944,23 @@ impl Browser {
                     && !self.studio.views.editing(true)
                     && self.studio.follow
                     && let Some(path) = self.paths.get(self.selected)
-                    && self.studio.last.as_ref() != Some(path)
+                    && self.studio.tracking.needs_switch(path)
                     && decode::supported(path)
                 {
                     if self.nav.last_selection.elapsed().as_millis() >= 140 {
                         let target = path.clone();
-                        self.switch_editor(ctx, self.selected);
-                        if self.editor.as_ref().is_some_and(|e| e.file == target) {
-                            self.studio.last = Some(target);
+                        let result = self.switch_editor(ctx, self.selected);
+                        self.studio.tracking.record(target, result);
+                        if self.studio.tracking.error.is_some() {
+                            ctx.request_repaint();
                         }
                     } else {
                         ctx.request_repaint_after(std::time::Duration::from_millis(145));
                     }
+                }
+                if !copy {
+                    let pinned = !self.studio.follow || root.is_some() || self.studio.tracking.error.is_some();
+                    self.editor.as_mut().unwrap().pin_strip(&self.paths,self.selected,pinned);
                 }
                 let previous = self.editor.as_ref().unwrap().file.clone();
                 if self.studio.linked_zoom
@@ -914,10 +969,16 @@ impl Browser {
                 {
                     self.editor.as_mut().unwrap().state.link_view(&other.state);
                 }
-                self.edit_film(ctx);
+                if self.smoke && std::env::var("GRAINSTRIDE_DESK_TEST").as_deref() == Ok("pinned-strip") {
+                    self.strip_check_frame(ctx);
+                } else {
+                    self.edit_film(ctx);
+                }
                 let e = self.editor.as_mut().unwrap();
                 if e.file != previous {
                     self.studio.follow = false;
+                    self.studio.tracking = FollowState::default();
+                    e.pin_strip(&self.paths,self.selected,true);
                 }
                 closed = e.tick(ctx) || e.saved && !e.finishing;
                 if self.studio.linked_zoom
@@ -934,7 +995,7 @@ impl Browser {
         if dock && !closed {
             self.studio.views.dock();
             self.editor.as_mut().unwrap().invalidate_display();
-            self.studio.last = None;
+            self.studio.tracking = FollowState::default();
             ctx.request_repaint();
             return;
         }
@@ -950,7 +1011,7 @@ impl Browser {
         }
         self.studio.child_multi.clear();
         self.studio.linked_zoom = false;
-        self.studio.last = None;
+        self.studio.tracking = FollowState::default();
         if child.saved {
             let changed = child.changed_paths();
             let prime = child.browser_preview(self.store.edge);
@@ -1172,4 +1233,32 @@ fn reservations_follow_file_aliases_until_editor_releases_document() {
     session.root_busy.clear();
     assert!(!session.reserved(&alias));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn follow_retries_after_a_new_selection_or_explicit_retry_only() {
+    let path = Path::new("offline.nef");
+    let mut follow = FollowState::default();
+    follow.record(path.into(), roll::Switch::Deferred);
+    assert!(follow.needs_switch(path));
+    follow.record(
+        path.into(),
+        roll::Switch::Failed("Drive unavailable".into()),
+    );
+    for _ in 0..100 {
+        assert!(!follow.needs_switch(path));
+        assert!(follow.failed(path));
+    }
+    assert!(follow.needs_switch(Path::new("other.dng")));
+    assert!(follow.needs_switch(path));
+    follow.record(
+        path.into(),
+        roll::Switch::Failed("Drive unavailable".into()),
+    );
+    assert!(follow.failed(path));
+    follow = FollowState::default();
+    assert!(follow.needs_switch(path));
+    follow.record(path.into(), roll::Switch::Ready);
+    assert!(!follow.needs_switch(path));
+    assert!(!follow.failed(path));
 }

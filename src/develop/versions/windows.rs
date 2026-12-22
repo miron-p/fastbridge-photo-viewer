@@ -56,6 +56,7 @@ impl Editor {
             prefs,
             &self.defaults,
             Some((self, recipe)),
+            None,
         )?;
         child.named.book = Some(current);
         child.named_action(Action::Edit(name.to_owned()))?;

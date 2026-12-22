@@ -47,7 +47,7 @@ impl Browser {
             Ok(child) => {
                 main.named.set_peer(Some(&label));
                 self.studio.follow = false;
-                self.studio.last = None;
+                self.studio.tracking = FollowState::default();
                 self.studio.child_multi.clear();
                 self.studio.views.detach();
                 self.studio.refresh_profile = true;
