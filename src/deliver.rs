@@ -19,7 +19,7 @@ mod tests;
 pub(crate) mod views;
 mod web;
 mod welcome;
-pub(crate) use project::verified_copy;
+pub(crate) use project::{CopyCheck, resolve_copy};
 use project::*;
 use publish::{Job, Status};
 pub(crate) fn copy_hash(recipe: &develop::Recipe) -> Result<u64> {
@@ -47,7 +47,7 @@ pub(crate) struct Workspace {
     web_destination: Option<PathBuf>,
     web_mode: bool,
     destination: Option<PathBuf>,
-    copies: Option<(u64, Vec<(String, u64)>)>,
+    copies: Option<(u64, Vec<(String, u64, String)>)>,
 }
 enum Confirm {
     Replace(Vec<PathBuf>),
@@ -485,10 +485,10 @@ impl Workspace {
                                         |ui| {
                                             menu_open = true;
                                             if self.copies.as_ref().map(|c| c.0) != Some(item.id) {
-                                                match develop::versions::delivery_versions(
+                                                match develop::versions::delivery_choices(
                                                     &item.path,
                                                 ).and_then(|versions| versions.into_iter()
-                                                    .map(|(name, recipe)| Ok((name, copy_hash(&recipe)?)))
+                                                    .map(|(name, recipe, id)| Ok((name, copy_hash(&recipe)?, id)))
                                                     .collect::<Result<Vec<_>>>()) {
                                                     Ok(v) => {
                                                         self.copies = Some((item.id, v))
@@ -503,12 +503,18 @@ impl Workspace {
                                                 if versions.is_empty() {
                                                     ui.weak("No named copies");
                                                 }
+                                                if let Some(stable) = &item.copy_id
+                                                    && let Some((new_name, _, _)) = versions.iter().find(|(_, _, id)| id == stable)
+                                                    && item.version.as_ref() != Some(new_name) {
+                                                    item.version = Some(new_name.clone());
+                                                    self.dirty = true;
+                                                }
                                                 if let Some(selected) = &item.version
-                                                    && !versions.iter().any(|(name, hash)| name == selected && Some(*hash) == item.copy_hash) {
+                                                    && !versions.iter().any(|(name, hash, id)| name == selected && Some(*hash) == item.copy_hash && item.copy_id.as_ref() == Some(id)) {
                                                     ui.label(format!("Review “{selected}” and choose a copy to confirm it."));
                                                 }
-                                                for (choice, digest) in std::iter::once((None, None))
-                                                    .chain(versions.iter().map(|(name, digest)| (Some(name.clone()), Some(*digest))))
+                                                for (choice, digest, stable) in std::iter::once((None, None, None))
+                                                    .chain(versions.iter().map(|(name, digest, id)| (Some(name.clone()), Some(*digest), Some(id.clone()))))
                                                 {
                                                     let label = match choice.as_deref() {
                                                         None => "Working edit".to_owned(),
@@ -517,13 +523,14 @@ impl Workspace {
                                                     };
                                                     if ui
                                                         .selectable_label(
-                                                            choice == item.version && digest == item.copy_hash,
+                                                            choice == item.version && digest == item.copy_hash && stable == item.copy_id,
                                                             label,
                                                         )
                                                         .clicked()
                                                     {
                                                         item.version = choice;
                                                         item.copy_hash = digest;
+                                                        item.copy_id = stable;
                                                         self.proxies = None;
                                                         self.slide = None;
                                                         self.playing = None;
@@ -641,7 +648,7 @@ impl Browser {
                             self.desk.export_dialog.project_unrated = project_unrated;
                             self.desk.export_dialog.project_versions =
                                 d.project.workflow_versions();
-                            self.desk.export_dialog.project_copy_hashes = d.project.copy_hashes();
+                            self.desk.export_dialog.project_copy_checks = d.project.copy_checks();
                             d.leave_view();
                             self.studio.project_flow();
                             ui.ctx().request_repaint();

@@ -31,13 +31,44 @@ pub(super) struct Item {
     pub id: u64,
     pub path: PathBuf,
     pub version: Option<String>,
-    // The version book is keyed by editable names. A saved name alone cannot
-    // distinguish a renamed/deleted copy from another created under that name.
+    // The name is a display hint for identified copies. Older projects can
+    // still confirm a named recipe by its original name and edit digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_hash: Option<u64>,
     pub caption: String,
     pub published: Vec<Publication>,
 }
+#[derive(Clone, Debug)]
+pub(crate) struct CopyCheck {
+    pub digest: u64,
+    pub id: Option<String>,
+}
+
+pub(crate) fn resolve_copy(
+    file: &Path,
+    version: &str,
+    check: Option<&CopyCheck>,
+    legacy: impl FnOnce(&Path) -> Result<std::collections::BTreeMap<String, develop::Recipe>>,
+) -> Result<develop::Recipe> {
+    match check {
+        Some(CopyCheck {
+            id: Some(id),
+            digest,
+        }) => {
+            let (current, recipe) = develop::versions::delivery_by_id(file, id)?;
+            if copy_hash(&recipe)? != *digest {
+                return Err(format!(
+                    "Copy “{current}” changed. Review it in Project → Copy before output."
+                ));
+            }
+            Ok(recipe)
+        }
+        other => verified_copy(version, other.map(|c| c.digest), legacy(file)?),
+    }
+}
+
 pub(crate) fn verified_copy(
     name: &str,
     expected: Option<u64>,
@@ -70,13 +101,21 @@ impl Item {
         self.published.retain(|prev| prev.output != p.output);
         self.published.push(p);
     }
+    fn copy_check(&self) -> Option<CopyCheck> {
+        Some(CopyCheck {
+            digest: self.copy_hash?,
+            id: self.copy_id.clone(),
+        })
+    }
+
     pub fn current(&self, edge: u32) -> Result<(Revision, develop::Recipe)> {
         let meta = fs::metadata(&self.path).map_err(err)?;
         let recipe = match &self.version {
-            Some(v) => verified_copy(
+            Some(v) => resolve_copy(
+                &self.path,
                 v,
-                self.copy_hash,
-                develop::versions::delivery_versions(&self.path)?,
+                self.copy_check().as_ref(),
+                develop::versions::delivery_versions,
             )?,
             None => develop::saved_recipe(&self.path)?,
         };
@@ -139,12 +178,12 @@ impl Project {
             .filter_map(|item| Some((item.path.clone(), item.version.clone()?)))
             .collect()
     }
-    pub fn copy_hashes(&self) -> std::collections::BTreeMap<PathBuf, u64> {
+    pub fn copy_checks(&self) -> std::collections::BTreeMap<PathBuf, CopyCheck> {
         self.items
             .iter()
             .filter_map(|item| {
                 item.version.as_ref()?;
-                Some((item.path.clone(), item.copy_hash?))
+                Some((item.path.clone(), item.copy_check()?))
             })
             .collect()
     }
@@ -169,6 +208,7 @@ impl Project {
                         path,
                         version: None,
                         copy_hash: None,
+                        copy_id: None,
                         caption: String::new(),
                         published: vec![],
                     }
@@ -219,6 +259,16 @@ impl Project {
                     .parent()
                     .ok_or("Invalid project path")?
                     .join(&item.path);
+            }
+            if item.copy_id.as_ref().is_some_and(|id| {
+                id.len() != 32
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    || item.version.is_none()
+                    || item.copy_hash.is_none()
+            }) {
+                return Err("Invalid named copy identity".into());
             }
             if item.id == 0
                 || item.id >= p.next

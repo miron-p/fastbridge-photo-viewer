@@ -244,7 +244,7 @@ fn inspect_project(
     active: PathBuf,
     recipe: Recipe,
     stop: &speed::Cancel,
-    hashes: &BTreeMap<PathBuf, u64>,
+    hashes: &BTreeMap<PathBuf, crate::deliver::CopyCheck>,
     receipts: Option<&Receipts>,
 ) -> Result<Plan> {
     // Preserve the verified transfer order. Never substitute the current
@@ -277,11 +277,11 @@ fn inspect_project(
 }
 
 fn project_resolver<'a>(
-    hashes: &'a BTreeMap<PathBuf, u64>,
+    hashes: &'a BTreeMap<PathBuf, crate::deliver::CopyCheck>,
     mut versions: impl FnMut(&Path) -> Result<BTreeMap<String, Recipe>> + 'a,
 ) -> impl FnMut(&Path, &str) -> Result<Recipe> + 'a {
     move |path, version| {
-        crate::deliver::verified_copy(version, hashes.get(path).copied(), versions(path)?)
+        crate::deliver::resolve_copy(path, version, hashes.get(path), &mut versions)
     }
 }
 
@@ -1388,7 +1388,7 @@ impl Dialog {
                         }
                     })
                     .collect();
-                let hashes = self.project_copy_hashes.clone();
+                let hashes = self.project_copy_checks.clone();
                 let receipts = self.imported_sources.clone();
                 let branches = s.branches.clone();
                 let folder = self.folder.clone();
@@ -1940,7 +1940,15 @@ fn workflow_dry_run_requires_confirmed_project_copy_before_snapshot() {
     };
     let confirmed = crate::deliver::copy_hash(&recipe).unwrap();
     let review = |digest: Option<u64>| {
-        let hashes = digest.map(|h| (target.clone(), h)).into_iter().collect();
+        let hashes = digest
+            .map(|digest| {
+                (
+                    target.clone(),
+                    crate::deliver::CopyCheck { digest, id: None },
+                )
+            })
+            .into_iter()
+            .collect();
         let inputs = [&active, &target]
             .into_iter()
             .map(|path| Input {

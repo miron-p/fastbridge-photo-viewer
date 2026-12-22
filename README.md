@@ -36,6 +36,10 @@ Camera Raw reserves room for scrollbars and makes the ends of the tone curve eas
 
 ## FastBridge 1.9.0
 
+In **Deliver → Project → Copy**, select a named edit to link it to the project. Its local identity follows a rename. If the edits change or the copy disappears, select the intended version again before output. Opening **Copy** refreshes a renamed label. Older projects keep their name and edit checks until you reselect the copy. A portable bundle creates separate copies when imported on another computer.
+
+Use **Review local gallery…** or **Review local proof…** to see how many photos were added, edited, repaired or reused. **Changes only** limits the list to photos that need attention. Approval writes the site locally. See [reviewing changes](GALLERIES-1.9.md#review-a-local-site-in-the-20-development-build) for what remains in an updated folder.
+
 **[Web galleries and client proofs](GALLERIES-1.9.md)** turn selected photos into a standalone website. Import client notes and choices, then deliver individual JPEGs or ZIP archives. Publish the output yourself. Private links and live submissions are a separate proposed milestone.
 
 **[Work across a shoot](WORKFLOW-1.9.md)** with Survey, keyword painting and selective batch paste. Copy editing settings from the browser, editor or a [named virtual copy](VERSIONS-1.9.md). Preview placement for local edits and undo the last transfer. [Detail tools](DETAIL-1.9.md) include ISO interpolation, adjustable preset amount and limited embedded HEIC depth support.

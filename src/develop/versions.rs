@@ -9,12 +9,34 @@ const MAX_FILE: usize = 8 << 20;
 
 /// Read committed snapshots without opening a full-resolution editor.
 pub(crate) fn delivery_versions(path: &Path) -> Result<BTreeMap<String, Recipe>> {
-    Ok(Book::load(&desk::db()?, &Book::key(path, stamp(path)?))?.items)
+    Ok(Book::snapshot(&desk::db()?, &Book::key(path, stamp(path)?), false)?.items)
 }
+
+/// Read names, identities and edits in one transaction on opening Project → Copy.
+/// Selecting a row must bind exactly the copy the photographer saw.
+pub(crate) fn delivery_choices(path: &Path) -> Result<Vec<(String, Recipe, String)>> {
+    let mut book = Book::snapshot(&desk::db()?, &Book::key(path, stamp(path)?), true)?;
+    book.items
+        .into_iter()
+        .map(|(name, recipe)| {
+            let id = book.ids.remove(&name).ok_or("Missing copy identity")?;
+            Ok((name, recipe, id))
+        })
+        .collect()
+}
+
+/// Never fall back to a reused name. Delivery separately verifies the recipe.
+pub(crate) fn delivery_by_id(path: &Path, id: &str) -> Result<(String, Recipe)> {
+    Book::snapshot(&desk::db()?, &Book::key(path, stamp(path)?), false)?.resolve(id)
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Book {
     items: BTreeMap<String, Recipe>,
     papers: BTreeMap<String, Paper>,
+    // Portable bundles cannot grant an imported copy a local identity.
+    #[serde(skip)]
+    ids: BTreeMap<String, String>,
 }
 
 // Session-independent mismatch guard. Bounded reads avoid hashing an entire RAW.
@@ -49,11 +71,55 @@ impl Book {
         let b = Self {
             items: desk::get(c, key)?,
             papers: desk::get(c, &format!("proof19/{key}"))?,
+            ids: desk::get(c, &format!("copy20/{key}"))?,
         };
         b.validate()?;
         Ok(b)
     }
+    fn snapshot(c: &rusqlite::Connection, key: &str, migrate: bool) -> Result<Self> {
+        // The three rows must reflect one commit even with a detached editor.
+        let tx = c.unchecked_transaction().map_err(err)?;
+        let mut book = Self::load(&tx, key)?;
+        if migrate && book.items.len() != book.ids.len() {
+            book.assign_ids(&tx)?;
+            desk::put(&tx, &format!("copy20/{key}"), &book.ids)?;
+        }
+        tx.commit().map_err(err)?;
+        Ok(book)
+    }
+    fn assign_ids(&mut self, c: &rusqlite::Connection) -> Result<()> {
+        for name in self.items.keys() {
+            if !self.ids.contains_key(name) {
+                let id = c
+                    .query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))
+                    .map_err(err)?;
+                self.ids.insert(name.clone(), id);
+            }
+        }
+        self.validate()
+    }
+    fn resolve(mut self, id: &str) -> Result<(String, Recipe)> {
+        let name = self
+            .ids
+            .into_iter()
+            .find(|(_, value)| value == id)
+            .map(|(name, _)| name)
+            .ok_or("Copy unavailable. Choose it again in Project → Copy.")?;
+        let recipe = self.items.remove(&name).ok_or("Missing copy recipe")?;
+        Ok((name, recipe))
+    }
     fn validate(&self) -> Result<()> {
+        let mut seen = std::collections::BTreeSet::new();
+        if self.ids.iter().any(|(name, id)| {
+            !self.items.contains_key(name)
+                || id.len() != 32
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                || !seen.insert(id)
+        }) {
+            return Err("Invalid named copy identities".into());
+        }
         if self.items.len() > MAX || self.papers.keys().any(|k| !self.items.contains_key(k)) {
             return Err("Invalid version list".into());
         }
@@ -65,7 +131,7 @@ impl Book {
         }
         Ok(())
     }
-    fn commit(&self, prior: &Book, path: &Path, s: Stamp) -> Result<()> {
+    fn commit(&mut self, prior: &Book, path: &Path, s: Stamp) -> Result<()> {
         self.validate()?;
         if stamp(path)? != s {
             return Err("Photo changed. Reopen before editing versions.".into());
@@ -76,8 +142,10 @@ impl Book {
         if &Self::load(&tx, &key)? != prior {
             return Err("Versions changed in another window. Reopen this photo.".into());
         }
+        self.assign_ids(&tx)?;
         desk::put(&tx, &key, &self.items)?;
         desk::put(&tx, &format!("proof19/{key}"), &self.papers)?;
+        desk::put(&tx, &format!("copy20/{key}"), &self.ids)?;
         tx.commit().map_err(err)
     }
     // Retain a named backup in the same transaction. No silent eviction even
@@ -110,6 +178,9 @@ impl Book {
             self.papers.insert(new.into(), p);
         }
         if rename {
+            if let Some(id) = self.ids.remove(old) {
+                self.ids.insert(new.into(), id);
+            }
             self.items.remove(old);
             self.papers.remove(old);
         }
@@ -376,6 +447,7 @@ impl Editor {
             Action::Remove(k) => {
                 next.items.remove(&k);
                 next.papers.remove(&k);
+                next.ids.remove(&k);
             }
             Action::Export(k) => {
                 let r = prior.items[&k].clone();
@@ -483,7 +555,9 @@ impl Editor {
             return;
         }
         if self.named.book.is_none() && self.named.error.is_none() {
-            match desk::db().and_then(|db| Book::load(&db, &Book::key(&self.file, self.stamp))) {
+            match desk::db()
+                .and_then(|db| Book::snapshot(&db, &Book::key(&self.file, self.stamp), true))
+            {
                 Ok(book) => self.named.book = Some(book),
                 Err(e) => self.named.error = Some(e),
             }
@@ -621,6 +695,55 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_ids_survive_rename_and_edit_but_not_recreation() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE browser04(k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+            .unwrap();
+        let key = "snapshot08/legacy";
+        let mut b = Book::default();
+        b.items.insert("Client".into(), Recipe::default());
+        desk::put(&db, key, &b.items).unwrap();
+        assert!(Book::snapshot(&db, key, false).unwrap().ids.is_empty());
+        let mut b = Book::snapshot(&db, key, true).unwrap();
+        let id = b.ids["Client"].clone();
+        assert_eq!(Book::snapshot(&db, key, true).unwrap().ids["Client"], id);
+        b.transfer("Client", "Final", true).unwrap();
+        b.transfer("Final", "Client", false).unwrap();
+        b.items.get_mut("Final").unwrap().exposure = 1.;
+        b.assign_ids(&db).unwrap();
+        assert_ne!(b.ids["Client"], id);
+        let (name, recipe) = b.clone().resolve(&id).unwrap();
+        assert_eq!(name, "Final");
+        assert_eq!(recipe.exposure, 1.);
+        let backup = b.replace_with_backup("Final", Recipe::default()).unwrap();
+        b.assign_ids(&db).unwrap();
+        assert_eq!(b.ids["Final"], id);
+        assert_ne!(b.ids[&backup], id);
+        b.items.remove("Final");
+        b.ids.remove("Final");
+        b.transfer("Client", "Final", false).unwrap();
+        b.assign_ids(&db).unwrap();
+        assert!(b.clone().resolve(&id).is_err());
+        b.ids.insert("Final".into(), b.ids["Client"].clone());
+        assert!(b.validate().is_err());
+    }
+
+    #[test]
+    fn portable_bundle_neither_exports_nor_accepts_local_ids() {
+        let mut b = Book::default();
+        b.items.insert("Print".into(), Recipe::default());
+        b.ids.insert("Print".into(), "c".repeat(32));
+        let mut value = serde_json::to_value(&b).unwrap();
+        assert!(value.get("ids").is_none());
+        value["ids"] = serde_json::json!({"Print":"c".repeat(32)});
+        let mut imported: Book = serde_json::from_value(value).unwrap();
+        assert!(imported.ids.is_empty());
+        imported
+            .assign_ids(&rusqlite::Connection::open_in_memory().unwrap())
+            .unwrap();
+        assert_ne!(imported.ids["Print"], b.ids["Print"]);
+    }
     #[test]
     fn duplicate_and_rename_preserve_original() {
         let mut b = Book::default();

@@ -1451,7 +1451,7 @@ pub struct Dialog {
     import_review: bool,
     pub(crate) project_unrated: bool,
     pub(crate) project_versions: BTreeMap<PathBuf, String>,
-    pub(crate) project_copy_hashes: BTreeMap<PathBuf, u64>,
+    pub(crate) project_copy_checks: BTreeMap<PathBuf, crate::deliver::CopyCheck>,
     local: Option<Arc<Vec<PathBuf>>>,
     scanning: Option<mpsc::Receiver<Result<Vec<PathBuf>>>>,
     workflows: workflows::Workflows,
@@ -1529,7 +1529,7 @@ impl Dialog {
         self.import_review = false;
         self.project_unrated = false;
         self.project_versions.clear();
-        self.project_copy_hashes.clear();
+        self.project_copy_checks.clear();
         self.local = None;
         self.scanning = None;
         self.workflows = Default::default();
@@ -2416,7 +2416,7 @@ impl Dialog {
         self.imported_sources = None;
         self.import_review = false;
         self.project_versions.clear();
-        self.project_copy_hashes.clear();
+        self.project_copy_checks.clear();
         self.retry = None;
         self.failures.clear();
         self.plan = None;

@@ -566,7 +566,7 @@ impl Workspace {
         }
         let prefs = self.view.output(&Default::default())?;
         let versions = self.project.workflow_versions();
-        let expected = self.project.copy_hashes();
+        let expected = self.project.copy_checks();
         let files = self
             .project
             .items
@@ -1070,7 +1070,7 @@ pub(super) fn render_pdf(
     path: &Path,
     files: &[PathBuf],
     versions: &BTreeMap<PathBuf, String>,
-    expected: &BTreeMap<PathBuf, u64>,
+    expected: &BTreeMap<PathBuf, CopyCheck>,
     token: &speed::Cancel,
     progress: impl FnMut(usize) -> Result<()>,
 ) -> Result<()> {
@@ -1085,10 +1085,11 @@ pub(super) fn render_pdf(
         |i| {
             let file = &files[i];
             match versions.get(file) {
-                Some(version) => verified_copy(
+                Some(version) => resolve_copy(
+                    file,
                     version,
-                    expected.get(file).copied(),
-                    develop::versions::delivery_versions(file)?,
+                    expected.get(file),
+                    develop::versions::delivery_versions,
                 )
                 .map_err(|why| format!("Page {} · {why}", i + 1)),
                 None => develop::saved_recipe(file),

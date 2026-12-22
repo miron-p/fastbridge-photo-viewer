@@ -36,12 +36,12 @@ fn legacy_copy_requires_review_and_relinked_recipe_survives_reopen() {
         .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>();
     assert!(verified_copy("Print", reopened.items[0].copy_hash, versions.clone()).is_err());
-    assert!(reopened.copy_hashes().is_empty());
+    assert!(reopened.copy_checks().is_empty());
     let digest = copy_hash(&recipe).unwrap();
     reopened.items[0].copy_hash = Some(digest);
     reopened.save(&file, Some(h)).unwrap();
     let (confirmed, _) = Project::load(&file).unwrap();
-    assert_eq!(confirmed.copy_hashes()[&path], digest);
+    assert_eq!(confirmed.copy_checks()[&path].digest, digest);
     assert!(verified_copy("Print", confirmed.items[0].copy_hash, versions).unwrap() == recipe);
 }
 
@@ -224,4 +224,84 @@ fn workflow_source_preserves_order_and_named_versions() {
     assert!(!versions.contains_key(Path::new("z.jpg")));
     assert_eq!(project.items[0].path, Path::new("z.jpg"));
     assert_eq!(project.items[1].version.as_deref(), Some("Proof"));
+}
+
+#[test]
+fn identified_delivery_survives_rename_and_rejects_reuse_after_restart() {
+    // Exercise the real version store in an isolated profile, including
+    // project serialization, relative paths and stale names.
+    const CHILD: &str = "FASTBRIDGE_COPY_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let lab = Lab::new();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","deliver::tests::identified_delivery_survives_rename_and_rejects_reuse_after_restart","--nocapture"])
+            .env(CHILD,"1").env("GRAINSTRIDE_DATA_HOME",&lab.0)
+            .env("GRAINSTRIDE_CACHE_HOME",&lab.0).output().unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("VERIFIED_NAMED_COPY"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        return;
+    }
+    use crate::{catalog, desk};
+    let lab = Lab::new();
+    let root = &lab.0;
+    let file = root.join("client.png");
+    let project_path = root.join("session.fbdelivery");
+    image::RgbImage::new(40, 30).save(&file).unwrap();
+    let meta = fs::metadata(&file).unwrap();
+    let stamp = (
+        meta.len(),
+        meta.modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    );
+    let key = format!("snapshot08/{:?}/{stamp:?}", catalog::key(&file));
+    let recipe = develop::Recipe {
+        exposure: 0.75,
+        ..Default::default()
+    };
+    let record = |name: &str, r: &develop::Recipe, id: Option<&str>| {
+        let db = desk::db().unwrap();
+        desk::put(&db, &key, &std::collections::BTreeMap::from([(name, r)])).unwrap();
+        if let Some(id) = id {
+            desk::put(
+                &db,
+                &format!("copy20/{key}"),
+                &std::collections::BTreeMap::from([(name, id)]),
+            )
+            .unwrap();
+        }
+    };
+    record("Proof", &recipe, None);
+    let (version, edit, id) = develop::versions::delivery_choices(&file)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut p = Project::default();
+    p.include(vec![file.clone()], false);
+    p.items[0].version = Some(version);
+    p.items[0].copy_id = Some(id.clone());
+    p.items[0].copy_hash = Some(copy_hash(&edit).unwrap());
+    p.save(&project_path, None).unwrap();
+    record("Renamed", &recipe, Some(&id));
+    let (p, _) = Project::load(&project_path).unwrap();
+    assert_eq!(p.workflow_source().unwrap(), recipe);
+    let checks = p.copy_checks();
+    assert_eq!(
+        resolve_copy(&file, "Proof", checks.get(&file), |_| panic!(
+            "name fallback"
+        ))
+        .unwrap(),
+        recipe
+    );
+    record("Renamed", &develop::Recipe::default(), Some(&id));
+    assert!(p.workflow_source().is_err());
+    record("Proof", &recipe, Some(&"f".repeat(32)));
+    assert!(p.workflow_source().is_err());
+    println!("VERIFIED_NAMED_COPY");
 }

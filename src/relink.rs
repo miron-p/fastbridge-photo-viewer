@@ -35,7 +35,7 @@ pub(crate) fn move_rows(c: &Connection, from: &Path, to: &Path) -> Result<()> {
         c.execute("UPDATE iptc09 SET path=? WHERE path=?", [new, old])
             .map_err(err)?;
     }
-    for prefix in ["snapshot08", "proof19/snapshot08"] {
+    for prefix in ["snapshot08", "proof19/snapshot08", "copy20/snapshot08"] {
         let start = format!("{prefix}/{old:?}/");
         c.execute(
             "UPDATE browser04 SET k=?1 || substr(k,length(?2)+1) WHERE k>=?2 AND k<?3",
@@ -422,11 +422,15 @@ mod tests {
         .unwrap();
         let k = |p: &Path| format!("snapshot08/{:?}/{stamp:?}", catalog::key(p));
         desk::put(&c, &k(&old), &"snapshot").unwrap();
+        let ids = |p: &Path| format!("copy20/{}", k(p));
+        desk::put(&c, &ids(&old), &"identity").unwrap();
         desk::put(&c, "stacks", &vec![vec![old.clone()]]).unwrap();
         let list = preview(&c, &from, &to).unwrap();
         assert!(list[0].selected);
         apply(&mut c, &from, &to, list, &root).unwrap();
         assert_eq!(desk::get::<String>(&c, &k(&new)).unwrap(), "snapshot");
+        assert_eq!(desk::get::<String>(&c, &ids(&new)).unwrap(), "identity");
+        assert!(desk::get::<String>(&c, &ids(&old)).unwrap().is_empty());
         assert!(paths(&c).unwrap().contains_key(&new));
         assert!(!paths(&c).unwrap().contains_key(&old));
         let copy = root
