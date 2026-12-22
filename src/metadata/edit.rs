@@ -148,7 +148,7 @@ impl State {
     pub(super) fn time_ui(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let mut action = None;
         ui.collapsing("Correct capture time",|ui|{
-            ui.small("Shift all selected capture times together. Catalog values take precedence over sidecar and embedded times. Fractions and offsets are preserved.");
+            ui.small("Shift all selected capture times together. Local values take precedence over sidecar and embedded times. Fractions and offsets are preserved.");
             ui.horizontal_wrapped(|ui|{
                 ui.add(egui::DragValue::new(&mut self.editor.seconds).range(-31_536_000..=31_536_000).suffix(" seconds"));
                 if ui.add_enabled(self.editor.seconds!=0,egui::Button::new("Preview shift")).clicked(){action=Some(Action::Shift(self.editor.seconds))}
@@ -163,7 +163,7 @@ fn save(rows: &[Row], next: &[Fields]) -> Result<()> {
     let tx = c.transaction().map_err(err)?;
     for (r, new) in rows.iter().zip(next) {
         if safe_id(&r.path)? != r.identity || local(&tx, &r.path)? != r.local {
-            return Err("Catalog changed. Reopen File Info.".into());
+            return Err("Local metadata changed. Reopen File Info.".into());
         }
         tx.execute(
             "INSERT OR REPLACE INTO iptc09 VALUES(?,?)",
@@ -205,7 +205,7 @@ impl Review {
                 continue;
             }
             if safe_id(&row.path)? != row.identity || local(&c, &row.path)? != row.local {
-                return Err("Catalog changed. Reopen File Info.".into());
+                return Err("Local metadata changed. Reopen File Info.".into());
             }
             match action {
                 Action::Xmp | Action::Privacy(_) => {
@@ -271,7 +271,7 @@ impl Review {
         match self {
             Self::Time(rows, _) => {
                 ui.strong("Review capture time changes");
-                ui.small("Catalog only. A new correction replaces the previous undo point. Undo restores the prior displayed time as a local override. Review XMP separately if required.");
+                ui.small("Saved in FastBridge only. A new correction replaces the previous undo point. Undo restores the prior displayed time as a local override. Review XMP separately if required.");
                 for t in rows {
                     ui.label(format!(
                         "{}    {} → {}",
@@ -301,7 +301,7 @@ impl Review {
                 for t in &rows {
                     let p = &t.row.path;
                     if safe_id(p)? != t.identity || local(&tx, p)? != t.row.local {
-                        return Err("Photo or catalog changed. No corrections saved.".into());
+                        return Err("Photo or local metadata changed. No corrections saved.".into());
                     }
                     if undo {
                         tx.execute(

@@ -25,6 +25,7 @@ mod ingest;
 mod map;
 mod merge;
 mod metadata;
+mod quick_exif;
 mod optics;
 mod order;
 mod organize;

@@ -41,9 +41,10 @@ fn zone(s: &str) -> Option<i32> {
 }
 impl Capture {
     fn read(path: &Path) -> Option<Self> {
-        let ex = exif::Reader::new()
-            .read_from_container(&mut io::BufReader::new(File::open(path).ok()?))
-            .ok()?;
+        let ex = crate::quick_exif::read(
+            &mut io::BufReader::new(File::open(path).ok()?),
+            crate::quick_exif::Fields::Capture,
+        )?;
         let text = |tag| match &ex.get_field(tag, exif::In::PRIMARY)?.value {
             exif::Value::Ascii(parts) => {
                 Some(String::from_utf8_lossy(parts.first()?).trim().to_string())

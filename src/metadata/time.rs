@@ -98,9 +98,10 @@ pub(super) fn embedded(path: &Path) -> Option<String> {
     capture(path).map(|(stamp, _)| stamp)
 }
 pub(crate) fn capture(path: &Path) -> Option<(String, String)> {
-    let info = exif::Reader::new()
-        .read_from_container(&mut std::io::BufReader::new(fs::File::open(path).ok()?))
-        .ok()?;
+    let info = crate::quick_exif::read(
+        &mut std::io::BufReader::new(fs::File::open(path).ok()?),
+        crate::quick_exif::Fields::Capture,
+    )?;
     let text = |tag| match &info.get_field(tag, exif::In::PRIMARY)?.value {
         exif::Value::Ascii(parts) => {
             Some(String::from_utf8_lossy(parts.first()?).trim().to_owned())

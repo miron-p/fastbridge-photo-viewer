@@ -1,6 +1,6 @@
 # File Info, IPTC and XMP
 
-Use **File Info** with a single photograph or a selection. The upper area scrolls. The save and review controls stay below the fields. Camera data is read-only. Catalog overrides take precedence over sidecar values. **Read XMP** must be enabled to inspect and write sidecars. No control changes the original image bytes.
+Use **File Info** with a single photograph or a selection. The upper area scrolls. The save and review controls stay below the fields. Hover over the filename to see the full path. Camera data is read-only. Catalog overrides take precedence over sidecar values. **Read XMP** must be enabled to inspect and write sidecars. No control changes the original image bytes.
 
 ## Editing the selection
 
@@ -9,13 +9,13 @@ The editor covers title, caption, creator, copyright, credit, city, province, co
 - **Replace checked values** applies the same value to each photograph. A checked empty field clears it. Leaving a mixed field unchecked preserves all distinct values.
 - **Append to each photo** adds text after each existing value with a separating space. Enter just the addition. Blank entries are ignored. Replace structured values such as rights URLs, country codes and timestamps instead of appending to them.
 - **IPTC templates** saves checked fields under a local name. Saving the same name replaces that template. Loading a template selects its fields. Check the append or replace mode before saving to the catalog.
-- **Save checked fields to catalog** commits the selection together. A file or catalog change detected during editing stops the save. Legacy nine-field records remain readable. The catalog matches paths, so review older values carefully when filenames have been reused.
+- **Save checked fields locally** commits the selection together. A file or catalog change detected during editing stops the save. Legacy nine-field records remain readable. The catalog matches paths, so review older values carefully when filenames have been reused.
 
 ## Capture time
 
 Open **Correct capture time**, enter a signed number of seconds and use **Preview shift**. For example, enter −3600 when the camera was an hour fast. The review shows each old and proposed value. FastBridge uses the local override, then the XMP capture time when enabled, then embedded EXIF. The same shift preserves intervals, fractions of seconds and explicit offsets. A missing or invalid time stops the group operation.
 
-**Apply to catalog** saves the correction locally. **Review undo** restores the previous displayed timestamp as a local override. Each photo has one undo point tied to its path and file identity. A subsequent correction replaces it. Renaming or replacing the source can make undo unavailable. Undo does not rewrite a previously exported XMP file. Review XMP again to propagate the restored value.
+**Save times locally** stores the correction in FastBridge. **Review undo** restores the previous displayed timestamp as a local override. Each photo has one undo point tied to its path and file identity. A subsequent correction replaces it. Renaming or replacing the source can make undo unavailable. Undo does not rewrite a previously exported XMP file. Review XMP again to propagate the restored value.
 
 ## Publishing sidecars
 

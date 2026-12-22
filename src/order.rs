@@ -26,9 +26,7 @@ fn info(p: &Path) -> [String; 5] {
     use exif::{In, Tag};
     let file = std::fs::File::open(p).ok();
     let ex = file.and_then(|f| {
-        exif::Reader::new()
-            .read_from_container(&mut std::io::BufReader::new(f))
-            .ok()
+        crate::quick_exif::read(&mut std::io::BufReader::new(f), crate::quick_exif::Fields::Browse)
     });
     [
         Tag::DateTimeOriginal,

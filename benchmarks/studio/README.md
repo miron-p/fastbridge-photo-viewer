@@ -509,3 +509,11 @@ Workflow now tests rating, label and file type before opening a file for a camer
 A Windows x64 release microbenchmark ran ten passes over the public CR2, NEF, ARW and DNG samples per trial. Each pass reopened the four files and used a fresh cache. After one warmup, five alternating trials of a lowercase substring search for "e" returned 30 matches out of 40 for both readers. The original EXIF path took 153.47, 154.42, 153.88, 160.25 and 155.93 ms. The new path took 4.39, 4.67, 4.49, 4.77 and 4.76 ms. These are warm camera lookup times only. Complete dry runs also check destination and source identities, edits and collisions.
 
 The Olympus E-P3 ORF was excluded from that timing comparison because the earlier reader missed it. The automated test checks the actual model strings on all five formats, repeated path lookups, an empty filter, inline TIFF values and malformed tag lengths.
+
+### On-demand Browse metadata
+
+The shared reader now extracts only the TIFF or ORF fields needed for Browse, File Info, capture grouping or Workflow. Browse still starts its background metadata pass on demand. The reader copies selected entries and values into a small TIFF buffer for the existing EXIF decoder. It follows at most one EXIF directory, skips values larger than 1,024 bytes and leaves other containers on the regular reader. Files with missing or malformed tags can have blank fields.
+
+The release test compares displayed fields in all four modes against the complete decoder for the five public samples. For that reference only it normalizes the Olympus header in memory. An 8 KiB buffered reader counts bytes fetched, with an assertion of at most 96 KiB per sample per mode. This bound applies to these fixtures.
+
+In a Windows x64 release microbenchmark the same four standard TIFF-based samples as the Workflow comparison were reopened ten times per trial. Each lookup formatted capture time, lens, model, ISO and aperture. After warming up, five alternating trials took 156.44, 170.58, 149.31, 158.07 and 150.45 ms with the full decoder and 5.63, 5.60, 5.01, 5.67 and 4.98 ms with selected fields. Those times exclude folder enumeration, local time corrections, sorting, thumbnails and display. Cold removable media need separate measurements.

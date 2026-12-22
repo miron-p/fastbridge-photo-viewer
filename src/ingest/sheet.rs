@@ -135,13 +135,14 @@ impl Dialog {
                     let g = &groups[i];
                     let (d, m) = g.start;
                     format!(
-                        "{}  {:02}:{:02} - {:02}:{:02}  ({} files)",
+                        "{}  {:02}:{:02} - {:02}:{:02}  ({} file{})",
                         date(d),
                         m / 60,
                         m % 60,
                         g.end / 60,
                         g.end % 60,
-                        g.files.len()
+                        g.files.len(),
+                        if g.files.len() == 1 { "" } else { "s" }
                     )
                 };
                 egui::ComboBox::from_id_salt("shoot groups")

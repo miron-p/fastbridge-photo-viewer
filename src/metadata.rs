@@ -540,7 +540,7 @@ fn technical(p: &Path) -> String {
         return String::new();
     };
     let mut r = std::io::BufReader::new(f);
-    let Ok(info) = exif::Reader::new().read_from_container(&mut r) else {
+    let Some(info) = crate::quick_exif::read(&mut r, crate::quick_exif::Fields::Technical) else {
         return "No supported EXIF fields".into();
     };
     [
@@ -722,7 +722,7 @@ impl Dialog {
     egui::ScrollArea::vertical().id_salt("xmp_diff").max_height(height-150.).min_scrolled_height((height-150.).min(320.)).show(ui,|ui|plan.ui(ui));
     ui.separator();
     ui.checkbox(&mut self.confirmed,"I reviewed the changes above");
-    if ui.add_enabled(self.confirmed,egui::Button::new(if matches!(plan,edit::Review::Time(..)){"Apply to catalog"}else{"Write XMP sidecars"})).clicked(){
+    if ui.add_enabled(self.confirmed,egui::Button::new(if matches!(plan,edit::Review::Time(..)){"Save times locally"}else{"Write XMP sidecars"})).clicked(){
      let review=self.plan.take().unwrap();
      self.writing=Some(thread::spawn(move||review.confirm()));
     }else if ui.button("Back to fields").clicked(){self.plan=None}
@@ -730,20 +730,22 @@ impl Dialog {
     let mut action=None;
     egui::ScrollArea::vertical().id_salt("file_info_values").max_height((height-205.).max(100.)).min_scrolled_height((height-205.).clamp(100.,520.)).show(ui,|ui|{
     if s.rows.len()==1{
-     ui.add(egui::Label::new(s.rows[0].path.display().to_string()).truncate());
+     let path = &s.rows[0].path;
+     ui.add(egui::Label::new(egui::RichText::new(path.file_name().unwrap_or_default().to_string_lossy()).strong()).truncate())
+         .on_hover_text(path.display().to_string());
      ui.collapsing("Camera data   ·   read-only",|ui|{ui.label(&s.technical);});
     }else{ui.strong(format!("{} photos",s.rows.len()));}
     s.templates(ui,&mut self.status);
     if s.xmp {
         ui.collapsing("Sidecar privacy before sharing", |ui| {
-            ui.small("Remove known GPS and place fields from all selected sidecars. No catalog fields are copied. Originals, shared XMP, backups and custom tags can still reveal identity or location.");
+            ui.small("Remove known GPS and place fields from all selected sidecars. No local edits are copied. Originals, shared XMP, backups and custom tags can still reveal identity or location.");
             ui.checkbox(&mut self.personal,"Also remove creator, rights, contact, captions, keywords, names and serial numbers");
             if ui.add_enabled(!s.dirty.contains(&true),egui::Button::new("Review privacy cleanup…")).clicked() {
                 action=Some(edit::Action::Privacy(self.personal));
             }
         });
     }
-    ui.small("Only checked fields change in the catalog. A checked empty field clears that value.");
+    ui.small("Only checked fields are saved in FastBridge. In Replace mode, a checked empty field clears the value.");
     egui::Grid::new("metadata_fields").num_columns(2).show(ui,|ui|{
      for (i,(label,..)) in FIELDS.iter().take(N).enumerate(){
        ui.checkbox(&mut s.dirty[i],*label);
@@ -754,7 +756,7 @@ impl Dialog {
     });
     });
     ui.separator();
-    if ui.add_enabled(s.dirty.contains(&true),egui::Button::new("Save checked fields to catalog")).clicked(){
+    if ui.add_enabled(s.dirty.contains(&true),egui::Button::new("Save checked fields locally")).clicked(){
      self.status=s.save().map(|_|"Saved locally. No files written.".to_owned()).unwrap_or_else(|e|e)
     }
     ui.separator();
