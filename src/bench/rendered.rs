@@ -133,6 +133,8 @@ impl Check {
             self.previous = seen;
         }
         if elapsed.is_some() {
+            #[cfg(feature = "bench-heap")]
+            super::heap::report(selected);
             // Keep allocator introspection outside the timed interval. Unsupported
             // backends omit the record rather than claiming zero usage.
             if std::env::var_os("FASTBRIDGE_FRAME_MEMORY").is_some()

@@ -7,6 +7,9 @@ repository = "https://github.com/miron-p/fastbridge-photo-viewer"
 edition = "2024"
 publish = false
 
+[features]
+bench-heap = []
+
 [dependencies]
 jxl-oxide = "=0.12.6"
 x3f-core = "=0.5.0"

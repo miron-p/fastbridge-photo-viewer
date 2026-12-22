@@ -11,18 +11,23 @@ import tempfile
 from perf13 import ROOT, populate
 
 
-def memory_rows(lines, visits):
-    rows = [line.split(",")[1:] for line in lines if line.startswith("FRAME_GPU,")]
+def memory_rows(lines, visits, name="GPU"):
+    rows = [line.split(",")[1:] for line in lines if line.startswith(f"FRAME_{name},")]
     if len(rows) != visits:
-        raise RuntimeError("Missing GPU samples. Use a build and backend with allocator reporting.")
+        raise RuntimeError(f"Missing {name} samples. Check the build features and backend.")
+    previous_peak = 0
     for index, row in enumerate(rows, 1):
         visit, allocated, reserved = map(int, row)
         if visit != index or allocated <= 0 or reserved < allocated:
-            raise ValueError(f"Unexpected GPU sample {row}")
+            raise ValueError(f"Unexpected {name} sample {row}")
+        if name == "HEAP":
+            if reserved < previous_peak:
+                raise ValueError(f"Rust peak decreased at visit {index}")
+            previous_peak = reserved
         yield [round(allocated / 1e6, 2), round(reserved / 1e6, 2)]
 
 
-def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False):
+def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False, heap=False):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("GRAINSTRIDE_", "FASTBRIDGE_"))}
     env.update(GRAINSTRIDE_BENCH="1", FASTBRIDGE_FRAME_CHECK="1",
@@ -44,6 +49,7 @@ def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False):
             or any(line.startswith("GPU verified") for line in lines) == cpu):
         raise RuntimeError(f"{result.returncode} {result.stdout[-850:]} {result.stderr[-900:]}")
     gpu = list(memory_rows(lines, visits)) if memory else []
+    rust = list(memory_rows(lines, visits, "HEAP")) if heap else []
     for index, (frame, metric) in enumerate(zip(frames, metrics), 1):
         i, requested, elapsed, *pixels = frame
         if (int(i) != index or not 0 <= float(requested) <= float(elapsed) == float(metric[0])
@@ -55,6 +61,8 @@ def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False):
         row = [*frame, round(int(metric[1]) / 1e6, 2), round(int(metric[2]) / 1e6, 2)]
         if memory:
             row.extend([round(int(metric[3]) / 1e6, 2), *gpu[index - 1]])
+        if heap:
+            row.extend(rust[index - 1])
         yield row
 
 
@@ -70,6 +78,7 @@ def main(args):
                      "mean_channel_error", "previous_delta", "working_MB", "peak_MB"]
                     + (["private_or_anon_MB", "gpu_allocated_MB", "gpu_reserved_MB"]
                        if args.memory else [])
+                    + (["rust_live_MB", "rust_peak_MB"] if args.heap else [])
                     + (["build"] if args.compare else [])
                     + (["sample"] if args.compare_capture else []))
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="rendered-") as temp:
@@ -94,7 +103,7 @@ def main(args):
                 home.mkdir()
                 for cache in ("fresh", "reopened"):
                     for row in run(binary, folder, home, args.small, args.visits, args.cpu,
-                                   args.memory, arrows=label == "arrow"):
+                                   args.memory, arrows=label == "arrow", heap=args.heap):
                         writer.writerow([n, cache, *row] + ([label] if args.compare or args.compare_capture else []))
         if any(hashlib.sha256(p.read_bytes()).digest() != digest for p, digest in originals.items()):
             raise RuntimeError("Source fixture changed")
@@ -116,6 +125,8 @@ if __name__ == "__main__":
     parser.add_argument("--cpu", action="store_true", help="Use the CPU preview path as a reference")
     parser.add_argument("--memory", action="store_true",
                         help="Require per-frame GPU allocator data and report private or anonymous MB")
+    parser.add_argument("--heap", action="store_true",
+                        help="Require a bench-heap build and report live and peak Rust heap requests")
     args = parser.parse_args()
     if args.cpu and args.memory:
         parser.error("--memory requires the GPU preview path")

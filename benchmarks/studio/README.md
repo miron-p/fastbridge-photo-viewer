@@ -674,6 +674,50 @@ identify the allocator or exclude high memory use during other workflows.
 Retain the readback stress test and report its peaks separately from the
 keyboard control. Neither sample time measures physical display latency.
 
+### Rust heap during sustained keyboard browsing
+
+Use a separate diagnostic build. The optional allocator counts requested
+bytes across Rust threads. Its atomics change timing, so use the default
+build for speed comparisons. Normal builds omit the allocator and counters.
+
+```text
+cargo build --release --locked --features bench-heap --target-dir target/heap
+python tools/rendered.py target/heap/release/fastbridge.exe --heap --memory --compare-capture --rounds 3 --visits 512
+```
+
+Windows x64 DX12, five public RAWs repeated as above. Each row covers
+1,536 visits across three launches. Windows peak is the highest process
+working set reported through the last sample. Rust peak tracks outstanding
+allocation requests including between samples. Device allocations are
+sampled after each visit. All sizes use decimal MB. These numbers measure
+different things and must not be added together.
+
+| Route | Windows peak MB | Rust peak MB | Max wgpu allocations MB | Samples at least 400 MB |
+| --- | ---: | ---: | ---: | ---: |
+| Arrow fresh | 324.29 | 84.15 | 34.54 | 0 |
+| Arrow reopened | 260.10 | 77.95 | 11.01 | 0 |
+| Readback fresh | 484.50 | 85.79 | 40.89 | 127 |
+| Readback reopened | 297.22 | 79.42 | 17.56 | 0 |
+
+All 127 elevated samples came from the third fresh readback run. Their
+median live Rust heap was 19.77 MB, down from 50.64 MB across the other
+fresh readback samples. Both groups had median wgpu allocations of 39.65 MB.
+Median sample time rose from 17.56 to 41.82 ms. Browse trims its preview
+cache above 320 MB and starts throttling at 380 MB, so timing during a
+spike includes the response to pressure.
+
+A second check used `--rounds 1 --visits 2048` with the same options.
+All 4,096 screenshots passed the pixel checks. Peak working sets were
+325.11 MB fresh and 305.21 MB reopened during readback, and 324.53 MB
+fresh and 272.04 MB reopened with keyboard input alone. The maximum Rust
+peak across these four launches was 85.84 MB. The longer check did not
+reproduce the intermittent increase.
+
+Live Rust allocations cannot account for most of the 485 MB run's increase. The
+counters exclude retained free heap blocks, native libraries and driver
+allocations outside Rust. The cause of the earlier 801 MB peak remains
+unverified. Do not reduce the normal browsing cache on this evidence alone.
+
 ## Direct Browse uploads
 
 Neutral exposure now copies the reusable upload buffer straight to the sampled sRGB texture. The first nonzero exposure allocates compute buffers on demand and copies the original into the shader input. Subsequent exposure changes reuse it. Selecting another photo invalidates the input. The startup comparison resets exposure without a reload, then switches to a horizontally flipped ramp to catch stale pixels.

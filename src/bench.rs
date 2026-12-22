@@ -1,5 +1,7 @@
 use eframe::egui;
 use std::time::Instant;
+#[cfg(feature = "bench-heap")]
+mod heap;
 pub(crate) mod rendered;
 
 #[derive(Default)]

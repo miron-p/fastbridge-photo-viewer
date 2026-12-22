@@ -11,6 +11,17 @@ class MemoryTests(unittest.TestCase):
         rows = ["FRAME_GPU,1,1250000,2500000", "noise", "FRAME_GPU,2,2000000,3500000"]
         self.assertEqual(list(memory_rows(rows, 2)), [[1.25, 2.5], [2, 3.5]])
 
+    def test_rust_heap_and_gpu_are_separate(self):
+        rows = ["FRAME_GPU,1,1000000,2000000", "FRAME_HEAP,1,3000000,5000000",
+                "FRAME_HEAP,2,1000000,5000000", "FRAME_GPU,2,900000,1500000"]
+        self.assertEqual(list(memory_rows(rows, 2, "HEAP")), [[3, 5], [1, 5]])
+        self.assertEqual(list(memory_rows(rows, 2)), [[1, 2], [0.9, 1.5]])
+        with self.assertRaises(RuntimeError):
+            list(memory_rows(rows[:1], 1, "HEAP"))
+        rows[2] = "FRAME_HEAP,2,1000000,4000000"
+        with self.assertRaises(ValueError):
+            list(memory_rows(rows, 2, "HEAP"))
+
     def test_missing_duplicate_or_impossible_samples_fail(self):
         first = "FRAME_GPU,1,1000000,2000000"
         for rows in [[], [first], [first, first], [first, "FRAME_GPU,2,20,10"],
