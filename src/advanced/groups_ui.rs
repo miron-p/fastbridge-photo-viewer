@@ -192,6 +192,55 @@ fn select(s: &mut Controls, row: &Row) {
     s.drawing = row.1.kind != Kind::Off && !row.1.hidden;
 }
 
+pub(super) fn brush_capacity(ui: &mut Ui, a: &Advanced, slot: usize) -> Option<bool> {
+    let rows = a.layers();
+    let root = &rows[group(&rows, slot).start].1;
+    if root.kind == Kind::Off || root.hidden {
+        ui.small("Enable the parent mask to keep painting.");
+        return None;
+    }
+    if visible(&rows).len() >= MAX_LAYERS {
+        ui.small("Mask limit reached. Undo a stroke or remove a component.");
+        return None;
+    }
+    ui.small("Brush full. Continue in this mask with a new brush.");
+    let mut next = None;
+    ui.horizontal_wrapped(|ui| {
+        for (subtract, label) in [(false, "Add brush"), (true, "Subtract brush")] {
+            if ui.button(label).clicked() {
+                next = Some(subtract);
+            }
+        }
+    });
+    next
+}
+
+pub(super) fn continue_brush(a: &mut Advanced, s: &mut Controls, subtract: bool) {
+    let rows = a.layers();
+    let slots = visible(&rows);
+    let Some(i) = slots.iter().position(|&slot| slot == s.mask) else {
+        return;
+    };
+    let mut shown: Vec<_> = slots.iter().map(|&slot| rows[slot]).collect();
+    let action = if subtract {
+        Action::Subtract
+    } else {
+        Action::Add
+    };
+    if !allowed(&shown, i, action) {
+        return;
+    }
+    let root = shown[group(&shown, i).start].0;
+    let previous = shown[i].1;
+    let next = apply(&mut shown, i, action, || a.new_id());
+    shown[next].1.range = previous.range;
+    shown[next].1.locked = previous.locked;
+    select(s, &shown[next]);
+    s.mask = next;
+    s.folded.remove(&root);
+    a.replace_layers(shown);
+}
+
 // Host the same tree in exactly one place. The controls and the visible
 // thumbnail requests stay with the editor even when the hierarchy floats.
 fn tree_host(ui: &mut Ui, mut floating: bool, draw: impl FnOnce(&mut Ui, bool)) -> bool {
@@ -764,6 +813,89 @@ mod tests {
         rows[4].1 = Mask::default();
         assert_eq!(visible(&rows), [4, 5]);
     }
+    #[test]
+    fn full_brush_continues_in_order_without_replacing_adjustments() {
+        for subtract in [false, true] {
+            let mut a = Advanced::default();
+            let mut s = Controls {
+                mask: 1,
+                mask_id: 8,
+                erase: true,
+                ..Default::default()
+            };
+            s.folded.insert(7);
+            let mut rows = vec![row(7, 0), row(8, 1), row(9, 2), row(10, 0)];
+            rows[0].1.exposure = 35;
+            rows[1].1.kind = Kind::Brush;
+            rows[1].1.range = 42;
+            for x in 0..super::super::brush::CAPACITY {
+                assert!(rows[1].1.begin([x as u16, 200], false));
+            }
+            a.replace_layers(rows.clone());
+            let ctx = egui::Context::default();
+            let frame = |events, requested: &mut Option<bool>| {
+                ctx.run(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(260., 120.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            *requested = brush_capacity(ui, &a, s.mask);
+                        });
+                    },
+                )
+            };
+            let mut requested = None;
+            let out = frame(vec![], &mut requested);
+            let label = if subtract {
+                "Subtract brush"
+            } else {
+                "Add brush"
+            };
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                        assert!(shape.clip_rect.contains_rect(rect));
+                        Some(rect.center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            for pressed in [true, false] {
+                let _ = frame(
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                    &mut requested,
+                );
+            }
+            assert_eq!(requested, Some(subtract));
+            continue_brush(&mut a, &mut s, requested.unwrap());
+            let mut after = a.layers();
+            let new = after.remove(3);
+            assert!(after == rows);
+            assert_eq!(new.1.operation, if subtract { 2 } else { 1 });
+            assert_eq!(new.1.range, 42);
+            assert_eq!(new.1.strokes(), 0);
+            assert_eq!((s.mask, s.mask_id), (3, new.0));
+            assert!(s.drawing && !s.erase && !s.folded.contains(&7));
+        }
+    }
+
     #[test]
     fn append_component_and_enforce_capacity() {
         let mut rows = vec![row(7, 0), row(8, 3), row(9, 0)];

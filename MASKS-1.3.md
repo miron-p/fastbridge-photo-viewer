@@ -1,11 +1,11 @@
-# Editable masks in FastBridge 1.3
+# Editable masks in FastBridge
 
 ## Try a local adjustment
 
-1. Open a photo in the RAW editor. Select **Masking** and choose **+ Mask**. Name it, for example, Window.
+1. Open a photo in **Develop**. Select **Masking** and choose **+ Mask**. Name it, for example, Window.
 2. Select **Radial** and drag over the area. Lower Exposure on the main mask. Press **O** to toggle the overlay.
-3. Choose **+ Component**, select **Subtract** and brush over a foreground object to protect it. Use **Only selected component** to inspect the stroke. Hold Alt or Option while brushing to erase.
-4. To restrict the adjustment to bright areas, add a **Luminance** component, choose **Intersect**, sample the window and adjust Range. **Add** expands the region. Operations run from top to bottom. Invert applies to the selected shape.
+3. Choose **Subtract** and brush over a foreground object to protect it. Use **Only selected component** to inspect the stroke. Hold Alt or Option while brushing to erase.
+4. To restrict the adjustment to bright areas, choose **Intersect**, select **Luminance**, sample the window and adjust Range. **Add** expands the region. Operations run from top to bottom. Invert applies to the selected shape.
 5. Select the main mask to hide, move, duplicate or delete the entire group. Select a child to edit it independently within its group. The main mask owns the adjustment sliders.
 6. Undo a change, redo it, press **Done**, reopen the photo and inspect it at 100% before export.
 
@@ -17,10 +17,10 @@ Group edits use FastBridge recipe version 9 with mask format 1. Keep a backup of
 
 ## Limits and performance
 
-- A photo can have up to 128 rows including components. Names hold 16 UTF-8 bytes. A brush component holds up to 15 strokes and 64 path points. Add a component for longer work.
+- A photo can have up to 128 rows including components. Names hold 16 UTF-8 bytes. A brush component holds up to 15 strokes and 64 path points. At the stroke limit, choose **Add brush** to include more of the photo or **Subtract brush** to exclude an area. FastBridge appends an empty brush at the end of the same group and keeps the existing adjustment. Alt or Option erases strokes within the selected brush. Use **Undo stroke** to free space in that brush.
 - The editor stores vector controls and sampled colours. Undo revisions share unchanged layers. Active undo and redo have an 8 MiB budget, with another 16 MiB for inactive draft histories combined. Saved history keeps up to 32 revisions within 4 MiB per photo. Old history can expire while current edits remain.
 - Browsing unedited files creates no group storage and runs no selection analysis. The browser indexes current edits without restoring undo stacks. Full-resolution editing and export can exceed the 400 MB browsing target.
-- This version includes manual and range-based selection. Connected selection and edge refinement are planned for 1.4. No AI or online service is used.
+- Manual brushes, connected selections, guided foreground and range controls run locally. No AI or online service is used.
 
 ## Editor memory check
 

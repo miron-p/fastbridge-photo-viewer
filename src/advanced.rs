@@ -951,6 +951,25 @@ impl Controls {
     pub fn section(&self) -> usize {
         self.section
     }
+    pub(crate) fn full_brush_smoke(&mut self, a: &mut Advanced) {
+        self.open(4);
+        self.mask = 0;
+        self.mask_id = a.layer_refs().next().unwrap().0;
+        let m = a.mask_mut(0);
+        *m = Mask {
+            kind: Kind::Brush,
+            locked: true,
+            radius: 3,
+            ..Default::default()
+        };
+        for i in 0..brush::CAPACITY {
+            let at = vec2(0.25 + 0.02 * i as f32, 0.35);
+            m.begin(pack(at), false);
+            m.append_point(pack(at + vec2(0., 0.23)), 0);
+        }
+        self.drawing = true;
+        self.reveal_tool = true;
+    }
     pub(crate) fn gradient_smoke(&mut self, a: &mut Advanced, radial: bool) {
         self.open(4);
         self.mask = 0;
@@ -1986,6 +2005,7 @@ pub fn ui(
         }
         _ => {
             groups_ui::mask_list(ui, a, s);
+            let mut next_brush = None;
             let mut draft = *a.mask_at(s.mask);
             let m = &mut draft;
             if !ui.ctx().wants_keyboard_input()
@@ -2111,15 +2131,15 @@ pub fn ui(
                             m.undo_stroke();
                         }
                     });
+                    let n = m.strokes();
+                    if n >= brush::CAPACITY {
+                        next_brush = groups_ui::brush_capacity(ui, a, s.mask);
+                    }
                     ui.checkbox(&mut s.pen_pressure, "Pressure sets initial brush size");
                     picker::tools(ui, m, s);
-                    let n = m.strokes();
                     ui.small(format!("{n} / {} strokes", brush::CAPACITY));
                     if m.select.connected || s.edge_aware || m.edge.iter().any(|&v| v != 0) {
                         slider(ui, "Tolerance", &mut m.range, 1..=100, 25);
-                    }
-                    if n >= brush::CAPACITY {
-                        ui.label("Brush full. Undo a stroke or use Add on another mask.");
                     }
                     picker::sliders(ui, s);
                     if m.flow != 100 {
@@ -2215,6 +2235,9 @@ pub fn ui(
                     a.replace_layers(a.layers());
                 }
                 *a.mask_mut(s.mask) = draft;
+            }
+            if let Some(subtract) = next_brush {
+                groups_ui::continue_brush(a, s, subtract);
             }
             if !a.depth.empty() && !a.layer_refs().any(|(_, v)| v.kind == Kind::Depth) {
                 a.depth = Default::default();
