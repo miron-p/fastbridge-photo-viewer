@@ -78,3 +78,18 @@ Run `cargo test --release --locked foreground_quality_patches -- --ignored --noc
 On the canopy, a second Remove stroke on the crowd changed the textured result to 232 interior and zero background hits. Keep the original mode available because texture matching can cross into adjacent subjects. The new mode uses local contrast and the photographer's samples on a grid up to 384 pixels across. It refines a three-cell band using the original colours and reapplies marked pixels after smoothing. The option belongs to each foreground component. It adds no image analysis when the mask is absent.
 
 On the same Windows x64 machine the `foreground_camera_frames` test with texture enabled recorded a maximum live CPU update of 21.03 ms and maximum release of 28.89 ms across all five files, including Pentax DNG. The 960 by 600 native frame check on the Nikon preview showed wider coverage of the facade. Some fine edges and the lower wall still need manual correction. The striped-panel test separately checks coverage, recipe reopening and exact equality of a native tile and the corresponding full-render crop.
+
+## Browse with pointer preview inactive
+
+Windows x64 release builds, same folder with RAW+JPEG grouping on, 465 visible entries and 128 visits per pass. Each build ran five rounds with a fresh application cache followed by a reopened pass. The OS file cache was uncontrolled. The builds ran at different times. Use tools/perf13_summary.py on each CSV for medians of the five per-pass percentiles and the highest sampled working set.
+
+| Build | Cache | Visit p50 / p95 (ms) | Peak MB |
+|---|---|---:|---:|
+| [76a2272](browse-76a2272.csv) | Fresh | 87.90 / 140.26 | 357.76 |
+| 76a2272 | Reopened | 6.02 / 10.66 | 323.89 |
+| [618203b](browse-618203b.csv) | Fresh | 90.09 / 136.44 | 362.92 |
+| 618203b | Reopened | 5.67 / 11.35 | 322.70 |
+
+Both runs stayed below the 400 MB browsing target. The mixed latency changes need repeated interleaved runs before attributing a speed difference to the feature. Both runs used one window. Active pointer tracking, display presentation latency and physical dual-monitor behaviour remain unmeasured.
+
+Separate tests exercise delayed JPEG companion reads, cancellation on rapid movement, release on pointer exit and locking a displayed frame via a simulated middle click. Pointer mode caps preview requests at 1024 pixels on the long side and waits 160 ms before starting a background read.
