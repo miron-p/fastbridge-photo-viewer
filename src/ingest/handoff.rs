@@ -19,6 +19,7 @@ fn frame(ctx: &Context, scale: f32, events: Vec<Event>, draw: impl FnMut(&Contex
     ctx.run(raw, draw)
 }
 
+#[track_caller]
 fn click(label: &str, mut draw: impl FnMut(Vec<Event>) -> FullOutput) {
     for _ in 0..4 {
         draw(vec![]);
@@ -467,14 +468,20 @@ fn repair_handoff(scale: f32) {
         running.set(output.busy());
         out
     };
-    let held = dir.join("held.jpg");
+    // Swap the folder to simulate a different volume at the same path.
+    // Moving the file itself can change its ID permanently on exFAT.
+    let folder = active.parent().unwrap();
+    let held = dir.join("held");
+    let original = identity(&active).unwrap();
     let mut replaced = false;
     click("Run workflow", |events| {
         if !events.is_empty() && !replaced {
             assert_eq!(fs::read_dir(&primary).unwrap().count(), 6);
             assert!(!running.get());
-            fs::rename(&active, &held).unwrap();
-            fs::copy(&held, &active).unwrap();
+            fs::rename(folder, &held).unwrap();
+            fs::create_dir(folder).unwrap();
+            fs::copy(held.join("a.jpg"), &active).unwrap();
+            assert_ne!(identity(&active).unwrap(), original);
             replaced = true;
         }
         workflow(events)
@@ -496,7 +503,9 @@ fn repair_handoff(scale: f32) {
     }
     assert_eq!(fs::read_dir(&primary).unwrap().count(), 6);
     fs::remove_file(&active).unwrap();
-    fs::rename(&held, &active).unwrap();
+    fs::remove_dir(folder).unwrap();
+    fs::rename(&held, folder).unwrap();
+    assert_eq!(identity(&active).unwrap(), original);
     click("Dry run workflow", &mut workflow);
     click("Run workflow", &mut workflow);
     let until = Instant::now() + Duration::from_secs(12);
