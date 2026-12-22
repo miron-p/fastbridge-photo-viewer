@@ -107,6 +107,12 @@ jobs:
         if: runner.os == 'Windows'
         run: python installer.py --arch ${{ matrix.arch }}
 
+      - name: Exercise Windows installation, upgrade and removal on a disposable runner
+        if: runner.os == 'Windows'
+        env:
+          FASTBRIDGE_RUNNER: ${{ runner.environment }}
+        run: python .github/windows_install.py ${{ matrix.arch }}
+
       - name: Build and exercise Ubuntu package
         if: runner.os == 'Linux'
         run: |
