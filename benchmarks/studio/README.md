@@ -657,3 +657,22 @@ cached p95 values was 13.13 / 13.38 ms. Keep tracking this variation.
 The improvement demonstrated here is in ordinary cached traversal.
 Screenshot delivery includes GPU readback and excludes physical display
 latency.
+
+## Lossless preview decoding on Windows x64
+
+Compared the application at `213609d` with the revised packed preview decoder on DX12. A full input window allows three overlapping reads after one width check. The BMI2 decoder reconstructs eight pixels together and copies a partial block only at the end. Existing cache entries, colour handling, the read-ahead default of two, and memory limits stay unchanged.
+
+For the isolated check, point `GRAINSTRIDE_PACKED_TEST` at a JPEG and run `cargo test --release --locked packed::tests::cached_image_timing -- --nocapture`. The test resizes to a 1600-pixel edge, encodes once, alternates scalar and dispatched decoding and checks all output bytes on every pass. Across five photographic previews and three alternating rounds the median of 15 dispatched timings fell from 1.421 to 1.089 ms. This measures decoding only. The width tests cover 729 width combinations and all eight final block lengths. Additional checks reject malformed full headers, truncated blocks and trailing bytes.
+
+For ordinary Browse, two five-round series started in opposite orders. Each build visited 128 entries per round in a folder with 465 visible shots, RAW and JPEG pairing on. The harness compared names, sizes and timestamps after each pass. Each cell below pools 1,280 visits per build and cache state. The cache state describes the application cache. Windows file caching was uncontrolled.
+
+| State | Median ms before / after | p95 ms before / after | Peak working set MB before / after |
+| --- | ---: | ---: | ---: |
+| Fresh | 48.58 / 42.98 | 171.52 / 170.13 | 362.38 / 370.59 |
+| Reopened | 5.07 / 4.77 | 10.63 / 10.37 | 281.21 / 277.27 |
+
+Cached medians moved from 5.37 to 4.72 ms in one series and from 4.73 to 4.90 ms in the other. The median of ten per-round medians moved from 4.83 to 4.93 ms. The pooled result is encouraging, with no consistent percentage gain across runs. Fresh visits still include expensive original reads and the timings vary too much to attribute their improvement to the decoder.
+
+Five alternating rounds of `tools/rendered.py` with 64 visits passed all 1,280 frame checks on the five public RAWs. Pooled synthetic key-to-screenshot median / p95 went from 17.76 / 39.84 ms to 17.24 / 38.11 ms fresh and 11.22 / 15.02 ms to 10.79 / 12.96 ms reopened. Physical display latency and ARM64 speed remain unmeasured.
+
+Two read-ahead experiments were discarded. Raising the default to three increased the paired-folder cached median from 5.27 to 5.91 ms. Retaining an extra completed reply with depth two also slowed cached visits in both test orders and one fresh run peaked at 659 MB. Neither scheduling change is in this build.

@@ -112,6 +112,25 @@ fn unpack(mut bytes: &[u8]) -> Option<([u8; 3], [u64; 3], &[u8])> {
     let (&[rg, b], rest) = bytes.split_first_chunk::<2>()?;
     bytes = rest;
     let bits = [rg & 15, rg >> 4, b];
+    if bytes.len() >= 24 {
+        let [g, r, b] = bits.map(usize::from);
+        if g > 8 || r > 8 || b > 8 {
+            return None;
+        }
+        // At most eight bytes per channel. All three overlapping loads
+        // fit in this 24-byte window, including zero-width channels.
+        let read = |offset: usize| {
+            bytes[offset..]
+                .first_chunk::<8>()
+                .copied()
+                .map(u64::from_le_bytes)
+        };
+        return Some((
+            bits,
+            [read(0)?, read(g)?, read(g + r)?],
+            &bytes[g + r + b..],
+        ));
+    }
     let mut words = [0u64; 3];
     for k in 0..3 {
         let n = bits[k] as usize;
@@ -182,14 +201,20 @@ fn decode_bmi2(mut bytes: &[u8], image: &mut RgbaImage) -> Option<()> {
         let rg = _mm_unpacklo_epi8(rb, g);
         let ba = _mm_unpackhi_epi8(rb, zero);
         let halves = [_mm_unpacklo_epi16(rg, ba), _mm_unpackhi_epi16(rg, ba)];
-        for (out, mut values) in block.chunks_mut(16).zip(halves) {
+        let expand = |mut values, previous| {
             values = _mm_add_epi8(values, _mm_slli_si128::<4>(values));
             values = _mm_add_epi8(values, _mm_slli_si128::<8>(values));
-            values = _mm_add_epi8(values, carry);
-            carry = _mm_shuffle_epi32::<255>(values);
-            // SAFETY: both values are exactly 16 bytes, all bit patterns valid.
-            let pixels = unsafe { std::mem::transmute::<__m128i, [u8; 16]>(values) };
-            out.copy_from_slice(&pixels[..out.len()]);
+            _mm_add_epi8(values, previous)
+        };
+        let lo = expand(halves[0], carry);
+        let hi = expand(halves[1], _mm_shuffle_epi32::<255>(lo));
+        carry = _mm_shuffle_epi32::<255>(hi);
+        // SAFETY: both layouts contain 32 bytes and accept every bit pattern.
+        let pixels = unsafe { std::mem::transmute::<[__m128i; 2], [u8; 32]>([lo, hi]) };
+        if let Some(full) = block.first_chunk_mut::<32>() {
+            *full = pixels;
+        } else {
+            block.copy_from_slice(&pixels[..block.len()]);
         }
     }
     bytes.is_empty().then_some(())
@@ -277,6 +302,22 @@ mod tests {
                 assert!(decode(&data[..end], &mut img).is_none());
             }
         }
+    }
+    #[test]
+    fn full_window_rejects_bad_widths_and_truncated_blocks() {
+        let mut data = [0u8; 26];
+        let mut img = RgbaImage::new(8, 1);
+        for header in [[0x09, 8], [0x90, 8], [0x88, 9], [0xff, 255]] {
+            data[..2].copy_from_slice(&header);
+            assert!(decode(&data, &mut img).is_none());
+        }
+        data[..2].copy_from_slice(&[0x88, 8]);
+        decode(&data, &mut img).unwrap();
+        for end in 0..data.len() {
+            assert!(decode(&data[..end], &mut img).is_none());
+        }
+        data[..2].copy_from_slice(&[0x78, 8]);
+        assert!(decode(&data, &mut img).is_none());
     }
     #[test]
     fn opaque_roundtrip_and_bounds() {
