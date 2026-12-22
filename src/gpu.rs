@@ -39,15 +39,15 @@ pub struct Engine {
 pub struct Frame {
     pixels: Buffer,
     size: [u32; 2],
-    belt: util::StagingBelt,
-    upload: Option<SubmissionIndex>,
-    staged: Option<CommandEncoder>,
+    last_use: Option<SubmissionIndex>,
+    source_ready: bool,
     texture: Texture,
     exposure: Option<Exposure>,
     pub id: egui::TextureId,
     rs: RenderState,
 }
 struct Exposure {
+    input: Buffer,
     gain: Buffer,
     output: Buffer,
     group: BindGroup,
@@ -77,6 +77,15 @@ fn pack(img: &RgbaImage, output: &mut [u8]) {
     }
 }
 
+fn upload_buffer(d: &Device, size: u64) -> Buffer {
+    d.create_buffer(&BufferDescriptor {
+        label: Some("Browse upload"),
+        size,
+        usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    })
+}
+
 impl Frame {
     pub fn uv(&self) -> egui::Pos2 {
         egui::pos2(
@@ -88,7 +97,7 @@ impl Frame {
         self.texture.width() >= img.width() && self.texture.height() >= img.height()
     }
     // Return oversized Review allocations on the first new grid selection.
-    // Otherwise an entire 2560px texture, storage buffer and staging belt stay
+    // Otherwise a 2560px texture and its associated upload buffer stay
     // resident indefinitely when all subsequent previews are 1024px.
     pub fn fits_preview(&self, img: &RgbaImage, edge: u32) -> bool {
         self.fits(img) && self.texture.width().max(self.texture.height()) <= edge
@@ -96,27 +105,26 @@ impl Frame {
     pub fn replace(&mut self, img: &RgbaImage) {
         self.size = [img.width(), img.height()];
         let d = &self.rs.device;
-        // Reuse a single staging allocation. Wait for its last upload,
-        // leaving later adjustments and presentation in flight.
-        if let Some(copy) = self.upload.take() {
-            crate::gpu::wait(d, Maintain::WaitForSubmissionIndex(copy));
+        // The upload buffer remains the original until the next selection.
+        // Only wait for commands that directly referenced this buffer.
+        if let Some(last) = self.last_use.take() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.pixels
+                .slice(..)
+                .map_async(MapMode::Write, move |status| {
+                    let _ = tx.send(status);
+                });
+            wait(d, Maintain::WaitForSubmissionIndex(last));
+            // A concurrent poll may still be delivering the callback. Never
+            // block the UI waiting for it after the GPU wait has returned.
+            if !matches!(rx.try_recv(), Ok(Ok(()))) {
+                self.pixels = upload_buffer(d, self.pixels.size());
+            }
         }
-        let mut encoder = d.create_command_encoder(&Default::default());
         let bytes = u64::from(stride(img.width())) * u64::from(img.height());
-        pack(
-            img,
-            &mut self.belt.write_buffer(
-                &mut encoder,
-                &self.pixels,
-                0,
-                BufferSize::new(bytes).unwrap(),
-                d,
-            ),
-        );
-        self.belt.finish();
-        // Submit the upload and display copy together in adjust.
-        debug_assert!(self.staged.is_none());
-        self.staged = Some(encoder);
+        pack(img, &mut self.pixels.slice(..bytes).get_mapped_range_mut());
+        self.pixels.unmap();
+        self.source_ready = false;
     }
 }
 impl Drop for Frame {
@@ -146,7 +154,7 @@ impl Engine {
         let d = &self.rs.device;
         let reuse = crate::compact_dx12(&self.rs.adapter);
         // A 4 MiB square fits both portrait and landscape grid proxies.
-        // Reusing it avoids reallocating three resources at each rotation.
+        // Reusing it avoids reallocating the texture on every rotation.
         let grid = reuse && img.width().max(img.height()) == 1024;
         let width = if grid { 1024 } else { img.width() };
         // Reserve a single 4:3 surface for common landscape proxies. Smaller
@@ -159,12 +167,7 @@ impl Engine {
             img.height()
         };
         let capacity = u64::from(stride(width)) * u64::from(height);
-        let pixels = d.create_buffer(&BufferDescriptor {
-            label: Some("Browse source"),
-            size: capacity,
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
+        let pixels = upload_buffer(d, capacity);
         // egui samples in linear light and encodes for presentation. Use a
         // sampled sRGB texture so encoded preview bytes aren't encoded twice.
         let texture = d.create_texture(&TextureDescriptor {
@@ -192,9 +195,8 @@ impl Engine {
         let mut f = Frame {
             pixels,
             size: [width, height],
-            belt: util::StagingBelt::new(capacity),
-            upload: None,
-            staged: None,
+            last_use: None,
+            source_ready: false,
             texture,
             exposure: None,
             id,
@@ -206,6 +208,12 @@ impl Engine {
 
     fn exposure(&self, pixels: &Buffer) -> Exposure {
         let d = &self.rs.device;
+        let input = d.create_buffer(&BufferDescriptor {
+            label: Some("Exposure source"),
+            size: pixels.size(),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let output = d.create_buffer(&BufferDescriptor {
             label: Some("Exposure result"),
             size: pixels.size(),
@@ -224,7 +232,7 @@ impl Engine {
             entries: &[
                 BindGroupEntry {
                     binding: 0,
-                    resource: pixels.as_entire_binding(),
+                    resource: input.as_entire_binding(),
                 },
                 BindGroupEntry {
                     binding: 1,
@@ -237,6 +245,7 @@ impl Engine {
             ],
         });
         Exposure {
+            input,
             output,
             gain,
             group,
@@ -246,15 +255,22 @@ impl Engine {
     pub fn adjust(&self, f: &mut Frame, ev: f32) {
         let [w, h] = f.size;
         let pitch = stride(w);
-        let uploading = f.staged.is_some();
-        let mut enc = f
-            .staged
-            .take()
-            .unwrap_or_else(|| self.rs.device.create_command_encoder(&Default::default()));
+        let mut enc = self.rs.device.create_command_encoder(&Default::default());
+        let uses_upload = ev == 0. || !f.source_ready;
         let source = if ev == 0. {
             &f.pixels
         } else {
             let e = f.exposure.get_or_insert_with(|| self.exposure(&f.pixels));
+            if !f.source_ready {
+                enc.copy_buffer_to_buffer(
+                    &f.pixels,
+                    0,
+                    &e.input,
+                    0,
+                    u64::from(pitch) * u64::from(h),
+                );
+                f.source_ready = true;
+            }
             let params = [ev.exp2().to_bits(), w, h, pitch / 4].map(u32::to_le_bytes);
             self.rs
                 .queue
@@ -282,13 +298,12 @@ impl Engine {
             },
         );
         let submission = self.rs.queue.submit([enc.finish()]);
-        if uploading {
-            f.upload = Some(submission);
-            f.belt.recall();
+        if uses_upload {
+            f.last_use = Some(submission);
         }
     }
     pub fn verify(&self) -> Result<u8, String> {
-        let img = RgbaImage::from_fn(253, 2, |x, y| {
+        let mut img = RgbaImage::from_fn(253, 2, |x, y| {
             let x = x + 3 * y;
             image::Rgba([x as u8, 255 - x as u8, (x / 2) as u8, 0])
         });
@@ -302,7 +317,9 @@ impl Engine {
         });
         let mut max = 0;
         for ev in [-1.25, 0., 0.75] {
-            if ev != -1.25 {
+            if ev == 0.75 {
+                // Detect an exposure source left over from the previous photo.
+                image::imageops::flip_horizontal_in_place(&mut img);
                 f.replace(&img);
             }
             self.adjust(&mut f, ev);

@@ -443,3 +443,20 @@ Separate ordinary Browse runs compared the previous renderer with the correction
 | Corrected | Reopened | 5.02 | 10.35 | 290.46 |
 
 Earlier trials with separate submissions and then a combined upload and display copy showed reopened median penalties of 0.86 and 0.91 ms respectively. Writing whole RGBA words with the combined submission reduced the observed gap to 0.61 ms. Fresh p95 varied across trials. Keep the corrected colours and investigate cached presentation overhead and slow fresh visits on additional hardware.
+
+## Direct Browse uploads
+
+Neutral exposure now copies the reusable upload buffer straight to the sampled sRGB texture. The first nonzero exposure allocates compute buffers on demand and copies the original into the shader input. Subsequent exposure changes reuse it. Selecting another photo invalidates the input. The startup comparison resets exposure without a reload, then switches to a horizontally flipped ramp to catch stale pixels.
+
+Two five-round Windows x64 DX12 comparisons started in opposite orders, alternating every round. The reference was 68992d5. The second direct build also used a nonblocking check for the mapping callback after the GPU wait and strengthened the startup comparison. Each row pools 1,280 individual visits from the same 465-item paired folder. Peak MB is the maximum process working set across both comparisons. Total is the sum of visit times, excluding startup and scans.
+
+| Path | Cache | Median ms | p95 ms | Total seconds | Peak MB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Intermediate buffer | Fresh | 47.27 | 175.13 | 83.47 | 336.36 |
+| Direct | Fresh | 49.26 | 172.35 | 80.49 | 335.41 |
+| Intermediate buffer | Reopened | 4.80 | 10.41 | 7.85 | 293.44 |
+| Direct | Reopened | 4.52 | 10.48 | 7.90 | 283.74 |
+
+Reopened median improved in both comparisons. Reopened p95 and total were slightly higher. Fresh median changed direction between comparisons. The median time between preview readiness and the second frame moved from 5.02 to 4.99 ms fresh and 3.18 to 3.10 ms reopened. Treat the fresh-cache results cautiously because decode and storage latency dominate these visits.
+
+The final build passed 320 DX12 screenshot visits with the five public RAWs. Reopened median / p95 readback was 11.01 / 13.18 ms. Mean channel differences remained 1.27–3.41. CPU reference, small-window DX12 and Vulkan, independent edits and recovery from minimization and full screen also passed on this Windows machine.
