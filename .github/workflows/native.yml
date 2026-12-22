@@ -121,6 +121,8 @@ jobs:
           xvfb-run -a bash linux/smoke.sh /usr/bin/fastbridge
           xvfb-run -a python3 tools/view_recall.py /usr/bin/fastbridge
           xvfb-run -a python3 tools/pane_pairs.py /usr/bin/fastbridge
+          WGPU_BACKEND=vulkan xvfb-run -a python3 tools/linked_detail.py /usr/bin/fastbridge
+          WGPU_BACKEND=vulkan xvfb-run -a python3 tools/proof_smoke.py /usr/bin/fastbridge "$RUNNER_TEMP/proof-smoke"
           sudo apt-get remove -y fastbridge
 
       - name: Check packages and generate SHA-256 manifest

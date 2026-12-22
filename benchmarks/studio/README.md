@@ -292,6 +292,14 @@ The Windows x64 run used 17 mixed entries and stepped from Nikon D40X NEF to Oly
 
 An earlier five-round trace of the 519d923 production code used the same 465 grouped photos as the previous browsing study, with 128 visits per pass. The median of visit medians was 63.86 ms fresh and 4.97 ms reopened. Maximum working sets were 330.35 and 297.40 MB respectively. All 640 reopened visits read the disk cache and took less than 50 ms. The occasional delays in the previous alternating comparison did not recur, leaving their cause unresolved.
 
+## Installed Linux application checks
+
+The Ubuntu x64 and ARM64 package jobs launch the installed application through `/usr/bin/fastbridge` on a private X11 display with Vulkan. They exercise linked detail and proof handoff in separate disposable profiles. These checks cover native windows on one virtual display. They cannot verify physical monitor placement, mixed DPI or GPU performance.
+
+Run `python tools/linked_detail.py target/release/fastbridge.exe` on Windows with the public Nikon D40X sample installed. The native test checks that two Develop windows share one decoded original, focus within one pixel of the same off-centre target, and save Light at +0.75 EV and Dark at −1 EV without changing the master recipe. The script checks the completion event, both regions and the RAW hash.
+
+The Windows x64 run on a 3900 × 2613 image returned 566 × 528 and 758 × 676 regions. Both centred on (1560, 1568).
+
 ## Native proof handoff
 
 From the repository root with a release build, use a fresh directory for each run.

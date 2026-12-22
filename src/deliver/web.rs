@@ -633,14 +633,26 @@ impl Workspace {
             .web_job
             .as_ref()
             .unwrap_or_else(|| panic!("Proof review failed: {}", self.note));
-        job.review.is_some()
-            && ctx.data_mut(|d| {
-                let shown = d.get_temp_mut_or_insert_with(
-                    egui::Id::new("proof-visible"),
-                    std::time::Instant::now,
-                );
-                shown.elapsed() >= std::time::Duration::from_millis(450)
-            })
+        let Some(site) = job.review.as_ref() else {
+            return false;
+        };
+        assert_eq!(site.dir, dir);
+        assert!(site.proof && site.index_changed && site.previous.is_none());
+        assert_eq!(site.rows.len(), 2);
+        assert_eq!(site.photos.len(), 2);
+        assert_eq!(site.pending.entries.len(), 4);
+        for ((key, label, change), item) in site.rows.iter().zip(&self.project.items) {
+            assert_eq!(label, &item.display_label());
+            assert_eq!(*change, Change::Added);
+            assert!(site.photos.contains_key(key));
+        }
+        ctx.data_mut(|d| {
+            let shown = d.get_temp_mut_or_insert_with(
+                egui::Id::new("proof-visible"),
+                std::time::Instant::now,
+            );
+            shown.elapsed() >= std::time::Duration::from_millis(450)
+        })
     }
 
     pub(super) fn public_folder(&self, dir: &Path) -> bool {
