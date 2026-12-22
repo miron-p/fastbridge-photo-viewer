@@ -648,8 +648,18 @@ impl Browser {
                 || self.metadata.visible())
         {
             self.review_frames += 1;
+            // The shoot fixture uses at most five visible photos. Frame count
+            // alone is unreliable while the asynchronous thumbnail reader runs.
+            let awaiting_sheet = self.ingest.visible()
+                && std::env::var("GRAINSTRIDE_DIALOG_TEST").as_deref() == Ok("shoot")
+                && !self.ingest.sheet_capture_ready();
+            assert!(
+                !awaiting_sheet || self.review_frames < 3000,
+                "Import sheet timeout"
+            );
             // Let the import modal finish fading in before sampling its controls.
-            if self.review_frames >= if self.ingest.visible() { 45 } else { 15 } {
+            if !awaiting_sheet && self.review_frames >= if self.ingest.visible() { 45 } else { 15 }
+            {
                 if let Some(img) = ctx.input(|i| {
                     i.events.iter().find_map(|e| {
                         if let egui::Event::Screenshot { image, .. } = e {

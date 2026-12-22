@@ -920,6 +920,24 @@ impl Dialog {
             .collect();
         self.run("Reading capture data", move |w| shoot::enrich(files, &w));
     }
+    pub(crate) fn sheet_capture_ready(&mut self) -> bool {
+        if self.job.is_some() || self.thumbs.busy() {
+            return false;
+        }
+        assert!(!self.files.is_empty(), "Import test: {}", self.status);
+        for entry in &self.files {
+            if decode::supported(&entry.src) {
+                match self.thumbs.get(&entry.src) {
+                    None => return false,
+                    Some(Err(e)) => {
+                        panic!("Import preview failed for {}: {e}", crate::name(&entry.src))
+                    }
+                    Some(Ok(_)) => (),
+                }
+            }
+        }
+        true
+    }
     pub fn visible(&self) -> bool {
         self.visible
     }
