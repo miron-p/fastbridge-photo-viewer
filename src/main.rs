@@ -313,6 +313,7 @@ impl Browser {
         self.nav.last_selection = Instant::now();
         self.selected = idx;
         self.nav.reveal = true;
+        self.nav.return_grid = false;
         self.ev = 0.;
         self.photo = None;
         self.texture = None;
@@ -794,8 +795,15 @@ impl Browser {
         }
         let shared_layout = self.smoke
             && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("shared-layout");
+        let done_strip = self.smoke
+            && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("done-strip");
         if self.editor.is_some() && !shared_layout {
-            self.edit_film(ctx);
+            if done_strip && self.review_frames == 1 {
+                self.strip_key(ctx, egui::Key::PageDown);
+                self.review_frames = 2;
+            } else {
+                self.edit_film(ctx);
+            }
         }
         if let Some(editor) = &mut self.editor {
             let save_test = self.smoke
@@ -830,18 +838,7 @@ impl Browser {
                     self.nav.tiles.invalidate(&changed);
                     self.ahead.cancel();
                     self.desk.compare = Default::default();
-                    self.select(
-                        if self.desk.multi.len() > 1
-                            || self.paths.get(self.selected) == Some(&target)
-                        {
-                            self.selected
-                        } else {
-                            self.paths
-                                .iter()
-                                .position(|p| p == &target)
-                                .unwrap_or(self.selected)
-                        },
-                    );
+                    self.select_after_develop(&target);
                     self.hist_cache = None;
                     if let Some((path, recipe, photo)) = prime
                         && self.store.edits.get(&path) == Some(recipe.clone())
@@ -883,6 +880,10 @@ impl Browser {
                 // Workflow snapshots the active recipe and selection on entry.
                 // Finish updating Browse and the saved edit cache first.
                 self.editor_return(ctx, saved, &target);
+                if done_strip {
+                    self.done_strip_verify();
+                    self.review_frames = 4;
+                }
                 if quit {
                     self.close_window(ctx);
                 }
@@ -890,6 +891,12 @@ impl Browser {
             } else if self.smoke && std::env::var_os("GRAINSTRIDE_RAW_TEST").is_some() {
                 if editor.texture.is_some() {
                     let test = std::env::var("GRAINSTRIDE_RAW_TEST").unwrap_or_default();
+                    if done_strip {
+                        assert!(self.nav.last_selection.elapsed().as_secs() < 60, "{}", editor.status);
+                        Self::done_strip_edit(editor, &self.paths, &mut self.review_frames);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        return;
+                    }
                     if matches!(test.as_str(), "copy-deliver" | "copy-workflow" | "copy-proof") {
                         self.copy_smoke_step(ctx, &test);
                         return;
@@ -1272,6 +1279,17 @@ impl Browser {
                     return;
                 }
                 if std::env::var_os("GRAINSTRIDE_RAW_TEST").is_some() {
+                    if done_strip {
+                        if self.review_frames >= 4 {
+                            assert!(self.desk.scroll > 0.);
+                            assert_eq!(ctx.data(|d| d.get_temp::<usize>(egui::Id::new("smoke-visible-row"))), Some(self.selected));
+                            assert_eq!(self.selected, self.paths.len() - 1);
+                            println!("DONE_GRID,{}", self.desk.scroll);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            return;
+                        }
+                        self.done_strip_start();
+                    }
                     self.develop = false;
                     self.view_size(ctx);
                     self.raw_editor(ctx);

@@ -348,6 +348,22 @@ impl Browser {
         };
         ctx.request_repaint();
     }
+    pub(crate) fn select_after_develop(&mut self, target: &Path) {
+        let old = self.selected;
+        let index = done_index(&self.paths, old, &self.desk.multi, target);
+        if index != old {
+            self.desk.anchor = Some(index);
+            if self.desk.multi.len() <= 1 {
+                self.desk.multi.clear();
+                self.desk.first = Some(target.to_owned());
+            }
+        }
+        // Reload the committed preview even when the active file did not change.
+        self.select(index);
+        self.nav.reveal = index != old;
+        self.nav.return_grid = self.nav.reveal;
+    }
+
     pub(crate) fn editor_return(&mut self, ctx: &egui::Context, saved: bool, target: &Path) {
         let Some(next) = self.studio.take_route(saved) else {
             return;
@@ -1041,6 +1057,31 @@ impl Browser {
         ctx.request_repaint();
     }
 }
+// The All strip may leave the original shortlist. Done preserves that
+// shortlist, while an explicit Deliver or Workflow request follows the file.
+fn done_index(
+    paths: &[PathBuf],
+    current: usize,
+    multi: &BTreeSet<PathBuf>,
+    target: &Path,
+) -> usize {
+    if multi.len() > 1 && !multi.contains(target) {
+        return current;
+    }
+    output_selection(paths, current, multi, target).map_or(current, |(i, _)| i)
+}
+
+#[test]
+fn done_follows_the_active_member_without_discarding_a_shortlist() {
+    let paths = ["a.NEF", "b.NEF", "c.NEF", "d.NEF"].map(PathBuf::from);
+    let group = BTreeSet::from([paths[0].clone(), paths[3].clone()]);
+    assert_eq!(done_index(&paths, 0, &group, &paths[3]), 3);
+    assert_eq!(done_index(&paths, 3, &group, &paths[1]), 3);
+    assert_eq!(done_index(&paths, 0, &BTreeSet::new(), &paths[2]), 2);
+    assert_eq!(done_index(&paths, 1, &BTreeSet::new(), Path::new("gone.NEF")), 1);
+    assert_eq!(done_index(&paths, 0, &BTreeSet::from([paths[0].clone()]), &paths[1]), 1);
+}
+
 fn output_selection(
     paths: &[PathBuf],
     current: usize,

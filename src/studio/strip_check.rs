@@ -58,6 +58,15 @@ impl Browser {
         let selected = self.selected;
         self.paths.push(root.last().unwrap().clone());
         self.selected = 0;
+        self.strip_key(ctx, key);
+        assert_eq!(self.selected, 0);
+        assert_eq!(self.paths.as_slice(), &root[root.len() - 1..]);
+        self.paths = root;
+        self.selected = selected;
+        self.review_frames += 1;
+    }
+
+    pub(crate) fn strip_key(&mut self, ctx: &egui::Context, key: egui::Key) {
         let focus = ctx.input_mut(|input| {
             let was = input.focused;
             input.focused = true;
@@ -72,10 +81,59 @@ impl Browser {
         });
         self.edit_film(ctx);
         ctx.input_mut(|input| input.focused = focus);
-        assert_eq!(self.selected, 0);
-        assert_eq!(self.paths.as_slice(), &root[root.len() - 1..]);
-        self.paths = root;
-        self.selected = selected;
-        self.review_frames += 1;
+    }
+
+    pub(crate) fn done_strip_start(&mut self) {
+        let home = PathBuf::from(std::env::var_os("GRAINSTRIDE_DATA_HOME").unwrap());
+        let folder = home.join("photos").canonicalize().unwrap();
+        assert_eq!(self.paths.len(), 24);
+        assert!(
+            self.paths
+                .iter()
+                .all(|p| p.canonicalize().unwrap().parent() == Some(&folder))
+        );
+        self.choose(self.paths.len() - 1, egui::Modifiers::NONE);
+        self.choose(0, egui::Modifiers::COMMAND);
+        assert_eq!(self.desk.multi.len(), 2);
+    }
+
+    pub(crate) fn done_strip_edit(editor: &mut develop::Editor, paths: &[PathBuf], step: &mut u32) {
+        if editor.settled_for_test() {
+            match *step {
+                0 => {
+                    assert_eq!(editor.file, paths[0]);
+                    editor.recipe.exposure = -0.5;
+                    *step = 1;
+                }
+                2 => {
+                    assert_eq!(Some(&editor.file), paths.last());
+                    editor.recipe.exposure = 0.75;
+                    *step = 3;
+                }
+                3 => editor.roll.done = true,
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    pub(crate) fn done_strip_verify(&self) {
+        let target = self.paths.last().unwrap();
+        assert_eq!(self.selected, self.paths.len() - 1);
+        assert_eq!(self.desk.anchor, Some(self.selected));
+        assert_eq!(
+            self.selection(),
+            vec![target.clone(), self.paths[0].clone()]
+        );
+        assert_eq!(develop::saved_recipe(target).unwrap().exposure, 0.75);
+        assert_eq!(
+            develop::saved_recipe(&self.paths[0]).unwrap().exposure,
+            -0.5
+        );
+        assert_eq!(
+            develop::saved_recipe(&self.paths[1]).unwrap(),
+            develop::Recipe::default()
+        );
+        assert!(!self.pending && self.photo.as_ref().unwrap().detail == "ADJUSTED");
+        println!("DONE_STRIP,24,2,adjusted");
     }
 }

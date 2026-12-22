@@ -330,6 +330,12 @@ Two five-round comparisons reversed the starting build on the 465-item paired fo
 | Original reopened | 6.13 | 4.77 | 10.41 | 0 | 294.54 |
 | Updated reopened | 5.81 | 4.58 | 10.35 | 0 | 298.25 |
 
+## Develop filmstrip return
+
+Run `python tools/done_strip.py target/release/fastbridge.exe` from the repository root. The Windows x64 check at 960 × 600 selected the last and first of 24 generated charts, adjusted the first to −0.5 EV, sent Page Down through the filmstrip, adjusted the last to +0.75 EV and requested Done. The native run verified the two recipes, an unchanged intervening recipe, both selected paths, the range anchor, the immediate adjusted preview and the fully visible active tile after scrolling. The script checked all 24 original hashes. The Ubuntu package jobs run this check with the installed launcher.
+
+A separate Windows x64 run with a disposable Nikon D40X NEF returned the adjusted preview in 19.37 ms and read it again from RAM in 0.3 ms. This single handoff measurement starts after saving and excludes display presentation and time spent waiting for any pending edit.
+
 ## Native proof handoff
 
 From the repository root with a release build, use a fresh directory for each run.

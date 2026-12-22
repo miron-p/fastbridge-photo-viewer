@@ -8,6 +8,18 @@ struct Paint {
     remove: bool,
     touched: Vec<PathBuf>,
 }
+fn reveal_after_edit(scroll: f32, top: f32, height: f32, viewport: f32) -> f32 {
+    scroll.clamp((top - (viewport - height).max(0.)).max(0.), top)
+}
+
+#[test]
+fn done_scrolls_only_as_far_as_the_active_row_needs() {
+    assert_eq!(reveal_after_edit(145., 180., 100., 400.), 145.);
+    assert_eq!(reveal_after_edit(145., 90., 100., 400.), 90.);
+    assert_eq!(reveal_after_edit(145., 480., 100., 400.), 180.);
+    assert_eq!(reveal_after_edit(145., 480., 100., 80.), 480.);
+}
+
 pub struct Navigation {
     crumbs: PathBar,
     select_address: bool,
@@ -29,6 +41,7 @@ pub struct Navigation {
     skipped: usize,
     pub tiles: Thumbs,
     pub reveal: bool,
+    pub return_grid: bool,
     pub switched: usize,
     pub last_selection: Instant,
     pub focus: bool,
@@ -60,6 +73,7 @@ impl Navigation {
             tiles: Thumbs::default(),
             focus: false,
             reveal: false,
+            return_grid: false,
             switched: 0,
             last_selection: Instant::now(),
             columns: 1,
@@ -1006,8 +1020,12 @@ impl Browser {
         } else if self.nav.reveal {
             self.nav.reveal = false;
             let y = (self.selected / columns) as f32 * (h + gap);
-            scroll = scroll
-                .vertical_scroll_offset((y - ((ui.available_height() - h) * 0.5).max(0.)).max(0.));
+            let offset = if std::mem::take(&mut self.nav.return_grid) {
+                reveal_after_edit(self.desk.scroll, y, h, ui.available_height())
+            } else {
+                (y - ((ui.available_height() - h) * 0.5).max(0.)).max(0.)
+            };
+            scroll = scroll.vertical_scroll_offset(offset);
         }
         let mut secondary = None;
         let mut clicked = None;
@@ -1046,6 +1064,9 @@ impl Browser {
                         });
                         if i == self.selected && ui.is_rect_visible(r) {
                             self.desk.popup.anchor(r.center());
+                            if self.smoke && ui.clip_rect().expand(1.).contains_rect(r) {
+                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("smoke-visible-row"), i));
+                            }
                         }
                         if !touch.multi && response.secondary_clicked() {
                             secondary =
