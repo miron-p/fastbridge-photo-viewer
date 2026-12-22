@@ -1,6 +1,9 @@
 //! Display-referred adjustments. Brush and gradient positions are stored
 //! in the uncropped sensor frame, shared by fit, native and export paths.
 mod brush;
+#[cfg(test)]
+mod brush_frames;
+mod brush_geometry;
 mod matte;
 use matte::{same_coverage, same_geometry};
 mod depth;
@@ -623,22 +626,16 @@ pub fn apply_source(
     {
         return;
     }
+    let projection = Projection::new(r.clone(), source);
     let fields: Vec<_> = masks
         .iter()
-        .map(|(m, _)| {
-            if m.kind == Kind::Depth {
-                a.depth.field(m)
-            } else {
-                selection::build(m, original, token)
-            }
-        })
+        .map(|(m, _)| selection::Prepared::new(m, a, projection.aspect(), original, token))
         .collect();
     if token.is_some_and(crate::speed::cancelled) {
         return;
     }
     let source_pixels = original;
     let original = original.filter(|_| masks.iter().any(|(m, _)| m.needs_source()));
-    let projection = Projection::new(r.clone(), source);
     let size = vec2(output[0] as f32, output[1] as f32);
     let width = img.width() as usize;
     let height = img.height() as usize;
@@ -700,9 +697,8 @@ pub fn apply_source(
                         if !active(m) {
                             continue;
                         }
-                        let mut w = selection::weight(
+                        let mut w = fields[i - 1].sample(
                             m,
-                            fields[i - 1].as_ref(),
                             p,
                             projection.aspect(),
                             if m.locked { raw } else { base },
@@ -710,9 +706,8 @@ pub fn apply_source(
                             * 0.01;
                         while i < masks.len() && masks[i].0.operation != 0 {
                             let f = masks[i].0;
-                            let next = selection::weight(
+                            let next = fields[i].sample(
                                 f,
-                                fields[i].as_ref(),
                                 p,
                                 projection.aspect(),
                                 if f.locked { raw } else { base },
@@ -2183,24 +2178,23 @@ fn overlay_group(a: &Advanced, slot: usize, solo: bool) -> Vec<&Mask> {
 }
 #[cfg(test)]
 fn overlay_weight(group: &[&Mask], sensor: Vec2, aspect: Vec2, c: [f32; 3]) -> f32 {
-    overlay_colors(group, &[], sensor, aspect, c, c)
+    let fields: Vec<_> = group
+        .iter()
+        .map(|_| selection::Prepared::Other(None))
+        .collect();
+    overlay_colors(group, &fields, sensor, aspect, c, c)
 }
 fn overlay_colors(
     group: &[&Mask],
-    fields: &[Option<selection::Field>],
+    fields: &[selection::Prepared],
     sensor: Vec2,
     aspect: Vec2,
     c: [f32; 3],
     raw: [f32; 3],
 ) -> f32 {
     group.iter().enumerate().fold(0., |w, (i, m)| {
-        let next = selection::weight(
-            m,
-            fields.get(i).and_then(Option::as_ref),
-            sensor,
-            aspect,
-            if m.locked { raw } else { c },
-        ) * m.flow as f32
+        let next = fields[i].sample(m, sensor, aspect, if m.locked { raw } else { c })
+            * m.flow as f32
             * 0.01;
         if i == 0 {
             next
@@ -2822,9 +2816,10 @@ pub fn canvas(
         s.mask_base = None;
         return;
     }
-    let needs_base = original.is_some() && group
-        .iter()
-        .any(|m| !m.locked && (!m.spatial() || m.edge.iter().any(|&v| v != 0)));
+    let needs_base = original.is_some()
+        && group
+            .iter()
+            .any(|m| !m.locked && (!m.spatial() || m.edge.iter().any(|&v| v != 0)));
     if !needs_base {
         s.mask_base = None;
     }
@@ -2838,13 +2833,7 @@ pub fn canvas(
     }
     let fields: Vec<_> = group
         .iter()
-        .map(|m| {
-            if m.kind == Kind::Depth {
-                r.advanced.depth.field(m)
-            } else {
-                selection::prepare(m, original)
-            }
-        })
+        .map(|m| selection::Prepared::new(m, &r.advanced, projection.aspect(), original, None))
         .collect();
     let mut bins = [0u32; 32];
     let (histogram, clip) = (s.mask_hist, s.mask_clip);
@@ -2907,7 +2896,10 @@ pub fn canvas(
         }
     }
     let options = egui::TextureOptions::LINEAR;
-    let key = MatteKey { recipe: r.clone(), view };
+    let key = MatteKey {
+        recipe: r.clone(),
+        view,
+    };
     if let Some((old, texture)) = &mut s.matte {
         texture.set(matte, options);
         **old = key;

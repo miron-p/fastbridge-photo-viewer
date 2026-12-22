@@ -73,24 +73,36 @@ impl Mask {
                 start = end;
                 i += 1;
             }
-            let radius = size.unsigned_abs() as f32 * 0.01;
-            if dist < radius * radius {
-                let [feather, flow] = self.stroke_v1[stroke];
-                let (soft, opacity) = if feather == 0 {
-                    (soft, 1.)
-                } else {
-                    ((feather - 1) as f32 * 0.01, flow as f32 * 0.01)
-                };
-                let amount = opacity
-                    * smooth((1. - dist.sqrt() / radius) / soft.max(0.001))
-                    * affinity(self.edge[stroke], c, self.range);
-                w = if size < 0 {
-                    w * (1. - amount)
-                } else {
-                    w.max(amount)
-                };
-            }
+            w = self.apply_stroke(w, stroke, size, dist, soft, c);
             stroke += 1;
+        }
+        w
+    }
+    pub(super) fn apply_stroke(
+        &self,
+        mut w: f32,
+        stroke: usize,
+        size: i8,
+        dist: f32,
+        soft: f32,
+        c: [f32; 3],
+    ) -> f32 {
+        let radius = size.unsigned_abs() as f32 * 0.01;
+        if dist < radius * radius {
+            let [feather, flow] = self.stroke_v1[stroke];
+            let (soft, opacity) = if feather == 0 {
+                (soft, 1.)
+            } else {
+                ((feather - 1) as f32 * 0.01, flow as f32 * 0.01)
+            };
+            let amount = opacity
+                * smooth((1. - dist.sqrt() / radius) / soft.max(0.001))
+                * affinity(self.edge[stroke], c, self.range);
+            w = if size < 0 {
+                w * (1. - amount)
+            } else {
+                w.max(amount)
+            };
         }
         w
     }

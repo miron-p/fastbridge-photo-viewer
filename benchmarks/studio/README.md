@@ -29,3 +29,16 @@ Five alternating rounds per build and sequence length. Each round used a fresh F
 Every fresh pass used less peak memory with the change. Median navigation time varied in both directions. The first 128-visit baseline round was unusually slow. A general speed advantage remains unproven.
 
 See [64 visits](paired-64.csv) and [128 visits](paired-128.csv) for the measurements and binary hashes. To repeat on a local paired folder, run `python tools/perf13.py BEFORE AFTER --folder FOLDER --pairing on --rounds 5 --visits 128` and repeat with 64 visits. Results depend on the files and hardware.
+
+## Develop brush redraw
+
+On Windows x64 with a Ryzen 5 PRO 5650GE and Rust 1.100.1, the [five alternating trials](brush.csv) compare 5ea5fe6 with the same test added against prepared brush geometry. Each cell reports the median of five runs in milliseconds. Each run starts with eight short strokes including erasers and 64 vertices per layer. A new stroke on the first layer forces simplification as points arrive. The second layer, when present, is additive.
+
+| Layers | Median before / after | 95th before / after | Release before / after |
+|---|---:|---:|---:|
+| 1 | 3.942 / 0.679 | 5.605 / 1.145 | 51.048 / 11.031 |
+| 2 | 7.607 / 0.901 | 10.686 / 1.361 | 97.603 / 13.086 |
+
+Set `FASTBRIDGE_BRUSH_BENCH=1` and run `cargo test --release --locked brush_frame_updates -- --nocapture`. For the baseline, copy the same brush_frames.rs test module into the older checkout and register it in advanced.rs under cfg(test). Alternate which executable runs first. The test drives 100 pressed frames plus a separate pointer release through egui on a 720 by 480 canvas. It checks each mask texture update at 144 pixels on the long edge during movement and 512 on release. Timing ends when the CPU has prepared the texture delta. It excludes GPU presentation, image decoding, connected selections, the rest of the editor and hardware input latency. Long strokes covering the whole canvas can benefit less from bounds checks.
+
+A separate test compares 48,471 coverage samples with the scalar renderer bit for bit across three aspect ratios, including erasers, per-stroke feather and flow, colour affinity, inversion and repeated points.

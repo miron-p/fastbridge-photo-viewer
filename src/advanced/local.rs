@@ -120,13 +120,14 @@ pub(crate) fn linear(a: &Advanced) -> bool {
 }
 pub(crate) struct LinearMasks<'a> {
     projection: Projection,
-    groups: Vec<(Vec<&'a Mask>, Vec<Option<selection::Field>>, [f32; 3])>,
+    groups: Vec<(Vec<&'a Mask>, Vec<selection::Prepared>, [f32; 3])>,
 }
 impl<'a> LinearMasks<'a> {
     pub(crate) fn new(r: &'a Recipe, src: &Linear) -> Option<Self> {
         if !linear(&r.advanced) {
             return None;
         }
+        let projection = Projection::new(r.clone(), [src.width(), src.height()]);
         let mut groups = Vec::new();
         for (i, (_, m)) in r.advanced.layer_refs().enumerate() {
             if !m.hidden && m.local.linear && m.operation == 0 && m.kind != Kind::Off {
@@ -134,11 +135,13 @@ impl<'a> LinearMasks<'a> {
                 let fields = group
                     .iter()
                     .map(|mask| {
-                        if mask.kind == Kind::Depth {
-                            r.advanced.depth.field(mask)
-                        } else {
-                            selection::prepare(mask, Some(src))
-                        }
+                        selection::Prepared::new(
+                            mask,
+                            &r.advanced,
+                            projection.aspect(),
+                            Some(src),
+                            None,
+                        )
                     })
                     .collect();
                 let ev = (m.exposure as f32 / 100.).exp2();
@@ -151,10 +154,7 @@ impl<'a> LinearMasks<'a> {
                 ));
             }
         }
-        Some(Self {
-            projection: Projection::new(r.clone(), [src.width(), src.height()]),
-            groups,
-        })
+        Some(Self { projection, groups })
     }
     pub(crate) fn apply(&self, src: &Linear, x: f32, y: f32, mut rgb: [f32; 3]) -> [f32; 3] {
         let p = self.projection.map(vec2(x, y));

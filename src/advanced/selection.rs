@@ -114,6 +114,33 @@ impl Field {
         }
     }
 }
+pub(super) enum Prepared {
+    Painted(super::brush_geometry::Brush),
+    Other(Option<Field>),
+}
+impl Prepared {
+    pub(super) fn new(
+        m: &Mask,
+        a: &Advanced,
+        aspect: Vec2,
+        src: Option<&Linear>,
+        token: Option<&crate::speed::Cancel>,
+    ) -> Self {
+        match m.kind {
+            Kind::Brush if m.count > 0 && !m.select.connected => {
+                Self::Painted(super::brush_geometry::Brush::new(m, aspect))
+            }
+            Kind::Depth => Self::Other(a.depth.field(m)),
+            _ => Self::Other(build(m, src, token)),
+        }
+    }
+    pub(super) fn sample(&self, m: &Mask, p: Vec2, aspect: Vec2, c: [f32; 3]) -> f32 {
+        match self {
+            Self::Painted(b) => b.weight(m, p * aspect, c),
+            Self::Other(f) => weight(m, f.as_ref(), p, aspect, c),
+        }
+    }
+}
 pub(super) fn prepare(m: &Mask, src: Option<&Linear>) -> Option<Field> {
     build(m, src, None)
 }
