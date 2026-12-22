@@ -4,6 +4,7 @@ mod camera;
 mod drive;
 pub(crate) use drive::directory_id;
 mod columns;
+mod folders;
 #[cfg(test)]
 mod handoff;
 mod sheet;
@@ -818,6 +819,7 @@ enum Outcome {
 type Job = thread::JoinHandle<Result<Outcome>>;
 #[derive(Default)]
 pub struct Dialog {
+    folders: Option<folders::Preview>,
     workflow_requested: bool,
     setup_page: bool,
     auto_review: bool,
@@ -941,6 +943,10 @@ impl Dialog {
             })
             .collect();
         self.run("Reading capture data", move |w| shoot::enrich(files, &w));
+        if self.auto_review && std::env::var_os("FASTBRIDGE_IMPORT_TREE_TEST").is_some() {
+            self.settings.by_date = true;
+            self.folders = Some(Default::default());
+        }
     }
     pub(crate) fn sheet_capture_ready(&mut self) -> bool {
         if self.job.is_some() || self.thumbs.busy() {
@@ -987,6 +993,7 @@ impl Dialog {
         self.defaults = defaults;
     }
     fn run(&mut self, title: &str, job: impl FnOnce(Work) -> Result<Outcome> + Send + 'static) {
+        self.folders = None;
         self.tethering = false;
         self.tether_preview = None;
         self.status = title.to_string();
@@ -1175,6 +1182,9 @@ impl Dialog {
                 return;
             }
             let mut ready = None;
+            if !columns {
+                self.folders = None;
+            }
             if columns {
                 self.import_columns(ui, &mut ready);
             } else {

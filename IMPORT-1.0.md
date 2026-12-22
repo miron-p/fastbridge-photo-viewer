@@ -6,6 +6,8 @@ The import window keeps **Source** on the left, **Preview** in the centre and **
 
 Click or tap a shortened folder path to see the full location. Once you select a destination and at least one file, check **First target** below the panels for a sample of the resulting folder and filename. Click a shortened example to see the complete path.
 
+Choose **Planned folders** in the Destination column to preview the folder structure. Counts include selected source files in subfolders, including selected sidecars. Select a row to see a sample path for each copy. Change your selection in Preview to update the counts, or return to **Options** to change naming and date rules. This preview creates no folders. Use **Review selected copies** to check existing files and conflicts before copying.
+
 ## Choosing a shoot
 
 The first scan collects file identity and modification dates. **Read shoot dates** adds a second background pass over supported photos and opens the contact sheet. It reads EXIF DateTimeOriginal, OffsetTimeOriginal and camera model when the EXIF reader supports the file. It sorts frames by day. A missing capture date falls back to the file modification date in UTC. Matching XMP sidecars follow the image date, preferring RAW over a same-stem JPEG.

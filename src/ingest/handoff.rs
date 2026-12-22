@@ -187,7 +187,22 @@ fn run_handoff(scale: f32) {
     let mut compact = |events| frame(&laptop, 1.7, events, |ctx| import.ui(ctx));
     click("Contact sheet", &mut compact);
     click("Select all", &mut compact);
+    click("Planned folders", &mut compact);
+    click("2   Destination", &mut compact);
+    let planned = compact(vec![]);
+    for label in ["First copy  ·  primary", "Second copy  ·  backup"] {
+        assert!(
+            planned.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == label && s.clip_rect.contains(t.pos)
+            )),
+            "Missing {label}"
+        );
+    }
     click("Select none", &mut compact);
+    assert!(compact(vec![]).shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text().starts_with("Select files in Preview")
+    )));
+    click("Options", &mut compact);
     let output = compact(vec![]);
     for title in ["Source", "Preview", "Destination", "Close"] {
         assert!(

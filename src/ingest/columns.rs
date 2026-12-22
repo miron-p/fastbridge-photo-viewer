@@ -58,15 +58,51 @@ impl Dialog {
         if self.job.is_some() {
             return;
         }
-        // Apply destination changes before computing target examples and readiness.
+        // The folder preview needs this frame's selection. In Options, apply
+        // naming changes before computing examples and transfer readiness.
+        if self.files.is_empty() || self.settings.destination.as_os_str().is_empty() {
+            self.folders = None;
+        }
+        let previewing = self.folders.is_some();
+        if previewing {
+            panel(ui, center, "Preview", true, |ui| {
+                self.choose_files(ui, ready, false, true, None);
+            });
+            if self.job.is_some() {
+                return;
+            }
+        }
         let mut repair = None;
         panel(ui, destination, "Destination", false, |ui| {
+            if !self.files.is_empty() && !self.settings.destination.as_os_str().is_empty() {
+                let mut show = previewing;
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut show, false, "Options");
+                    ui.selectable_value(&mut show, true, "Planned folders");
+                });
+                if show != previewing {
+                    self.folders = show.then(Default::default);
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                if let Some(tree) = self.folders.as_mut() {
+                    if *ready == Some(false) {
+                        tree.ui(ui, &self.settings, &self.files);
+                    } else {
+                        ui.label("Read shoot dates to preview these folders.");
+                    }
+                    return;
+                }
+            }
             self.destinations(ui);
             if !self.files.is_empty() && !self.settings.destination.as_os_str().is_empty() {
                 ui.separator();
                 repair = self.review_copies(ui);
             }
         });
+        if previewing {
+            return;
+        }
         panel(ui, center, "Preview", true, |ui| {
             if self.files.is_empty() {
                 ui.add_space((h * 0.32).max(20.));
