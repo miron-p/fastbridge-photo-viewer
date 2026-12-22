@@ -1125,13 +1125,14 @@ impl Dialog {
             let screen = ctx.screen_rect().size();
             let columns = !self.review && self.report.is_none() && self.job.is_none()
                 && columns::fits(screen);
-            ui.set_width(if columns { (screen.x - 36.).min(1680.) } else { (screen.x - 60.).clamp(240., 790.) });
-            ui.set_max_height((ctx.screen_rect().height() - 56.).clamp(240., 840.));
-            ui.heading(if self.review {
+            let short = columns && screen.y < 500.;
+            ui.set_width(if columns { (screen.x - 28.).min(1680.) } else { (screen.x - 60.).clamp(240., 790.) });
+            ui.set_max_height((screen.y - if short { 28. } else { 56. }).clamp(240., 840.));
+            if !short { ui.heading(if self.review {
                 "Check duplicates and previews"
             } else {
                 "Get photos from camera or card"
-            });
+            }); }
             if self.job.is_some() {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -1410,7 +1411,7 @@ impl Dialog {
         ui.horizontal_wrapped(|ui|{
             ui.selectable_value(&mut self.sheet.enabled,false,"List");
             ui.selectable_value(&mut self.sheet.enabled,true,"Contact sheet");
-            read=ui.button("Read shoot dates").on_hover_text("Load EXIF dates and camera models. Group the contact sheet by capture time and gaps between shoots.").clicked();
+            read=ui.button(if columns && ui.max_rect().width() < 405. { "Read dates" } else { "Read shoot dates" }).on_hover_text("Load EXIF dates and camera models. Group the contact sheet by capture time and gaps between shoots.").clicked();
             if columns && self.sheet.enabled {
                 self.sheet.size_control(ui);
             }
@@ -1456,7 +1457,7 @@ impl Dialog {
             if ui.button("Invert").clicked() {
                 for e in &mut self.files {e.selected = !e.selected}
             }
-            preflight=ui.add_enabled(!self.settings.destination.as_os_str().is_empty(),egui::Button::new("Select only new files"))
+            preflight=ui.add_enabled(!self.settings.destination.as_os_str().is_empty(),egui::Button::new(if columns && ui.max_rect().width() < 330. { "New only" } else { "Select only new files" }))
                 .on_hover_text("Check all destination paths and compare matching files. Replaces your selection.").clicked();
         });
         if preflight && !needs_dates {
@@ -1810,6 +1811,11 @@ fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
             path.display().to_string()
         };
         if ui.max_rect().width() < 320. {
+            if text.chars().count() > 54
+                && let Some(name) = path.file_name()
+            {
+                ui.strong(name.to_string_lossy()).on_hover_text(&text);
+            }
             ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
         } else {
             ui.add(egui::Label::new(text).truncate())

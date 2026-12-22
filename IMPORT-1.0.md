@@ -2,7 +2,7 @@
 
 Open **File → Import from Camera or Card**. For a mounted card, select its shortcut or browse to a folder. **Preferences → Import** controls automatic discovery, scanning, date folders, default save folders and prefix. Discovery runs only while opening import or explicitly looking for cards. Selecting a source does not start a copy.
 
-The import window keeps **Source** on the left, **Preview** in the centre and **Destination** on the right. Choose a card, camera or folder, check the thumbnails and set a primary folder and optional second copy. The selection total and **Copy and verify** stay below the panels. The contact sheet opens by default. Change thumbnail size with **Size**, or switch to **List** without changing the selection. Narrow windows use **Source & destinations** and **Choose files** tabs after scanning.
+The import window keeps **Source** on the left, **Preview** in the centre and **Destination** on the right. Choose a card, camera or folder, check the thumbnails and set a primary folder and optional second copy. The selection total and **Copy and verify** stay below the panels. The contact sheet opens by default. Change thumbnail size with **Size**, or switch to **List** without changing the selection. All three panels remain visible down to 760 x 420 logical pixels. Smaller windows use **Source & destinations** and **Choose files** tabs after scanning.
 
 ## Choosing a shoot
 

@@ -3,14 +3,14 @@ use super::*;
 use egui::{Rect, Ui, Vec2};
 
 pub(super) fn fits(screen: Vec2) -> bool {
-    screen.x >= 880. && screen.y >= 470.
+    screen.x >= 760. && screen.y >= 420.
 }
 
 fn panel(parent: &mut Ui, rect: Rect, title: &str, center: bool, draw: impl FnOnce(&mut Ui)) {
     let mut ui = parent.new_child(
         egui::UiBuilder::new()
             .id_salt(title)
-            .max_rect(rect.shrink(9.)),
+            .max_rect(rect.shrink(if rect.height() < 300. { 5. } else { 9. })),
     );
     ui.set_clip_rect(parent.clip_rect().intersect(rect));
     let bg = if center {
@@ -19,7 +19,7 @@ fn panel(parent: &mut Ui, rect: Rect, title: &str, center: bool, draw: impl FnOn
         ui.visuals().faint_bg_color
     };
     ui.painter().rect_filled(rect, 4., bg);
-    ui.spacing_mut().item_spacing = egui::vec2(5., 5.);
+    ui.spacing_mut().item_spacing = egui::vec2(5., if rect.height() < 300. { 3. } else { 5. });
     ui.spacing_mut().text_edit_width = (ui.available_width() - 32.).max(90.);
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
     ui.label(egui::RichText::new(title).size(16.).strong());

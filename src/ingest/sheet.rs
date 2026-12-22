@@ -43,11 +43,16 @@ fn sessions(times: impl Iterator<Item = Option<(u64, i32)>>, gap: i32) -> Vec<Se
 }
 impl Sheet {
     pub(super) fn size_control(&mut self, ui: &mut egui::Ui) {
-        let default_size = if ui.ctx().screen_rect().width() >= 1200. {
+        let default_size = if ui.ctx().screen_rect().height() < 500. {
+            115.
+        } else if ui.ctx().screen_rect().width() >= 1200. {
             190.
         } else {
             135.
         };
+        if ui.max_rect().width() < 405. {
+            ui.spacing_mut().slider_width = 64.;
+        }
         ui.label("Size");
         ui.add(
             egui::Slider::new(self.tile.get_or_insert(default_size), 115.0..=250.)

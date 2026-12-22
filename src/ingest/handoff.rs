@@ -152,14 +152,30 @@ fn run_handoff(scale: f32) {
             .expect("visible import panel")
     });
     assert!(centers[0] < centers[1] && centers[1] < centers[2]);
+    // A small laptop still shows both destinations beside the selection.
+    let laptop = Context::default();
+    let mut compact = |events| frame(&laptop, 1.7, events, |ctx| import.ui(ctx));
+    click("Contact sheet", &mut compact);
+    click("Select all", &mut compact);
+    click("Select none", &mut compact);
+    let output = compact(vec![]);
+    for title in ["Source", "Preview", "Destination", "Close"] {
+        assert!(
+            output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == title && s.clip_rect.contains(t.pos)
+            )),
+            "Missing {title}"
+        );
+    }
+    assert!(import.sheet.enabled && import.files.iter().all(|f| !f.selected));
     // Shrink the available width, check the fallback and expand again.
     let narrow = Context::default();
     click("Source & destinations", |events| {
-        frame(&narrow, 1.6, events, |ctx| import.ui(ctx))
+        frame(&narrow, 1.8, events, |ctx| import.ui(ctx))
     });
     assert!(import.setup_page && import.files.iter().all(|f| !f.selected));
     click("Choose files", |events| {
-        frame(&narrow, 1.6, events, |ctx| import.ui(ctx))
+        frame(&narrow, 1.8, events, |ctx| import.ui(ctx))
     });
     let mut draw = |events| frame(&ctx, scale, events, |ctx| import.ui(ctx));
     click("Contact sheet", &mut draw);
