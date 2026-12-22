@@ -670,7 +670,13 @@ impl eframe::App for Browser {
         if input.viewport_id == egui::ViewportId::ROOT
             && let Some(check) = self.bench.as_mut().and_then(|b| b.rendered.as_mut())
         {
-            check.input(input, self.photo.as_ref(), self.selected, self.paths.len());
+            check.input(
+                input,
+                self.photo.as_ref(),
+                self.selected,
+                self.paths.len(),
+                self.engine.as_ref().map(|g| &g.rs.device),
+            );
         }
     }
 

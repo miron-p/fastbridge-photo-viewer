@@ -11,11 +11,24 @@ import tempfile
 from perf13 import ROOT, populate
 
 
-def run(binary, folder, home, small, visits, cpu):
+def memory_rows(lines, visits):
+    rows = [line.split(",")[1:] for line in lines if line.startswith("FRAME_GPU,")]
+    if len(rows) != visits:
+        raise RuntimeError("Missing GPU samples. Use a build and backend with allocator reporting.")
+    for index, row in enumerate(rows, 1):
+        visit, allocated, reserved = map(int, row)
+        if visit != index or allocated <= 0 or reserved < allocated:
+            raise ValueError(f"Unexpected GPU sample {row}")
+        yield [round(allocated / 1e6, 2), round(reserved / 1e6, 2)]
+
+
+def run(binary, folder, home, small, visits, cpu, memory=False):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("GRAINSTRIDE_", "FASTBRIDGE_"))}
     env.update(GRAINSTRIDE_BENCH="1", FASTBRIDGE_FRAME_CHECK="1",
                GRAINSTRIDE_DATA_HOME=str(home), GRAINSTRIDE_CACHE_HOME=str(home))
+    if memory:
+        env["FASTBRIDGE_FRAME_MEMORY"] = "1"
     if small:
         env["GRAINSTRIDE_SMALL_TEST"] = "1"
     command = [binary, "--cpu", folder] if cpu else [binary, folder]
@@ -27,12 +40,16 @@ def run(binary, folder, home, small, visits, cpu):
     if (result.returncode or len(frames) != visits or len(metrics) != visits
             or any(line.startswith("GPU verified") for line in lines) == cpu):
         raise RuntimeError(f"{result.returncode} {result.stdout[-850:]} {result.stderr[-900:]}")
+    gpu = list(memory_rows(lines, visits)) if memory else []
     for index, (frame, metric) in enumerate(zip(frames, metrics), 1):
         i, requested, readback, error, change = frame
         if (int(i) != index or not 0 <= float(requested) <= float(readback) == float(metric[0])
                 or not 0 <= float(error) <= 16 or not float(change) >= 10):
             raise ValueError(f"Unexpected rendered frame {frame}")
-        yield [*frame, round(int(metric[1]) / 1e6, 2), round(int(metric[2]) / 1e6, 2)]
+        row = [*frame, round(int(metric[1]) / 1e6, 2), round(int(metric[2]) / 1e6, 2)]
+        if memory:
+            row.extend([round(int(metric[3]) / 1e6, 2), *gpu[index - 1]])
+        yield row
 
 
 def main(args):
@@ -42,6 +59,8 @@ def main(args):
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["round", "cache", "visit", "request_ms", "readback_ms",
                      "mean_channel_error", "previous_delta", "working_MB", "peak_MB"]
+                    + (["private_or_anon_MB", "gpu_allocated_MB", "gpu_reserved_MB"]
+                       if args.memory else [])
                     + (["build"] if args.compare else []))
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="rendered-") as temp:
         base = Path(temp).resolve()
@@ -55,7 +74,7 @@ def main(args):
                 home = base / f"{n}-{label}"
                 home.mkdir()
                 for cache in ("fresh", "reopened"):
-                    for row in run(binary, folder, home, args.small, args.visits, args.cpu):
+                    for row in run(binary, folder, home, args.small, args.visits, args.cpu, args.memory):
                         writer.writerow([n, cache, *row] + ([label] if args.compare else []))
         if any(hashlib.sha256(p.read_bytes()).digest() != digest for p, digest in originals.items()):
             raise RuntimeError("Source fixture changed")
@@ -70,7 +89,11 @@ if __name__ == "__main__":
     parser.add_argument("--visits", default=32, type=int)
     parser.add_argument("--small", action="store_true")
     parser.add_argument("--cpu", action="store_true", help="Use the CPU preview path as a reference")
+    parser.add_argument("--memory", action="store_true",
+                        help="Require per-frame GPU allocator data and report private or anonymous MB")
     args = parser.parse_args()
+    if args.cpu and args.memory:
+        parser.error("--memory requires the GPU preview path")
     if not 4 <= args.visits <= 128 or args.rounds < 1:
         parser.error("Use 4 to 128 visits and at least one round")
     main(args)

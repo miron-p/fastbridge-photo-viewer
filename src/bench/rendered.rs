@@ -79,6 +79,7 @@ impl Check {
         photo: Option<&Photo>,
         selected: usize,
         count: usize,
+        device: Option<&wgpu::Device>,
     ) {
         let Some(rect) = self.pending else { return };
         let Some(image) = input.events.iter().find_map(|e| match e {
@@ -109,6 +110,16 @@ impl Check {
                 self.requested_ms
             );
             super::sample("readback", ms);
+            // Keep allocator introspection outside the timed interval. Unsupported
+            // backends omit the record rather than claiming zero usage.
+            if std::env::var_os("FASTBRIDGE_FRAME_MEMORY").is_some()
+                && let Some(report) = device.and_then(wgpu::Device::generate_allocator_report)
+            {
+                println!(
+                    "FRAME_GPU,{selected},{},{}",
+                    report.total_allocated_bytes, report.total_reserved_bytes
+                );
+            }
         }
         self.previous = seen;
         self.pending = None;

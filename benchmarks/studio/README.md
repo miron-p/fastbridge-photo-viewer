@@ -513,6 +513,28 @@ Separate ordinary Browse runs compared the previous renderer with the correction
 
 Earlier trials with separate submissions and then a combined upload and display copy showed reopened median penalties of 0.86 and 0.91 ms respectively. Writing whole RGBA words with the combined submission reduced the observed gap to 0.61 ms. Fresh p95 varied across trials. Keep the corrected colours and investigate cached presentation overhead and slow fresh visits on additional hardware.
 
+### Memory at verified Browse frames
+
+Run `python tools/rendered.py <binary> --memory --rounds 5 --visits 64`.
+Windows x64, GPU previews, five public RAWs repeated over 65 paths. Each
+round used a new profile and then reopened that profile. The OS file cache
+was uncontrolled. Each row pools 320 visits. Timings are synthetic Right
+Arrow through screenshot delivery, including readback. The allocator query
+runs between visits and may change prefetch timing.
+
+| Profile | Median / p95 ms | Over 33 ms | Peak working set MB | Max private MB | Max GPU allocated / reserved MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fresh | 17.27 / 38.95 | 38 | 314.62 | 282.75 | 28.84 / 37.75 |
+| Reopened | 11.17 / 15.09 | 0 | 286.60 | 250.71 | 17.24 / 29.36 |
+
+All 640 requested frames arrived in order. The largest mean absolute
+channel error was 3.41 on an 8-bit scale. Physical display latency and
+dropped refreshes remain unmeasured. Peak working set uses the process
+high-water mark. Private and GPU maxima are sampled at readback. The wgpu
+allocator report covers its own allocations and reservations only. Do not
+sum those columns or treat them as total VRAM. Linux reports anonymous RSS
+in place of Windows private bytes. Missing GPU reports fail the memory run.
+
 ## Direct Browse uploads
 
 Neutral exposure now copies the reusable upload buffer straight to the sampled sRGB texture. The first nonzero exposure allocates compute buffers on demand and copies the original into the shader input. Subsequent exposure changes reuse it. Selecting another photo invalidates the input. The startup comparison resets exposure without a reload, then switches to a horizontally flipped ramp to catch stale pixels.
