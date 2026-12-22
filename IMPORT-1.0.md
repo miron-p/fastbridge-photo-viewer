@@ -4,6 +4,8 @@ Open **File → Import from Camera or Card**. For a mounted card, select its sho
 
 The import window keeps **Source** on the left, **Preview** in the centre and **Destination** on the right. Choose a card, camera or folder, check the thumbnails and set a primary folder and optional second copy. The selection total and **Copy and verify** stay below the panels. The contact sheet opens by default. Change thumbnail size with **Size**, or switch to **List** without changing the selection. All three panels remain visible down to 760 x 420 logical pixels. Smaller windows use **Source & destinations** and **Choose files** tabs after scanning.
 
+Click or tap a shortened folder path to see the full location. Once you select a destination and at least one file, check **First target** below the panels for a sample of the resulting folder and filename. Click a shortened example to see the complete path.
+
 ## Choosing a shoot
 
 The first scan collects file identity and modification dates. **Read shoot dates** adds a second background pass over supported photos and opens the contact sheet. It reads EXIF DateTimeOriginal, OffsetTimeOriginal and camera model when the EXIF reader supports the file. It sorts frames by day. A missing capture date falls back to the file modification date in UTC. Matching XMP sidecars follow the image date, preferring RAW over a same-stem JPEG.

@@ -1539,9 +1539,7 @@ impl Dialog {
             match relative(&self.settings, file) {
                 Ok(rel) => {
                     let example = self.settings.destination.join(rel);
-                    let text = format!("First target   {}", example.display());
-                    ui.add(egui::Label::new(text.clone()).truncate())
-                        .on_hover_text(text);
+                    path_preview(ui, "First target   ", &example, false);
                 }
                 Err(e) => {
                     ui.colored_label(ui.visuals().warn_fg_color, e);
@@ -1792,6 +1790,76 @@ impl Dialog {
         }
     }
 }
+// Preserve the drive and filename when shortening paths. A tap opens the
+// full path on devices without hover.
+fn path_preview(ui: &mut egui::Ui, prefix: &str, path: &Path, small: bool) {
+    let full = format!("{prefix}{}", path.display());
+    let style = if small {
+        egui::TextStyle::Small
+    } else {
+        egui::TextStyle::Body
+    };
+    let font = style.resolve(ui.style());
+    let width = ui.available_width();
+    let fits = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.into(), font.clone(), ui.visuals().text_color())
+            .size()
+            .x
+            <= width
+    };
+    if fits(&full) {
+        ui.label(egui::RichText::new(full).text_style(style));
+        return;
+    }
+    let mut shown = full.clone();
+    if let Some(name) = path.file_name() {
+        let root: PathBuf = path
+            .components()
+            .take_while(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Prefix(_) | std::path::Component::RootDir
+                )
+            })
+            .collect();
+        let short = root.join("…");
+        shown = format!("{prefix}{}", short.join(name).display());
+        if let Some(parent) = path.parent().and_then(Path::file_name) {
+            let with_parent = format!("{prefix}{}", short.join(parent).join(name).display());
+            if fits(&with_parent) {
+                shown = with_parent;
+            }
+        }
+        if !fits(&shown) {
+            shown = format!("{prefix}{}", name.to_string_lossy());
+        }
+    }
+    let label = egui::Label::new(egui::RichText::new(shown).text_style(style)).truncate();
+    let response = ui
+        .add(label.sense(egui::Sense::click()))
+        .on_hover_text(&full);
+    let popup = response.id.with("full_path");
+    if response.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup));
+    }
+    let side = if small {
+        egui::AboveOrBelow::Below
+    } else {
+        egui::AboveOrBelow::Above
+    };
+    egui::popup_above_or_below_widget(
+        ui,
+        popup,
+        &response,
+        side,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.add(egui::Label::new(full).selectable(true).wrap());
+        },
+    );
+}
+
 fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
     let mut changed = false;
     let row = |ui: &mut egui::Ui| {
@@ -1801,25 +1869,20 @@ fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
             *path = p;
             changed = true
         }
-        let text = if path.as_os_str().is_empty() {
-            if label.starts_with("Second") {
-                "Optional".to_owned()
+        let narrow = ui.max_rect().width() < 320.;
+        if path.as_os_str().is_empty() {
+            let hint = if label.starts_with("Second") {
+                "Optional"
             } else {
-                "Choose a folder".to_owned()
+                "Choose a folder"
+            };
+            if narrow {
+                ui.small(hint);
+            } else {
+                ui.label(hint);
             }
         } else {
-            path.display().to_string()
-        };
-        if ui.max_rect().width() < 320. {
-            if text.chars().count() > 54
-                && let Some(name) = path.file_name()
-            {
-                ui.strong(name.to_string_lossy()).on_hover_text(&text);
-            }
-            ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
-        } else {
-            ui.add(egui::Label::new(text).truncate())
-                .on_hover_text(path.display().to_string());
+            path_preview(ui, "", path, narrow);
         }
     };
     if ui.available_width() < 320. {

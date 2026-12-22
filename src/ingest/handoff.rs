@@ -65,6 +65,36 @@ fn click(label: &str, mut draw: impl FnMut(Vec<Event>) -> FullOutput) {
 }
 
 #[test]
+fn long_import_target_keeps_filename_and_opens_full_path_on_click() {
+    let ctx = Context::default();
+    let path = PathBuf::from("a-long-directory-name/another-long-directory-name")
+        .join("shoot")
+        .join("DSC_1042.NEF");
+    let mut draw = |events| {
+        frame(&ctx, 1.7, events, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = Rect::from_min_size(ui.cursor().min, egui::vec2(245., 32.));
+                let mut column = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                path_preview(&mut column, "First target   ", &path, false);
+            });
+        })
+    };
+    let output = draw(vec![]);
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text().starts_with("First target   …")
+            && t.galley.text().ends_with("DSC_1042.NEF") && !t.galley.elided
+    )));
+    click("First target", &mut draw);
+    for _ in 0..3 {
+        draw(vec![]);
+    }
+    let output = draw(vec![Event::PointerGone]);
+    assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text() == format!("First target   {}",path.display())
+    )));
+}
+
+#[test]
 fn retry_missing_workflow_after_card_removal_and_disconnect_before_run() {
     const CHILD: &str = "FASTBRIDGE_IMPORT_RECOVERY_CHILD";
     if std::env::var_os(CHILD).is_none() {
