@@ -618,6 +618,42 @@ repeat in the longer run. Keep intermittent memory growth open. All
 image error and change metrics between builds. Cached visits bypass JPEG
 decoding, so differences there are a control for run variability.
 
+### Sustained keyboard browsing with and without screen capture
+
+Windows x64, DX12. Use
+`python tools/rendered.py <binary> --memory --compare-capture --rounds 3 --visits 512`.
+The two modes inject the same Right Arrow events after the previous sample,
+verify the selected index and wait for its preview to reach layout. Each
+uses an independent profile, reopened on a second launch. The first mode
+alternates by round. All runs used the five public RAWs repeated over 513
+paths with the OS file cache uncontrolled.
+
+* **Arrow** samples the next input pass after drawing the preview. It
+  leaves the pixel columns blank. This mode checks navigation and memory
+  without a screenshot. It cannot verify display presentation.
+* **Readback** waits for screenshot delivery and checks the selected
+  preview against the framebuffer. This adds GPU copies and CPU work,
+  changing the interval between selections. Both modes collect the wgpu
+  allocator report outside the timed interval.
+
+| Route | Peak MB by round | Final MB by round | Median sample ms by round |
+| --- | --- | --- | --- |
+| Arrow fresh | 319, 323, 314 | 307, 309, 304 | 5.76, 6.07, 5.60 |
+| Arrow reopened | 265, 261, 260 | 260, 255, 255 | 3.56, 3.78, 3.95 |
+| Readback fresh | 801, 325, 324 | 358, 286, 282 | 19.66, 17.18, 16.59 |
+| Readback reopened | 302, 296, 291 | 296, 292, 287 | 10.96, 11.92, 10.59 |
+
+All 3,072 arrow-only selections stayed below the 400 MB soft target.
+All 3,072 readbacks passed the image checks. The first fresh readback run
+had 86 samples at or above 400 MB while wgpu reported at most 41 MB in
+allocations. In a separate three-round check of the previous build with
+the same files, direct selection without readback peaked at 324 MB and
+one fresh readback run reached 531 MB before returning to 295 MB. These
+observations isolate a workload that reproduces the spike. They do not
+identify the allocator or exclude high memory use during other workflows.
+Retain the readback stress test and report its peaks separately from the
+keyboard control. Neither sample time measures physical display latency.
+
 ## Direct Browse uploads
 
 Neutral exposure now copies the reusable upload buffer straight to the sampled sRGB texture. The first nonzero exposure allocates compute buffers on demand and copies the original into the shader input. Subsequent exposure changes reuse it. Selecting another photo invalidates the input. The startup comparison resets exposure without a reload, then switches to a horizontally flipped ramp to catch stale pixels.

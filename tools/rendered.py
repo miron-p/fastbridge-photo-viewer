@@ -22,30 +22,36 @@ def memory_rows(lines, visits):
         yield [round(allocated / 1e6, 2), round(reserved / 1e6, 2)]
 
 
-def run(binary, folder, home, small, visits, cpu, memory=False):
+def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("GRAINSTRIDE_", "FASTBRIDGE_"))}
     env.update(GRAINSTRIDE_BENCH="1", FASTBRIDGE_FRAME_CHECK="1",
                GRAINSTRIDE_DATA_HOME=str(home), GRAINSTRIDE_CACHE_HOME=str(home))
     if memory:
         env["FASTBRIDGE_FRAME_MEMORY"] = "1"
+    if arrows:
+        env["FASTBRIDGE_ARROWS_ONLY"] = "1"
     if small:
         env["GRAINSTRIDE_SMALL_TEST"] = "1"
     command = [binary, "--cpu", folder] if cpu else [binary, folder]
-    result = subprocess.run(command, cwd=home, env=env, timeout=120,
+    result = subprocess.run(command, cwd=home, env=env, timeout=max(120, visits // 3),
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
     lines = result.stdout.splitlines()
-    frames = [line.split(",")[1:] for line in lines if line.startswith("RENDERED,")]
-    metrics = [line.split(",")[2:] for line in lines if line.startswith("METRIC,readback,")]
+    event, sample = ("ARROW,", "arrow") if arrows else ("RENDERED,", "readback")
+    frames = [line.split(",")[1:] for line in lines if line.startswith(event)]
+    metrics = [line.split(",")[2:] for line in lines if line.startswith(f"METRIC,{sample},")]
     if (result.returncode or len(frames) != visits or len(metrics) != visits
             or any(line.startswith("GPU verified") for line in lines) == cpu):
         raise RuntimeError(f"{result.returncode} {result.stdout[-850:]} {result.stderr[-900:]}")
     gpu = list(memory_rows(lines, visits)) if memory else []
     for index, (frame, metric) in enumerate(zip(frames, metrics), 1):
-        i, requested, readback, error, change = frame
-        if (int(i) != index or not 0 <= float(requested) <= float(readback) == float(metric[0])
-                or not 0 <= float(error) <= 16 or not float(change) >= 10):
-            raise ValueError(f"Unexpected rendered frame {frame}")
+        i, requested, elapsed, *pixels = frame
+        if (int(i) != index or not 0 <= float(requested) <= float(elapsed) == float(metric[0])
+                or (arrows and pixels) or (not arrows and (len(pixels) != 2
+                    or not 0 <= float(pixels[0]) <= 16 or not float(pixels[1]) >= 10))):
+            raise ValueError(f"Unexpected {sample} frame {frame}")
+        if arrows:
+            frame.extend(["", ""])
         row = [*frame, round(int(metric[1]) / 1e6, 2), round(int(metric[2]) / 1e6, 2)]
         if memory:
             row.extend([round(int(metric[3]) / 1e6, 2), *gpu[index - 1]])
@@ -56,12 +62,16 @@ def main(args):
     builds = [("baseline", args.binary.resolve(strict=True))]
     if args.compare:
         builds.append(("candidate", args.compare.resolve(strict=True)))
+    if args.compare_capture:
+        builds = [("readback", builds[0][1]), ("arrow", builds[0][1])]
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(["round", "cache", "visit", "request_ms", "readback_ms",
+    writer.writerow(["round", "cache", "visit", "request_ms",
+                     "sample_ms" if args.compare_capture else "readback_ms",
                      "mean_channel_error", "previous_delta", "working_MB", "peak_MB"]
                     + (["private_or_anon_MB", "gpu_allocated_MB", "gpu_reserved_MB"]
                        if args.memory else [])
-                    + (["build"] if args.compare else []))
+                    + (["build"] if args.compare else [])
+                    + (["sample"] if args.compare_capture else []))
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="rendered-") as temp:
         base = Path(temp).resolve()
         folder = base / "photos"
@@ -83,8 +93,9 @@ def main(args):
                 home = base / f"{n}-{label}"
                 home.mkdir()
                 for cache in ("fresh", "reopened"):
-                    for row in run(binary, folder, home, args.small, args.visits, args.cpu, args.memory):
-                        writer.writerow([n, cache, *row] + ([label] if args.compare else []))
+                    for row in run(binary, folder, home, args.small, args.visits, args.cpu,
+                                   args.memory, arrows=label == "arrow"):
+                        writer.writerow([n, cache, *row] + ([label] if args.compare or args.compare_capture else []))
         if any(hashlib.sha256(p.read_bytes()).digest() != digest for p, digest in originals.items()):
             raise RuntimeError("Source fixture changed")
 
@@ -92,7 +103,10 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--compare", type=Path,
+    compare = parser.add_mutually_exclusive_group()
+    compare.add_argument("--compare-capture", action="store_true",
+                         help="Alternate screenshot and next-input samples on the same arrow route")
+    compare.add_argument("--compare", type=Path,
                         help="Alternate with this candidate build using independent caches")
     parser.add_argument("--rounds", default=5, type=int)
     parser.add_argument("--visits", default=32, type=int)
@@ -105,6 +119,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.cpu and args.memory:
         parser.error("--memory requires the GPU preview path")
-    if not 4 <= args.visits <= 128 or args.rounds < 1:
-        parser.error("Use 4 to 128 visits and at least one round")
+    if not 4 <= args.visits <= 2048 or args.rounds < 1:
+        parser.error("Use 4 to 2048 visits and at least one round")
     main(args)

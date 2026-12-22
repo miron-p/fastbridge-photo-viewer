@@ -271,7 +271,8 @@ impl Browser {
             shown: 0,
             review_frames: 0,
             bench: std::env::var_os("GRAINSTRIDE_BENCH").map(|_| bench::Run {
-                rendered: std::env::var_os("FASTBRIDGE_FRAME_CHECK").map(|_| Box::default()),
+                rendered: std::env::var_os("FASTBRIDGE_FRAME_CHECK")
+                    .map(|_| Box::new(bench::rendered::Check::new())),
                 endurance: endurance::Endurance::from_env(),
                 scan: Some(Instant::now()),
                 trace: std::env::var_os("FASTBRIDGE_VISIT_TRACE").map(|_| Box::default()),

@@ -11,6 +11,7 @@ pub(crate) struct Check {
     requested_ms: f64,
     previous: Vec<[u8; 3]>,
     finished: bool,
+    arrows_only: bool,
 }
 
 fn distance(a: &[[u8; 3]], b: &[[u8; 3]]) -> f64 {
@@ -52,6 +53,13 @@ fn compare(
 }
 
 impl Check {
+    pub fn new() -> Self {
+        Self {
+            arrows_only: std::env::var_os("FASTBRIDGE_ARROWS_ONLY").is_some(),
+            ..Self::default()
+        }
+    }
+
     pub fn finished(&self) -> bool {
         self.finished
     }
@@ -70,7 +78,9 @@ impl Check {
         self.requested_ms = self
             .started
             .map_or(0., |start| start.elapsed().as_secs_f64() * 1000.);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        if !self.arrows_only {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
     }
 
     pub fn input(
@@ -82,34 +92,47 @@ impl Check {
         device: Option<&wgpu::Device>,
     ) {
         let Some(rect) = self.pending else { return };
-        let Some(image) = input.events.iter().find_map(|e| match e {
+        let capture = input.events.iter().find_map(|e| match e {
             egui::Event::Screenshot { image, .. } => Some(image),
             _ => None,
-        }) else {
+        });
+        if !self.arrows_only && capture.is_none() {
             return;
-        };
+        }
         let elapsed = self
             .started
             .map(|start| start.elapsed().as_secs_f64() * 1000.);
         assert_eq!(selected, self.expected);
         let source = &photo.expect("Preview disappeared before capture").img;
-        let mapped = colour::mapped(source);
-        let (seen, error) = compare(mapped.as_ref().unwrap_or(source), image, rect);
-        assert!(
-            error < 16.,
-            "Preview mismatch at {selected}, mean channel error {error:.2}"
-        );
-        if let Some(ms) = elapsed {
-            let change = distance(&self.previous, &seen);
+        if self.arrows_only {
+            // Same selection and layout path, sampled on the next input pass.
+            // No screenshot or claim of displayed pixels for this control.
+            if let Some(ms) = elapsed {
+                println!("ARROW,{selected},{:.3},{ms:.3}", self.requested_ms);
+                super::sample("arrow", ms);
+            }
+        } else if let Some(image) = capture {
+            let mapped = colour::mapped(source);
+            let (seen, error) = compare(mapped.as_ref().unwrap_or(source), image, rect);
             assert!(
-                change > 10.,
-                "Stale or indistinguishable frame at {selected}"
+                error < 16.,
+                "Preview mismatch at {selected}, mean channel error {error:.2}"
             );
-            println!(
-                "RENDERED,{selected},{:.3},{ms:.3},{error:.2},{change:.2}",
-                self.requested_ms
-            );
-            super::sample("readback", ms);
+            if let Some(ms) = elapsed {
+                let change = distance(&self.previous, &seen);
+                assert!(
+                    change > 10.,
+                    "Stale or indistinguishable frame at {selected}"
+                );
+                println!(
+                    "RENDERED,{selected},{:.3},{ms:.3},{error:.2},{change:.2}",
+                    self.requested_ms
+                );
+                super::sample("readback", ms);
+            }
+            self.previous = seen;
+        }
+        if elapsed.is_some() {
             // Keep allocator introspection outside the timed interval. Unsupported
             // backends omit the record rather than claiming zero usage.
             if std::env::var_os("FASTBRIDGE_FRAME_MEMORY").is_some()
@@ -121,7 +144,6 @@ impl Check {
                 );
             }
         }
-        self.previous = seen;
         self.pending = None;
         if selected + 1 == count {
             self.finished = true;
