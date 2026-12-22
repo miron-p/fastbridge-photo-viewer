@@ -10,6 +10,12 @@ Use **Cancel** or Escape to discard the preview. **Publish local gallery** or **
 
 The project workflow creates **unwatermarked previews up to 1600 px**. Updates retain older image files. Use a fresh folder if a photo was removed or previous files must be excluded. Inspect every file before sharing the folder. Nothing uploads automatically.
 
+### If publishing stops
+
+FastBridge writes the page last. If an update stops before that step, the previous page still points to the previous images. For a saved project, reopen it, confirm the destination and review the changes again. If the page changed outside the saved project or the first publication left files in a new folder, choose a fresh empty folder. Keep the existing folder until you have checked the new site.
+
+After cancellation FastBridge tries to remove only JPEGs from the unfinished update that it can still identify and verify. A drive disconnect or a process exit may leave extra files. Inspect the folder before sharing it.
+
 ## Publish JPEGs to a separate folder
 
 In **Deliver → Publishing**, choose a destination outside the public gallery,

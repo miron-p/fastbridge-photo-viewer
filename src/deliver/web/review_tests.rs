@@ -402,3 +402,65 @@ fn switched_folder_during_final_page_write_is_not_touched_on_cleanup() {
     assert_eq!(fs::read(detached.join("index.html")).unwrap(), b"old page");
     assert_eq!(g.snapshot().len(), 2);
 }
+
+#[test]
+fn recover_saved_proof_after_process_exit_before_index() {
+    const CHILD: &str = "FASTBRIDGE_TEST_PROOF_EXIT";
+    const PROJECT: &str = "private.fbdelivery";
+    if std::env::var_os(CHILD).is_some() {
+        let mut g = Gallery::new(3);
+        g.publish(g.review(&[Change::Added; 2]));
+        g.project.save(&g.lab.0.join(PROJECT), None).unwrap();
+        photo(&g.project.items[0].path, 316);
+        let mut update = g.review(&[Change::Changed, Change::Reused]);
+        update.pending.install(&Default::default()).unwrap();
+        assert_eq!(update.pending.installed.len(), 2);
+        // Bypass Drop exactly between installing JPEGs and swapping the page.
+        std::process::exit(73);
+    }
+
+    let root = Lab::new();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("recover_saved_proof_after_process_exit_before_index")
+        .arg("--nocapture")
+        .env(CHILD, "1")
+        .env("TMPDIR", &root.0)
+        .env("TMP", &root.0)
+        .env("TEMP", &root.0)
+        .output()
+        .unwrap();
+    assert_eq!(
+        result.status.code(),
+        Some(73),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mut dirs = fs::read_dir(&root.0)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.join(PROJECT).is_file());
+    let dir = dirs.next().unwrap();
+    assert!(dirs.next().is_none());
+    let file = dir.join(PROJECT);
+    let (project, previous) = Project::load(&file).unwrap();
+    let public = dir.join("public");
+    let site = &project.web.sites[0];
+    assert_eq!(fingerprint(&public.join("index.html")).unwrap(), site.index);
+    assert_eq!(fs::read_dir(&public).unwrap().count(), 7);
+    for (key, asset) in &site.photos {
+        assert!(asset.matches(key, &public));
+    }
+
+    let mut workspace = Workspace::default();
+    views::apply(&mut workspace, 3, "");
+    let mut g = Gallery {
+        lab: Lab(dir),
+        dir: public,
+        project,
+        view: workspace.view,
+    };
+    g.publish(g.review(&[Change::Changed, Change::Reused]));
+    g.project.save(&file, Some(previous)).unwrap();
+    g.project = Project::load(&file).unwrap().0;
+    assert_eq!(g.review(&[Change::Reused; 2]).reused, 2);
+}

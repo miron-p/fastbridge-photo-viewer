@@ -46,10 +46,38 @@ pub(crate) fn identity(p: &Path) -> Result<(u64, u64, u64, u64)> {
 #[cfg(windows)]
 pub fn mv(a: &Path, b: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    if unsafe {
-        windows_sys::Win32::Storage::FileSystem::MoveFileW(wide(a).as_ptr(), wide(b).as_ptr())
-    } == 0
+    // MoveFileW needs an extended path for long names. Resolve only the
+    // parent so the destination can be absent and is never followed.
+    let wide = |p: &Path| -> Result<Vec<u16>> {
+        let absolute;
+        let p = if p.is_absolute() {
+            p
+        } else {
+            absolute = std::path::absolute(p).map_err(err)?;
+            &absolute
+        };
+        let extended;
+        let p = if p.as_os_str().len() >= 248 {
+            let parent = p.parent().ok_or("Missing parent folder")?;
+            extended = parent
+                .canonicalize()
+                .map_err(err)?
+                .join(p.file_name().ok_or("Missing filename")?);
+            &extended
+        } else {
+            p
+        };
+        let mut units: Vec<_> = p.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err("Invalid filename".into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let from = wide(a)?;
+    let to = wide(b)?;
+    if unsafe { windows_sys::Win32::Storage::FileSystem::MoveFileW(from.as_ptr(), to.as_ptr()) }
+        == 0
     {
         return Err(err(std::io::Error::last_os_error()));
     }
@@ -499,4 +527,22 @@ mod tests {
         fs::write(d.0.join("A.ARW"), "x").unwrap();
         assert!(plan(&f, "Photo", 1, 2).is_err());
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn long_shoot_path_does_not_replace_an_existing_photo() {
+    let dir = std::env::temp_dir().join(format!("fb-long-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let shoot = dir.join("Clients".repeat(17)).join("Portraits".repeat(15));
+    fs::create_dir_all(&shoot).unwrap();
+    let source = shoot.join("edited.tmp");
+    let dest = shoot.join("edited.jpg");
+    fs::write(&source, b"photo").unwrap();
+    mv(&source, &dest).unwrap();
+    fs::write(&source, b"other").unwrap();
+    assert!(mv(&source, &dest).is_err());
+    assert_eq!(fs::read(&dest).unwrap(), b"photo");
+    assert_eq!(fs::read(&source).unwrap(), b"other");
+    fs::remove_dir_all(dir).unwrap();
 }

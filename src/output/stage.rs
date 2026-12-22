@@ -66,6 +66,8 @@ pub(crate) fn write_checked(
     };
     let result = encode(&mut file).and_then(|_| file.sync_all().map_err(err));
     drop(file);
+    #[cfg(windows)]
+    let mut published = id;
     let result = result.and_then(|_| {
         check()?;
         if !ours() {
@@ -82,7 +84,17 @@ pub(crate) fn write_checked(
         }
         #[cfg(windows)]
         {
-            rename::mv(&temp, path)
+            // Windows exFAT can assign a different file index on rename.
+            // Keep a handle across the move so rollback never adopts an
+            // unrelated replacement by reopening the destination path.
+            let staged = File::open(&temp).map_err(err)?;
+            if handle_id(&staged)? != id {
+                return Err("Temporary export changed before publication.".into());
+            }
+            rename::mv(&temp, path)?;
+            // The move is committed. An unavailable ID disables cleanup.
+            published = handle_id(&staged).unwrap_or_default();
+            Ok(())
         }
         #[cfg(not(windows))]
         {
@@ -92,7 +104,9 @@ pub(crate) fn write_checked(
     if (result.is_err() || cfg!(not(windows))) && ours() {
         let _ = fs::remove_file(temp);
     }
-    result.map(|_| id)
+    #[cfg(not(windows))]
+    let published = id;
+    result.map(|_| published)
 }
 
 #[test]
@@ -192,5 +206,22 @@ fn replacing_folder_after_flush_protects_the_new_drives_matching_file() {
             .path();
         assert_eq!(fs::read(path).unwrap(), expected.as_bytes());
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rollback_receipt_identifies_the_published_file() {
+    let dir = std::env::temp_dir().join(format!("fb-receipt-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("thumbnail.jpg");
+    let receipt = write_checked(
+        &path,
+        None,
+        || Ok(()),
+        |file| file.write_all(b"proof").map_err(err),
+    )
+    .unwrap();
+    let current = rename::identity(&path).unwrap();
+    assert_eq!(receipt, (current.0, current.1));
     fs::remove_dir_all(dir).unwrap();
 }
