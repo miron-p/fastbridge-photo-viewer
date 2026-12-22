@@ -907,6 +907,20 @@ pub struct Controls {
     knot: Option<usize>,
 }
 impl Controls {
+    pub(crate) fn gradient_active(&self) -> bool {
+        self.gradient.is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn start_gradient_test(&mut self, r: &mut Recipe, radial: bool) {
+        r.advanced.masks[0].kind = if radial { Kind::Radial } else { Kind::Linear };
+        *self = Self {
+            drawing: true,
+            section: 4,
+            overlay: 2,
+            mask_id: 1,
+            ..Default::default()
+        };
+    }
     fn overlay_mode(&self) -> usize {
         if self.overlay_hidden && !self.manual_overlay && !self.keep_overlay_on_adjustment {
             2
@@ -937,6 +951,24 @@ impl Controls {
     }
     pub fn section(&self) -> usize {
         self.section
+    }
+    pub(crate) fn gradient_smoke(&mut self, a: &mut Advanced, radial: bool) {
+        self.open(4);
+        self.mask = 0;
+        self.mask_id = a.layer_refs().next().unwrap().0;
+        let m = a.mask_mut(0);
+        *m = Mask {
+            kind: if radial { Kind::Radial } else { Kind::Linear },
+            locked: true,
+            count: 2,
+            feather: 100,
+            axis: 12,
+            ..Default::default()
+        };
+        m.set_anchor(0, vec2(0.94, 0.025));
+        m.set_anchor(1, vec2(0.99, 0.025));
+        self.drawing = true;
+        self.reveal_tool = true;
     }
     pub(crate) fn foreground_smoke(&mut self, a: &mut Advanced) {
         self.open(4);
@@ -2051,8 +2083,12 @@ pub fn ui(
                 ui.toggle_value(&mut s.drawing, "Draw on photo");
                 ui.small(if m.kind == Kind::Brush {
                     "Hold Alt / Option to erase. Size, feather and flow apply to the next stroke."
+                } else if m.count < 2 || s.redraw_gradient == Some(s.mask_id) {
+                    "Drag from the photo or its margin to draw. Press Esc to cancel."
+                } else if m.kind == Kind::Radial {
+                    "Move the centre circle. Drag the outer circle to resize and rotate, the blue square for shape or the green diamond for feather."
                 } else {
-                    "Drag from the photo or margin. Move the centre pin to shift. The green pin rotates a line or adjusts radial feather."
+                    "Move the blue square to shift the gradient. Drag either circle to change the fade or the green diamond to rotate."
                 });
                 if matches!(m.kind, Kind::Linear | Kind::Radial)
                     && m.count == 2
@@ -2065,7 +2101,6 @@ pub fn ui(
                 }
                 if m.kind == Kind::Radial {
                     slider(ui, "Axis ratio %", &mut m.axis, 5..=200, 100);
-                    ui.small("Drag from the center to set radius and rotation.");
                 }
                 if m.kind == Kind::Brush {
                     ui.horizontal_wrapped(|ui| {
@@ -2599,6 +2634,11 @@ pub fn canvas(
         s.overlay_hidden = false;
     }
     let gradient = matches!(m.kind, Kind::Linear | Kind::Radial);
+    let grip_area = if gradient {
+        response.rect.intersect(ui.clip_rect())
+    } else {
+        area
+    };
     if m.kind == Kind::Linear && !down && !response.dragged() {
         crate::guidance::first_use(ui.ctx(), "Gradient", response.rect);
     }
@@ -2754,7 +2794,8 @@ pub fn canvas(
                         } else {
                             handles::Drag::begin(
                                 m,
-                                handles::handles(m, &projection, image),
+                                handles::handles(m, &projection, image)
+                                    .map(|p| handles::visible_grips(m, p, grip_area)),
                                 start,
                                 sensor(start),
                                 touch,
@@ -2845,11 +2886,12 @@ pub fn canvas(
     }
     if let Some(pins) = handles::handles(m, &projection, image) {
         handles::paint(
-            &ui.painter_at(response.rect),
+            &ui.painter_at(grip_area),
             m,
             pins,
             response.hover_pos(),
             touch,
+            s.gradient.as_ref().map(|g| g.0),
         );
     }
     if s.overlay_mode() == 2 {

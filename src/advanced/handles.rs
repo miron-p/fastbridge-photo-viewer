@@ -107,7 +107,7 @@ fn grips(m: &Mask, [mut a, mut b, mut c, mut h]: Pins) -> Pins {
         a -= n * 30.;
         b += n * 30.;
         h = c + n * 65.;
-    } else if matches!(m.kind, Kind::Radial | Kind::Eye) {
+    } else if matches!(m.kind, Kind::Radial | Kind::Eye | Kind::Portrait) {
         // Keep the centre available even on a tiny or very thin ellipse.
         // Tethers in paint() still point to the true projected handles.
         let major = if b == a {
@@ -132,15 +132,60 @@ fn grips(m: &Mask, [mut a, mut b, mut c, mut h]: Pins) -> Pins {
     }
     [a, b, c, h]
 }
-fn hit(m: &Mask, pins: Pins, mouse: egui::Pos2, touch: bool) -> Option<usize> {
-    grips(m, pins)
+fn count(m: &Mask) -> usize {
+    if matches!(m.kind, Kind::Linear | Kind::Radial) {
+        4
+    } else {
+        3
+    }
+}
+
+// Keep displaced grips reachable near the edge of a cropped or magnified photo.
+// Anchor positions stay in sensor coordinates. Only move the controls on screen.
+pub(super) fn visible_grips(m: &Mask, pins: Pins, area: Rect) -> Pins {
+    let desired = grips(m, pins);
+    let margin = (area.size().min_elem() * 0.1).clamp(0., 16.);
+    let bounds = area.shrink(margin);
+    let step = (bounds.size().max_elem() / 6.).clamp(1., 30.);
+    let mut placed = [false; 4];
+    let mut out = desired;
+    // Keep on-screen grips where they are before accommodating off-screen ones.
+    for inside in [true, false] {
+        for i in 0..count(m) {
+            if bounds.contains(desired[i]) != inside {
+                continue;
+            }
+            let base = bounds.clamp(desired[i]);
+            let free = |p: egui::Pos2| {
+                (0..4).all(|j| !placed[j] || p.distance_sq(out[j]) >= (step - 0.01).powi(2))
+            };
+            let mut best = base;
+            if !free(base) {
+                let mut cost = f32::INFINITY;
+                // With at most three occupied locations, a free point is at most
+                // three steps away along the longest side of the canvas.
+                for dy in -3..=3 {
+                    for dx in -3..=3 {
+                        let at = bounds.clamp(base + vec2(dx as f32, dy as f32) * step);
+                        let distance = at.distance_sq(base);
+                        if distance < cost && free(at) {
+                            cost = distance;
+                            best = at;
+                        }
+                    }
+                }
+            }
+            out[i] = best;
+            placed[i] = true;
+        }
+    }
+    out
+}
+fn hit(m: &Mask, controls: Pins, mouse: egui::Pos2, touch: bool) -> Option<usize> {
+    controls
         .into_iter()
         .enumerate()
-        .take(if matches!(m.kind, Kind::Linear | Kind::Radial) {
-            4
-        } else {
-            3
-        })
+        .take(count(m))
         .map(|(i, p)| (i, p.distance(mouse)))
         .filter(|(_, r)| *r <= if touch { 22. } else { 11. })
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -152,9 +197,19 @@ pub(super) fn paint(
     pins: Pins,
     mouse: Option<egui::Pos2>,
     touch: bool,
+    drag: Option<Drag>,
 ) {
     let [a, b, c, h] = pins;
-    let hot = mouse.and_then(|mouse| hit(m, pins, mouse, touch));
+    let controls = visible_grips(m, pins, painter.clip_rect());
+    let hot = match drag {
+        Some(Drag::Start(_)) => Some(0),
+        Some(Drag::End(_) | Drag::New(_)) => Some(1),
+        Some(Drag::Shift { .. }) => Some(if m.kind == Kind::Linear { 2 } else { 0 }),
+        Some(Drag::Axis { .. }) => Some(2),
+        Some(Drag::Feather(_) | Drag::Rotate { .. }) => Some(3),
+        Some(Drag::Miss) => None,
+        None => mouse.and_then(|mouse| hit(m, controls, mouse, touch)),
+    };
     for (width, col) in [(3., C::from_black_alpha(180)), (1., C::WHITE)] {
         let stroke = (width, col);
         painter.line_segment([a, b], stroke);
@@ -177,65 +232,123 @@ pub(super) fn paint(
             }
         }
     }
-    for (i, p) in grips(m, pins).into_iter().enumerate().take(
-        if matches!(m.kind, Kind::Linear | Kind::Radial) {
-            4
-        } else {
-            3
-        },
-    ) {
+    for (i, p) in controls.into_iter().enumerate().take(count(m)) {
         if p != pins[i] {
-            painter.line_segment([pins[i], p], (1., C::WHITE));
-        }
-        let hover = hot == Some(i);
-        painter.circle(
-            p,
-            if hover { 7. } else { 5. },
-            if hover {
-                C::YELLOW
-            } else if i == 3 {
-                C::LIGHT_GREEN
-            } else if i == 2 {
-                C::LIGHT_BLUE
+            let from = if i == 3 && m.kind == Kind::Linear && !painter.clip_rect().contains(pins[i])
+            {
+                c
             } else {
-                C::WHITE
-            },
-            (1.5, C::BLACK),
-        );
-        if hover {
-            let name = match (i, m.kind) {
-                (0, Kind::Linear) => "Start",
-                (1, _) => "End",
-                (2, Kind::Linear) => "Move",
-                (2, _) => "Axis",
-                (3, Kind::Linear) => "Rotate",
-                (3, _) => "Feather",
-                _ => "Move",
+                pins[i]
             };
-            let pos = p + vec2(0., -13.);
-            let label =
-                painter.layout_no_wrap(name.into(), egui::FontId::proportional(12.), C::WHITE);
-            let at = pos - label.size() * vec2(0.5, 1.);
-            painter.rect_filled(
-                Rect::from_min_size(at, label.size()).expand(3.),
-                3.,
-                C::from_black_alpha(200),
-            );
-            painter.galley(at, label, C::WHITE);
+            painter.line_segment([from, p], (2.5, C::from_black_alpha(160)));
+            painter.line_segment([from, p], (1., C::WHITE));
         }
     }
+    // A displaced grip's tether can cross a neighbouring control.
+    for (i, p) in controls.into_iter().enumerate().take(count(m)) {
+        let hover = hot == Some(i);
+        let radius = if hover { 7. } else { 5. };
+        let color = match (hover, i) {
+            (true, _) => C::YELLOW,
+            (_, 3) => C::LIGHT_GREEN,
+            (_, 2) => C::LIGHT_BLUE,
+            _ => C::WHITE,
+        };
+        let stroke = (1.5, C::BLACK);
+        if i == 3 {
+            let x = vec2(radius + 1., 0.);
+            let y = vec2(0., radius + 1.);
+            painter.add(egui::Shape::convex_polygon(
+                vec![p - x, p - y, p + x, p + y],
+                color,
+                stroke,
+            ));
+        } else if i == 2 {
+            painter.rect(
+                Rect::from_center_size(p, Vec2::splat(2. * radius)),
+                2.,
+                color,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+        } else {
+            painter.circle(p, radius, color, stroke);
+        }
+    }
+    // Draw the label last so a neighbouring handle never covers its text.
+    if let Some(i) = hot {
+        let name = match (i, m.kind) {
+            (0, Kind::Linear) => "Start".to_owned(),
+            (1, Kind::Linear) => "End".to_owned(),
+            (1, _) => "Radius".to_owned(),
+            (2, Kind::Linear) => "Move".to_owned(),
+            (2, _) => format!("Axis {}%", m.axis),
+            (3, Kind::Linear) => format!("Rotate {:.1}°", (b - a).angle().to_degrees()),
+            (3, _) => format!("Feather {}%", m.feather),
+            _ => "Move".to_owned(),
+        };
+        let p = controls[i];
+        let clearance = if touch { 36. } else { 13. };
+        let label = painter.layout_no_wrap(name, egui::FontId::proportional(12.), C::WHITE);
+        let at = label_position(
+            painter.clip_rect(),
+            &controls[..count(m)],
+            p,
+            label.size(),
+            clearance,
+        );
+        painter.rect_filled(
+            Rect::from_min_size(at, label.size()).expand(3.),
+            3.,
+            C::from_black_alpha(200),
+        );
+        painter.galley(at, label, C::WHITE);
+    }
+}
+// Keep the tooltip clear of neighbouring controls, including when a short
+// gradient has been moved against the top of the canvas.
+fn label_position(
+    area: Rect,
+    controls: &[egui::Pos2],
+    p: egui::Pos2,
+    size: Vec2,
+    gap: f32,
+) -> egui::Pos2 {
+    let bounds = area.shrink(4.);
+    let at = |delta: Vec2| (p + delta).min(bounds.max - size).max(bounds.min);
+    let above = vec2(-size.x * 0.5, -gap - size.y);
+    let below = vec2(-size.x * 0.5, gap);
+    let left = vec2(-gap - size.x, -size.y * 0.5);
+    let right = vec2(gap, -size.y * 0.5);
+    [
+        above,
+        below,
+        left,
+        right,
+        vec2(left.x, above.y),
+        vec2(left.x, below.y),
+        vec2(right.x, above.y),
+        vec2(right.x, below.y),
+    ]
+    .into_iter()
+    .map(at)
+    .find(|&at| {
+        let rect = Rect::from_min_size(at, size).expand(11.);
+        controls.iter().all(|&q| !rect.contains(q))
+    })
+    .unwrap_or_else(|| at(if p.y < area.center().y { below } else { above }))
 }
 impl Drag {
     pub(super) fn begin(
         m: &Mask,
-        pins: Option<Pins>,
+        controls: Option<Pins>,
         mouse: egui::Pos2,
         origin: Vec2,
         touch: bool,
     ) -> Self {
         let a = m.anchor(0);
         let b = m.anchor(1);
-        match (pins.and_then(|p| hit(m, p, mouse, touch)), m.kind) {
+        match (controls.and_then(|p| hit(m, p, mouse, touch)), m.kind) {
             (Some(0), Kind::Linear) => Self::Start(a - origin),
             (Some(1), _) => Self::End(b - origin),
             (Some(2), Kind::Radial | Kind::Eye | Kind::Portrait) => Self::Axis {
@@ -395,10 +508,11 @@ mod tests {
         let image = Rect::from_min_size(pos2(0., 0.), vec2(600., 300.));
         let pins = handles(&m, &Projection::new(Recipe::default(), [600, 300]), image).unwrap();
         for (i, p) in grips(&m, pins).into_iter().enumerate() {
-            assert_eq!(hit(&m, pins, p, true), Some(i));
+            assert_eq!(hit(&m, grips(&m, pins), p, true), Some(i));
         }
         let before = m;
-        Drag::begin(&m, Some(pins), pos2(5., 5.), Vec2::ZERO, false).update(&mut m, asp, asp);
+        Drag::begin(&m, Some(grips(&m, pins)), pos2(5., 5.), Vec2::ZERO, false)
+            .update(&mut m, asp, asp);
         assert_eq!(m, before);
         let center = Vec2::splat(0.5);
         Drag::Rotate {
@@ -410,6 +524,100 @@ mod tests {
         assert!((m.anchor(1) - vec2(0.5, 0.52)).length() < 0.00002);
         assert!((m.anchor(0) - vec2(0.5, 0.48)).length() < 0.00002);
     }
+    #[test]
+    fn corner_grips_remain_visible_separate_and_stable_on_press() {
+        for scale in [1., 1.25, 1.5] {
+            let area = Rect::from_min_size(pos2(32., 40.), vec2(540., 300.) / scale);
+            let image = area.expand(10.);
+            let projection = Projection::new(Recipe::default(), [900, 500]);
+            for kind in [Kind::Linear, Kind::Radial, Kind::Eye, Kind::Portrait] {
+                for (x, y) in [(0.01, 0.01), (0.99, 0.99), (0.01, 0.99), (0.99, 0.01)] {
+                    let mut m = Mask {
+                        kind,
+                        axis: 5,
+                        feather: 100,
+                        ..Default::default()
+                    };
+                    let a = vec2(x, y);
+                    Drag::New(a).update(&mut m, a + vec2(0.005, 0.), projection.aspect());
+                    let pins = handles(&m, &projection, image).unwrap();
+                    let controls = visible_grips(&m, pins, area);
+                    for i in 0..count(&m) {
+                        let grip = controls[i];
+                        assert!(area.shrink(12.).contains(grip));
+                        for j in 0..i {
+                            assert!(grip.distance(controls[j]) >= 29.9);
+                        }
+                        for (touch, offset) in [(true, vec2(7., 7.)), (false, Vec2::ZERO)] {
+                            let press = grip + offset;
+                            assert_eq!(hit(&m, controls, press, touch), Some(i));
+                            let uv = projection.map((press - image.min) / image.size());
+                            let drag = Drag::begin(&m, Some(controls), press, uv, touch);
+                            let mut after = m;
+                            drag.update(&mut after, uv, projection.aspect());
+                            assert_eq!(after, m, "{kind:?} grip {i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn drag_a_gradient_endpoint_beyond_zoomed_canvas_without_a_jump() {
+        let ctx = egui::Context::default();
+        let image = Rect::from_min_size(pos2(-130., -100.), vec2(1000., 800.));
+        let mut r = Recipe::default();
+        let mut c = Controls::default();
+        c.start_gradient_test(&mut r, false);
+        let m = &mut r.advanced.masks[0];
+        let projection = Projection::new(Recipe::default(), [1000, 800]);
+        Drag::New(vec2(-0.2, 0.4)).update(m, vec2(0.55, 0.4), projection.aspect());
+        let before = *m;
+        let mut frame = |events: Vec<egui::Event>, r: &mut Recipe| {
+            let mut grip = pos2(0., 0.);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(620., 380.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (_, response) = ui.allocate_exact_size(
+                            ui.available_size(),
+                            egui::Sense::click_and_drag(),
+                        );
+                        let m = &r.advanced.masks[0];
+                        let pins = handles(m, &projection, image).unwrap();
+                        grip = visible_grips(m, pins, response.rect.intersect(ui.clip_rect()))[0];
+                        assert!(response.rect.contains(grip));
+                        canvas(ui, &response, image, r, &mut c, [1000, 800], None);
+                    });
+                },
+            );
+            grip
+        };
+        let start = frame(vec![], &mut r);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(start)], &mut r);
+        frame(vec![button(start, true)], &mut r);
+        assert_eq!(r.advanced.masks[0], before);
+        let end = start + vec2(48., 24.);
+        frame(
+            vec![egui::Event::PointerMoved(end), button(end, false)],
+            &mut r,
+        );
+        let after = r.advanced.masks[0];
+        assert!((after.anchor(0) - before.anchor(0) - vec2(0.048, 0.03)).length() < 0.0001);
+        assert_eq!(after.anchor(1), before.anchor(1));
+    }
+
     #[test]
     fn thin_radial_grips_preserve_press_offset_and_original_geometry() {
         let image = Rect::from_min_size(pos2(0., 0.), vec2(600., 300.));
@@ -427,17 +635,17 @@ mod tests {
             let controls = grips(&m, pins);
             let before = m;
             for (i, grip) in controls.into_iter().enumerate() {
-                assert_eq!(hit(&m, pins, grip, false), Some(i));
+                assert_eq!(hit(&m, grips(&m, pins), grip, false), Some(i));
                 let press = grip + vec2(4., 7.);
-                assert_eq!(hit(&m, pins, press, true), Some(i));
+                assert_eq!(hit(&m, grips(&m, pins), press, true), Some(i));
                 let origin = projection.map(press.to_vec2() / image.size());
-                let drag = Drag::begin(&m, Some(pins), press, origin, true);
+                let drag = Drag::begin(&m, Some(grips(&m, pins)), press, origin, true);
                 drag.update(&mut m, origin, asp);
                 assert_eq!(m, before);
             }
             let press = controls[2] + vec2(4., 7.);
             let origin = projection.map(press.to_vec2() / image.size());
-            let drag = Drag::begin(&m, Some(pins), press, origin, true);
+            let drag = Drag::begin(&m, Some(grips(&m, pins)), press, origin, true);
             drag.update(&mut m, origin + vec2(0., radius), asp);
             assert_eq!(m.axis, 55);
             assert_eq!(m.points, before.points);
@@ -459,7 +667,11 @@ mod tests {
         let pins = handles(&m, &projection, image).unwrap();
         let grip = grips(&m, pins)[3];
         let start = grip.to_vec2() / 500.;
-        Drag::begin(&m, Some(pins), grip, start, true).update(&mut m, start - vec2(0.2, 0.), asp);
+        Drag::begin(&m, Some(grips(&m, pins)), grip, start, true).update(
+            &mut m,
+            start - vec2(0.2, 0.),
+            asp,
+        );
         assert_eq!(m.feather, 50);
         let h = handles(&m, &projection, image).unwrap()[3];
         assert!(h.distance(pos2(150., 250.)) < 0.1);
@@ -527,7 +739,7 @@ mod tests {
         )
         .unwrap();
         for (i, p) in grips(&before, pins).into_iter().take(3).enumerate() {
-            assert_eq!(hit(&before, pins, p, true), Some(i));
+            assert_eq!(hit(&before, grips(&before, pins), p, true), Some(i));
             tap(p, &mut r, &mut c);
             assert_eq!(r.advanced.masks[0], before);
         }

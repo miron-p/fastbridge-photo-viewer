@@ -895,7 +895,7 @@ impl Browser {
                     if self.review_frames == 0 {
                         editor.state.jump = matches!(
                             test.as_str(),
-                            "mask" | "foreground" | "advanced" | "mixer" | "grading" | "split-toning"
+                            "mask" | "foreground" | "corner-linear" | "corner-radial" | "advanced" | "mixer" | "grading" | "split-toning"
                         );
                         match test.as_str() {
                             "shared" => self.studio.open_shared_test(),
@@ -908,6 +908,10 @@ impl Browser {
                                 ));
                             }
                             "export" => editor.output.open(&editor.defaults),
+                            "corner-linear" | "corner-radial" => {
+                                editor.state.tab = 3;
+                                editor.state.advanced_ui.gradient_smoke(&mut editor.recipe.advanced, test == "corner-radial");
+                            }
                             "foreground" => {
                                 editor.state.tab = 3;
                                 editor.state.advanced_ui.foreground_smoke(&mut editor.recipe.advanced);

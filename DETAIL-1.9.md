@@ -28,7 +28,21 @@ Reading starts on demand. A normalized 8-bit plane up to 256 pixels on its longe
 
 Enable **Use pen pressure for brushes** in Camera Raw preferences or toggle pressure in the brush controls. Initial pressure determines each stroke’s size where the platform supplies a positive touch force. Pressure does not vary width continuously during a stroke. Mouse and devices without reported force use the ordinary brush size. In an open mask with Expand / contract available, use Up and Down to change that value outside text input.
 
+### Gradients near an edge
+
+In **Develop → Masking**, choose **Linear** or **Radial** and drag on the photo or in its grey margin. Choose **Redraw gradient** to start again while keeping the local adjustments.
+
+| Handle | Linear | Radial |
+|---|---|---|
+| White circles | Adjust the start and end of the fade | Move the centre or drag the outer circle to change radius and rotation |
+| Blue square | Move the whole gradient | Adjust the axis ratio |
+| Green diamond | Rotate around the midpoint | Change feather |
+
+Hover for the handle name. The angle, axis ratio or feather value follows the active adjustment during a drag. When zoom or cropping puts a handle beyond the canvas, a line connects its visible control to the underlying geometry. The mask stays in place until you drag. Press **Esc** during a drag to restore the previous shape and keep Redo available. Releasing a changed gradient makes one Undo step.
+
 ## Verification
+
+For a compact visual check, use a temporary working directory with a writable `target` subdirectory. Set `GRAINSTRIDE_DATA_HOME` and `GRAINSTRIDE_CACHE_HOME` to an isolated profile, `GRAINSTRIDE_SMALL_TEST=1` and `GRAINSTRIDE_RAW_TEST=corner-linear` or `corner-radial`. Run `fastbridge --smoke` on a folder containing a copy of the Nikon D40X sample. Inspect the four controls at the top right of the photo in `target/editor.png`. No physical touch input is generated.
 
 Run the following release tests individually from a configured build environment.
 

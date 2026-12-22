@@ -9,6 +9,8 @@ mod calibrate;
 mod chrome;
 mod closing;
 pub(crate) mod eyes;
+#[cfg(test)]
+mod gradient_history;
 mod histogram;
 mod panels;
 pub(crate) mod scope;
@@ -45,6 +47,7 @@ pub struct State {
     pub(crate) undo: Vec<Recipe>,
     pub(crate) redo: Vec<Recipe>,
     dragging: bool,
+    gradient_start: Option<Box<Recipe>>,
     pub(crate) second_drag: bool,
     second_alt: Option<Diagnostic>,
     touch_start: Option<Box<Recipe>>,
@@ -162,6 +165,59 @@ impl State {
         self.advanced_ui.stop();
         self.ruler.toggle();
     }
+    // Keep the previous recipe off both history stacks until release. A
+    // cancelled or zero-distance drag must preserve Redo and the oldest Undo.
+    fn finish_edit_frame(&mut self, previous: Recipe, recipe: &Recipe, held: bool) -> bool {
+        let changed = previous != *recipe;
+        if held && self.advanced_ui.gradient_active() {
+            if self.gradient_start.is_none() && changed {
+                self.gradient_start = Some(Box::new(previous));
+                self.dragging = true;
+            }
+            return changed;
+        }
+        if let Some(start) = self.gradient_start.take() {
+            self.dragging = false;
+            if *start != *recipe {
+                self.record(*start, false);
+            }
+        } else if changed {
+            self.record(previous, held);
+        } else if !held {
+            self.dragging = false;
+        }
+        changed
+    }
+
+    fn cancel_interrupted_gradient(&mut self, ctx: &egui::Context, recipe: &mut Recipe) {
+        if self.advanced_ui.gradient_active()
+            && ctx.input(|i| {
+                !i.focused
+                    || i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::Touch {
+                                phase: egui::TouchPhase::Cancel,
+                                ..
+                            }
+                        )
+                    })
+            })
+        {
+            self.cancel_gradient(recipe);
+            self.touch_start = None;
+        }
+    }
+
+    fn cancel_gradient(&mut self, recipe: &mut Recipe) -> bool {
+        if !self.advanced_ui.rollback_gradient(recipe) {
+            return false;
+        }
+        self.gradient_start = None;
+        self.dragging = false;
+        true
+    }
+
     pub(crate) fn record(&mut self, previous: Recipe, held: bool) {
         if !self.dragging {
             if self.undo.len() == 100 {
@@ -1082,16 +1138,14 @@ impl develop::Editor {
             self.toggle_loupe();
             self.clipping = [true; 2];
         }
+        self.state
+            .cancel_interrupted_gradient(ctx, &mut self.recipe);
         if !ctx.wants_keyboard_input() && !self.exporting && !modal {
             ctx.input(|i| {
                 if i.key_pressed(Key::Escape) {
                     if self.state.advanced_ui.eyes.target.is_some() {
                         self.state.advanced_ui.eyes.clear();
-                    } else if self.state.advanced_ui.rollback_gradient(&mut self.recipe) {
-                        if self.state.dragging && self.state.undo.last() == Some(&self.recipe) {
-                            self.state.undo.pop();
-                        }
-                        self.state.dragging = false;
+                    } else if self.state.cancel_gradient(&mut self.recipe) {
                     } else if self.state.quick.escape(&mut self.recipe) {
                     } else if self.state.picker
                         || self.state.sampler
@@ -1115,8 +1169,10 @@ impl develop::Editor {
                         self.state.changed_only = false;
                     }
                     if i.key_pressed(Key::Z) || i.key_pressed(Key::Y) {
-                        self.state
-                            .step(&mut self.recipe, i.modifiers.shift || i.key_pressed(Key::Y));
+                        if !self.state.cancel_gradient(&mut self.recipe) {
+                            self.state
+                                .step(&mut self.recipe, i.modifiers.shift || i.key_pressed(Key::Y));
+                        }
                         self.before = false;
                     }
                     if i.key_pressed(Key::S) {
@@ -1345,13 +1401,13 @@ impl develop::Editor {
             return false;
         }
         self.sync_chart(&previous);
-        if self.recipe != previous {
+        if self.state.finish_edit_frame(
+            previous,
+            &self.recipe,
+            ctx.input(|i| i.pointer.primary_down()),
+        ) {
             self.state.advanced_ui.eyes.clear();
             self.before = false;
-            self.state
-                .record(previous, ctx.input(|i| i.pointer.primary_down()));
-        } else if !ctx.input(|i| i.pointer.primary_down()) {
-            self.state.dragging = false;
         }
         if export && ready {
             self.state.ruler.clear();

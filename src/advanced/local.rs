@@ -284,19 +284,35 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Mask, id: u64, eyes: &mut Eyes) {
             .data(|d| d.get_temp::<bool>(key))
             .unwrap_or(matches!(part, Part::Tone | Part::Color));
         ui.horizontal(|ui| {
-            let title = format!("{} {}", if open { "▾" } else { "▸" }, label);
-            if ui
-                .add_sized(
-                    [
-                        (ui.available_width() - ui.spacing().item_spacing.x - 22.).max(40.),
-                        20.,
-                    ],
-                    egui::Button::new(title).frame(false),
-                )
-                .clicked()
-            {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x - 22.).max(40.);
+            let (row, response) = ui.allocate_exact_size(vec2(width, 22.), egui::Sense::click());
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+            });
+            if response.clicked() {
                 open = !open;
                 ui.data_mut(|d| d.insert_temp(key, open));
+            }
+            if ui.is_rect_visible(row) {
+                let style = ui.style().interact(&response);
+                if response.hovered() || response.has_focus() {
+                    ui.painter().rect_filled(row, 3., style.weak_bg_fill);
+                }
+                let color = style.fg_stroke.color;
+                let centre = row.left_center() + vec2(9., 0.);
+                let dir = if open { vec2(0., 1.) } else { vec2(1., 0.) };
+                let tip = centre + dir * 2.;
+                for side in [-1., 1.] {
+                    let end = centre - dir * 2. + dir.rot90() * (4. * side);
+                    ui.painter().line_segment([tip, end], (1.5, color));
+                }
+                ui.painter().text(
+                    row.left_center() + vec2(21., 0.),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    color,
+                );
             }
             if eyes.button(ui, Target::Local(id, part), active, true) {
                 clear(m, part);
@@ -357,4 +373,57 @@ fn bypass_uses_stable_mask_ids_without_mutating_sources() {
     assert_eq!(a.mask_at(1), &m);
     bypass_local(&mut preview, 47, Part::Layer);
     assert!(preview.mask_at(0).hidden && !a.mask_at(0).hidden);
+}
+
+#[test]
+fn narrow_local_tone_header_toggles_without_changing_the_mask() {
+    let ctx = egui::Context::default();
+    let mut m = Mask {
+        kind: Kind::Linear,
+        exposure: 35,
+        ..Default::default()
+    };
+    let before = m;
+    let mut eyes = Eyes::default();
+    let mut draw = |events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(285., 512.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| panel(ui, &mut m, 17, &mut eyes));
+            },
+        )
+    };
+    let text = |out: &egui::FullOutput, label: &str| {
+        out.shapes.iter().find_map(|s| {
+            if let egui::Shape::Text(t) = &s.shape
+                && t.galley.text() == label
+            {
+                let rect = Rect::from_min_size(t.pos, t.galley.size());
+                assert!(s.clip_rect.contains_rect(rect));
+                return Some(rect);
+            }
+            None
+        })
+    };
+    draw(vec![]);
+    for open in [true, false, true] {
+        let out = draw(vec![]);
+        assert_eq!(text(&out, "Exposure").is_some(), open);
+        let pos = text(&out, "Tone").unwrap().left_center() - vec2(12., 0.);
+        draw(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            draw(vec![egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            }]);
+        }
+    }
+    assert_eq!(m, before);
+    assert!(eyes.target.is_none());
 }
