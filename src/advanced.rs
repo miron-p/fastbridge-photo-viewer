@@ -922,6 +922,27 @@ impl Controls {
     pub fn section(&self) -> usize {
         self.section
     }
+    pub(crate) fn foreground_smoke(&mut self, a: &mut Advanced) {
+        self.open(4);
+        self.mask = 0;
+        self.mask_id = a.layer_refs().next().unwrap().0;
+        let m = a.mask_mut(0);
+        *m = Mask {
+            kind: Kind::Foreground,
+            locked: true,
+            count: 2,
+            radius: 2,
+            ..Default::default()
+        };
+        m.points[0] = pack(vec2(0.16, 0.06));
+        m.points[1] = pack(vec2(0.66, 0.72));
+        m.begin(pack(vec2(0.43, 0.35)), false);
+        m.append_point(pack(vec2(0.49, 0.46)), 0);
+        m.begin(pack(vec2(0.25, 0.15)), true);
+        m.append_point(pack(vec2(0.35, 0.14)), 0);
+        self.drawing = true;
+        self.reveal_tool = true;
+    }
     pub fn open(&mut self, i: usize) {
         self.stop();
         if i != 4 {
@@ -1417,10 +1438,14 @@ fn spots_ui(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
         }
     });
     if let Some(from) = spot.from {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.small("Nudge source");
-            for (label, x, y) in [("←", -1., 0.), ("→", 1., 0.), ("↑", 0., -1.), ("↓", 0., 1.)]
-            {
+            for (label, x, y) in [
+                ("Left", -1., 0.),
+                ("Right", 1., 0.),
+                ("Up", 0., -1.),
+                ("Down", 0., 1.),
+            ] {
                 if ui.button(label).clicked() {
                     spot.move_to(pack(point(from) + egui::vec2(x, y) * 0.001));
                 }
@@ -2091,7 +2116,7 @@ pub fn ui(
                         m.select.grow = (m.select.grow + step).clamp(-8, 8);
                     }
                     slider(ui, "Expand / contract", &mut m.select.grow, -8..=8, 0);
-                    ui.small("↑ Expand   ↓ Contract");
+                    ui.small("Up expands, Down contracts");
                 }
                 if m.kind != Kind::Brush {
                     slider(ui, "Feather", &mut m.feather, 0..=100, 50);
@@ -2511,6 +2536,9 @@ pub fn canvas(
         return;
     }
     let painter = ui.painter().with_clip_rect(area);
+    // Reserve the coverage layer before drawing the cursor, loupe, pins and guides.
+    // Cached and newly generated textures must share the same stacking order.
+    let coverage = painter.add(egui::Shape::Noop);
     if m.kind == Kind::Brush {
         response.context_menu(|ui| {
             ui.strong("Brush");
@@ -2834,11 +2862,17 @@ pub fn canvas(
         live: down,
     };
     let uv = Rect::from_min_max(pos2(0., 0.), pos2(1., 1.));
+    let display = |texture: &egui::TextureHandle| {
+        painter.set(
+            coverage,
+            egui::Shape::image(texture.id(), area, uv, C::WHITE),
+        )
+    };
     if let Some((old, texture)) = &s.matte
         && old.view == view
         && old.recipe == *r
     {
-        painter.image(texture.id(), area, uv, C::WHITE);
+        display(texture);
         return;
     }
     let group = overlay_group(&r.advanced, s.mask, s.component_only);
@@ -2859,7 +2893,7 @@ pub fn canvas(
         && matte::reusable(&old.recipe, r, &view, &group, needs_base)
     {
         old.recipe.clone_from(r);
-        painter.image(texture.id(), area, uv, C::WHITE);
+        display(texture);
         return;
     }
     let fields: Vec<_> = group
@@ -2934,10 +2968,10 @@ pub fn canvas(
     if let Some((old, texture)) = &mut s.matte {
         texture.set(matte, options);
         **old = key;
-        painter.image(texture.id(), area, uv, C::WHITE);
+        display(texture);
     } else {
         let texture = ui.ctx().load_texture("mask coverage", matte, options);
-        painter.image(texture.id(), area, uv, C::WHITE);
+        display(&texture);
         s.matte = Some((Box::new(key), texture));
     }
 }

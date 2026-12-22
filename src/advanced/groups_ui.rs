@@ -207,8 +207,8 @@ fn tree_host(ui: &mut Ui, mut floating: bool, draw: impl FnOnce(&mut Ui, bool)) 
         {
             floating = !floating;
         }
-        ui.small("Shift ↑ ↓ Select layer").on_hover_text(
-            "Shift ← goes to the parent or collapses a mask. Shift → expands it or selects its first component.",
+        ui.small("Shift + Up/Down selects a layer").on_hover_text(
+            "Shift + Left goes to the parent or collapses a mask. Shift + Right expands it or selects its first component.",
         );
     });
     if floating {
@@ -413,7 +413,7 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                             } else if group(&shown, j).len() > 1 {
                                 let folded = s.folded.contains(id);
                                 if ui
-                                    .small_button(if folded { "▸" } else { "▾" })
+                                    .small_button(if folded { "+" } else { "-" })
                                     .on_hover_text("Show or hide components")
                                     .clicked()
                                 {

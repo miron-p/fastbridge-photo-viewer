@@ -370,7 +370,7 @@ pub(crate) fn sketch(ui: &mut egui::Ui, base: usize, options: &str, rect: egui::
         q.text(
             pos2(left, y),
             Align2::LEFT_TOP,
-            if open { "▾" } else { "▸" },
+            if open { "-" } else { "+" },
             FontId::proportional(10.),
             tint,
         );
@@ -431,14 +431,14 @@ fn row(
         }
     });
     if ui
-        .add_enabled(pos > 0, egui::Button::new("↑").small())
+        .add_enabled(pos > 0, egui::Button::new("Up").small())
         .on_hover_text("Move up")
         .clicked()
     {
         order.swap(pos, pos - 1);
     }
     if ui
-        .add_enabled(pos + 1 < order.len(), egui::Button::new("↓").small())
+        .add_enabled(pos + 1 < order.len(), egui::Button::new("Down").small())
         .on_hover_text("Move down")
         .clicked()
     {

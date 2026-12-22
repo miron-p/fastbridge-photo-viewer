@@ -166,18 +166,22 @@ pub(in crate::advanced) fn paint(
                 if let Some(a) = last {
                     painter.line_segment([a, p], (4., C::from_black_alpha(175)));
                     painter.line_segment([a, p], (2., colour(remove)));
-                } else {
-                    painter.circle(p, 6., C::BLACK, (1., colour(remove)));
-                    painter.text(
-                        p,
-                        egui::Align2::CENTER_CENTER,
-                        if remove { "-" } else { "+" },
-                        egui::FontId::proportional(12.),
-                        colour(remove),
-                    );
                 }
             }
             last = next;
+        }
+        // Paint the signs over the paths, including any later crossing strokes.
+        for i in 2..m.count as usize {
+            if m.starts[i] != 0
+                && let Some(p) = project(point(m.points[i]))
+            {
+                let ink = colour(m.starts[i] < 0);
+                painter.circle(p, 7., C::BLACK, (1.5, ink));
+                painter.line_segment([p - Vec2::X * 3.5, p + Vec2::X * 3.5], (1.7, ink));
+                if m.starts[i] > 0 {
+                    painter.line_segment([p - Vec2::Y * 3.5, p + Vec2::Y * 3.5], (1.7, ink));
+                }
+            }
         }
     }
     if s.guide != 0

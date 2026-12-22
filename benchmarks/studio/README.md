@@ -56,3 +56,9 @@ Windows x64, Ryzen 5 PRO 5650GE, release mode. Run `cargo test --release --locke
 | Sony ILCE-7SM2 ARW | 10.70 | 19.92 | 20.61 |
 
 The sequence draws a box, marks Keep, uses Alt to remove, resizes from a corner and redraws the box. It checks the fixed corner, stored coordinates, mark signs and final coverage at two seeds. The same coordinates are used for each camera. This checks interaction and computational cost. It does not evaluate subject outlines, full Develop rendering or physical display latency.
+
+### Compact Develop check
+
+Run the release executable with `--smoke` and a disposable folder containing a copy of reference-nef.png from the camera family test. Set GRAINSTRIDE_DATA_HOME and GRAINSTRIDE_CACHE_HOME to a new temporary directory, use it as the working directory and create a target subfolder. Set GRAINSTRIDE_SMALL_TEST=1 and GRAINSTRIDE_RAW_TEST=foreground for a 960 by 600 native window. Inspect target/editor.png. Repeat with GRAINSTRIDE_RAW_TEST=mask to see the layer list.
+
+The Windows check found that the mask tint covered the Keep marker and some arrow glyphs rendered as squares. After the fix, the green plus, orange minus and four box corners were distinct, the Mask list button and shortcut hint read correctly and the filmstrip and Done controls remained visible. A single Keep stroke covered only part of the building in this example. Extra marks are needed for areas with different colours or separated edges. This check uses a reduced image and the application's own frame capture.

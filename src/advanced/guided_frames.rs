@@ -51,6 +51,21 @@ fn exercise(src: &Linear, label: &str) {
             });
             let ms = start.elapsed().as_secs_f64() * 1000.;
             let id = c.matte.as_ref().unwrap().1.id();
+            if r.advanced.masks[0].count > 2 {
+                let overlay = out
+                    .shapes
+                    .iter()
+                    .position(|v| matches!(&v.shape,egui::Shape::Mesh(mesh) if mesh.texture_id==id))
+                    .unwrap();
+                let pin = out
+                    .shapes
+                    .iter()
+                    .position(
+                        |v| matches!(&v.shape,egui::Shape::Circle(circle) if circle.radius==7.),
+                    )
+                    .unwrap();
+                assert!(overlay < pin, "mask tint must stay under the mark signs");
+            }
             if !out.textures_delta.set.iter().any(|(k, _)| *k == id) {
                 return;
             }

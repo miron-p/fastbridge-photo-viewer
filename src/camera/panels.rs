@@ -735,9 +735,9 @@ impl develop::Editor {
                 }
                 if ui
                     .small_button(if section == 4 {
-                        "Masks ↑"
+                        "Mask list"
                     } else {
-                        "Spots ↑"
+                        "Spot list"
                     })
                     .on_hover_text("Show the list and active tool")
                     .clicked()
