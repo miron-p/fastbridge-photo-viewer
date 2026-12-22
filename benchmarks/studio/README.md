@@ -501,3 +501,11 @@ Run `python tools/web_browse.py target/release/fastbridge.exe --cycles 10` to ke
 On Windows x64 the ten-batch run completed in 4.62–4.72 seconds per batch. Within-batch median navigation ranged from 5.16 to 6.37 ms with p95 from 11.24 to 12.26 ms. Peak working set reached 638.66 MB, fell to 250.66 MB after seven seconds and 250.59 MB after fifteen seconds. Resuming Browse measured 4.56 ms median and 8.54 ms p95, ending at 305.91 MB. Maximum explicit GPU wait was 1.71 ms. These timings end at the application frame and exclude physical display latency.
 
 An earlier session failed the overlap condition at 128 visits. With `--visits 32 --cycles 10` it showed severe delays (34–78 ms sweep medians and a worst sweep p95 of 1,146 ms), a 721.90 MB peak and 299.95 MB after fifteen seconds. A three-batch repeat at 32 visits recovered to 4.26–5.05 ms medians. The cause remains open. Record system load and the new delivery, frame gap and wait diagnostics on recurrence. Avoid assuming that memory recovery alone guarantees interactive performance.
+
+### Workflow camera conditions
+
+Workflow now tests rating, label and file type before opening a file for a camera condition. A dry run caches camera strings by input path so multiple branches and virtual copies can share the result. Classic TIFF and ORF use a primary-directory reader restricted to ASCII Make and Model tags. JPEG and other containers retain the EXIF library. No camera index is built in Browse.
+
+A Windows x64 release microbenchmark ran ten passes over the public CR2, NEF, ARW and DNG samples per trial. Each pass reopened the four files and used a fresh cache. After one warmup, five alternating trials of a lowercase substring search for "e" returned 30 matches out of 40 for both readers. The original EXIF path took 153.47, 154.42, 153.88, 160.25 and 155.93 ms. The new path took 4.39, 4.67, 4.49, 4.77 and 4.76 ms. These are warm camera lookup times only. Complete dry runs also check destination and source identities, edits and collisions.
+
+The Olympus E-P3 ORF was excluded from that timing comparison because the earlier reader missed it. The automated test checks the actual model strings on all five formats, repeated path lookups, an empty filter, inline TIFF values and malformed tag lengths.

@@ -3,6 +3,7 @@
 //! edit is captured here. Other edits are loaded by the normal export worker.
 use super::*;
 use std::collections::{HashSet, VecDeque};
+mod camera_filter;
 mod flow;
 mod placement;
 mod sites;
@@ -46,7 +47,7 @@ impl Branch {
         }
     }
 
-    fn matches(&self, path: &Path, stars: u8, label: &str, camera: &str) -> bool {
+    fn matches_marks_and_type(&self, path: &Path, stars: u8, label: &str) -> bool {
         stars >= self.stars
             && (self.label.trim().is_empty()
                 || self.label.trim().eq_ignore_ascii_case(label.trim()))
@@ -57,10 +58,6 @@ impl Branch {
                             s.eq_ignore_ascii_case(ext.trim().trim_start_matches('.'))
                         })
                 }))
-            && (self.camera.trim().is_empty()
-                || camera
-                    .to_lowercase()
-                    .contains(&self.camera.trim().to_lowercase()))
     }
     fn new(title: &str, output: Defaults) -> Self {
         Self {
@@ -341,7 +338,7 @@ fn inspect_guarded(
         conflicts: vec![],
         only_conflicts: false,
     };
-    let mut cameras = vec![None; inputs.len()];
+    let mut cameras = camera_filter::Cache::default();
     for (branch, b) in branches.into_iter().enumerate() {
         if b.disconnected {
             plan.rows
@@ -385,28 +382,14 @@ fn inspect_guarded(
         let mut files = vec![];
         let mut branch_copies = BTreeMap::new();
         let mut active_slot = None;
+        let camera = b.camera.trim().to_lowercase();
         for (i, input) in inputs.iter().enumerate() {
             if speed::cancelled(stop) {
                 return Err("Cancelled".into());
             }
-            if !b.camera.trim().is_empty() && cameras[i].is_none() {
-                let mut stream = std::io::BufReader::new(fs::File::open(&input.path).map_err(err)?);
-                let mut value = String::new();
-                if let Ok(data) = exif::Reader::new().read_from_container(&mut stream) {
-                    for tag in [exif::Tag::Make, exif::Tag::Model] {
-                        if let Some(field) = data.get_field(tag, exif::In::PRIMARY) {
-                            value.push_str(&format!("{} ", field.display_value()));
-                        }
-                    }
-                }
-                cameras[i] = Some(value);
-            }
-            if !b.matches(
-                &input.path,
-                input.stars,
-                &input.label,
-                cameras[i].as_deref().unwrap_or_default(),
-            ) {
+            if !b.matches_marks_and_type(&input.path, input.stars, &input.label)
+                || !cameras.matches(&input.path, &camera)?
+            {
                 continue;
             }
             if let Some(kind) = b.site {
@@ -1919,11 +1902,27 @@ mod tests {
             camera: "D40".into(),
             ..Default::default()
         };
-        assert!(b.matches(Path::new("a.NEF"), 5, "Red", "Nikon D40X"));
-        assert!(!b.matches(Path::new("a.NEF"), 3, "Red", "Nikon D40X"));
-        assert!(!b.matches(Path::new("a.NEF"), 5, "Blue", "Nikon D40X"));
-        assert!(!b.matches(Path::new("a.jpg"), 5, "Red", "Nikon D40X"));
-        assert!(!b.matches(Path::new("a.dng"), 5, "Red", "Sony A1"));
+        assert!(b.matches_marks_and_type(Path::new("a.NEF"), 5, "Red"));
+        assert!(!b.matches_marks_and_type(Path::new("a.NEF"), 3, "Red"));
+        assert!(!b.matches_marks_and_type(Path::new("a.NEF"), 5, "Blue"));
+        assert!(!b.matches_marks_and_type(Path::new("a.jpg"), 5, "Red"));
+        // Unavailable inputs rejected by cheap conditions must never be opened.
+        let missing = std::env::temp_dir().join("fastbridge-missing-camera-filter-test.NEF");
+        let plan = inspect(
+            vec![Input {
+                version: None,
+                path: missing.clone(),
+                stars: 2,
+                label: "Red".into(),
+            }],
+            vec![b],
+            std::env::temp_dir(),
+            missing,
+            Recipe::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(plan.batches.is_empty());
     }
     #[test]
     fn dry_run_prevents_duplicate_outputs_and_wrong_edits() {
