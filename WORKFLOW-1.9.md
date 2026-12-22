@@ -45,6 +45,8 @@ Check the destinations, conflicts and any placement warnings. Only **Run workflo
 
 If an import stops or reports a problem, check the notices. On the results screen, choose a workflow and click **Dry run imported photos** to review just the verified copies. Finish any earlier export first. If a saved workflow disappeared, select a replacement or explicitly choose **Default export**. You can retry without reading the card again.
 
+For interrupted copies, reconnect the original devices and follow [Verification and repair](IMPORT-1.0.md#verification-and-repair). Choose **Dry run repaired photos** in the repair report. FastBridge passes only the verified primary photo for each successful repair. You can remove the source card after verification. Repaired photos never authorize card cleanup.
+
 If the destination goes offline before Run, reconnect it and choose **Dry run workflow** again. FastBridge checks the original transfer records before starting. If an input changed, review it in Browse. For workflows that filter by rating or label, open the destination folder in Browse first.
 
 ### Choose the edits to apply

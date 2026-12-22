@@ -39,6 +39,8 @@ An interrupted file is eligible for recovery only if every byte matches the begi
 
 An existing complete recovery is checked and reused. If recovery itself was interrupted, the next review checks the previous attempts and proposes a new folder such as **FastBridge Recovered (2)**. It uses the longest matching prefix and keeps every prior attempt. Conflicting bytes or 32 occupied recovery paths without a complete copy block that item for manual inspection. Repair cannot replace or remove existing files, regenerate optional XMP, or grant card cleanup eligibility. Copies can reside on the same drive, but independent backups require separate devices.
 
+After a repair, choose **Dry run repaired photos** to check a workflow for the verified primary photos in that repair batch. If only a backup was missing, the workflow uses the verified primary. If the primary was partial, it uses the complete file under **FastBridge Recovered**. Backups, sidecars, skipped conflicts and photos already complete at every destination stay out of this list. The repair report always requires a manual dry run, even if you enabled automatic review for ordinary transfers. Check the planned outputs before choosing **Run workflow**.
+
 Card cleanup remains optional and separately confirmed on eligible Windows removable media. No automatic deletion or formatting occurs. Repaired and previously existing files never count as newly verified transfers for cleanup.
 
 ## Native Windows portable devices

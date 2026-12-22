@@ -83,6 +83,7 @@ fn retry_missing_workflow_after_card_removal_and_disconnect_before_run() {
     }
     for scale in [1., 1.25, 1.5] {
         run_handoff(scale);
+        repair_handoff(scale);
     }
     println!("RECONNECTED_AND_EXPORTED");
 }
@@ -327,5 +328,161 @@ fn partial_import_skips_automatic_review_and_rejects_replaced_backup() {
     assert!(plan.confirm(&settings, &Work::default()).is_err());
     assert_eq!(fs::read_dir(&settings.backup).unwrap().count(), 0);
     assert_eq!(fs::read(&primary).unwrap(), fs::read(&src).unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn repair_handoff(scale: f32) {
+    let dir = workspace();
+    let settings = Settings {
+        root: dir.join("card"),
+        destination: dir.join("primary"),
+        backup: dir.join("backup"),
+        ..Default::default()
+    };
+    for d in [&settings.root, &settings.destination, &settings.backup] {
+        fs::create_dir(d).unwrap();
+    }
+    for file in [
+        "a.jpg",
+        "b.jpg",
+        "complete.jpg",
+        "conflict.jpg",
+        "missing.jpg",
+    ] {
+        image::RgbImage::new(32, 48)
+            .save(settings.root.join(file))
+            .unwrap();
+    }
+    fs::write(settings.root.join("a.xmp"), b"sidecar").unwrap();
+    let source = fs::read(settings.root.join("a.jpg")).unwrap();
+    fs::write(settings.destination.join("a.jpg"), &source[..35]).unwrap();
+    for file in ["a.jpg", "a.xmp", "complete.jpg"] {
+        fs::copy(settings.root.join(file), settings.backup.join(file)).unwrap();
+    }
+    for file in ["b.jpg", "complete.jpg"] {
+        fs::copy(settings.root.join(file), settings.destination.join(file)).unwrap();
+    }
+    fs::write(settings.destination.join("conflict.jpg"), b"other").unwrap();
+    let files = scan(&settings, &Work::default()).unwrap();
+    let Outcome::Report(preview) = storage::review(&settings, files, &Work::default()).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(preview.repair.as_ref().unwrap().writes, 3);
+    let ctx = Context::default();
+    let mut import = Dialog::default();
+    import.visible = true;
+    import.auto_review = true;
+    import.settings = settings.clone();
+    import.report = Some(preview);
+    click("Confirm reviewed repairs", |events| {
+        frame(&ctx, scale, events, |ctx| import.ui(ctx))
+    });
+    let until = Instant::now() + Duration::from_secs(8);
+    while import.job.is_some() {
+        frame(&ctx, scale, vec![], |ctx| import.ui(ctx));
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let report = import.report.as_ref().unwrap();
+    assert!(!report.eligible && report.receipts.is_empty());
+    assert!(!report.ready_for_review() && !import.workflow_requested);
+    let primary = settings.destination.canonicalize().unwrap();
+    let recovered = primary.join("FastBridge Recovered").join("a.jpg");
+    let other = primary.join("b.jpg");
+    assert_eq!(
+        report.verified_inputs().unwrap(),
+        vec![
+            (recovered.clone(), identity(&recovered).unwrap()),
+            (other.clone(), identity(&other).unwrap()),
+        ]
+    );
+    assert_eq!(fs::read(&recovered).unwrap(), source);
+    assert_eq!(fs::read(primary.join("a.jpg")).unwrap(), &source[..35]);
+    assert_eq!(fs::read(primary.join("a.xmp")).unwrap(), b"sidecar");
+    assert_eq!(fs::read(primary.join("conflict.jpg")).unwrap(), b"other");
+    assert_eq!(fs::read(settings.backup.join("b.jpg")).unwrap(), source);
+    assert!(!primary.join("missing.jpg").exists());
+    fs::rename(&settings.root, dir.join("removed")).unwrap();
+    click("Dry run repaired photos", |events| {
+        frame(&ctx, scale, events, |ctx| import.ui(ctx))
+    });
+    assert!(import.workflow_requested && import.clean == 0);
+    let mut output = crate::output::Dialog::default();
+    let (active, others, recipe) = import
+        .take_review(&mut output, &Default::default())
+        .unwrap();
+    assert_eq!(active, recovered);
+    assert_eq!(others, vec![other]);
+    let org = crate::organize::Organizer::isolated(ctx.clone());
+    let running = std::cell::Cell::new(false);
+    let mut workflow = |events| {
+        let out = frame(&ctx, scale, events, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                output.workflow_workspace(
+                    ui,
+                    &active,
+                    &others,
+                    recipe.clone(),
+                    &mut String::new(),
+                    &org,
+                );
+            });
+        });
+        running.set(output.busy());
+        out
+    };
+    let held = dir.join("held.jpg");
+    let mut replaced = false;
+    click("Run workflow", |events| {
+        if !events.is_empty() && !replaced {
+            assert_eq!(fs::read_dir(&primary).unwrap().count(), 6);
+            assert!(!running.get());
+            fs::rename(&active, &held).unwrap();
+            fs::copy(&held, &active).unwrap();
+            replaced = true;
+        }
+        workflow(events)
+    });
+    let until = Instant::now() + Duration::from_secs(8);
+    loop {
+        let out = workflow(vec![]);
+        if out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t)
+            if t.galley.text().contains("changed since import"))
+        }) {
+            break;
+        }
+        assert!(
+            !running.get() && Instant::now() < until,
+            "Replaced recovery was not rejected"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fs::read_dir(&primary).unwrap().count(), 6);
+    fs::remove_file(&active).unwrap();
+    fs::rename(&held, &active).unwrap();
+    click("Dry run workflow", &mut workflow);
+    click("Run workflow", &mut workflow);
+    let until = Instant::now() + Duration::from_secs(12);
+    loop {
+        workflow(vec![]);
+        if !running.get()
+            && primary.join("a-edited.jpg").is_file()
+            && primary.join("b-edited.jpg").is_file()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "Expected exports from both repaired photos"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fs::read_dir(dir.join("removed")).unwrap().count(), 6);
+    assert_eq!(fs::read_dir(&primary).unwrap().count(), 8);
+    assert_eq!(fs::read(primary.join("a.jpg")).unwrap(), &source[..35]);
+    assert_eq!(fs::read(active).unwrap(), source);
+    assert_eq!(fs::read(others.first().unwrap()).unwrap(), source);
     fs::remove_dir_all(dir).unwrap();
 }

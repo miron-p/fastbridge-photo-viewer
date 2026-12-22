@@ -358,12 +358,18 @@ fn copy_parts(
         return Err("Source size changed during transfer".into());
     }
     to.sync_all().map_err(err)?;
+    let created = crate::output::stage::handle_id(&to)?;
     drop(to);
+    root.check()?;
     let id = identity(out)?;
+    if (id.0, id.1) != created {
+        return Err("Destination file replaced during transfer. Review copies again.".into());
+    }
     if !equal(&e.src, out, work)? {
         return Err("Verification failed".into());
     }
     check(&e.src, e.id)?;
+    root.check()?;
     check(out, id)?;
     if let Some((path, stamp)) = partial {
         check(path, stamp)?;
@@ -443,6 +449,7 @@ struct Report {
     stopped: bool,
     repair: Option<Box<storage::Review>>,
     receipts: Vec<Receipt>,
+    recovered: Vec<(PathBuf, Id)>,
     lines: Vec<String>,
     checked: usize,
     eligible: bool,
@@ -450,6 +457,7 @@ struct Report {
 impl Report {
     fn ready_for_review(&self) -> bool {
         self.transfer_root.is_some()
+            && self.recovered.is_empty()
             && !self.stopped
             && self.lines.is_empty()
             && self.checked == self.requested
@@ -464,7 +472,7 @@ impl Report {
             .ok_or("Missing transfer destination")?;
         let mut seen = std::collections::HashSet::new();
         let mut inputs = Vec::new();
-        for (path, id) in self.receipts.iter().filter_map(|r| r.copies.first()) {
+        for (path, id) in self.workflow_sources() {
             if !decode::supported(path) {
                 continue;
             }
@@ -481,10 +489,15 @@ impl Report {
 
     // Transfer records the primary copy first. A sidecar, backup, collision
     // or partial copy must never become another export source.
-    fn workflow_photos(&self) -> impl Iterator<Item = &PathBuf> {
+    fn workflow_sources(&self) -> impl Iterator<Item = &(PathBuf, Id)> {
         self.receipts
             .iter()
-            .filter_map(|r| r.copies.first().map(|(p, _)| p))
+            .filter_map(|r| r.copies.first())
+            .chain(&self.recovered)
+    }
+    fn workflow_photos(&self) -> impl Iterator<Item = &PathBuf> {
+        self.workflow_sources()
+            .map(|(p, _)| p)
             .filter(|p| decode::supported(p))
     }
 }
@@ -1585,7 +1598,7 @@ impl Dialog {
         if !r.lines.is_empty() {
             egui::ScrollArea::vertical()
                 .id_salt("report")
-                .max_height(150.)
+                .max_height((ui.ctx().screen_rect().height() - 390.).clamp(54., 150.))
                 .show_rows(ui, 22., r.lines.len(), |ui, range| {
                     for i in range {
                         ui.add(egui::Label::new(&r.lines[i]).truncate())
@@ -1627,11 +1640,19 @@ impl Dialog {
             return;
         }
         let n = r.receipts.len();
-        if n == 0 {
+        let recovered = !r.recovered.is_empty();
+        if n == 0 && !recovered {
             return;
         }
-        ui.label("Originals retained. Close to finish.");
-        if self.auto_review && !r.ready_for_review() {
+        if recovered {
+            ui.label(format!(
+                "Verified photos from repairs: {}. Card originals will be kept.",
+                r.recovered.len()
+            ));
+        } else {
+            ui.label("Originals retained. Close to finish.");
+        }
+        if !recovered && self.auto_review && !r.ready_for_review() {
             ui.small("Automatic dry run skipped. Review any notices before continuing.");
         }
         if r.workflow_photos().next().is_some() {
@@ -1650,7 +1671,11 @@ impl Dialog {
             if ui
                 .add_enabled(
                     !missing && !self.workflow_busy && self.clean == 0,
-                    egui::Button::new("Dry run imported photos…"),
+                    egui::Button::new(if recovered {
+                        "Dry run repaired photos…"
+                    } else {
+                        "Dry run imported photos…"
+                    }),
                 )
                 .on_hover_text("Use verified primary copies only. Nothing runs until you review the dry run and choose Run.")
                 .on_disabled_hover_text(if missing { "Choose an available workflow." } else { "Keep originals selected and finish or dismiss any earlier exports." })
@@ -1659,6 +1684,9 @@ impl Dialog {
                 self.workflow_requested = true;
                 return;
             }
+        }
+        if recovered {
+            return;
         }
         if !r.eligible
             || r.receipts

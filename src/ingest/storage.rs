@@ -139,12 +139,18 @@ fn inspect(dirs: &[PathBuf], settings: &Settings, e: &Entry, work: &Work) -> Res
     check(&e.src, e.id)?;
     Ok(plan)
 }
-fn copy_plan(
-    roots: &[drive::Root],
-    e: &Entry,
-    plan: Vec<Target>,
-    work: &Work,
-) -> Result<Vec<(bool, PathBuf)>> {
+struct Repair {
+    primary: (PathBuf, Id),
+    completed: Vec<(bool, PathBuf)>,
+}
+
+fn copy_plan(roots: &[drive::Root], e: &Entry, plan: Vec<Target>, work: &Work) -> Result<Repair> {
+    if roots.is_empty() || plan.len() != roots.len() {
+        return Err("Missing repair destination. Review copies again.".into());
+    }
+    for root in roots {
+        root.check()?;
+    }
     let mut completed = vec![];
     let mut verified = vec![];
     for (root, t) in roots.iter().zip(plan) {
@@ -164,11 +170,15 @@ fn copy_plan(
         };
         verified.push((t.path, id));
     }
-    for (p, id) in verified {
-        check(&p, id)?;
+    for (root, (p, id)) in roots.iter().zip(&verified) {
+        root.check()?;
+        check(p, *id)?;
     }
     check(&e.src, e.id)?;
-    Ok(completed)
+    Ok(Repair {
+        primary: verified.swap_remove(0),
+        completed,
+    })
 }
 pub(super) struct Review {
     roots: Vec<drive::Root>,
@@ -205,7 +215,10 @@ impl Review {
             root.check()?;
         }
         self.capacity()?;
-        let mut report = Report::default();
+        let mut report = Report {
+            transfer_root: Some(self.dirs[0].clone()),
+            ..Default::default()
+        };
         let mut repaired = 0;
         let mut resumed = 0;
         work.total.store(self.plans.len(), Ordering::Relaxed);
@@ -220,9 +233,16 @@ impl Review {
                 }
                 copy_plan(&self.roots, &e, now, work)
             });
+            let disconnected = result.is_err()
+                && (!settings.root.is_dir() || self.roots.iter().any(|root| root.check().is_err()));
             match result {
-                Ok(paths) => {
-                    for (recovery, p) in paths {
+                Ok(repair) => {
+                    // Only hand off fully verified pairs. Recovery is never a
+                    // cleanup receipt, even when it filled a missing primary.
+                    if decode::supported(&repair.primary.0) {
+                        report.recovered.push(repair.primary);
+                    }
+                    for (recovery, p) in repair.completed {
                         if recovery {
                             resumed += 1;
                         } else {
@@ -235,9 +255,18 @@ impl Review {
             }
             report.checked += 1;
             work.tick();
+            if disconnected {
+                report.stopped = true;
+                report.lines.insert(
+                    0,
+                    "Drive disconnected or changed. Reconnect and review copies again.".into(),
+                );
+                break;
+            }
         }
         report.lines.insert(0, format!("{repaired} missing copies filled • {resumed} partials recovered separately • originals retained"));
         if work.active().is_err() {
+            report.stopped = true;
             report.lines.insert(
                 0,
                 "Stopped • review copies again to resume. Existing attempts are preserved.".into(),

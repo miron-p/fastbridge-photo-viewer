@@ -3,14 +3,14 @@ use super::*;
 use std::fs::File;
 
 #[cfg(unix)]
-fn handle_id(file: &File) -> Result<(u64, u64)> {
+pub(crate) fn handle_id(file: &File) -> Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let m = file.metadata().map_err(err)?;
     Ok((m.dev(), m.ino()))
 }
 
 #[cfg(windows)]
-fn handle_id(file: &File) -> Result<(u64, u64)> {
+pub(crate) fn handle_id(file: &File) -> Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
