@@ -547,8 +547,9 @@ impl Ahead {
             #[cfg(not(windows))]
             return;
             #[cfg(windows)]
-            // Overlap originals or slow proxy reads only. Leave room for
-            // presentation, the foreground decode and a full RAW fallback.
+            // Allow two small reads up to just below the 320 MB trim point.
+            // A 280 MB cutoff serialized most visits on some DX12 systems.
+            // Never add a third reader or override active memory pressure.
             if store.overlap.load(Ordering::Relaxed) < 2
                 || pressure
                 || self.jobs.iter().any(|(_, c, _)| cancelled(c))
@@ -556,7 +557,7 @@ impl Ahead {
                 || !(decode::raw(&path)
                     || matches!(decode::extension(&path).as_str(), "jpg" | "jpeg"))
                 || store.edits.contains(&path)
-                || crate::bench::working_set().is_none_or(|mb| mb >= 280.)
+                || crate::bench::working_set().is_none_or(|mb| mb >= 315.)
             {
                 return;
             }

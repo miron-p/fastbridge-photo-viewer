@@ -4,7 +4,7 @@ See the [release comparison](#windows-x64-release-comparison) for the latest res
 
 ## Protocol
 
-Run the two native desktop binaries on the same display, drive and power plan. Keep the GPU backend, driver and window size fixed. Pause other builds and bulk transfers for the comparison. Record any background load. Never compare a virtual desktop to a physical display as if they were the same setup.
+On Windows, keep both binaries named `fastbridge.exe` in separate directories. See [Windows preview read overlap](benchmarks/studio/README.md#windows-preview-read-overlap) for the observed memory difference between identical binaries with different filenames. Run the two native desktop binaries on the same display, drive and power plan. Keep the GPU backend, driver and window size fixed. Pause other builds and bulk transfers for the comparison. Record any background load. Never compare a virtual desktop to a physical display as if they were the same setup.
 
 The harness starts a new process for each pass. It builds 2,048 sorted paths in a temporary directory under target from five checksum-verified public RAW fixtures. The ARW, NEF, ORF, CR2 and DNG captures repeat as hard links to isolated copies. Every pass makes 256 selections in eight blocks of 32 across the folder. A trial fails on missing selections, changed inventory, unavailable memory metrics or an incomplete process.
 

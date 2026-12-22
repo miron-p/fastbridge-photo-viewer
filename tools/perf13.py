@@ -142,6 +142,11 @@ def main():
         parser.error("Use positive rounds and 1 to 2048 visits")
     if args.trace and (args.trace.exists() or not args.trace.parent.is_dir()):
         parser.error("Choose a new trace filename in an existing directory")
+    if sys.platform == "win32" and args.candidate and (
+            args.baseline.name.casefold() != args.candidate.name.casefold()):
+        print("Warning: Windows process memory can vary with the executable name. "
+              "Use fastbridge.exe in separate directories for a release comparison.",
+              file=sys.stderr)
     trace_rows = []
     builds = []
     for label, binary in (("baseline", args.baseline), ("candidate", args.candidate)):

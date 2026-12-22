@@ -362,3 +362,18 @@ The test uses the app's batch worker with the same five 2,048-pixel Screen-sharp
 Temporary CPU buffers can trigger the DirectX 12 wait for every grid frame. While at least two images are processing, Browse keeps the smaller preview cache and restricted lookahead but skips that wait below 700 MB. Full-screen, comparison and the editor retain their existing waits. The 700 MB threshold controls GPU synchronisation only. It is neither an allocation limit nor a new normal browsing target.
 
 This cut median visit time during scheduled export by 28% and p95 by 14%. Median batch time increased by 3%. The highest measured peak was 662 MB in the adjusted scheduled trial. Concurrent browsing still trails browsing alone. Repeat on other graphics hardware and larger mixed folders.
+
+### Windows preview read overlap
+
+Use the same executable name in separate folders for A/B tests. On this Windows x64 Radeon system, byte-identical copies with different names reported roughly 114 MB versus 182 MB at the start of cached trials. Both selected DirectX 12. A second folder containing the original executable name reproduced the larger working set. Changing window size and disabling the optional GPU preview compute path did not explain the gap. These measurements do not identify the allocating component. The earlier comparison with mismatched executable names cannot isolate code changes.
+
+With both executables named `fastbridge.exe`, compare 9233be1 against the higher Windows threshold for a second preview read. Use `tools/perf13.py` with `--visits 128 --rounds 5 --trace <new-file>`. Use `--folder <path> --pairing on` for the real-folder test. The mixed fixture repeats five public RAWs across 2,048 paths. Fresh runs start with a new app profile and leave the OS file cache intact. Reopened runs reuse the profile. Both use a new process. Timings are medians across five alternating rounds through the second application frame. Peaks are maxima in decimal MB.
+
+| Folder and cache | Median ms before / after | p95 ms before / after | Peak MB before / after |
+| --- | ---: | ---: | ---: |
+| 465 items, fresh | 65.03 / 44.33 | 185.57 / 180.94 | 329.65 / 334.22 |
+| 465 items, reopened | 5.01 / 4.51 | 10.35 / 10.18 | 294.72 / 294.72 |
+| Mixed fixture, fresh | 21.24 / 15.67 | 43.22 / 35.52 | 322.87 / 323.53 |
+| Mixed fixture, reopened | 4.91 / 4.92 | 8.87 / 8.43 | 281.58 / 281.71 |
+
+Fresh median latency fell in every paired round for both folders. In the real folder, uncached visits over 50 ms fell from 367 to 292 out of 640. The slowest uncached visit still took 213 ms. All 640 reopened visits on the updated build completed within 14 ms. Reopened performance varied by workload. The change permits overlapping a second read below 315 MB rather than 280 MB, only for eligible unedited JPEG or RAW previews up to 1,024 pixels on Windows. The existing slow-read checks, two-job bound, pressure mode and 320 MB cache trim point still apply.
