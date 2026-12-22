@@ -553,3 +553,54 @@ the better preview until the user moves on. The simulated DPI test uses a
 1,600 by 900 PNG in a 900 by 610 point viewport. It removes the source before
 enlargement, restores it, clicks Retry and verifies pixel buffer reuse on
 subsequent scale changes.
+
+### Starting prefetch before panel layout
+
+Windows x64, DX12. The comparison uses 7054908 as the baseline and moves
+the existing directional read ahead of panel layout. The worker limits,
+cache sizes and memory pressure checks are unchanged. During the earlier
+comparison with d4bbb83, cached p95 rose from 8.44 to 9.01 ms on 2,048
+fixture entries and from 9.31 to 10.53 ms on a mixed folder. This prompted
+the scheduling experiment. The second Browse window was closed in these
+runs, so the measurements do not identify its DPI handling as the cause.
+
+The real folder held 393 JPEGs and 55 RAWs, with pairing on. Two series of
+five rounds started in opposite orders, alternating builds within each
+series. Each pass visited the same first 128 entries. Each build had its
+own fresh application cache per round and reopened it for the next pass.
+Windows file caching was uncontrolled. The harness compared names, sizes
+and modification times before and after each pass. It kept names out of
+the results. Numbers below pool 1,280 visits per build and cache state.
+Visit time ends at the second application frame checkpoint.
+
+| Mixed folder | Median ms before / after | p95 ms before / after | Peak working set MB before / after |
+| --- | ---: | ---: | ---: |
+| Fresh | 18.42 / 18.85 | 82.33 / 84.80 | 326.90 / 326.81 |
+| Reopened | 5.05 / 4.55 | 9.25 / 9.40 | 271.73 / 271.41 |
+
+Cached median visit time fell about 10%. Fresh p95 rose 3%, while fresh
+visits over 50 ms fell from 268 to 251. No cached visits exceeded 50 ms.
+The median of the ten per-round cached medians went from 4.96 to 4.08 ms.
+In a separate five-round run on 2,048 paths cycling through five public
+RAWs the median of cached medians went from 5.22 to 4.30 ms and the
+median of cached p95 values went from 8.66 to 8.59 ms.
+
+For the frame check run the commands below, then swap the executables and
+repeat. The single-build CSV format is unchanged. With `--compare`, the
+last column labels the two builds. Each uses an independent profile.
+
+```text
+python tools/perf13.py old/fastbridge.exe new/fastbridge.exe --folder "<photo-folder>" --pairing on --rounds 5 --visits 128 --trace visits.csv > rounds.csv
+python tools/rendered.py old/fastbridge.exe --compare new/fastbridge.exe --rounds 5 --visits 32 > frames.csv
+```
+
+All 1,280 synthetic Right Arrow visits on public RAW fixtures passed the
+selection and pixel checks. Pooled keyboard-to-screenshot medians were
+17.23 / 17.31 ms fresh and 10.96 / 11.02 ms reopened. Cached screenshot
+p95 rose from 13.30 to 15.44 ms, concentrated in the last candidate
+pass of the first series (15.21 ms median). Its median ranged from 10.48
+to 11.06 ms across all five reverse-order rounds. The median of ten
+cached p95 values was 13.13 / 13.38 ms. Keep tracking this variation.
+The improvement demonstrated here is in ordinary cached traversal.
+Screenshot delivery includes GPU readback and excludes physical display
+latency.

@@ -1225,6 +1225,27 @@ impl Browser {
             assert!(self.photo.is_none() && self.frame.is_none() && self.texture.is_none());
             ctx.request_repaint();
         }
+        // Start the next read while laying out the current photo. A selection
+        // change inside the panels cancels any superseded work as usual.
+        if (self.photo.is_some() || self.busy.is_some())
+            && self.budget > 0
+            && (!self.throttle || self.nav.focus || self.store.edge <= 1024)
+            && n > 1
+            && !self.develop
+            && !self.desk.compare.native()
+            && !self.review.needs_full()
+            && !self.pending
+            && self.nav.scan.is_none()
+        {
+            self.ahead.warm(
+                ctx,
+                &self.store,
+                &self.paths,
+                self.selected,
+                self.pressure,
+                self.throttle && !self.nav.focus,
+            );
+        }
         self.panels(ctx);
         if std::mem::take(&mut self.desk.panel_key) {
             ctx.memory_mut(|m| {
@@ -1245,25 +1266,6 @@ impl Browser {
         } else {
             self.inspect.release();
             self.review.clear_tiles();
-        }
-        if (self.photo.is_some() || self.busy.is_some())
-            && self.budget > 0
-            && (!self.throttle || self.nav.focus || self.store.edge <= 1024)
-            && n > 1
-            && !self.develop
-            && !self.desk.compare.native()
-            && !self.review.needs_full()
-            && !self.pending
-            && self.nav.scan.is_none()
-        {
-            self.ahead.warm(
-                ctx,
-                &self.store,
-                &self.paths,
-                self.selected,
-                self.pressure,
-                self.throttle && !self.nav.focus,
-            );
         }
         if self.bench.is_some() && self.busy.is_none() && !self.pending {
             self.measure(ctx);

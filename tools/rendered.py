@@ -36,9 +36,13 @@ def run(binary, folder, home, small, visits, cpu):
 
 
 def main(args):
+    builds = [("baseline", args.binary.resolve(strict=True))]
+    if args.compare:
+        builds.append(("candidate", args.compare.resolve(strict=True)))
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(["round", "cache", "visit", "request_ms", "readback_ms",
-                     "mean_channel_error", "previous_delta", "working_MB", "peak_MB"])
+                     "mean_channel_error", "previous_delta", "working_MB", "peak_MB"]
+                    + (["build"] if args.compare else []))
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="rendered-") as temp:
         base = Path(temp).resolve()
         folder = base / "photos"
@@ -46,11 +50,13 @@ def main(args):
         populate(folder, args.visits + 1)
         originals = {p: hashlib.sha256(p.read_bytes()).digest() for p in sorted(folder.iterdir())[:5]}
         for n in range(1, args.rounds + 1):
-            home = base / str(n)
-            home.mkdir()
-            for cache in ("fresh", "reopened"):
-                for row in run(args.binary.resolve(strict=True), folder, home, args.small, args.visits, args.cpu):
-                    writer.writerow([n, cache, *row])
+            # Separate profiles prevent the first build from warming the second.
+            for label, binary in builds[::1 if n % 2 else -1]:
+                home = base / f"{n}-{label}"
+                home.mkdir()
+                for cache in ("fresh", "reopened"):
+                    for row in run(binary, folder, home, args.small, args.visits, args.cpu):
+                        writer.writerow([n, cache, *row] + ([label] if args.compare else []))
         if any(hashlib.sha256(p.read_bytes()).digest() != digest for p, digest in originals.items()):
             raise RuntimeError("Source fixture changed")
 
@@ -58,6 +64,8 @@ def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--compare", type=Path,
+                        help="Alternate with this candidate build using independent caches")
     parser.add_argument("--rounds", default=5, type=int)
     parser.add_argument("--visits", default=32, type=int)
     parser.add_argument("--small", action="store_true")
