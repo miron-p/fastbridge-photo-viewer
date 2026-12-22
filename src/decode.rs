@@ -182,7 +182,28 @@ fn standard(
     fallback: Orientation,
     limit: Option<(u32, &mut Option<(u32, u32)>)>,
 ) -> Result<(DynamicImage, Option<String>), String> {
-    let mut reader = ImageReader::new(std::io::Cursor::new(data))
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some((edge, size)) = limit {
+        if let Some(header) = jpeg_metadata::prefix(data)
+            && let Ok(result) = standard_input(header, data, fallback, Some((edge, size)))
+        {
+            return Ok(result);
+        }
+        return standard_input(data, data, fallback, Some((edge, size)));
+    }
+    standard_input(data, data, fallback, limit)
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+mod jpeg_metadata;
+
+fn standard_input(
+    input: &[u8],
+    data: &[u8],
+    fallback: Orientation,
+    limit: Option<(u32, &mut Option<(u32, u32)>)>,
+) -> Result<(DynamicImage, Option<String>), String> {
+    let mut reader = ImageReader::new(std::io::Cursor::new(input))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let mut lim = image::Limits::default();
@@ -226,6 +247,10 @@ fn standard(
             );
             return Ok((img, warning));
         }
+    }
+    // A header can supply metadata but must never be used for pixel decoding.
+    if input.len() != data.len() {
+        return Err("Full JPEG decoder required".into());
     }
     let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     let warning = apply(&mut image);

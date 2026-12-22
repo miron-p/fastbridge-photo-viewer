@@ -12,3 +12,20 @@ Five alternating rounds per build. Each pass visits 256 selections in a folder w
 | Studio | Reopened | 84.91 | 9.86 / 16.61 | 19.04 / 26.19 | 323.13 | 301.03 |
 
 Typical visits were similar. Both builds had individual reopened rounds above 200 ms at p95. Studio's ready p95 increased in both states. Investigate on a diverse folder before attributing a speed change. These measurements cover a single Browse window only and exclude GPU allocations.
+
+## Paired RAW and JPEG browsing
+
+Windows x64 release builds from 8473339 and the JPEG header change. The viewer uses the camera JPEG for unedited pairs. The new path avoids a second full copy of the compressed JPEG when reading metadata for scaled previews. The source folder contained 464 pairs and one single image. The median JPEG size was 15.67 MB and the median first scan header ended at 0.084 MB.
+
+Five alternating rounds per build and sequence length. Each round used a fresh FastBridge profile followed by a reopened pass. Windows file caching and other machine activity were uncontrolled. The benchmark checks the source inventory, order and number of successful visits. Timings below are medians of the per-run median and 95th percentile in milliseconds. Peak is the largest process peak working set sampled during visits in decimal MB. These measurements cover navigation after GPU initialization. They exclude Develop.
+
+| Visits | Cache | Median before / after | 95th before / after | Peak MB before / after |
+|---|---|---:|---:|---:|
+| 64 | Fresh | 85.40 / 88.93 | 132.20 / 132.87 | 397.86 / 346.38 |
+| 64 | Reopened | 4.62 / 4.60 | 10.05 / 9.83 | 322.90 / 322.93 |
+| 128 | Fresh | 93.79 / 88.59 | 157.05 / 129.88 | 414.59 / 357.81 |
+| 128 | Reopened | 6.74 / 6.04 | 10.22 / 9.85 | 323.77 / 321.58 |
+
+Every fresh pass used less peak memory with the change. Median navigation time varied in both directions. The first 128-visit baseline round was unusually slow. A general speed advantage remains unproven.
+
+See [64 visits](paired-64.csv) and [128 visits](paired-128.csv) for the measurements and binary hashes. To repeat on a local paired folder, run `python tools/perf13.py BEFORE AFTER --folder FOLDER --pairing on --rounds 5 --visits 128` and repeat with 64 visits. Results depend on the files and hardware.
