@@ -1033,6 +1033,9 @@ impl Browser {
                                 Sense::click()
                             },
                         );
+                        if !painting {
+                            self.studio.pointer_tile(&response, path);
+                        }
                         response.widget_info(|| {
                             egui::WidgetInfo::selected(
                                 egui::WidgetType::SelectableLabel,

@@ -1,6 +1,7 @@
 //! Workspace routing and native viewports. No secondary renderer or browser process.
 use super::*;
 use std::collections::BTreeSet;
+mod hover;
 mod layout;
 mod mirror;
 mod transfer;
@@ -30,6 +31,7 @@ pub(crate) struct Session {
     last: Option<PathBuf>,
     mirror: bool,
     routing: mirror::Routing,
+    hover: Option<Box<hover::Peek>>,
     linked_zoom: bool,
     root_busy: std::collections::BTreeMap<PathBuf, crate::metadata::PhotoId>,
     profile: colour::ViewportProfile,
@@ -571,13 +573,16 @@ impl Browser {
                 ctx.input(|i| i.focused),
                 detached_focus,
             );
+            let peek = self.pointer_preview(ctx, route);
             let mut editor = match route {
                 Source::Main => self.editor.as_mut(),
                 Source::Detached => self.studio.child.as_deref_mut(),
                 _ => None,
             };
             let source = self.studio.routing.frame(|| {
-                if route == Source::Browse {
+                if let Some((_, frame)) = &peek {
+                    frame.clone()
+                } else if route == Source::Browse {
                     self.photo
                         .as_ref()
                         .map(|p| Frame::Browse(p.img.clone(), self.generation, self.ev))
@@ -593,7 +598,7 @@ impl Browser {
                 egui::ViewportBuilder::default()
                     .with_title(format!(
                         "FastBridge · Live preview · {} · {}",
-                        if self.studio.routing.locked() { "Locked reference" } else { route.label() },
+                        if self.studio.routing.locked() { "Locked reference" } else { peek.as_ref().map_or(route.label(), |(title, _)| title.as_str()) },
                         crate::guidance::BUILD
                     ))
                     .with_inner_size([850., 640.])
@@ -656,7 +661,7 @@ impl Browser {
                                             route.label()
                                         ));
                                     } else {
-                                        ui.colored_label(C::LIGHT_GRAY, "Waiting for preview");
+                                        ui.colored_label(C::LIGHT_GRAY, if peek.is_some() { "Cannot preview this photo" } else { "Waiting for preview" });
                                     }
                                 }
                             });

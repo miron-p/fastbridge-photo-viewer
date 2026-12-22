@@ -5,6 +5,7 @@ use super::*;
 enum Choice {
     #[default]
     Follow,
+    Hover,
     Main,
     Detached,
 }
@@ -12,6 +13,7 @@ enum Choice {
 impl Choice {
     fn label(self) -> &'static str {
         match self {
+            Self::Hover => "Follow Browse pointer",
             Self::Follow => "Follow focused editor",
             Self::Main => "Main Develop",
             Self::Detached => "Detached Develop",
@@ -90,6 +92,9 @@ struct Tools {
 }
 
 impl Routing {
+    pub(super) fn follows_pointer(&self) -> bool {
+        self.choice == Choice::Hover && !self.locked()
+    }
     fn edit_toggle(&mut self, ui: &mut egui::Ui) -> bool {
         let mut enabled = self.tools.is_some();
         if ui.checkbox(&mut enabled, "Edit in live preview")
@@ -198,6 +203,11 @@ impl Routing {
     pub(super) fn locked(&self) -> bool {
         self.frozen.is_some()
     }
+    pub(super) fn lock_pointer(&mut self) {
+        if self.follows_pointer() && matches!(self.shown, Some(Shown::Browse(..))) {
+            self.toggle();
+        }
+    }
     fn toggle(&mut self) {
         if self.locked() {
             self.clear_reference();
@@ -253,7 +263,12 @@ impl Routing {
                 *open = true;
             }
             ui.separator();
-            for choice in [Choice::Follow, Choice::Main, Choice::Detached] {
+            for choice in [
+                Choice::Follow,
+                Choice::Hover,
+                Choice::Main,
+                Choice::Detached,
+            ] {
                 if ui
                     .selectable_label(!self.locked() && self.choice == choice, choice.label())
                     .clicked()
@@ -266,6 +281,7 @@ impl Routing {
                 }
             }
             ui.separator();
+            ui.small("Pointer previews Browse thumbnails without selecting them.");
             ui.small("Follow shows Browse when both editors close.");
             ui.small("A pinned preview waits for its editor to reopen.");
         });
@@ -286,6 +302,8 @@ impl Routing {
             _ => {}
         }
         match self.choice {
+            Choice::Hover if main => Source::Main,
+            Choice::Hover => Source::Browse,
             Choice::Main if !main => Source::NoMain,
             Choice::Main => Source::Main,
             Choice::Detached if !detached => Source::NoDetached,
@@ -326,6 +344,7 @@ impl Session {
 
     pub(super) fn close_mirror(&mut self) {
         self.mirror = false;
+        self.hover = None;
         self.routing.clear_reference();
         self.routing.tools = None;
         self.preview = None;
@@ -562,5 +581,71 @@ fn shared_view_gesture_is_one_edit_and_owner_switch_is_safe() {
         !out.shapes
             .iter()
             .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Exposure"))
+    );
+}
+
+#[test]
+fn pointer_mode_bypasses_detached_editor_and_pauses_when_locked() {
+    let mut r = Routing {
+        choice: Choice::Hover,
+        ..Default::default()
+    };
+    assert!(r.follows_pointer());
+    assert_eq!(r.resolve(false, true, false, true), Source::Browse);
+    assert_eq!(r.resolve(true, true, false, true), Source::Main);
+    let img = Arc::new(image::RgbaImage::new(10, 10));
+    r.frame(|| Some(Frame::Browse(img.clone(), 42, 0.)));
+    r.lock_pointer();
+    assert!(!r.follows_pointer());
+    assert!(matches!(
+        r.frame(|| unreachable!()),
+        Some(Frame::Browse(_, 42, _))
+    ));
+    r.toggle();
+    assert!(r.follows_pointer());
+}
+
+#[test]
+fn middle_press_on_hovered_thumbnail_holds_preview_after_pointer_exit() {
+    let ctx = egui::Context::default();
+    let mut session = Session::default();
+    session.mirror = true;
+    session.routing.choice = Choice::Hover;
+    let path = Path::new("second.jpg");
+    let img = Arc::new(image::RgbaImage::new(25, 30));
+    let pos = egui::pos2(32., 32.);
+    let paint = |session: &mut Session, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let (_, response) =
+                        ui.allocate_exact_size(egui::vec2(128., 96.), egui::Sense::click());
+                    session.pointer_tile(&response, path);
+                });
+            },
+        );
+    };
+    paint(&mut session, vec![]);
+    paint(&mut session, vec![egui::Event::PointerMoved(pos)]);
+    session.hover.as_mut().unwrap().ready = Some(Some(img.clone()));
+    session
+        .routing
+        .frame(|| Some(Frame::Browse(img.clone(), 42, 0.)));
+    paint(
+        &mut session,
+        vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Middle,
+            pressed: true,
+            modifiers: Default::default(),
+        }],
+    );
+    paint(&mut session, vec![egui::Event::PointerGone]);
+    assert!(
+        matches!(session.routing.frame(|| None), Some(Frame::Browse(frame,42,_)) if Arc::ptr_eq(&frame,&img))
     );
 }

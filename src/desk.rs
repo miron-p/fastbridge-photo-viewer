@@ -1596,6 +1596,7 @@ impl Browser {
             for i in start..(start + count).min(self.paths.len()) {
                 let (r, b) = ui.allocate_exact_size(vec2(96., 78.), egui::Sense::click());
                 let p = &self.paths[i];
+                self.studio.pointer_tile(&b, p);
                 b.widget_info(|| {
                     egui::WidgetInfo::selected(
                         egui::WidgetType::SelectableLabel,

@@ -23,6 +23,8 @@ With RAW + JPEG pairing enabled, the second pane can expand a pair while the mai
 
 To try two edits of one photo, open **Develop → History → Named versions**. Give each starting point a name and choose **Save now**. Choose **Edit copy** for one version and **Compare in New Window** for the other. You can also keep the working edit visible and choose **Window → Open version in New Window**. The second editor stays on that copy. Each window has its own adjustments, undo history and save action. Close the second window to save or discard just its changes. If another editor saved the same version, use **Save as new version** to keep both edits.
 
+For a second-screen comparison, choose **Window → Preview source → Follow Browse pointer**. Pause over a thumbnail in the main Browse grid, Details or filmstrip. The preview changes without moving your selection. Move off the thumbnail to return to the selected photo. Middle-click the thumbnail while its preview is visible to lock it, then press **L** in Live preview to resume. Opening Develop in the main window follows that editor. A detached editor can stay open while you browse.
+
 For two views of a single edit, choose **Window → Preview source → Edit in live preview**. Both views then share adjustments and undo history.
 
 On a narrow screen, docking the second grid temporarily hides the inspector, then the folder sidebar if needed. Widen the window, detach the grid or close it to restore the saved panel widths.
