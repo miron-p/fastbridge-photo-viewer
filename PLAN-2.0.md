@@ -12,6 +12,7 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [x] Preserve final gesture positions and the starting point of a foreground box. Keep the requested output module across a multi-frame save. Stage proof derivatives before publication and test a 12-of-800 update.
 - [ ] Check the carousel on a physical display with a large mixed selection and native-resolution loupes. Include pointer, pen, touch, degraded files, multi-screen focus and removal of the last candidate on a Survey page.
 - [x] Deliver multiple edits of one photo in a project. Check distinct published numbers, preserved client choices after reordering, stale edit detection, incremental proof updates and per-row rendering in PDF and Workflow.
+- [x] Review saved and pasted client replies before merging notes. Inspect favourite proofs in project order and pass the chosen versions to Workflow without including private comments.
 - [ ] Verify desktop handoff from Develop through Workflow and Deliver with virtual copies, mixed aspect ratios, local edits, interrupted writes and a disconnected destination. Add local proof branches.
 - [x] Stage and review Web Gallery and Client Proofing changes before writing. Exercise an 800-photo proof with 12 changed sources, a title-only refresh, cancellation, external changes and explicit approval in a simulated compact window.
 - [x] Preserve a local copy identity through a rename and check the approved edit digest in Deliver and Workflow. Keep legacy project checks and issue separate identities for duplicates and imports.

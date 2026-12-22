@@ -45,7 +45,7 @@ impl Workspace {
         }
         result
     }
-    fn choose_frame(&mut self, index: usize) {
+    pub(super) fn choose_frame(&mut self, index: usize) {
         self.page = Some(index);
         self.reveal = self.page;
         self.playing = None;
@@ -234,6 +234,14 @@ impl Workspace {
                     (i + 1).to_string(),
                     Color32::WHITE,
                 );
+                if self.view.base == 3 && self.project.web.picked(item.id).is_some() {
+                    badge(
+                        pos2(inner.right() - 2., inner.top() + 2.),
+                        Align2::RIGHT_TOP,
+                        "★".to_owned(),
+                        Color32::from_rgb(255, 206, 93),
+                    );
+                }
                 if item.version.is_some() {
                     badge(
                         inner.max - vec2(2., 2.),

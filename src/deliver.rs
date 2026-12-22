@@ -8,6 +8,7 @@ use std::{
 };
 
 mod book;
+mod favourites;
 mod filmstrip;
 mod panels;
 mod project;
@@ -44,6 +45,8 @@ pub(crate) struct Workspace {
     status: HashMap<u64, Status>,
     job: Option<Job>,
     web_job: Option<web::Build>,
+    reply_review: Option<Box<web::ReplyReview>>,
+    reply_paste: Option<std::time::Instant>,
     web_destination: Option<PathBuf>,
     web_mode: bool,
     destination: Option<PathBuf>,
@@ -56,6 +59,7 @@ enum Confirm {
 }
 enum Action {
     Workflow,
+    Favourites,
     Export,
     Gallery,
 }
@@ -94,6 +98,8 @@ fn move_button(ui: &mut egui::Ui, enabled: bool, earlier: bool) -> bool {
 impl Workspace {
     pub(crate) fn leave_view(&mut self) {
         self.cancel_web_review();
+        self.reply_review = None;
+        self.reply_paste = None;
         self.copies = None;
         self.proxies = None;
         self.strip = Default::default();
@@ -622,7 +628,7 @@ impl Browser {
     pub(crate) fn deliver_ui(&mut self, ui: &mut egui::Ui) {
         let d = &mut self.delivery;
         d.poll(ui.ctx());
-        if d.show_web_review(ui.ctx()) {
+        if d.show_reply_review(ui.ctx()) || d.show_web_review(ui.ctx()) {
             return;
         }
         self.nav.tiles.poll(ui.ctx());
@@ -633,20 +639,20 @@ impl Browser {
         };
         let action = d.columns(ui, &selection, &mut self.nav.tiles);
         if let Some(action) = action {
-            let files = d
-                .project
-                .items
+            let favourites = matches!(action, Action::Favourites);
+            let rows = d.project.workflow_rows(favourites);
+            let files = rows.items
                 .iter()
                 .map(|i| i.path.clone())
                 .collect::<Vec<_>>();
             match action {
-                Action::Workflow => {
+                Action::Workflow | Action::Favourites => {
                     if self.desk.export_dialog.retained() || self.desk.export_dialog.busy() {
                         d.note =
                             "Finish the current output job before changing Workflow inputs.".into();
                         return;
                     }
-                    match d.project.workflow_source() {
+                    match rows.workflow_source() {
                         Ok(recipe) => {
                             let mut missing: HashSet<_> =
                                 files.iter().map(PathBuf::as_path).collect();
@@ -664,7 +670,8 @@ impl Browser {
                                 .export_dialog
                                 .open_browser(&self.desk.output_defaults);
                             self.desk.export_dialog.project_unrated = project_unrated;
-                            self.desk.export_dialog.set_project_copies(d.project.workflow_copies());
+                            self.desk.export_dialog.set_project_copies(rows.workflow_copies());
+                            self.desk.export_dialog.client_favourites = favourites;
                             d.leave_view();
                             self.studio.project_flow();
                             ui.ctx().request_repaint();

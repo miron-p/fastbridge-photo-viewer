@@ -36,13 +36,19 @@ fn legacy_copy_requires_review_and_relinked_recipe_survives_reopen() {
         .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>();
     assert!(verified_copy("Print", reopened.items[0].copy_hash, versions.clone()).is_err());
-    assert!(reopened.workflow_copies()[0].as_ref().unwrap().1.is_none());
+    assert!(
+        reopened.workflow_rows(false).workflow_copies()[0]
+            .as_ref()
+            .unwrap()
+            .1
+            .is_none()
+    );
     let digest = copy_hash(&recipe).unwrap();
     reopened.items[0].copy_hash = Some(digest);
     reopened.save(&file, Some(h)).unwrap();
     let (confirmed, _) = Project::load(&file).unwrap();
     assert_eq!(
-        confirmed.workflow_copies()[0]
+        confirmed.workflow_rows(false).workflow_copies()[0]
             .as_ref()
             .unwrap()
             .1
@@ -224,10 +230,10 @@ fn twelve_of_eight_hundred() {
 #[test]
 fn workflow_source_preserves_order_and_named_versions() {
     let mut project = Project::default();
-    assert!(project.workflow_source().is_err());
+    assert!(project.workflow_rows(false).workflow_source().is_err());
     project.include(vec!["z.jpg".into(), "a.jpg".into()], false);
     project.items[1].version = Some("Proof".into());
-    let versions = project.workflow_copies();
+    let versions = project.workflow_rows(false).workflow_copies();
     assert_eq!(versions.len(), 2);
     assert_eq!(versions[1].as_ref().unwrap().0, "Proof");
     assert!(versions[0].is_none());
@@ -299,8 +305,8 @@ fn identified_delivery_survives_rename_and_rejects_reuse_after_restart() {
     p.save(&project_path, None).unwrap();
     record("Renamed", &recipe, Some(&id));
     let (p, _) = Project::load(&project_path).unwrap();
-    assert_eq!(p.workflow_source().unwrap(), recipe);
-    let checks = p.workflow_copies();
+    assert_eq!(p.workflow_rows(false).workflow_source().unwrap(), recipe);
+    let checks = p.workflow_rows(false).workflow_copies();
     assert_eq!(
         resolve_copy(
             &file,
@@ -312,9 +318,9 @@ fn identified_delivery_survives_rename_and_rejects_reuse_after_restart() {
         recipe
     );
     record("Renamed", &develop::Recipe::default(), Some(&id));
-    assert!(p.workflow_source().is_err());
+    assert!(p.workflow_rows(false).workflow_source().is_err());
     record("Proof", &recipe, Some(&"f".repeat(32)));
-    assert!(p.workflow_source().is_err());
+    assert!(p.workflow_rows(false).workflow_source().is_err());
     println!("VERIFIED_NAMED_COPY");
 }
 

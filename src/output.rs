@@ -1453,6 +1453,7 @@ pub struct Dialog {
     imported_sources: Option<studio::Receipts>,
     import_review: bool,
     pub(crate) project_unrated: bool,
+    pub(crate) client_favourites: bool,
     project_versions: BTreeMap<usize, String>,
     project_copy_checks: BTreeMap<usize, crate::deliver::CopyCheck>,
     local: Option<Arc<Vec<PathBuf>>>,
@@ -1548,6 +1549,7 @@ impl Dialog {
         self.resumed_sources = false;
         self.imported_sources = None;
         self.import_review = false;
+        self.client_favourites = false;
         self.project_unrated = false;
         self.project_versions.clear();
         self.project_copy_checks.clear();
@@ -2436,6 +2438,7 @@ impl Dialog {
     fn release_inputs(&mut self) {
         self.imported_sources = None;
         self.import_review = false;
+        self.client_favourites = false;
         self.project_versions.clear();
         self.project_copy_checks.clear();
         self.retry = None;

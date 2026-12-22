@@ -379,7 +379,7 @@ impl Workspace {
         }
         ui.separator();
         ui.strong(format!("{count} photos"));
-        if ui.button("Open in Workflow…")
+        if ui.button(if base == 3 { "Open all in Workflow…" } else { "Open in Workflow…" })
             .on_hover_text("Use this project order and the first photo as the active edit. Review the flowchart before running.")
             .clicked()
         {
@@ -389,11 +389,8 @@ impl Workspace {
             ui.weak("Set the folder, naming and watermark before saving.");
         }
         if self.web_mode {
-            if base == 3 {
-                ui.label(format!(
-                    "{} client favourites",
-                    self.project.items.iter().filter(|row| self.project.web.picked(row.id).is_some()).count()
-                ));
+            if base == 3 && self.favourite_controls(ui) {
+                action = Some(Action::Favourites);
             }
             if ui
                 .add_enabled(working, egui::Button::new("Standalone gallery…"))

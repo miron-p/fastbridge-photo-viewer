@@ -40,6 +40,12 @@ Save each look in **Develop → History → Named versions**. In Deliver, open *
 
 The project can include those versions in a web proof, gallery, book or contact sheet. Use **Open in Workflow** for individual JPEGs and select **Document Name + Serial** to keep their filenames distinct. Keep a backup of the project before opening it in an older build, since earlier builds reject repeated source paths.
 
+### Review a client's favourites
+
+Open the saved project in **Deliver → Client Proofing**. In Settings, choose **Import favourites** for the returned JSON file or **Paste choices** if the client used **Copy choices**. Check the proof numbers, version names and incoming notes before clicking **Merge selected**. New picks start checked. Select **Update note** to replace a saved note. An empty note keeps the old text. A later reply adds to previous selections and leaves unmentioned picks in place. Save the private project again.
+
+Use **Previous pick** and **Next pick** to inspect the chosen photos. A star in the proofing filmstrip marks client choices independently of photo ratings. **Favourites to Workflow** sends just those edits in project order. The first favourite becomes the active edit. Use each photo’s saved edits to keep individual looks. Review the dry run before writing any files. **Open all in Workflow** sends the entire project. Client notes stay in the private project.
+
 Open documents and their filmstrip drafts check file identity before saving. Opening a second path to a file already in another editor focuses that window. Ordinary copies with their own file identity remain independent. This protection applies while a document is open. It does not merge old settings stored under different paths.
 
 When two Develop windows are open, use **Sync from main** or **Sync to main** in the second window. The destination shows both filenames and lets you choose adjustment groups. Select **Preview result**, then use **Current** and **Result** to compare placement. To apply a crop, mask or repair, keep **Result** visible. **Escape** cancels the review and keeps the photo open. **Undo** reverses the transfer in the destination window. The review keeps the settings as they were when you opened it, even if you keep editing the source. Both windows retain their copied settings.

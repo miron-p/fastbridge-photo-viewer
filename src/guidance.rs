@@ -211,7 +211,7 @@ impl Tour {
                 (
                     "Import favourites",
                     "Bring choices back",
-                    "Ask the client to return their saved JSON file. In Settings choose Import favourites. Hover over a chosen photo to read its private note. Save the project again.",
+                    "Choose Import favourites in Settings and review the client’s JSON file. Save the project, then use Favourites to Workflow to prepare just the chosen edits.",
                 ),
                 (
                     "Client Proofing",

@@ -1,6 +1,8 @@
 //! Project-managed offline proofs. Public files contain only numbered derivatives.
 //! The existing page remains live until every new asset has been verified.
 use super::*;
+mod replies;
+pub(super) use replies::ReplyReview;
 mod review;
 #[cfg(test)]
 mod review_tests;
@@ -95,8 +97,12 @@ impl Proof {
         }
         Ok(())
     }
-    fn merge(&mut self, bytes: &[u8]) -> Result<usize> {
-        let r: Reply = serde_json::from_slice(bytes).map_err(err)?;
+    fn read_reply(&self, bytes: &[u8]) -> Result<Reply> {
+        if bytes.len() > 8 * 1024 * 1024 {
+            return Err("Client list is too large".into());
+        }
+        let r: Reply = serde_json::from_slice(bytes)
+            .map_err(|_| "Expected the JSON from Copy choices or a saved client list.")?;
         if self.id.is_empty()
             || r.project != self.id
             || r.revision != 1
@@ -108,21 +114,16 @@ impl Proof {
         {
             return Err("Unrecognised project, proof ID or note".into());
         }
-        let count = r.picks.len();
-        self.picks.extend(r.picks);
-        Ok(count)
+        Ok(r)
     }
-    fn import(&mut self, path: &Path) -> Result<usize> {
+    fn import(&self, path: &Path) -> Result<Reply> {
         let mut bytes = Vec::new();
         fs::File::open(path)
             .map_err(err)?
             .take(8 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
             .map_err(err)?;
-        if bytes.len() > 8 * 1024 * 1024 {
-            return Err("Client list is too large".into());
-        }
-        self.merge(&bytes)
+        self.read_reply(&bytes)
     }
     pub fn picked(&self, number: u64) -> Option<&str> {
         self.picks.get(&id(number)).map(String::as_str)
@@ -766,14 +767,20 @@ impl Workspace {
                     .pick_file()
             {
                 match self.project.web.import(&path) {
-                    Ok(n) => {
-                        self.dirty = true;
-                        self.note = format!(
-                            "Merged {n} favourites · hover over a chosen photo for its private note"
-                        );
+                    Ok(reply) => {
+                        self.reply_review = Some(Box::new(ReplyReview::new(&self.project, reply)));
+                        ui.ctx().request_repaint();
                     }
                     Err(e) => self.note = e,
                 }
+                }
+                if ui.button("Paste choices…")
+                    .on_hover_text("Review the JSON your client sent using Copy choices.")
+                    .clicked()
+                {
+                    self.reply_paste = Some(std::time::Instant::now());
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    ui.ctx().request_repaint();
                 }
             }
         });
@@ -1009,13 +1016,11 @@ mod tests {
         p.web.sites.push(first.site);
         let reply =
             json!({"project":p.web.id,"revision":1,"picks":{"P0002":"private retouch request"}});
-        assert_eq!(
-            p.web.merge(&serde_json::to_vec(&reply).unwrap()).unwrap(),
-            1
-        );
+        let incoming = p.web.read_reply(&serde_json::to_vec(&reply).unwrap()).unwrap();
+        assert_eq!(ReplyReview::new(&p, incoming).apply(&mut p).unwrap(),1);
         let mut invalid = reply.clone();
         invalid["picks"]["P0333"] = "unknown".into();
-        assert!(p.web.merge(&serde_json::to_vec(&invalid).unwrap()).is_err());
+        assert!(p.web.read_reply(&serde_json::to_vec(&invalid).unwrap()).is_err());
         p.items.reverse();
         let project_path = lab.0.join("proof.fbdelivery");
         p.save(&project_path, None).unwrap();

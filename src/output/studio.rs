@@ -1302,6 +1302,9 @@ impl Dialog {
         if self.imported_sources.is_some() {
             ui.weak("Newly copied photos only. Open their folder in Browse before using rating or label filters.");
         }
+        if self.client_favourites {
+            ui.strong(format!("Client favourites only · {} photos", 1 + others.len()));
+        }
         if !self.project_versions.is_empty() {
             let active_version = self
                 .project_versions

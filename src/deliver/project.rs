@@ -183,7 +183,11 @@ impl Default for Project {
     }
 }
 const LIMIT: u64 = 16 << 20;
-impl Project {
+pub(super) struct WorkflowRows<'a> {
+    pub items: Vec<&'a Item>,
+    edge: u32,
+}
+impl WorkflowRows<'_> {
     pub fn workflow_source(&self) -> Result<develop::Recipe> {
         let first = self
             .items
@@ -196,6 +200,19 @@ impl Project {
             .iter()
             .map(|item| Some((item.version.clone()?, item.copy_check())))
             .collect()
+    }
+}
+impl Project {
+    // Filter once, before choosing the active edit or building the per-slot copy checks.
+    pub fn workflow_rows(&self, favourites: bool) -> WorkflowRows<'_> {
+        WorkflowRows {
+            items: self
+                .items
+                .iter()
+                .filter(|item| !favourites || self.web.picked(item.id).is_some())
+                .collect(),
+            edge: self.edge,
+        }
     }
 
     pub fn choose(&mut self, index: usize, choice: Choice, alongside: bool) -> Result<usize> {
