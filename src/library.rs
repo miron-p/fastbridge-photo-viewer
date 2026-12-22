@@ -207,6 +207,19 @@ impl Thumbs {
         self.used = 0;
         self.discard = self.busy.is_some();
     }
+    // A second-pane refresh may follow an external edit or file replacement.
+    // Visit only the bounded tile cache, even for a very large folder.
+    pub fn invalidate_folder(&mut self, folder: &Path) {
+        self.entries.retain(|key, entry| {
+            if key.0.parent() == Some(folder) {
+                self.used -= entry.cost;
+                false
+            } else {
+                true
+            }
+        });
+        self.discard = self.busy.is_some();
+    }
     pub fn invalidate(&mut self, paths: &[PathBuf]) {
         // The small cache bounds this scan, even on a large batch edit.
         let mut changed: std::collections::HashSet<&Path> =
@@ -429,6 +442,25 @@ mod tests {
         t.poll(&egui::Context::default());
         assert!(!t.busy());
         assert_eq!(t.len(), 0);
+    }
+    #[test]
+    fn refreshing_one_folder_keeps_other_grids_cached() {
+        let ctx = egui::Context::default();
+        let mut t = Thumbs::default();
+        let raw = PathBuf::from("second/a.NEF");
+        t.put(&ctx, "main/a.NEF".into(), Err("retained".into()));
+        let retained = t.used;
+        t.put(&ctx, raw.clone(), Err("raw".into()));
+        t.insert(
+            &ctx,
+            TileKey(raw.clone(), Some("second/a.JPG".into())),
+            Err("cover".into()),
+        );
+        t.invalidate_folder(Path::new("second"));
+        assert_eq!(t.used, retained);
+        assert_eq!(t.len(), 1);
+        assert!(t.get(Path::new("main/a.NEF")).is_some());
+        assert!(t.get(&raw).is_none());
     }
     #[test]
     fn pane_overrides_share_lru_without_overwriting_main_tiles() {

@@ -756,11 +756,20 @@ impl Browser {
         }
         if w.refresh && !blocked {
             w.refresh = false;
+            self.nav.tiles.invalidate_folder(&w.folder);
             w.navigate(ctx, w.folder.clone(), false);
         }
-        if let Some(rx) = &w.scan
-            && let Ok(mut page) = rx.try_recv()
-        {
+        for _ in 0..library::SCAN_PAGES_PER_FRAME {
+            let Some(rx) = &w.scan else { break };
+            let mut page = match rx.try_recv() {
+                Ok(page) => page,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    w.scan = None;
+                    w.notice = "Folder scan interrupted. Refresh to try again.".into();
+                    break;
+                }
+            };
             w.files.append(&mut page.files);
             w.children.append(&mut page.folders);
             if page.done {
