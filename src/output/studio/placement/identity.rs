@@ -3,48 +3,9 @@ use super::*;
 // Ordinary reviews follow the photo path just as decoding does. Imported
 // receipts deliberately use the stricter no-links policy in check_import.
 pub(super) fn stamp(path: &Path) -> Result<Stamp> {
-    identity(path)
+    develop::file_id(path)
         .map(Stamp::Edited)
-        .map_err(|e| format!("{} · {e}. Repeat the dry run.", name(path)))
-}
-
-#[cfg(unix)]
-fn identity(path: &Path) -> std::io::Result<crate::metadata::PhotoId> {
-    use std::os::unix::fs::MetadataExt;
-    let m = path.metadata()?;
-    if !m.is_file() {
-        return Err(std::io::Error::other("Not a regular photo file"));
-    }
-    let modified = (m.mtime() as u64)
-        .wrapping_mul(1_000_000_000)
-        .wrapping_add(m.mtime_nsec() as u64);
-    Ok((m.dev(), m.ino(), m.len(), modified))
-}
-
-#[cfg(windows)]
-fn identity(path: &Path) -> std::io::Result<crate::metadata::PhotoId> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
-    };
-    // Request attributes only, so checking an online-only placeholder does
-    // not request its contents. Take every field from the same open handle.
-    let file = std::fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES)
-        .open(path)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: file owns the handle through the call and info is writable.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let pair = |hi: u32, lo: u32| (u64::from(hi) << 32) | u64::from(lo);
-    let time = info.ftLastWriteTime;
-    Ok((
-        u64::from(info.dwVolumeSerialNumber),
-        pair(info.nFileIndexHigh, info.nFileIndexLow),
-        pair(info.nFileSizeHigh, info.nFileSizeLow),
-        pair(time.dwHighDateTime, time.dwLowDateTime),
-    ))
+        .map_err(|e| format!("{e}. Repeat the dry run."))
 }
 
 #[test]

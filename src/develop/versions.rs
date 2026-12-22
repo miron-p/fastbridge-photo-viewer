@@ -131,9 +131,15 @@ impl Book {
         }
         Ok(())
     }
-    fn commit(&mut self, prior: &Book, path: &Path, s: Stamp) -> Result<()> {
+    fn commit(
+        &mut self,
+        prior: &Book,
+        path: &Path,
+        s: Stamp,
+        id: crate::metadata::PhotoId,
+    ) -> Result<()> {
         self.validate()?;
-        if stamp(path)? != s {
+        if file_id(path)? != id || stamp(path)? != s {
             return Err("Photo changed. Reopen before editing versions.".into());
         }
         let key = Self::key(path, s);
@@ -389,7 +395,7 @@ impl Editor {
                 };
                 next.papers.insert(branch.name.clone(), paper);
             }
-            if let Err(e) = next.commit(prior, &self.file, self.stamp) {
+            if let Err(e) = next.commit(prior, &self.file, self.stamp, self.photo_id) {
                 self.named.branch = Some(branch);
                 self.status = e;
                 return;
@@ -505,7 +511,7 @@ impl Editor {
                 next.include(Book::read(&file, source_tag(&self.file, self.stamp.0)?)?)?;
             }
         }
-        next.commit(prior, &self.file, self.stamp)?;
+        next.commit(prior, &self.file, self.stamp, self.photo_id)?;
         self.named.book = Some(next);
         self.named.name.clear();
         self.status = result;

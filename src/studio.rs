@@ -29,7 +29,7 @@ pub(crate) struct Session {
     mirror: bool,
     routing: mirror::Routing,
     linked_zoom: bool,
-    root_busy: BTreeSet<PathBuf>,
+    root_busy: std::collections::BTreeMap<PathBuf, crate::metadata::PhotoId>,
     profile: colour::ViewportProfile,
     refresh_profile: bool,
     preview: Option<Box<colour::ViewportTexture>>,
@@ -101,11 +101,30 @@ impl Session {
         self.page = Page::Workflow;
     }
     pub(crate) fn reserved(&self, path: &Path) -> bool {
-        self.root_busy.contains(path)
+        if !self.editing_elsewhere() {
+            return false;
+        }
+        if self.root_busy.contains_key(path)
             || self
                 .child
                 .as_ref()
                 .is_some_and(|e| e.file == path || e.roll.drafts.contains_key(path))
+        {
+            return true;
+        }
+        let Ok(id) = develop::file_id(path) else {
+            return false;
+        };
+        self.root_busy
+            .values()
+            .any(|&active| develop::same_photo(active, id))
+            || self.child.as_ref().is_some_and(|e| {
+                develop::same_photo(e.photo_id, id)
+                    || e.roll
+                        .drafts
+                        .values()
+                        .any(|d| develop::same_photo(d.photo_id, id))
+            })
     }
 }
 impl Browser {
@@ -615,8 +634,10 @@ impl Browser {
         };
         let mut root = self.editor.replace(*child);
         if let Some(e) = &root {
-            self.studio.root_busy.insert(e.file.clone());
-            self.studio.root_busy.extend(e.roll.drafts.keys().cloned());
+            self.studio.root_busy.insert(e.file.clone(), e.photo_id);
+            self.studio
+                .root_busy
+                .extend(e.roll.drafts.iter().map(|(p, d)| (p.clone(), d.photo_id)));
         }
         std::mem::swap(&mut self.desk.multi, &mut self.studio.child_multi);
         let mut dock = false;
@@ -910,4 +931,42 @@ fn modules_have_equal_gutters_and_never_overlap_long_menus() {
     }
     assert!(tab_geometry(950., 410., true).is_none());
     assert!(tab_geometry(950., 0., false).is_some());
+}
+
+#[test]
+fn reservations_follow_file_aliases_until_editor_releases_document() {
+    let dir = std::env::temp_dir().join(format!("fb-alias-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let photo = dir.join("a.jpg");
+    let alias = dir.join("b.jpg");
+    let copy = dir.join("c.jpg");
+    std::fs::write(&photo, b"photo").unwrap();
+    let alias = match std::fs::hard_link(&photo, &alias) {
+        Ok(()) => alias,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            // Some sandboxes forbid hard links. Exercise an alternate path to
+            // the same file there without skipping the reservation checks.
+            std::fs::create_dir(dir.join("sub")).unwrap();
+            dir.join("sub").join("..").join("a.jpg")
+        }
+        Err(e) => panic!("{e}"),
+    };
+    assert_ne!(photo, alias);
+    std::fs::copy(&photo, &copy).unwrap();
+    let mut session = Session::default();
+    session
+        .root_busy
+        .insert(photo.clone(), develop::file_id(&photo).unwrap());
+    assert!(session.reserved(&photo) && session.reserved(&alias));
+    assert!(!session.reserved(&copy));
+    std::fs::write(&alias, b"changed").unwrap();
+    assert!(session.reserved(&alias));
+    session.root_busy.clear();
+    assert!(!session.reserved(&alias));
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,5 +1,7 @@
 //! CPU reference renderer. Pixels remain linear through geometry and tone mapping.
 pub(crate) mod batch;
+mod identity;
+pub(crate) use identity::{file_id, same_photo};
 mod process;
 pub(crate) mod versions;
 use super::*;
@@ -285,10 +287,11 @@ fn persist_draft(
     db: &rusqlite::Connection,
     p: &Path,
     s: Stamp,
+    photo_id: crate::metadata::PhotoId,
     initial: &Recipe,
     recipe: &Recipe,
 ) -> Result<()> {
-    if load(db, p, s)? != *initial {
+    if file_id(p)? != photo_id || load(db, p, s)? != *initial {
         return Err(format!(
             "{} changed elsewhere. Save your settings to a file before reopening.",
             name(p)
@@ -308,8 +311,9 @@ fn editor_cannot_replace_a_newer_saved_edit() {
         exposure: 0.25,
         ..Default::default()
     };
-    persist_draft(&db, p, s, &original, &updated).unwrap();
-    assert!(persist_draft(&db, p, s, &original, &original).is_err());
+    let id = file_id(p).unwrap();
+    persist_draft(&db, p, s, id, &original, &updated).unwrap();
+    assert!(persist_draft(&db, p, s, id, &original, &original).is_err());
     assert_eq!(load(&db, p, s).unwrap().exposure, 0.25);
 }
 fn persist(db: &rusqlite::Connection, p: &Path, s: Stamp, recipe: Recipe) -> Result<()> {
@@ -1311,6 +1315,7 @@ pub struct Editor {
     pub initial: Recipe,
     pub(crate) others: Vec<PathBuf>,
     pub(crate) stamp: Stamp,
+    pub(crate) photo_id: crate::metadata::PhotoId,
     tx: mpsc::Sender<Job>,
     rx: mpsc::Receiver<Reply>,
     cancel: speed::Cancel,
@@ -1493,6 +1498,7 @@ impl Editor {
         prefs: &desk::CameraPrefs,
         defaults: &output::Defaults,
     ) -> Result<Self> {
+        let photo_id = file_id(&file)?;
         let s = stamp(&file)?;
         let db = desk::db()?;
         let rec = record(&db, &file, s)?;
@@ -1551,6 +1557,7 @@ impl Editor {
                 state
             },
             stamp: s,
+            photo_id,
             tx,
             rx,
             cancel,
@@ -1631,10 +1638,24 @@ impl Editor {
         let tx = c.transaction().map_err(err)?;
         for (file, draft) in &self.roll.drafts {
             if draft.recipe != draft.initial {
-                persist_draft(&tx, file, draft.stamp, &draft.initial, &draft.recipe)?;
+                persist_draft(
+                    &tx,
+                    file,
+                    draft.stamp,
+                    draft.photo_id,
+                    &draft.initial,
+                    &draft.recipe,
+                )?;
             }
         }
-        persist_draft(&tx, &self.file, self.stamp, &self.initial, &self.recipe)?;
+        persist_draft(
+            &tx,
+            &self.file,
+            self.stamp,
+            self.photo_id,
+            &self.initial,
+            &self.recipe,
+        )?;
         self.sync.apply(
             &tx,
             &self.others,

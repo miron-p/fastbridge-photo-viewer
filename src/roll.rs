@@ -4,6 +4,7 @@ use develop::{Editor, Recipe};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub struct Draft {
     pub stamp: develop::Stamp,
+    pub(crate) photo_id: crate::metadata::PhotoId,
     pub recipe: Recipe,
     pub initial: Recipe,
     undo: Vec<Recipe>,
@@ -463,11 +464,17 @@ impl Browser {
                 return;
             }
         };
-        if e.roll
-            .drafts
-            .get(&p)
-            .is_some_and(|d| d.stamp != new.stamp || d.initial != new.initial)
+        if develop::same_photo(e.photo_id, new.photo_id)
+            || e.roll.drafts.iter().any(|(path, draft)| {
+                path != &p && develop::same_photo(draft.photo_id, new.photo_id)
+            })
         {
+            e.status = "This photo is already open under another filename.".into();
+            return;
+        }
+        if e.roll.drafts.get(&p).is_some_and(|d| {
+            d.photo_id != new.photo_id || d.stamp != new.stamp || d.initial != new.initial
+        }) {
             e.status = "File changed since editing. Cancel and reopen.".into();
             return;
         }
@@ -483,6 +490,7 @@ impl Browser {
                     recipe: std::mem::take(&mut e.recipe),
                     initial: std::mem::take(&mut e.initial),
                     stamp: e.stamp,
+                    photo_id: e.photo_id,
                     undo: std::mem::take(&mut e.state.undo),
                     redo: std::mem::take(&mut e.state.redo),
                     pins: std::mem::take(&mut e.roll.pins),
@@ -584,6 +592,7 @@ mod history_tests {
                 file.into(),
                 Draft {
                     stamp: (1, 1),
+                    photo_id: (1, 1, 1, 1),
                     recipe: Recipe {
                         exposure: 2.,
                         ..Default::default()
