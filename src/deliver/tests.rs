@@ -146,8 +146,16 @@ fn publishing_same_jpeg_twice_skips_second_render() {
     let mut p = Project::default();
     p.include(vec![source.clone()], false);
     let item = &mut p.items[0];
-    let run =
-        |item: &Item, edge, save| publish::run_one(item, &lab.0, edge, save, &Default::default());
+    let folder = crate::ingest::directory_id(&lab.0).unwrap();
+    let run = |item: &Item, edge, save: bool| {
+        publish::run_one(
+            item,
+            &lab.0,
+            edge,
+            save.then_some(folder),
+            &Default::default(),
+        )
+    };
     assert_eq!(run(item, 2400, false).unwrap().0, Status::New);
     let published = run(item, 2400, true).unwrap().1.unwrap();
     let dest = published.output.clone();
@@ -160,6 +168,64 @@ fn publishing_same_jpeg_twice_skips_second_render() {
     fs::remove_file(source).unwrap();
     assert_eq!(run(item, 2400, true).unwrap().0, Status::Missing);
     assert_eq!(fs::read(dest).unwrap(), b"manual edit");
+}
+
+#[test]
+fn jpeg_review_does_not_authorize_another_folder_at_the_same_path() {
+    let lab = Lab::new();
+    let dir = lab.0.join("client");
+    let detached = lab.0.join("offline");
+    fs::create_dir(&dir).unwrap();
+    let source = lab.0.join("sample.jpg");
+    image::RgbImage::new(120, 80).save(&source).unwrap();
+    let mut workspace = Workspace {
+        destination: Some(dir.clone()),
+        ..Default::default()
+    };
+    workspace.include(vec![source.clone()], true);
+    let output = workspace.project.items[0].file(&dir);
+    let ctx = egui::Context::default();
+    let step = |w: &mut Workspace, write| {
+        w.run(ctx.clone(), write);
+        let started = std::time::Instant::now();
+        while w.job.is_some() {
+            w.poll(&ctx);
+            assert!(started.elapsed().as_secs() < 15);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    step(&mut workspace, false);
+    assert_eq!(workspace.status.get(&1), Some(&Status::New));
+    fs::rename(&dir, &detached).unwrap();
+    fs::create_dir(&dir).unwrap();
+    step(&mut workspace, true);
+    assert!(workspace.note.contains("disconnected"));
+    assert!(workspace.status.is_empty());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::remove_dir(&dir).unwrap();
+    step(&mut workspace, false);
+    assert!(workspace.status.is_empty());
+    fs::rename(&detached, &dir).unwrap();
+    step(&mut workspace, true);
+    assert!(!output.exists());
+    step(&mut workspace, false);
+    step(&mut workspace, true);
+    assert!(output.is_file());
+    assert_eq!(workspace.status.get(&1), Some(&Status::Current));
+    let old = fs::read(&output).unwrap();
+    image::RgbImage::new(160, 90).save(&source).unwrap();
+    step(&mut workspace, false);
+    assert_eq!(workspace.status.get(&1), Some(&Status::Changed));
+    fs::rename(&dir, &detached).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(&output, &old).unwrap();
+    step(&mut workspace, true);
+    assert_eq!(fs::read(&output).unwrap(), old);
+    assert_eq!(
+        fs::read(workspace.project.items[0].file(&detached)).unwrap(),
+        old
+    );
+    assert!(workspace.status.is_empty());
 }
 
 #[test]

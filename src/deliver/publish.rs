@@ -41,11 +41,27 @@ fn inspect(item: &Item, dir: &Path, revision: &Revision) -> Result<Status> {
         }
     }
 }
+pub(super) type FolderId = (u64, u64);
+const RECONNECT: &str = "JPEG destination changed or disconnected. Reconnect or choose a folder, then check changes again.";
+
+fn folder_id(dir: &Path) -> Result<FolderId> {
+    dir.canonicalize()
+        .and_then(|path| crate::ingest::directory_id(&path))
+        .map_err(|_| RECONNECT.to_owned())
+}
+
+fn verify(dir: &Path, expected: FolderId) -> Result<()> {
+    if folder_id(dir)? != expected {
+        return Err(RECONNECT.into());
+    }
+    Ok(())
+}
+
 pub(super) fn run_one(
     item: &Item,
     dir: &Path,
     edge: u32,
-    do_write: bool,
+    approved: Option<FolderId>,
     cancel: &speed::Cancel,
 ) -> Result<(Status, Option<Publication>)> {
     if !item.path.is_file() {
@@ -53,9 +69,10 @@ pub(super) fn run_one(
     }
     let (revision, recipe) = item.current(edge)?;
     let status = inspect(item, dir, &revision)?;
-    if !do_write || !status.queued() {
+    let Some(folder) = approved.filter(|_| status.queued()) else {
         return Ok((status, None));
-    }
+    };
+    verify(dir, folder)?;
     let pixels = develop::edited_pixels(&item.path, recipe, edge, cancel)?;
     let mut bytes = Vec::new();
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92);
@@ -67,13 +84,19 @@ pub(super) fn run_one(
         return Err("Cancelled or changed during render".into());
     }
     let output = item.file(dir);
-    stage(
+    stage_checked(
         &output,
         &bytes,
         if status == Status::Changed {
             item.publication(dir).map(|p| p.hash)
         } else {
             None
+        },
+        || {
+            if speed::cancelled(cancel) {
+                return Err("Cancelled".into());
+            }
+            verify(dir, folder)
         },
     )?;
     Ok((
@@ -86,8 +109,13 @@ pub(super) fn run_one(
     ))
 }
 
+enum Update {
+    Row(usize, Status, Option<Publication>),
+    Finished(Result<FolderId>),
+}
+
 pub(super) struct Job {
-    rx: mpsc::Receiver<(usize, Status, Option<Publication>)>,
+    rx: mpsc::Receiver<Update>,
     pub cancel: speed::Cancel,
     pub done: usize,
     pub written: usize,
@@ -97,6 +125,52 @@ impl Drop for Job {
         speed::stop(&self.cancel)
     }
 }
+// Keep the identity from Check changes for the whole publication. A mount
+// point can be writable again even though the reviewed disk has gone away.
+fn batch(
+    project: &Project,
+    dir: &Path,
+    reviewed: Option<FolderId>,
+    allowed: &HashSet<u64>,
+    token: &speed::Cancel,
+    mut report: impl FnMut(Update) -> Result<()>,
+) -> Result<FolderId> {
+    let folder = folder_id(dir)?;
+    if reviewed.is_some_and(|id| id != folder) {
+        return Err(RECONNECT.into());
+    }
+    let sources: HashSet<_> = project
+        .items
+        .iter()
+        .filter_map(|i| i.path.canonicalize().ok())
+        .collect();
+    for (index, item) in project.items.iter().enumerate() {
+        if speed::cancelled(token) {
+            break;
+        }
+        let (status, published) = if item
+            .file(dir)
+            .canonicalize()
+            .is_ok_and(|f| sources.contains(&f))
+        {
+            (Status::Blocked("Would replace source".into()), None)
+        } else {
+            let approved = reviewed.filter(|_| allowed.contains(&item.id));
+            match run_one(item, dir, project.edge, approved, token) {
+                Ok(row) => row,
+                Err(e) if e == RECONNECT => return Err(e),
+                Err(e) => {
+                    verify(dir, folder)?;
+                    (Status::Blocked(e), None)
+                }
+            }
+        };
+        report(Update::Row(index, status, published))?;
+    }
+    verify(dir, folder)?;
+    Ok(folder)
+}
+
 impl Workspace {
     pub fn run(&mut self, ctx: egui::Context, write: bool) {
         let Some(dir) = self.destination.clone() else {
@@ -109,6 +183,13 @@ impl Workspace {
                 "Choose a JPEG destination outside your web gallery and proof folders.".into();
             return;
         }
+        let reviewed = self.reviewed_jpeg_folder.take();
+        if write && (reviewed.is_none() || self.status.len() != self.project.items.len()) {
+            self.status.clear();
+            self.note = "Check changes before publishing JPEGs.".into();
+            return;
+        }
+        let reviewed = reviewed.filter(|_| write);
         let (tx, rx) = mpsc::channel();
         let token: speed::Cancel = Default::default();
         self.job = Some(Job {
@@ -131,43 +212,30 @@ impl Workspace {
         self.note.clear();
         std::thread::spawn(move || {
             speed::background_io();
-            let sources: HashSet<_> = p
-                .items
-                .iter()
-                .filter_map(|i| i.path.canonicalize().ok())
-                .collect();
-            for (index, item) in p.items.iter().enumerate() {
-                if speed::cancelled(&token) {
-                    break;
-                }
-                let (status, published) = if item
-                    .file(&dir)
-                    .canonicalize()
-                    .is_ok_and(|f| sources.contains(&f))
-                {
-                    (Status::Blocked("Would replace source".into()), None)
-                } else {
-                    run_one(
-                        item,
-                        &dir,
-                        p.edge,
-                        write && allowed.contains(&item.id),
-                        &token,
-                    )
-                    .unwrap_or_else(|e| (Status::Blocked(e), None))
-                };
-                if tx.send((index, status, published)).is_err() {
-                    break;
-                }
+            let result = batch(&p, &dir, reviewed, &allowed, &token, |update| {
+                tx.send(update).map_err(|_| "Delivery closed".to_owned())?;
                 ctx.request_repaint();
-            }
+                Ok(())
+            });
+            let _ = tx.send(Update::Finished(result));
+            ctx.request_repaint();
         });
     }
     pub fn poll(&mut self, ctx: &egui::Context) {
         let Some(j) = self.job.as_mut() else { return };
         loop {
-            match j.rx.try_recv() {
-                Ok((index, status, publi)) => {
+            let update = match j.rx.try_recv() {
+                Ok(update) => update,
+                Err(mpsc::TryRecvError::Disconnected) => Update::Finished(Err(
+                    "JPEG publication interrupted. Check changes again.".into(),
+                )),
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                    break;
+                }
+            };
+            match update {
+                Update::Row(index, status, publi) => {
                     if let Some(item) = self.project.items.get_mut(index) {
                         if let Some(p) = publi {
                             item.record(p);
@@ -178,7 +246,18 @@ impl Workspace {
                     }
                     j.done += 1;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Update::Finished(Err(reason)) => {
+                    self.status.clear();
+                    self.note = format!("{reason} {} written.", j.written);
+                    if j.written > 0 {
+                        self.note
+                            .push_str(" Save the project to keep publication history.");
+                    }
+                    self.job = None;
+                    break;
+                }
+                Update::Finished(Ok(folder)) => {
+                    self.reviewed_jpeg_folder = Some(folder);
                     let blocked = self
                         .status
                         .values()
@@ -200,11 +279,43 @@ impl Workspace {
                     self.job = None;
                     break;
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(150));
-                    break;
-                }
             }
         }
     }
+}
+
+#[test]
+fn jpeg_batch_stops_when_the_destination_changes_between_photos() {
+    let lab = super::tests::Lab::new();
+    let dir = lab.0.join("client");
+    let offline = lab.0.join("offline");
+    std::fs::create_dir(&dir).unwrap();
+    let mut project = Project::default();
+    let paths = [lab.0.join("first.jpg"), lab.0.join("second.jpg")];
+    for path in &paths {
+        image::RgbImage::new(120, 80).save(path).unwrap();
+    }
+    project.include(paths.to_vec(), true);
+    let allowed = project.items.iter().map(|i| i.id).collect();
+    let reviewed = folder_id(&dir).unwrap();
+    let mut rows = 0;
+    let result = batch(
+        &project,
+        &dir,
+        Some(reviewed),
+        &allowed,
+        &Default::default(),
+        |event| {
+            assert!(matches!(event, Update::Row(0, Status::Current, Some(_))));
+            rows += 1;
+            std::fs::rename(&dir, &offline).unwrap();
+            std::fs::create_dir(&dir).unwrap();
+            Ok(())
+        },
+    );
+    assert_eq!(result.unwrap_err(), RECONNECT);
+    assert_eq!(rows, 1);
+    assert!(project.items[0].file(&offline).is_file());
+    assert!(!project.items[1].file(&offline).exists());
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
 }

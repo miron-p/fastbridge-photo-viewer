@@ -10,6 +10,19 @@ Use **Cancel** or Escape to discard the preview. **Publish local gallery** or **
 
 The project workflow creates **unwatermarked previews up to 1600 px**. Updates retain older image files. Use a fresh folder if a photo was removed or previous files must be excluded. Inspect every file before sharing the folder. Nothing uploads automatically.
 
+## Publish JPEGs to a separate folder
+
+In **Deliver → Publishing**, choose a destination outside the public gallery,
+then select **Check changes**. Review the new and changed photos before
+publishing. FastBridge checks the destination again before writing each JPEG.
+
+If a drive disconnects or another folder takes its place, publishing stops
+when FastBridge detects the change. Completed JPEGs stay in the original
+folder. Save the project to keep their publication history. Reconnect the
+original drive, confirm the destination and select **Check changes** again.
+FastBridge skips matching published files and flags externally changed files
+for review. Choosing another folder requires a new check.
+
 ## Standalone website builder in 1.9
 
 Choose photographs in the browser and open **File → Web Gallery and Client Proofs…**. Each build creates a fresh folder in the parent directory you select. Open its **index.html** locally to preview it. At the bottom of the local page, **Preview phone width** opens the site in a 390 px frame. This simulates the layout only. The site needs JavaScript and keeps its images beside the page. You can host the finished folder independently of the desktop application.

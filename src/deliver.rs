@@ -46,6 +46,7 @@ pub(crate) struct Workspace {
     confirm: Option<Confirm>,
     note: String,
     status: HashMap<u64, Status>,
+    reviewed_jpeg_folder: Option<publish::FolderId>,
     job: Option<Job>,
     web_job: Option<web::Build>,
     reply_review: Option<Box<web::ReplyReview>>,
