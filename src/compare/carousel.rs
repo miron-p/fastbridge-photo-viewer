@@ -9,6 +9,7 @@ struct Shortlist {
     removed: Vec<(usize, usize)>,
     pin: Option<usize>,
     cursor: usize,
+    reference_page: usize,
 }
 impl Shortlist {
     fn current(&self) -> usize {
@@ -31,14 +32,61 @@ impl Shortlist {
             self.cursor = at;
         }
     }
+    // Exclusions and restores preserve the original order, so finding the
+    // reference never scans a large selection or duplicates the path list.
+    fn grid(&self) -> Grid {
+        let reference = self
+            .pin
+            .and_then(|id| self.included.binary_search(&id).ok());
+        let candidates = self.included.len() - usize::from(reference.is_some());
+        let size = if reference.is_some() { 8 } else { 9 };
+        let pages = candidates.div_ceil(size).max(1);
+        let rank = if reference == Some(self.cursor) {
+            None
+        } else {
+            Some(self.cursor - usize::from(reference.is_some_and(|p| p < self.cursor)))
+        };
+        let page = rank
+            .map_or(self.reference_page, |i| i / size)
+            .min(pages - 1);
+        Grid {
+            reference,
+            candidates,
+            size,
+            pages,
+            rank,
+            page,
+        }
+    }
+    fn pin_current(&mut self) {
+        self.reference_page = self.cursor / 8;
+        self.pin = (self.pin != Some(self.current())).then_some(self.current());
+    }
+    fn hide_candidate(&mut self) {
+        let before = self.grid();
+        self.exclude();
+        if let Some(rank) = before.rank
+            && self.pin == Some(self.current())
+        {
+            let after = self.grid();
+            if after.candidates > 0 {
+                self.cursor = after.index(rank.min(after.candidates - 1));
+            }
+        }
+    }
     // Return foreground first, alternating left and right neighbours. With
     // an even number of photos the opposite member is drawn only once.
     fn slots(&self, carousel: bool, wide: bool) -> Vec<(usize, i32)> {
         let n = self.included.len();
         if !carousel {
-            let start = self.cursor / 9 * 9;
-            return (start..(start + 9).min(n))
-                .map(|j| (j, (j - start) as i32))
+            let grid = self.grid();
+            let start = grid.page * grid.size;
+            return grid
+                .reference
+                .into_iter()
+                .chain((start..(start + grid.size).min(grid.candidates)).map(|k| grid.index(k)))
+                .enumerate()
+                .map(|(slot, j)| (j, slot as i32))
                 .collect();
         }
         let mut result = vec![(self.cursor, 0)];
@@ -50,11 +98,52 @@ impl Shortlist {
         }
         if let Some(pin) = self.pin
             && !result.iter().any(|&(p, _)| self.included[p] == pin)
-            && let Some(j) = self.included.iter().position(|&i| i == pin)
+            && let Some(j) = self.included.binary_search(&pin).ok()
         {
             result.last_mut().unwrap().0 = j;
         }
         result
+    }
+}
+
+struct Grid {
+    reference: Option<usize>,
+    candidates: usize,
+    size: usize,
+    pages: usize,
+    rank: Option<usize>,
+    page: usize,
+}
+impl Grid {
+    fn index(&self, rank: usize) -> usize {
+        rank + usize::from(self.reference.is_some_and(|p| p <= rank))
+    }
+    fn turn(&self, delta: isize) -> Option<usize> {
+        let page = self.page.checked_add_signed(delta)?;
+        if page >= self.pages {
+            return None;
+        }
+        let offset = self.rank.unwrap_or(0) % self.size;
+        Some(self.index((page * self.size + offset).min(self.candidates - 1)))
+    }
+    fn navigate(&self, step: i32, wrap: bool) -> Option<usize> {
+        if self.candidates == 0 {
+            return None;
+        }
+        let at = self.rank.map_or_else(
+            || {
+                let first = (self.page * self.size) as i32;
+                if step > 0 { first - 1 } else { first }
+            },
+            |k| k as i32,
+        );
+        let n = self.candidates as i32;
+        let rank = if wrap {
+            (at + step).rem_euclid(n)
+        } else {
+            (at + step).clamp(0, n - 1)
+        };
+        Some(self.index(rank as usize))
     }
 }
 
@@ -82,6 +171,53 @@ impl Drop for Survey {
     }
 }
 impl Survey {
+    // Exercise native detail and page eviction in the real renderer, including
+    // a persistent reference. Called only by the explicit survey smoke mode.
+    fn capture(&mut self, ctx: &egui::Context, stage: &mut u32) {
+        use egui::ViewportCommand;
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        assert!(self.images.len() <= 9);
+        if *stage == 0 {
+            assert!(self.paths.len() >= 11);
+            self.list.cursor = 0;
+            self.list.pin_current();
+            self.lenses.toggle(self.list.current(), Vec2::splat(0.5));
+            *stage = 1;
+            return;
+        }
+        if self.job.is_some() || self.images.len() < self.list.slots(false, true).len() {
+            return;
+        }
+        if *stage == 1 && self.lenses.ready_count() == 1 {
+            self.list.cursor = self.list.grid().turn(1).unwrap();
+            self.lenses.toggle(self.list.current(), Vec2::splat(0.5));
+            *stage = 2;
+            return;
+        }
+        if *stage == 2 && self.lenses.ready_count() == 2 {
+            assert!(self.lenses.active(0) && self.list.grid().page == 1);
+            if let Some(img) = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            }) {
+                bench::sample("survey-two-loupes", 0.);
+                let pixels: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+                image::save_buffer(
+                    "target/survey.png",
+                    &pixels,
+                    img.width() as u32,
+                    img.height() as u32,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                *stage = 3;
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            }
+        }
+    }
     fn load(&mut self, ctx: &egui::Context, visible: &[usize], store: &speed::Store) {
         self.images.retain(|i, _| visible.contains(i));
         self.lenses.retain(visible);
@@ -166,10 +302,19 @@ fn frame(area: Rect, slot: i32, n: usize, carousel: bool, shift: f32) -> Rect {
     )
 }
 fn columns(n: usize, area: Rect) -> usize {
-    ((n as f32 * area.width() / area.height().max(1.) * 0.72)
-        .sqrt()
-        .ceil() as usize)
-        .clamp(1, n)
+    // Prefer the largest fitted 3:2 image, then the least empty space.
+    // Rounding up a square root left three empty cells on a nine-photo laptop page.
+    (1..=n)
+        .max_by_key(|&cols| {
+            let rows = n.div_ceil(cols);
+            let width = area.width() / cols as f32 - 16.;
+            let height = area.height() / rows as f32 - 40.;
+            (
+                (width / 1.5).min(height).round() as i32,
+                std::cmp::Reverse(cols * rows),
+            )
+        })
+        .unwrap_or(1)
 }
 
 impl Browser {
@@ -213,6 +358,9 @@ impl Browser {
             .get(self.selected)
             .and_then(|current| paths.iter().position(|p| p == current))
             .unwrap_or_default();
+        // The review already owns its visible textures. Leave a small hot
+        // cache for immediate reversals and make room for native detail.
+        self.store.resize(self.preview_budget().min(12));
         self.ahead.cancel();
         self.inspect.release();
         self.review.reset();
@@ -236,9 +384,31 @@ impl Browser {
         let Some(s) = self.desk.compare.survey.as_mut() else {
             return false;
         };
+        // The large single-photo GPU upload, storage and staging buffers are
+        // invisible behind Review. Retain the pixels for instant cancellation.
+        self.spare = None;
+        if self
+            .photo
+            .as_ref()
+            .is_some_and(|p| p.img.len() > 4 * 1024 * 1024)
+        {
+            self.frame = None;
+            self.texture = None;
+        }
         let current = s.list.current();
         let stars = self.org.mark(&s.paths[current]).map_or(0, |m| m.stars);
-        let (exit, apply, rating) = review_frame(s, ctx, &self.store, self.org.ready, stars);
+        let (mut exit, apply, rating) = review_frame(s, ctx, &self.store, self.org.ready, stars);
+        if self.smoke && std::env::var("GRAINSTRIDE_DESK_TEST").as_deref() == Ok("survey") {
+            assert!(
+                self.nav.last_selection.elapsed().as_secs() < 90,
+                "Survey timeout"
+            );
+            s.capture(ctx, &mut self.review_frames);
+            if self.review_frames != 3 {
+                return true;
+            }
+            exit = true;
+        }
         if let Some(stars) = rating {
             let path = &s.paths[current];
             let mut mark = self.org.mark(path).cloned().unwrap_or_default();
@@ -248,6 +418,7 @@ impl Browser {
         }
         if exit || apply {
             let s = self.desk.compare.survey.take().unwrap();
+            self.store.resize(self.preview_budget());
             if apply && !exit {
                 let focus = &s.paths[s.list.pin.unwrap_or(s.list.current())];
                 let chosen: std::collections::BTreeSet<_> = s
@@ -269,6 +440,9 @@ impl Browser {
                     self.desk.multi = chosen;
                     self.nav.focus = false;
                 }
+            }
+            if self.photo.is_some() && self.frame.is_none() && self.texture.is_none() {
+                self.refresh(ctx);
             }
             ctx.request_repaint()
         }
@@ -307,6 +481,29 @@ fn review_frame(
             ui.selectable_value(&mut s.carousel, false, "Survey")
                 .on_hover_text("G  ·  Switch layout");
             ui.separator();
+            if !s.carousel {
+                let grid = s.list.grid();
+                if grid.pages > 1 {
+                    if ui
+                        .add_enabled(grid.page > 0, egui::Button::new("Prev page"))
+                        .on_hover_text("Page Up")
+                        .clicked()
+                        || key(Key::PageUp)
+                    {
+                        target = grid.turn(-1);
+                    }
+                    ui.label(format!("Page {} / {}", grid.page + 1, grid.pages));
+                    if ui
+                        .add_enabled(grid.page + 1 < grid.pages, egui::Button::new("Next page"))
+                        .on_hover_text("Page Down")
+                        .clicked()
+                        || key(Key::PageDown)
+                    {
+                        target = grid.turn(1);
+                    }
+                    ui.separator();
+                }
+            }
             if ui
                 .button("‹")
                 .on_hover_text("Previous  ·  Left arrow")
@@ -314,7 +511,7 @@ fn review_frame(
             {
                 step = -1
             }
-            ui.label(format!("{} / {}", s.list.cursor + 1, count));
+            ui.label(format!("Photo {} / {}", s.list.cursor + 1, count));
             if ui
                 .button("›")
                 .on_hover_text("Next  ·  Right arrow")
@@ -324,7 +521,9 @@ fn review_frame(
             }
             pin |= ui
                 .selectable_label(s.list.pin == Some(current), "Pin")
-                .on_hover_text("P  ·  Protect this photo and keep it in the carousel")
+                .on_hover_text(
+                    "P  ·  Keep this reference visible on every Survey page and in the carousel",
+                )
                 .clicked();
             hide |= ui
                 .add_enabled(
@@ -394,11 +593,12 @@ fn review_frame(
                 });
             }
         });
+        if pin {
+            s.list.pin_current();
+        }
+        s.lenses.protect(s.list.pin);
         if toggle {
             s.lenses.toggle(current, Vec2::splat(0.5))
-        }
-        if pin {
-            s.list.pin = (s.list.pin != Some(current)).then_some(current)
         }
         let area = ui.available_rect_before_wrap().shrink(4.);
         if area.width() < 32. || area.height() < 32. {
@@ -411,12 +611,23 @@ fn review_frame(
             hide |= key(Key::ArrowDown);
             restore |= key(Key::ArrowUp);
         } else {
-            let cols = columns(slots.len(), area);
+            let grid = s.list.grid();
+            let cols = columns(slots.len(), area) as i32;
+            if step != 0 {
+                target = grid.navigate(step, true);
+                step = 0;
+            }
+            if key(Key::Home) {
+                target = grid.navigate(-(count as i32), false);
+            }
+            if key(Key::End) {
+                target = grid.navigate(count as i32, false);
+            }
             if key(Key::ArrowDown) {
-                target = Some((s.list.cursor + cols).min(count - 1))
+                target = grid.navigate(cols, false)
             }
             if key(Key::ArrowUp) {
-                target = Some(s.list.cursor.saturating_sub(cols))
+                target = grid.navigate(-cols, false)
             }
         }
         let shift = if let Some((at, direction)) = s.motion
@@ -534,12 +745,34 @@ fn review_frame(
                     egui::StrokeKind::Inside,
                 );
             }
+            let mut caption = r;
+            if !s.carousel && count > 1 && s.list.pin != Some(i) {
+                let area = Rect::from_min_size(r.right_bottom() - vec2(30., 27.), vec2(28., 24.));
+                let remove = ui
+                    .interact(area, ui.id().with(("survey-hide", i)), egui::Sense::click())
+                    .on_hover_text("Hide from Review only. Backspace restores.");
+                if remove.hovered() {
+                    p.rect_filled(area, 3., C::from_gray(68));
+                }
+                p.text(
+                    area.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "\u{00d7}",
+                    egui::FontId::proportional(17.),
+                    C::LIGHT_GRAY,
+                );
+                if remove.clicked() {
+                    target = Some(j);
+                    hide = true;
+                }
+                caption.max.x = area.left();
+            }
             let label = name(&s.paths[i]);
-            p.text(
+            p.with_clip_rect(caption).text(
                 r.left_bottom() + vec2(7., -6.),
                 egui::Align2::LEFT_BOTTOM,
                 if s.list.pin == Some(i) {
-                    format!("Pinned · {label}")
+                    format!("Pinned \u{00b7} {label}")
                 } else {
                     label.to_string()
                 },
@@ -558,6 +791,9 @@ fn review_frame(
             if s.carousel && n > 2 && (forward == 1 || forward == n - 1) {
                 s.motion = Some((now, if forward == 1 { 1 } else { -1 }))
             }
+            if !s.carousel && s.list.pin == Some(s.list.included[j]) {
+                s.list.reference_page = s.list.grid().page;
+            }
             s.list.cursor = j;
             ctx.request_repaint();
         }
@@ -572,7 +808,11 @@ fn review_frame(
         s.list.restore();
         ctx.request_repaint()
     } else if hide {
-        s.list.exclude();
+        if s.carousel {
+            s.list.exclude();
+        } else {
+            s.list.hide_candidate();
+        }
         ctx.request_repaint()
     }
     (exit, apply, rating)
@@ -734,4 +974,146 @@ fn survey_keeps_order_across_page_boundaries() {
     s.restore();
     assert_eq!(s.current(), 8);
     assert_eq!(s.included, (0..80).collect::<Vec<_>>());
+}
+
+#[test]
+fn survey_reference_is_stable_across_large_selections() {
+    for n in [2, 8, 9, 10, 17, 18, 19, 10000] {
+        for pin in [0, n / 2, n - 1] {
+            let mut list = Shortlist {
+                included: (0..n).collect(),
+                cursor: pin,
+                ..Default::default()
+            };
+            list.pin_current();
+            let mut seen = Vec::new();
+            for page in 0..list.grid().pages {
+                list.cursor = list.grid().index(page * 8);
+                let slots = list.slots(false, true);
+                assert_eq!(slots[0], (pin, 0));
+                assert!(slots.len() <= 9);
+                seen.extend(
+                    slots
+                        .into_iter()
+                        .skip(1)
+                        .map(|(index, _)| list.included[index]),
+                );
+                list.reference_page = page;
+                list.cursor = pin;
+                assert_eq!(list.grid().page, page);
+                assert_eq!(
+                    list.grid().navigate(1, true),
+                    Some(list.grid().index(page * 8))
+                );
+            }
+            assert_eq!(seen, (0..n).filter(|i| *i != pin).collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
+fn survey_last_candidate_hide_restore_and_keyboard_paging() {
+    let store = speed::Store::new();
+    for pin in [None, Some(0), Some(9)] {
+        let ctx = egui::Context::default();
+        let mut s = Survey::default();
+        s.paths = (0..10)
+            .map(|i| PathBuf::from(format!("missing-{i}.jpg")))
+            .collect();
+        s.list.included = (0..10).collect();
+        s.list.pin = pin;
+        s.list.cursor = usize::from(pin == Some(0));
+        let press = |s: &mut Survey, key| {
+            let events = [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                })
+                .collect();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(910., 512.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    review_frame(s, ctx, &store, true, 0);
+                },
+            );
+        };
+        use egui::Key;
+        press(&mut s, Key::PageDown);
+        assert_eq!(s.list.grid().page, 1);
+        let last = s.list.current();
+        assert_eq!(last, if pin == Some(9) { 8 } else { 9 });
+        press(&mut s, Key::Delete);
+        assert_eq!(s.list.grid().page, 0);
+        assert_ne!(Some(s.list.current()), pin);
+        assert_eq!(s.list.included.len(), 9);
+        press(&mut s, Key::Backspace);
+        assert_eq!(s.list.grid().page, 1);
+        assert_eq!(s.list.current(), last);
+        press(&mut s, Key::PageUp);
+        assert_eq!(s.list.grid().page, 0);
+        press(&mut s, Key::End);
+        assert_eq!(s.list.current(), last);
+        press(&mut s, Key::Home);
+        assert_eq!(s.list.grid().page, 0);
+    }
+}
+
+#[test]
+fn survey_pointer_removes_last_card_without_hiding_the_reference() {
+    let store = speed::Store::new();
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(910., 512.));
+    assert_eq!(columns(9, screen), 3);
+    let mut s = Survey::default();
+    s.paths = (0..10)
+        .map(|i| PathBuf::from(format!("missing-{i}.jpg")))
+        .collect();
+    s.list.included = (0..10).collect();
+    s.list.pin = Some(0);
+    s.list.cursor = 9;
+    for i in [0, 9] {
+        s.images.insert(i, Err("Broken file".into()));
+    }
+    let draw = |s: &mut Survey, events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                review_frame(s, ctx, &store, true, 0);
+            },
+        );
+    };
+    draw(&mut s, vec![]);
+    let rect = ctx.data(|d| {
+        d.get_temp::<Rect>(egui::Id::new(("test-review-card", 9usize)))
+            .unwrap()
+    });
+    let pos = rect.right_bottom() - vec2(16., 15.);
+    draw(&mut s, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        draw(
+            &mut s,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }],
+        );
+    }
+    assert_eq!(s.list.removed, vec![(9, 9)]);
+    assert_eq!(s.list.grid().page, 0);
+    assert_eq!(s.list.current(), 8);
+    assert_eq!(s.list.pin, Some(0));
 }

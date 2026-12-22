@@ -817,6 +817,14 @@ pub fn edited_pixels(
     edge: u32,
     token: &speed::Cancel,
 ) -> Result<RgbaImage> {
+    edited_image(path, recipe, edge, token).map(image::DynamicImage::into_rgba8)
+}
+pub(crate) fn edited_image(
+    path: &Path,
+    recipe: Recipe,
+    edge: u32,
+    token: &speed::Cancel,
+) -> Result<image::DynamicImage> {
     let src = decode::linear_recipe(path, token, recipe.clone())?;
     if speed::cancelled(token) {
         return Err("Superseded".into());
@@ -826,7 +834,7 @@ pub fn edited_pixels(
         return Err("Superseded".into());
     }
     drop(src);
-    Ok(image::DynamicImage::ImageRgb16(rgb).into_rgba8())
+    Ok(image::DynamicImage::ImageRgb16(rgb))
 }
 pub fn edited_photo(
     path: &Path,

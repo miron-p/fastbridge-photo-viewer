@@ -534,16 +534,30 @@ fn nearby(index: usize, n: usize, reverse: bool, depth: usize) -> impl Iterator<
         }
     })
 }
-type InspectionJob = (u64, Cancel, mpsc::Receiver<Result<RgbaImage, String>>);
-#[derive(Default)]
-pub struct Inspection {
+type InspectionJob<T> = (u64, Cancel, mpsc::Receiver<Result<T, String>>);
+pub struct Inspection<T = RgbaImage> {
     pub edits: crate::develop::Edits,
-    pub img: Option<RgbaImage>,
+    pub img: Option<T>,
     pub error: Option<String>,
-    job: Option<InspectionJob>,
+    job: Option<InspectionJob<T>>,
 }
 
+impl<T> Default for Inspection<T> {
+    fn default() -> Self {
+        Self {
+            edits: Default::default(),
+            img: None,
+            error: None,
+            job: None,
+        }
+    }
+}
 impl Inspection {
+    pub fn update(&mut self, ctx: &egui::Context, path: &Path, generation: u64) {
+        self.update_with(ctx, path, generation, image::DynamicImage::into_rgba8);
+    }
+}
+impl<T: Send + 'static> Inspection<T> {
     pub fn release(&mut self) {
         self.img = None;
         self.error = None;
@@ -554,7 +568,13 @@ impl Inspection {
             }
         }
     }
-    pub fn update(&mut self, ctx: &egui::Context, path: &Path, generation: u64) {
+    pub fn update_with(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        generation: u64,
+        finish: impl FnOnce(image::DynamicImage) -> T + Send + 'static,
+    ) {
         if let Some((id, c, rx)) = &self.job {
             let result = rx.try_recv();
             if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
@@ -588,16 +608,17 @@ impl Inspection {
         let edits = self.edits.clone();
         std::thread::spawn(move || {
             let img = if let Some(r) = edits.get(&path) {
-                crate::develop::edited_pixels(&path, r, u32::MAX, &token)
+                crate::develop::edited_image(&path, r, u32::MAX, &token)
             } else {
-                decode::controlled(&path, false, &token).and_then(|(i, _)| {
-                    if cancelled(&token) {
-                        Err("Cancelled".into())
-                    } else {
-                        Ok(i.into_rgba8())
-                    }
-                })
-            };
+                decode::controlled(&path, false, &token).map(|(i, _)| i)
+            }
+            .and_then(|i| {
+                if cancelled(&token) {
+                    Err("Cancelled".into())
+                } else {
+                    Ok(finish(i))
+                }
+            });
             let _ = tx.send(img);
             ctx.request_repaint();
         });

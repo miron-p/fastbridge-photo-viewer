@@ -10,6 +10,7 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [x] Enable RAW and JPEG pairing by default. Check the original JPEG, saved RAW adjustment, reopened folder and original checksums.
 - [x] Implement carousel and Survey, reversible shortlisting, two movable loupes and linked pan. Test key and pointer events at 910 × 512, 1366 × 768 and 1920 × 1080 with simulated input.
 - [x] Preserve final gesture positions and the starting point of a foreground box. Keep the requested output module across a multi-frame save. Stage proof derivatives before publication and test a 12-of-800 update.
+- [x] Pin one reference across Survey pages. Test paging with 10,000 logical candidates, keyboard and pointer removal of the final card on a page, loupe retention, cancellation and pixel equality. Capture the native second page with two 100% loupes and an unreadable image in the selection.
 - [ ] Check the carousel on a physical display with a large mixed selection and native-resolution loupes. Include pointer, pen, touch, degraded files, multi-screen focus and removal of the last candidate on a Survey page.
 - [x] Deliver multiple edits of one photo in a project. Check distinct published numbers, preserved client choices after reordering, stale edit detection, incremental proof updates and per-row rendering in PDF and Workflow.
 - [x] Review saved and pasted client replies before merging notes. Inspect favourite proofs in project order and pass the chosen versions to Workflow without including private comments.

@@ -634,6 +634,19 @@ impl Browser {
 
 impl Browser {
     pub fn desk_smoke(&mut self, ctx: &egui::Context, mode: &str) -> bool {
+        if mode == "survey" {
+            if self.review_frames == 3 {
+                assert!(!self.desk.compare.reviewing());
+                assert!(self.frame.is_some() || self.texture.is_some());
+                assert_eq!(self.desk.multi.len(), self.paths.len());
+                bench::sample("survey-back-in-browse", 0.);
+                return true;
+            }
+            self.develop = false;
+            self.desk.multi = self.paths.iter().cloned().collect();
+            self.begin_survey(ctx);
+            return false;
+        }
         if mode == "view-recall" {
             return self.view_recall_smoke(ctx);
         }
