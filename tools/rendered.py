@@ -66,7 +66,16 @@ def main(args):
         base = Path(temp).resolve()
         folder = base / "photos"
         folder.mkdir()
-        populate(folder, args.visits + 1)
+        if args.restart_pair:
+            seed = base / "seed"
+            seed.mkdir()
+            populate(seed, 5)
+            pair = [next(seed.glob(pattern)) for pattern in ("*.ORF", "*.DNG")]
+            for index in range(args.visits + 1):
+                source = pair[index % 2]
+                (folder / f"{index:04}{source.suffix}").hardlink_to(source)
+        else:
+            populate(folder, args.visits + 1)
         originals = {p: hashlib.sha256(p.read_bytes()).digest() for p in sorted(folder.iterdir())[:5]}
         for n in range(1, args.rounds + 1):
             # Separate profiles prevent the first build from warming the second.
@@ -88,6 +97,8 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", default=5, type=int)
     parser.add_argument("--visits", default=32, type=int)
     parser.add_argument("--small", action="store_true")
+    parser.add_argument("--restart-pair", action="store_true",
+                        help="Alternate the Olympus and Pentax fixtures with JPEG restart markers")
     parser.add_argument("--cpu", action="store_true", help="Use the CPU preview path as a reference")
     parser.add_argument("--memory", action="store_true",
                         help="Require per-frame GPU allocator data and report private or anonymous MB")

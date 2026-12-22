@@ -16,15 +16,33 @@ pub fn jpeg(data: &[u8], w: u32, h: u32, edge: u32) -> Option<DynamicImage> {
     let ratio = f64::from(edge) / f64::from(w.max(h));
     let width = ((w as f64 * ratio).round() as u32).max(1);
     let height = ((h as f64 * ratio).round() as u32).max(1);
+    bands::try_split(data, w, h, width, height).or_else(|| scaled(data, w, h, width, height))
+}
+
+#[path = "scaled/bands.rs"]
+mod bands;
+
+fn scaled(data: &[u8], w: u32, h: u32, width: u32, height: u32) -> Option<DynamicImage> {
+    let mut pixels = RgbaImage::new(width, height);
+    scaled_into(data, w, h, width, height, pixels.as_mut())?;
+    Some(DynamicImage::ImageRgba8(pixels))
+}
+
+fn scaled_into(
+    data: &[u8],
+    w: u32,
+    h: u32,
+    width: u32,
+    height: u32,
+    pixels: &mut [u8],
+) -> Option<()> {
     with_frame(data, w, h, |factory, frame| unsafe {
         let scaler = factory.CreateBitmapScaler().ok()?;
         scaler
             .Initialize(frame, width, height, WICBitmapInterpolationModeFant)
             .ok()?;
         let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &scaler).ok()?;
-        let mut pixels = RgbaImage::new(width, height);
-        source.CopyPixels(null(), width * 4, pixels.as_mut()).ok()?;
-        Some(DynamicImage::ImageRgba8(pixels))
+        source.CopyPixels(null(), width * 4, pixels).ok()
     })
 }
 
@@ -62,12 +80,12 @@ pub(crate) fn jpeg_patch(
     })
 }
 
-fn with_frame(
+fn with_frame<T>(
     data: &[u8],
     w: u32,
     h: u32,
-    read: impl FnOnce(&IWICImagingFactory, &IWICBitmapFrameDecode) -> Option<DynamicImage>,
-) -> Option<DynamicImage> {
+    read: impl FnOnce(&IWICImagingFactory, &IWICBitmapFrameDecode) -> Option<T>,
+) -> Option<T> {
     // The memory stream borrows data. All COM objects are local to this
     // worker, released before the slice and the apartment guard expire.
     unsafe {

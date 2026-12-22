@@ -577,6 +577,47 @@ from 18.14 to 17.34 ms, p95 from 38.70 to 38.83 ms and the Canon median
 from 33.50 to 35.97 ms. Fresh visits over 33 ms rose from 35 to 47 of 320.
 Reopened median moved from 11.03 to 11.27 ms. Keep existing scheduling.
 
+### Parallel JPEG restart intervals on Windows
+
+For 1024-pixel previews on Windows with at least six logical CPUs, split
+eligible single-scan 4:2:2 JPEGs at the midpoint restart marker. The two
+WIC decoders write to disjoint slices of one output. Only one helper can
+run across the process. The original path handles other inputs, a busy
+helper, or a failed band decode. This leaves export, full resolution and
+Linux unchanged. The Canon, Nikon and Sony samples have no restart markers.
+
+Run `cargo test --release --locked compare_bands -- --ignored --nocapture`.
+Over twelve alternating passes per file every output byte matched the
+single decoder. After warmup, median decode and resize on this x64 PC
+went from 21.55 to 17.25 ms for Olympus E-P3 and 24.24 to 18.19 ms for
+Pentax K-7. The synthetic parser test covers escaped bytes, truncation,
+wrong sampling, misaligned intervals and broken restart sequences.
+
+Use `python tools/rendered.py <before> --compare <after> --memory --rounds 5 --visits 64 --restart-pair`
+for the two eligible fixtures. Omit `--restart-pair` and use 128 visits for
+the longer five-camera check. Compare with the pre-change Windows build
+from the memory-report experiment. Each row pools five alternating rounds.
+Times span synthetic input through screenshot delivery. Memory is the
+maximum reported process working set in decimal MB.
+
+| Set | Median ms before / after | p95 ms before / after | Peak MB before / after |
+| --- | ---: | ---: | ---: |
+| Two eligible, fresh | 18.23 / 18.31 | 26.56 / 24.19 | 317.74 / 315.07 |
+| Two eligible, reopened | 11.80 / 11.28 | 15.33 / 15.59 | 301.36 / 286.23 |
+| Five, fresh | 18.72 / 17.06 | 43.09 / 38.02 | 424.13 / 325.19 |
+| Five, reopened | 10.99 / 10.67 | 14.23 / 13.14 | 289.60 / 289.48 |
+
+The longer mixed run improved fresh median and p95 in each round. Visits
+above 33 ms still rose from 106 to 109 of 640. In two additional 64-visit
+mixed trials, reversing initial build order, fresh p95 moved from 39.47 to
+38.66 and from 40.24 to 40.35 ms. In the latter trial the revised build
+reached 566.87 MB at the final fresh visit of round one, including 538.49 MB
+private bytes, while wgpu reported 28.51 MB allocated. The spike did not
+repeat in the longer run. Keep intermittent memory growth open. All
+6,400 checked frames across these four comparisons agreed on the reported
+image error and change metrics between builds. Cached visits bypass JPEG
+decoding, so differences there are a control for run variability.
+
 ## Direct Browse uploads
 
 Neutral exposure now copies the reusable upload buffer straight to the sampled sRGB texture. The first nonzero exposure allocates compute buffers on demand and copies the original into the shader input. Subsequent exposure changes reuse it. Selecting another photo invalidates the input. The startup comparison resets exposure without a reload, then switches to a horizontally flipped ramp to catch stale pixels.
