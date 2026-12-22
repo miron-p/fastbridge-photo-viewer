@@ -1084,7 +1084,6 @@ impl Dialog {
         destination: &Path,
         receipts: Vec<(PathBuf, crate::metadata::PhotoId)>,
         preset: Option<&str>,
-        auto_review: bool,
     ) -> Result<()> {
         let prepared = if receipts.is_empty() {
             Err("No verified photographs to review.".to_owned())
@@ -1105,7 +1104,7 @@ impl Dialog {
         }
         views::apply(self, views::BATCH, "");
         self.imported_sources = Some(receipts.into());
-        self.import_review = auto_review;
+        self.import_review = true;
         self.folder = destination.to_owned();
         Ok(())
     }
@@ -1680,9 +1679,7 @@ mod tests {
         let mut dialog = Dialog::default();
         views::apply(&mut dialog, 4, "");
         dialog.visible = true;
-        dialog
-            .imported_workflow(&dir, receipts, None, true)
-            .unwrap();
+        dialog.imported_workflow(&dir, receipts, None).unwrap();
         assert_eq!(dialog.view.base, 2);
         assert!(dialog.import_review && !dialog.busy());
         // Drive the real UI and asynchronous preview, including a frame after
@@ -1772,7 +1769,7 @@ mod tests {
         assert!(dialog.imported_sources.is_none() && !dialog.import_review);
         dialog.visible = true;
         dialog.init = true;
-        assert!(dialog.imported_workflow(&dir, vec![], None, true).is_err());
+        assert!(dialog.imported_workflow(&dir, vec![], None).is_err());
         assert!(!dialog.retained() && !dialog.init);
         fs::remove_dir_all(dir).unwrap();
     }

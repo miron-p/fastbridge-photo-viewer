@@ -139,15 +139,21 @@ fn inspect(dirs: &[PathBuf], settings: &Settings, e: &Entry, work: &Work) -> Res
     check(&e.src, e.id)?;
     Ok(plan)
 }
-fn copy_plan(e: &Entry, plan: Vec<Target>, work: &Work) -> Result<Vec<(bool, PathBuf)>> {
+fn copy_plan(
+    roots: &[drive::Root],
+    e: &Entry,
+    plan: Vec<Target>,
+    work: &Work,
+) -> Result<Vec<(bool, PathBuf)>> {
     let mut completed = vec![];
     let mut verified = vec![];
-    for t in plan {
+    for (root, t) in roots.iter().zip(plan) {
         work.active()?;
         let id = if let Some(id) = t.existing {
             id
         } else {
             let id = copy_parts(
+                root,
                 e,
                 &t.path,
                 work,
@@ -165,6 +171,7 @@ fn copy_plan(e: &Entry, plan: Vec<Target>, work: &Work) -> Result<Vec<(bool, Pat
     Ok(completed)
 }
 pub(super) struct Review {
+    roots: Vec<drive::Root>,
     dirs: Vec<PathBuf>,
     plans: Vec<(Entry, Vec<Target>)>,
     pub writes: usize,
@@ -194,6 +201,9 @@ impl Review {
         if self.dirs != targets(settings)? {
             return Err("Destination changed. Review copies again.".into());
         }
+        for root in &self.roots {
+            root.check()?;
+        }
         self.capacity()?;
         let mut report = Report::default();
         let mut repaired = 0;
@@ -208,7 +218,7 @@ impl Review {
                 if now != plan {
                     return Err("Files changed since review. Check copies again.".into());
                 }
-                copy_plan(&e, now, work)
+                copy_plan(&self.roots, &e, now, work)
             });
             match result {
                 Ok(paths) => {
@@ -239,6 +249,7 @@ impl Review {
 pub(super) fn review(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Outcome> {
     let dirs = targets(settings)?;
     let mut review = Review {
+        roots: drive::capture(&dirs)?,
         dirs,
         plans: vec![],
         writes: 0,

@@ -61,10 +61,20 @@ impl PlacementGuard {
         Self::check_path(&self.active, self.source)?;
         Self::check_path(&batch.files[index], self.stamps[index])
     }
-    pub(in crate::output) fn check(&self, batch: &Batch, index: usize) -> Result<()> {
-        if batch.folder.canonicalize().map_err(err)? != self.directory {
+    fn check_directory(&self, folder: &Path) -> Result<()> {
+        let current = folder.canonicalize().map_err(|e| {
+            format!(
+                "Destination unavailable. Reconnect it and repeat the dry run. {} ({e})",
+                folder.display()
+            )
+        })?;
+        if current != self.directory {
             return Err("Destination changed. Repeat the dry run.".into());
         }
+        Ok(())
+    }
+    pub(in crate::output) fn check(&self, batch: &Batch, index: usize) -> Result<()> {
+        self.check_directory(&batch.folder)?;
         if batch.pdf.is_some() {
             Self::check_path(&self.active, self.source)?;
             for (p, s) in batch.files.iter().zip(&self.stamps) {
@@ -78,7 +88,13 @@ impl PlacementGuard {
 }
 
 pub(super) fn check_import(path: &Path, expected: crate::metadata::PhotoId) -> Result<()> {
-    if crate::metadata::safe_id(path)? != expected {
+    let actual = crate::metadata::safe_id(path).map_err(|e| {
+        format!(
+            "Cannot verify {}. Check the import drive and repeat the dry run. {e}",
+            name(path)
+        )
+    })?;
+    if actual != expected {
         return Err(format!(
             "{} changed since import. Inspect it in Browse before exporting.",
             name(path)
@@ -92,9 +108,7 @@ pub(super) fn verify(batches: &VecDeque<Batch>, stop: &speed::Cancel) -> Result<
         let Some(guard) = &batch.placement else {
             continue;
         };
-        if batch.folder.canonicalize().map_err(err)? != guard.directory {
-            return Err("Destination changed. Repeat the dry run.".into());
-        }
+        guard.check_directory(&batch.folder)?;
         PlacementGuard::check_path(&guard.active, guard.source)?;
         for (i, p) in batch.files.iter().enumerate() {
             if speed::cancelled(stop) {

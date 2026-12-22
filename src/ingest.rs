@@ -1,6 +1,9 @@
 //! Mounted-media import. Copy and cleanup are separate actions. No delete
 //! preference survives closing the dialog or starting another transfer.
 mod camera;
+mod drive;
+#[cfg(test)]
+mod handoff;
 mod sheet;
 mod shoot;
 mod storage;
@@ -297,10 +300,6 @@ fn equal_streams(mut a: impl Read, mut b: impl Read, work: &Work) -> Result<bool
         }
     }
 }
-// Never overwrite. Only completed and independently re-read files earn receipts.
-fn copy_one(e: &Entry, out: &Path, work: &Work) -> Result<Id> {
-    copy_parts(e, out, work, None)
-}
 // Check Stop between bounded chunks even for large video files. A cancelled
 // write leaves the exact bytes already copied available for a later review.
 fn copy_stream(mut input: impl Read, out: &mut File, work: &Work) -> Result<u64> {
@@ -315,7 +314,13 @@ fn copy_stream(mut input: impl Read, out: &mut File, work: &Work) -> Result<u64>
         }
     }
 }
-fn copy_parts(e: &Entry, out: &Path, work: &Work, partial: Option<(&Path, Id)>) -> Result<Id> {
+fn copy_parts(
+    root: &drive::Root,
+    e: &Entry,
+    out: &Path,
+    work: &Work,
+    partial: Option<(&Path, Id)>,
+) -> Result<Id> {
     use std::io::Seek;
     work.active()?;
     check(&e.src, e.id)?;
@@ -325,7 +330,7 @@ fn copy_parts(e: &Entry, out: &Path, work: &Work, partial: Option<(&Path, Id)>) 
             return Err("Destination contains a link".into());
         }
     }
-    fs::create_dir_all(parent).map_err(err)?;
+    root.prepare(parent)?;
     if parent.ancestors().any(library::is_link) {
         return Err("Destination changed during folder creation".into());
     }
@@ -341,6 +346,7 @@ fn copy_parts(e: &Entry, out: &Path, work: &Work, partial: Option<(&Path, Id)>) 
     } else {
         None
     };
+    root.check()?;
     let mut to = File::create_new(out).map_err(|why| format!("{} • {why}", out.display()))?;
     let mut written = 0;
     if let Some(prefix) = previous {
@@ -520,6 +526,7 @@ fn select_new(s: &Settings, mut files: Vec<Entry>, work: &Work) -> Result<Vec<En
 }
 fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Report> {
     let dirs = targets(settings)?;
+    let roots = drive::capture(&dirs)?;
     storage::capacity(&dirs, settings, &files, work)?;
 
     let mut report = Report {
@@ -541,9 +548,9 @@ fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Repor
             if let Some(reason) = collision(&e, &rel, &dirs, work)? {
                 return Err(format!("{reason} • skipped"));
             }
-            for dir in &dirs {
+            for (root, dir) in roots.iter().zip(&dirs) {
                 let out = dir.join(&rel);
-                let id = copy_one(&e, &out, work)?;
+                let id = copy_parts(root, &e, &out, work, None)?;
                 copies.push((out, id));
             }
             check(&e.src, e.id)?;
@@ -552,6 +559,8 @@ fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Repor
             }
             Ok(copies)
         })();
+        let interrupted = copies.is_err()
+            && (!settings.root.is_dir() || roots.iter().any(|root| root.check().is_err()));
         match copies {
             Ok(copies) => {
                 if let Some(packet) = settings.options(&e).1.packet() {
@@ -567,6 +576,15 @@ fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Repor
         }
         report.checked += 1;
         work.tick();
+        if interrupted {
+            report.stopped = true;
+            report.lines.insert(
+                0,
+                "Transfer stopped. Reconnect the original drives and check copies before retrying."
+                    .into(),
+            );
+            return Ok(report);
+        }
     }
     if work.active().is_err() {
         report.stopped = true;
@@ -783,14 +801,9 @@ enum Outcome {
     Report(Report),
 }
 type Job = thread::JoinHandle<Result<Outcome>>;
-#[derive(Clone, Copy)]
-enum ReviewRequest {
-    Manual,
-    AfterTransfer,
-}
 #[derive(Default)]
 pub struct Dialog {
-    workflow_requested: Option<ReviewRequest>,
+    workflow_requested: bool,
     auto_review: bool,
     workflow_preset: Option<String>,
     workflow_names: Option<Result<Vec<String>>>,
@@ -828,58 +841,66 @@ impl crate::Browser {
         self.ingest.workflow_busy =
             self.desk.export_dialog.retained() || self.desk.export_dialog.busy();
         self.ingest.ui(ctx);
-        let Some(request) = self.ingest.workflow_requested.take() else {
-            return;
-        };
-        if self.ingest.job.is_some() || self.ingest.clean != 0 {
-            return;
-        }
-        if self.ingest.workflow_busy {
-            self.ingest.status = "Finish the earlier export, then open Workflow manually.".into();
-            return;
-        }
-        let Some(report) = self.ingest.report.as_ref() else {
-            return;
-        };
-        let Some(destination) = &report.transfer_root else {
-            return;
-        };
-        let auto = matches!(request, ReviewRequest::AfterTransfer);
-        let inputs = match report.verified_inputs() {
-            Ok(inputs) => inputs,
-            Err(e) => {
-                self.ingest.status = e;
-                return;
-            }
-        };
-        let Some((first, _)) = inputs.first() else {
-            return;
-        };
-        let first = first.clone();
-        match crate::develop::saved_recipe(&first) {
-            Err(e) => self.ingest.status = e,
-            Ok(recipe) => {
-                let preset = if auto {
-                    self.ingest.workflow_preset.as_deref()
-                } else {
-                    None
-                };
-                let dialog = &mut self.desk.export_dialog;
-                dialog.open_browser(&self.desk.output_defaults);
-                if let Err(e) = dialog.imported_workflow(destination, inputs, preset, auto) {
-                    self.ingest.status = e;
-                    return;
-                }
-                let others = report.workflow_photos().skip(1).cloned().collect();
-                self.desk.export_job = Some((first, others, recipe));
-                self.show_import_review();
-                self.ingest.reset();
-                ctx.request_repaint();
-            }
+        if let Some(job) = self
+            .ingest
+            .take_review(&mut self.desk.export_dialog, &self.desk.output_defaults)
+        {
+            self.desk.export_job = Some(job);
+            self.show_import_review();
+            self.ingest.reset();
+            ctx.request_repaint();
         }
     }
 }
 impl Dialog {
+    fn take_review(
+        &mut self,
+        dialog: &mut crate::output::Dialog,
+        defaults: &crate::output::Defaults,
+    ) -> Option<(PathBuf, Vec<PathBuf>, crate::develop::Recipe)> {
+        if !std::mem::take(&mut self.workflow_requested) || self.job.is_some() || self.clean != 0 {
+            return None;
+        }
+        if self.workflow_busy || dialog.retained() || dialog.busy() {
+            self.status = "Finish the earlier export, then open Workflow manually.".into();
+            return None;
+        }
+        let report = self.report.as_ref()?;
+        let destination = report.transfer_root.as_ref()?;
+        let inputs = match report.verified_inputs() {
+            Ok(inputs) => inputs,
+            Err(e) => {
+                self.status = e;
+                return None;
+            }
+        };
+        let (first, _) = inputs.first()?;
+        let first = first.clone();
+        let recipe = match crate::develop::saved_recipe(&first) {
+            Ok(recipe) => recipe,
+            Err(e) => {
+                self.status = format!(
+                    "Cannot open {}. Check the import destination and retry. {e}",
+                    crate::name(&first)
+                );
+                return None;
+            }
+        };
+        dialog.open_browser(defaults);
+        if let Err(e) =
+            dialog.imported_workflow(destination, inputs, self.workflow_preset.as_deref())
+        {
+            self.workflow_names = Some(crate::output::Dialog::workflow_names());
+            self.status = format!("{e}. Choose a workflow and retry. Verified copies are kept.");
+            return None;
+        }
+        Some((
+            first,
+            report.workflow_photos().skip(1).cloned().collect(),
+            recipe,
+        ))
+    }
+
     pub(crate) fn test_sheet(&mut self, paths: Vec<PathBuf>) {
         self.defaults.discover = false;
         self.open(false);
@@ -1017,7 +1038,7 @@ impl Dialog {
                     // The configuration is frozen while a transfer is running.
                     // Never defer an automatic switch until a later frame or job.
                     if self.auto_review && self.work.active().is_ok() && report.ready_for_review() {
-                        self.workflow_requested = Some(ReviewRequest::AfterTransfer);
+                        self.workflow_requested = true;
                     }
                     self.status = if self.review {
                         format!(
@@ -1447,31 +1468,47 @@ impl Dialog {
         {
             self.workflow_preset = None;
             self.workflow_names = Some(crate::output::Dialog::workflow_names());
+        } else if !self.auto_review {
+            self.workflow_preset = None;
         }
         if self.auto_review {
-            egui::ComboBox::from_id_salt("after_import_workflow")
-                .selected_text(self.workflow_preset.as_deref().unwrap_or("Default export"))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.workflow_preset, None, "Default export");
-                    if let Some(Ok(names)) = &self.workflow_names {
-                        for name in names {
-                            ui.selectable_value(
-                                &mut self.workflow_preset,
-                                Some(name.clone()),
-                                name.as_str(),
-                            );
-                        }
-                    }
-                });
-            if let Some(Err(e)) = &self.workflow_names {
-                ui.colored_label(ui.visuals().warn_fg_color, e.as_str());
-            }
+            Self::workflow_picker(ui, &mut self.workflow_preset, &mut self.workflow_names);
             ui.small(
                 "Only new verified photos. Review before running. Originals stay on the card.",
             );
             if self.workflow_busy {
                 ui.small("An earlier export is open. If still open when copying finishes, review manually.");
             }
+        }
+    }
+    fn workflow_picker(
+        ui: &mut egui::Ui,
+        preset: &mut Option<String>,
+        names: &mut Option<Result<Vec<String>>>,
+    ) {
+        let title = preset.as_ref().map_or_else(
+            || "Default export".to_string(),
+            |name| format!("Saved: {name}"),
+        );
+        egui::ComboBox::from_id_salt("after_import_workflow")
+            .width(ui.available_width().clamp(100., 250.))
+            .truncate()
+            .selected_text(&title)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(preset, None, "Default export");
+                if let Ok(list) = names.get_or_insert_with(crate::output::Dialog::workflow_names) {
+                    for name in list.iter() {
+                        ui.selectable_value(preset, Some(name.clone()), format!("Saved: {name}"));
+                    }
+                }
+            })
+            .response
+            .on_hover_text(title);
+        if ui.small_button("Refresh workflows").clicked() {
+            *names = Some(crate::output::Dialog::workflow_names());
+        }
+        if let Some(Err(e)) = names {
+            ui.colored_label(ui.visuals().warn_fg_color, e.as_str());
         }
     }
     fn results(&mut self, ui: &mut egui::Ui) {
@@ -1539,16 +1576,28 @@ impl Dialog {
             ui.small("Automatic dry run skipped. Review any notices before continuing.");
         }
         if r.workflow_photos().next().is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Workflow");
+                Self::workflow_picker(ui, &mut self.workflow_preset, &mut self.workflow_names);
+            });
+            let missing = matches!((&self.workflow_preset, &self.workflow_names),
+                (Some(title), Some(Ok(list))) if !list.contains(title));
+            if missing {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "Workflow unavailable. Choose a replacement above.",
+                );
+            }
             if ui
                 .add_enabled(
-                    !self.workflow_busy && self.clean == 0,
-                    egui::Button::new("Review imported photos in Workflow…"),
+                    !missing && !self.workflow_busy && self.clean == 0,
+                    egui::Button::new("Dry run imported photos…"),
                 )
                 .on_hover_text("Use verified primary copies only. Nothing runs until you review the dry run and choose Run.")
-                .on_disabled_hover_text("Keep originals selected and finish or dismiss any earlier exports.")
+                .on_disabled_hover_text(if missing { "Choose an available workflow." } else { "Keep originals selected and finish or dismiss any earlier exports." })
                 .clicked()
             {
-                self.workflow_requested = Some(ReviewRequest::Manual);
+                self.workflow_requested = true;
                 return;
             }
         }
