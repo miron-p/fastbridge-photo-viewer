@@ -388,7 +388,7 @@ impl Browser {
             && self.review_frames >= 2
             && matches!(
                 std::env::var("GRAINSTRIDE_RAW_TEST").as_deref(),
-                Ok("copy-workflow" | "copy-deliver")
+                Ok("copy-workflow" | "copy-deliver" | "copy-proof")
             );
         if (self.smoke && !copy_test)
             || self.fullscreen
@@ -577,7 +577,9 @@ impl Browser {
                 }
             }
         }
-        if copy_test {
+        // Workflow can enter Deliver in this same frame. Wait for the new
+        // view to activate before starting a review, just as a user would.
+        if copy_test && current == self.studio.page {
             self.capture_copy_output(ctx);
         }
         true

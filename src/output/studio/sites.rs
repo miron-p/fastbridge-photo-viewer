@@ -253,33 +253,64 @@ impl Studio {
             );
         }
         if let Some(index) = selected {
-            let mut plan = self.plan.take().unwrap();
-            let stop = speed::Cancel::default();
-            let token = stop.clone();
-            let (tx, rx) = mpsc::channel();
-            let wake = ui.ctx().clone();
-            match std::thread::Builder::new()
-                .name("workflow-site-check".into())
-                .spawn(move || {
-                    let result = plan.sites[index].verify(&token);
-                    plan.ready_site = Some(index);
-                    let _ = tx.send(result.map(|_| plan));
-                    wake.request_repaint();
-                }) {
-                Ok(_) => {
-                    self.pending = Some(Pending {
-                        stop,
-                        rx,
-                        launching: false,
-                    })
-                }
-                Err(e) => *notice = err(e),
+            self.review_site(index, ui.ctx(), notice);
+        }
+    }
+
+    fn review_site(&mut self, index: usize, ctx: &egui::Context, notice: &mut String) {
+        let mut plan = self.plan.take().unwrap();
+        let stop = speed::Cancel::default();
+        let token = stop.clone();
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        match std::thread::Builder::new()
+            .name("workflow-site-check".into())
+            .spawn(move || {
+                let result = plan.sites[index].verify(&token);
+                plan.ready_site = Some(index);
+                let _ = tx.send(result.map(|_| plan));
+                wake.request_repaint();
+            }) {
+            Ok(_) => {
+                self.pending = Some(Pending {
+                    stop,
+                    rx,
+                    launching: false,
+                })
             }
+            Err(e) => *notice = err(e),
         }
     }
 }
 
 impl Dialog {
+    pub(crate) fn proof_smoke_start(&mut self, dir: PathBuf) {
+        let mut branch = Branch::site(SiteKind::Proof);
+        branch.folder = Some(dir);
+        self.studio
+            .get_or_insert_with(Default::default)
+            .replace("Local proof".into(), vec![branch]);
+        // Use the ordinary one-shot dry run, including the project copy checks.
+        self.import_review = true;
+    }
+
+    pub(crate) fn proof_smoke_check(&mut self, ctx: &egui::Context) {
+        let s = self.studio.as_mut().unwrap();
+        if s.pending.is_some() {
+            return;
+        }
+        let plan = s
+            .plan
+            .as_ref()
+            .unwrap_or_else(|| panic!("Proof dry run failed: {}", self.notice));
+        assert!(plan.batches.is_empty() && plan.sites.len() == 1);
+        let rows = &plan.sites[0].rows;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].version.is_some() && rows[1].version.is_none());
+        println!("PROOF_WORKFLOW_CHECK,2");
+        s.review_site(0, ctx, &mut self.notice);
+    }
+
     #[cfg(test)]
     pub(crate) fn proof_test_draft(
         &self,

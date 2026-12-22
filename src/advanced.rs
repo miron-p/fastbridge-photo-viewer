@@ -205,7 +205,6 @@ impl Advanced {
         self.spots = old.spots;
     }
 }
-#[cfg(test)]
 pub(crate) fn proof_test_mask(a: &mut Advanced) {
     let mut m = Mask {
         kind: Kind::Radial,

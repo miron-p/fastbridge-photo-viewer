@@ -454,48 +454,28 @@ pub(super) fn fingerprint(path: &Path) -> Result<u64> {
     read(path, 64 << 20).map(|b| hash(&b))
 }
 pub(super) fn stage(path: &Path, bytes: &[u8], prior: Option<u64>) -> Result<()> {
-    let tmp = path.with_extension(format!(
-        "fb-{}-{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(err)?
-            .as_nanos()
-    ));
-    let mut f = fs::File::create_new(&tmp).map_err(err)?;
-    let result = (|| {
-        f.write_all(bytes).and_then(|_| f.sync_all()).map_err(err)?;
-        drop(f);
-        if let Some(expected) = prior {
-            if fingerprint(path)? != expected {
+    stage_checked(path, bytes, prior, || Ok(())).map(|_| ())
+}
+
+pub(super) fn stage_checked(
+    path: &Path,
+    bytes: &[u8],
+    prior: Option<u64>,
+    check: impl Fn() -> Result<()>,
+) -> Result<(u64, u64)> {
+    let replace = prior.map(|_| crate::rename::identity(path)).transpose()?;
+    crate::output::stage::write_checked(
+        path,
+        replace,
+        || {
+            check()?;
+            if let Some(expected) = prior
+                && fingerprint(path)? != expected
+            {
                 return Err("Destination changed. Reload or choose a new location.".into());
             }
-            fs::rename(&tmp, path).map_err(err)
-        } else {
-            // Atomic create without clobbering a new file from another job.
-            create_entry(&tmp, path).map_err(|e| format!("Cannot create a new file here. {e}"))
-        }
-    })();
-    let _ = fs::remove_file(tmp);
-    result
-}
-#[cfg(not(windows))]
-fn create_entry(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    fs::hard_link(tmp, dest)
-}
-#[cfg(windows)]
-fn create_entry(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let from = wide(tmp);
-    let to = wide(dest);
-    // Both buffers are nul-terminated and remain alive for the call. Flags 0
-    // performs a same-volume rename and will never replace an existing file.
-    let ok = unsafe {
-        windows_sys::Win32::Storage::FileSystem::MoveFileExW(from.as_ptr(), to.as_ptr(), 0)
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+            Ok(())
+        },
+        |file| file.write_all(bytes).map_err(err),
+    )
 }

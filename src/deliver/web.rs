@@ -165,7 +165,7 @@ struct PendingAssets {
     folder_id: (u64, u64),
     spool: Option<fs::File>,
     entries: Vec<(PathBuf, usize, u64)>,
-    installed: Vec<(PathBuf, u64)>,
+    installed: Vec<(PathBuf, u64, (u64, u64))>,
 }
 impl PendingAssets {
     fn new(folder_id: (u64, u64)) -> Self {
@@ -238,9 +238,14 @@ impl PendingAssets {
             if hash(&bytes) != digest {
                 return Err("Staged proof asset did not verify".into());
             }
-            verify_folder(path.parent().ok_or("Missing site folder")?, self.folder_id)?;
-            stage(&path, &bytes, None)?;
-            self.installed.push((path.clone(), digest));
+            let folder = path.parent().ok_or("Missing site folder")?;
+            let created = stage_checked(&path, &bytes, None, || {
+                if speed::cancelled(token) {
+                    return Err("Cancelled · Existing proof unchanged".into());
+                }
+                verify_folder(folder, self.folder_id)
+            })?;
+            self.installed.push((path.clone(), digest, created));
             if fingerprint(&path)? != digest {
                 return Err("Proof asset did not verify".into());
             }
@@ -251,11 +256,13 @@ impl PendingAssets {
 impl Drop for PendingAssets {
     fn drop(&mut self) {
         // Only roll back files created by this transaction and still unchanged.
-        for (path, digest) in &self.installed {
+        for (path, digest, created) in &self.installed {
             if path
                 .parent()
                 .is_some_and(|p| verify_folder(p, self.folder_id).is_ok())
+                && created.1 != 0
                 && fingerprint(path) == Ok(*digest)
+                && crate::rename::identity(path).is_ok_and(|f| (f.0, f.1) == *created)
             {
                 let _ = fs::remove_file(path);
             }
@@ -545,7 +552,12 @@ impl Staged {
         let index = self.dir.join("index.html");
         let digest = hash(self.html.as_bytes());
         if self.index_changed {
-            stage(&index, self.html.as_bytes(), self.previous)?;
+            stage_checked(&index, self.html.as_bytes(), self.previous, || {
+                if speed::cancelled(token) {
+                    return Err("Cancelled · Existing proof unchanged".into());
+                }
+                verify_folder(&self.dir, self.pending.folder_id)
+            })?;
         } else if fingerprint(&index)? != digest {
             return Err("Index changed outside FastBridge. Review again.".into());
         }
@@ -607,6 +619,30 @@ impl Build {
     }
 }
 impl Workspace {
+    pub(crate) fn proof_smoke_review(&mut self, ctx: &egui::Context, dir: &Path) -> bool {
+        assert_eq!(self.web_destination.as_deref(), Some(dir));
+        assert_eq!(self.view.base, 3);
+        assert_eq!(self.project.items.len(), 2);
+        assert_eq!(self.project.items[0].version.as_deref(), Some("Light"));
+        assert!(self.project.items[1].version.is_none());
+        if self.project.web.id.is_empty() {
+            self.start_web(dir.to_owned(), ctx.clone()).unwrap();
+            return false;
+        }
+        let job = self
+            .web_job
+            .as_ref()
+            .unwrap_or_else(|| panic!("Proof review failed: {}", self.note));
+        job.review.is_some()
+            && ctx.data_mut(|d| {
+                let shown = d.get_temp_mut_or_insert_with(
+                    egui::Id::new("proof-visible"),
+                    std::time::Instant::now,
+                );
+                shown.elapsed() >= std::time::Duration::from_millis(450)
+            })
+    }
+
     pub(super) fn public_folder(&self, dir: &Path) -> bool {
         self.web_destination
             .as_ref()

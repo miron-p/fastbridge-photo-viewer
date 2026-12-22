@@ -278,3 +278,15 @@ Use an isolated profile and cache, set `GRAINSTRIDE_DESK_TEST=pinned-strip` and 
 The Windows x64 run used 17 mixed entries and stepped from Nikon D40X NEF to Olympus E-P3 ORF and back. The process peaked at 658.78 MB across Browse and Develop, including RAW decoding. The process exited successfully and all 17 input hashes matched. The test uses simulated key events and focus on a real detached window. Physical keyboards, display removal, independent DPI changes and navigating a different drive still need hands-on verification.
 
 An earlier five-round trace of the 519d923 production code used the same 465 grouped photos as the previous browsing study, with 128 visits per pass. The median of visit medians was 63.86 ms fresh and 4.97 ms reopened. Maximum working sets were 330.35 and 297.40 MB respectively. All 640 reopened visits read the disk cache and took less than 50 ms. The occasional delays in the previous alternating comparison did not recur, leaving their cause unresolved.
+
+## Native proof handoff
+
+From the repository root with a release build, use a fresh directory for each run.
+
+```
+python tools/proof_smoke.py target/release/fastbridge.exe target/proof-check-01
+```
+
+The Windows x64 DX12 run at 960 × 600 used two generated PNG charts, a 640 × 360 landscape and a 320 × 480 portrait. Scripted actions inside the native app save a named landscape edit with exposure, crop and a local radial adjustment. Workflow adds the portrait, runs a local proof dry run and sends the checked sources to Deliver. The captured review showed two new photos, four JPEG derivatives and a new index. The test stops before publication. It verifies both original hashes, an empty destination and the three handoff events. Inspect the new profile's `target/editor.png` for the folder name, the Light version, the unversioned portrait and both actions.
+
+The release tests exercise publishing separately in temporary local directories. They interrupt the second staged JPEG, check the unchanged previous site, replace a newly installed preview with an identical independent copy before rollback, and retry. A folder substitution test swaps the destination after the replacement page has flushed. Both folders retain their original index and the substitute folder retains its independent temporary file. These are simulated interruptions. Physical unplugging and recovery after process termination remain unverified. If a folder disappears during publication, FastBridge leaves files it can no longer identify alone.

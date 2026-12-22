@@ -31,6 +31,17 @@ pub(crate) fn write(
     check: impl Fn() -> Result<()>,
     encode: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
+    write_checked(path, None, check, encode).map(|_| ())
+}
+
+// Deliver may update a previously reviewed file. All other exports require
+// a free name. Return the staged handle's identity for safe rollback.
+pub(crate) fn write_checked(
+    path: &Path,
+    replace: Option<crate::metadata::PhotoId>,
+    check: impl Fn() -> Result<()>,
+    encode: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<(u64, u64)> {
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = path
         .parent()
@@ -63,6 +74,12 @@ pub(crate) fn write(
                     .into(),
             );
         }
+        if let Some(expected) = replace {
+            if rename::identity(path)? != expected {
+                return Err("Destination changed. Reload or choose a new location.".into());
+            }
+            return fs::rename(&temp, path).map_err(err);
+        }
         #[cfg(windows)]
         {
             rename::mv(&temp, path)
@@ -75,7 +92,7 @@ pub(crate) fn write(
     if (result.is_err() || cfg!(not(windows))) && ours() {
         let _ = fs::remove_file(temp);
     }
-    result
+    result.map(|_| id)
 }
 
 #[test]

@@ -80,8 +80,29 @@ impl Review<'_> {
             ui.add(egui::Label::new(egui::RichText::new(title).strong()).truncate())
                 .on_hover_text(title);
             let folder = self.dir.display().to_string();
-            ui.add(egui::Label::new(&folder).truncate())
-                .on_hover_text(folder);
+            let folder = folder.as_str();
+            #[cfg(windows)]
+            let folder = folder
+                .strip_prefix(r"\\?\")
+                .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+                .unwrap_or(folder);
+            // Keep the destination visible when a long parent path is clipped.
+            ui.horizontal(|ui| {
+                ui.label("Folder");
+                if let Some(leaf) = self.dir.file_name() {
+                    let width = ui.available_width() * 0.45;
+                    ui.scope(|ui| {
+                        ui.set_max_width(width);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(leaf.to_string_lossy()).strong())
+                                .truncate(),
+                        )
+                        .on_hover_text(folder);
+                    });
+                }
+                ui.add(egui::Label::new(egui::RichText::new(folder).weak()).truncate())
+                    .on_hover_text(folder);
+            });
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 for (label, total) in LABELS.iter().zip(totals) {
@@ -104,7 +125,11 @@ impl Review<'_> {
                 ui.checkbox(changed_only, "Changes only");
                 ui.weak(format!("{} photos in total", self.rows.len()));
             });
-            let height = (screen.height() - (ui.cursor().top() - top) - 154.).clamp(50., 310.);
+            // Size to the project, so small proofs stay compact and toggling
+            // Changes only never moves the Publish button under the pointer.
+            let rows_height = self.rows.len() as f32 * (22. + ui.spacing().item_spacing.y);
+            let height = (screen.height() - (ui.cursor().top() - top) - 154.)
+                .clamp(50., rows_height.clamp(60., 310.));
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 let count = if *changed_only {
                     changed
@@ -201,8 +226,9 @@ fn compact_review_keeps_actions_visible_and_only_renders_visible_changes() {
         })
         .collect();
     let long = "long folder ".repeat(40);
+    let destination = Path::new(&long).join("Client selects");
     let mut review = Review {
-        dir: Path::new(&long),
+        dir: &destination,
         title: &long,
         proof: true,
         rows: &rows,
@@ -253,6 +279,7 @@ fn compact_review_keeps_actions_visible_and_only_renders_visible_changes() {
             }
         }
         assert!(labels.contains(&"Cancel"));
+        assert!(labels.contains(&"Client selects"));
         assert!(labels.contains(&if proof {
             "Publish local proof"
         } else {

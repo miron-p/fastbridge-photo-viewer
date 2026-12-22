@@ -8,6 +8,20 @@ pub(super) struct SavedCopy {
     recipe: develop::Recipe,
 }
 
+fn proof_home() -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("GRAINSTRIDE_DATA_HOME").expect("isolated profile"));
+    let root = home.canonicalize().unwrap();
+    assert_eq!(
+        std::env::current_dir().unwrap().canonicalize().unwrap(),
+        root
+    );
+    for folder in ["photos", "proof", "target"] {
+        let path = root.join(folder);
+        assert_eq!(path.canonicalize().unwrap(), path);
+    }
+    root
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Decision {
     Wait,
@@ -148,11 +162,28 @@ impl Browser {
                 if mode == "copy-deliver" {
                     e.recipe.exposure = -0.75;
                 }
+                if mode == "copy-proof" {
+                    let dir = proof_home().join("photos");
+                    assert_eq!(self.paths.len(), 2);
+                    assert_eq!(e.file.canonicalize().unwrap(), dir.join("02-landscape.png"));
+                    let portrait = dir.join("01-portrait.png");
+                    assert!(
+                        self.paths
+                            .iter()
+                            .any(|p| p.canonicalize().unwrap() == portrait)
+                    );
+                    let (w, h) = image::image_dimensions(&e.file).unwrap();
+                    let (pw, ph) = image::image_dimensions(&portrait).unwrap();
+                    assert!(w > h && pw < ph);
+                }
                 // The fixture requires a disposable file under the isolated profile.
                 e.start_window_smoke();
                 e.named.window_request = None;
                 e.recipe.exposure = 0.8;
                 e.recipe.crop = [0.2, 0., 0.2, 0.];
+                if mode == "copy-proof" {
+                    crate::advanced::proof_test_mask(&mut e.recipe.advanced);
+                }
                 self.review_frames = 1;
             } else if self.review_frames == 1 {
                 self.review_frames = 2;
@@ -164,6 +195,18 @@ impl Browser {
                         Page::Workflow
                     },
                 );
+                if mode == "copy-proof" {
+                    let (file, others, _) = self
+                        .desk
+                        .export_job
+                        .as_mut()
+                        .expect("Saved version in Workflow");
+                    others.push(self.paths.iter().find(|p| *p != file).unwrap().clone());
+                    self.desk
+                        .export_dialog
+                        .proof_smoke_start(proof_home().join("proof"));
+                    println!("PROOF_DEVELOP_COPY,crop,radial");
+                }
             }
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -175,7 +218,33 @@ impl Browser {
             "Copy output never reached a stable preview"
         );
         self.review_frames += 1;
-        if self.studio.page == Page::Deliver && !self.delivery.copy_preview_ready() {
+        let proof = std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("copy-proof");
+        if proof {
+            if ctx.data(|d| {
+                d.get_temp::<bool>(egui::Id::new("proof-finished"))
+                    .unwrap_or_default()
+            }) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            assert!(
+                self.nav.last_selection.elapsed().as_secs() < 90,
+                "Proof review timed out"
+            );
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            if self.studio.page == Page::Workflow {
+                if self.review_frames >= 12 {
+                    self.desk.export_dialog.proof_smoke_check(ctx);
+                }
+                return;
+            }
+            if !self
+                .delivery
+                .proof_smoke_review(ctx, &proof_home().join("proof"))
+            {
+                return;
+            }
+        } else if self.studio.page == Page::Deliver && !self.delivery.copy_preview_ready() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
             return;
         }
@@ -195,6 +264,17 @@ impl Browser {
                     image::ColorType::Rgba8,
                 )
                 .unwrap();
+                if proof {
+                    assert!(
+                        std::fs::read_dir(proof_home().join("proof"))
+                            .unwrap()
+                            .next()
+                            .is_none()
+                    );
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("proof-finished"), true));
+                    self.delivery = Default::default();
+                    println!("PROOF_DELIVER_REVIEW,2,unpublished");
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));

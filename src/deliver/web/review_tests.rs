@@ -333,3 +333,72 @@ fn replacing_a_source_with_matching_size_and_timestamp_invalidates_its_preview()
     let unchanged = g.review(&[Change::Reused, Change::Reused]);
     assert_eq!(unchanged.reused, 2);
 }
+
+#[test]
+fn interrupted_site_update_removes_only_its_own_derivatives() {
+    let mut g = Gallery::new(3);
+    g.publish(g.review(&[Change::Added; 2]));
+    let before = g.snapshot();
+    photo(&g.project.items[0].path, 316);
+    let update = g.review(&[Change::Changed, Change::Reused]);
+    // Lose the second JPEG after the first one has already been installed.
+    let first_len = update.pending.entries[0].1 as u64;
+    assert!(update.pending.entries.len() > 1);
+    update
+        .pending
+        .spool
+        .as_ref()
+        .unwrap()
+        .set_len(first_len)
+        .unwrap();
+    assert!(
+        update
+            .install(&g.project, &Default::default(), &AtomicUsize::default())
+            .is_err()
+    );
+    assert_eq!(g.snapshot(), before);
+
+    let mut retry = g.review(&[Change::Changed, Change::Reused]);
+    retry.pending.install(&Default::default()).unwrap();
+    let path = retry.pending.installed[0].0.clone();
+    let held = g.lab.0.join("held.jpg");
+    fs::rename(&path, &held).unwrap();
+    fs::copy(&held, &path).unwrap();
+    // Simulate cancellation before index.html. The independently created copy
+    // must survive even though its bytes have the same digest.
+    drop(retry);
+    let mut expected = before;
+    expected.insert(
+        path.file_name().unwrap().to_owned(),
+        fs::read(&held).unwrap(),
+    );
+    assert_eq!(g.snapshot(), expected);
+    g.publish(g.review(&[Change::Changed, Change::Reused]));
+    assert_eq!(g.review(&[Change::Reused; 2]).reused, 2);
+}
+
+#[test]
+fn switched_folder_during_final_page_write_is_not_touched_on_cleanup() {
+    let g = Gallery::new(2);
+    let index = g.dir.join("index.html");
+    fs::write(&index, b"old page").unwrap();
+    let detached = g.lab.0.join("disconnected");
+    let reviewed = crate::ingest::directory_id(&g.dir).unwrap();
+    let checks = std::cell::Cell::new(0);
+    let result = stage_checked(&index, b"new page", Some(hash(b"old page")), || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 2 {
+            fs::rename(&g.dir, &detached).unwrap();
+            fs::create_dir(&g.dir).unwrap();
+            for entry in fs::read_dir(&detached).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), g.dir.join(entry.file_name())).unwrap();
+            }
+        }
+        verify_folder(&g.dir, reviewed)
+    });
+    assert!(result.unwrap_err().contains("folder changed"));
+    assert_eq!(fs::read(&index).unwrap(), b"old page");
+    assert_eq!(fs::read(detached.join("index.html")).unwrap(), b"old page");
+    assert_eq!(g.snapshot().len(), 2);
+}

@@ -874,7 +874,7 @@ impl Browser {
             } else if self.smoke && std::env::var_os("GRAINSTRIDE_RAW_TEST").is_some() {
                 if editor.texture.is_some() {
                     let test = std::env::var("GRAINSTRIDE_RAW_TEST").unwrap_or_default();
-                    if matches!(test.as_str(), "copy-deliver" | "copy-workflow") {
+                    if matches!(test.as_str(), "copy-deliver" | "copy-workflow" | "copy-proof") {
                         self.copy_smoke_step(ctx, &test);
                         return;
                     }
