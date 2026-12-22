@@ -206,3 +206,51 @@ mod tests {
         assert!(!hit(&changed));
     }
 }
+
+#[test]
+fn overlay_reuse_matches_rendered_masks_and_respects_group_boundaries() {
+    let paint = |r: &Recipe| {
+        let mut img = Linear::from_pixel(41, 41, image::Rgb([20000; 3]));
+        apply(&mut img, r.clone(), 1., [0, 0, 41, 41], [41, 41], [41, 41]);
+        img
+    };
+    let mut m = Mask {
+        kind: Kind::Brush,
+        radius: 14,
+        ..Default::default()
+    };
+    m.begin(pack(Vec2::splat(0.5)), false);
+    let mut plain = Recipe::default();
+    let mut drawn = plain.clone();
+    drawn.advanced.masks[0] = m;
+    assert!(overlay_only(&plain, &drawn));
+    assert_eq!(paint(&plain), paint(&drawn));
+    plain.exposure = 0.1;
+    assert!(!overlay_only(&plain, &drawn));
+    let root = Mask { exposure: 100, ..m };
+    let mut edited = drawn.clone();
+    edited.advanced.replace_layers(vec![(1, root), (2, m)]);
+    assert!(!overlay_only(&drawn, &edited));
+    assert_ne!(paint(&drawn), paint(&edited));
+    let mut next = edited.clone();
+    next.advanced
+        .mask_mut(1)
+        .append_point(pack(Vec2::splat(0.9)), 55);
+    assert!(overlay_only(&edited, &next));
+    assert_eq!(paint(&edited), paint(&next));
+    next.advanced.mask_mut(1).operation = 2;
+    assert!(!overlay_only(&edited, &next));
+    assert_ne!(paint(&edited), paint(&next));
+    let mut moved = next.clone();
+    moved.advanced.mask_mut(1).points[0] = pack(Vec2::splat(0.8));
+    assert!(!overlay_only(&next, &moved));
+    assert_ne!(paint(&next), paint(&moved));
+    moved.advanced.mask_mut(1).hidden = true;
+    assert!(overlay_only(&edited, &moved));
+    assert_eq!(paint(&edited), paint(&moved));
+    moved.advanced.mask_mut(0).local.linear = true;
+    assert!(!overlay_only(&edited, &moved));
+    let mut changed = edited.clone();
+    changed.advanced.effects[0] = 7;
+    assert!(!overlay_only(&edited, &changed));
+}

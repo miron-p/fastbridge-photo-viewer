@@ -92,6 +92,7 @@ fn mask_drag_records_once_and_cancellation_preserves_redo() {
                 );
             }
             assert_ne!(r, start);
+            assert!(state.mask_gesture().is_some());
             assert!(state.undo.is_empty());
             let moving = r.clone();
             if let Some(interruption) = &cancel {
@@ -132,6 +133,7 @@ fn mask_drag_records_once_and_cancellation_preserves_redo() {
                 true,
             );
             assert!(!state.dragging && state.mask_drag_start.is_none());
+            assert_eq!(state.mask_gesture(), None);
             if cancel.is_some() {
                 assert_eq!(r, start);
                 assert!(state.undo.is_empty());

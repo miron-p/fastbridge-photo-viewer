@@ -48,6 +48,7 @@ pub struct State {
     pub(crate) redo: Vec<Recipe>,
     dragging: bool,
     mask_drag_start: Option<Box<Recipe>>,
+    mask_drag_serial: u64,
     pub(crate) second_drag: bool,
     second_alt: Option<Diagnostic>,
     touch_start: Option<Box<Recipe>>,
@@ -165,12 +166,18 @@ impl State {
         self.advanced_ui.stop();
         self.ruler.toggle();
     }
+    pub(crate) fn mask_gesture(&self) -> Option<u64> {
+        (self.mask_drag_start.is_some() && self.advanced_ui.mask_drag_active())
+            .then_some(self.mask_drag_serial)
+    }
+
     // Keep the previous recipe off both history stacks until release. A
     // cancelled or zero-distance drag must preserve Redo and the oldest Undo.
     fn finish_edit_frame(&mut self, previous: Recipe, recipe: &Recipe, held: bool) -> bool {
         let changed = previous != *recipe;
         if held && self.advanced_ui.mask_drag_active() {
             if self.mask_drag_start.is_none() && changed {
+                self.mask_drag_serial = self.mask_drag_serial.wrapping_add(1);
                 self.mask_drag_start = Some(Box::new(previous));
                 self.dragging = true;
             }

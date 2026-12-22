@@ -1237,6 +1237,7 @@ pub(crate) fn export_tagged_checked(
 
 #[derive(Clone, PartialEq)]
 struct Request {
+    mask_gesture: Option<u64>,
     eye: Option<camera::eyes::Target>,
     baseline: Option<Arc<Recipe>>,
     split: bool,
@@ -1894,7 +1895,33 @@ impl Editor {
                         }
                         continue;
                     }
-                    if q.recipe != self.current()
+                    // Rendering can take longer than a pointer interval. Show
+                    // intermediate progress only while the same gesture owns
+                    // the canvas. Keep q.recipe intact so the scheduler still
+                    // requests the latest edit and Done waits for exact pixels.
+                    let live_mask = q.mask_gesture.is_some()
+                        && q.mask_gesture == self.state.mask_gesture()
+                        && focused
+                        && down
+                        && !self.before
+                        && !self.saved
+                        && !self.finishing
+                        && !q.split
+                        && q.diagnostic == auto::Diagnostic::Normal
+                        && self.state.advanced_ui.eyes.target.is_none()
+                        && !ctx.input(|i| {
+                            i.key_pressed(egui::Key::Escape)
+                                || i.events.iter().any(|e| {
+                                    matches!(
+                                        e,
+                                        egui::Event::Touch {
+                                            phase: egui::TouchPhase::Cancel,
+                                            ..
+                                        }
+                                    )
+                                })
+                        });
+                    if (!live_mask && q.recipe != self.current())
                         || q.clip != self.clipping
                         || q.diagnostic != self.diagnostic
                         || q.split != (self.state.compare_loupe() && !self.before)
@@ -2045,13 +2072,30 @@ impl Editor {
         }
         self.exporting = self.output.busy();
         let recipe = self.current();
-        let changed = self.last.as_ref().is_none_or(|q| {
-            q.recipe != recipe
-                || (q.split && q.baseline != self.named.baseline)
+        let changed = self.last.as_mut().is_none_or(|q| {
+            if (q.split && q.baseline != self.named.baseline)
                 || q.clip != self.clipping
                 || q.diagnostic != self.diagnostic
                 || q.split != (self.state.compare_loupe() && !self.before)
                 || q.gpu != self.gpu
+            {
+                return true;
+            }
+            if q.recipe == recipe {
+                return false;
+            }
+            if self.before
+                || q.split
+                || q.diagnostic != auto::Diagnostic::Normal
+                || self.state.advanced_ui.eyes.target.is_some()
+                || !advanced::overlay_only(&q.recipe, &recipe)
+            {
+                return true;
+            }
+            // The mask overlay has its own texture. Keep the matching photo
+            // and its histogram at full quality, including on the Done path.
+            q.recipe = recipe.clone();
+            false
         });
         if changed || self.region.is_none() {
             self.detail = None;
@@ -2069,6 +2113,7 @@ impl Editor {
         if !self.busy && !self.exporting && !self.failed && self.ready {
             let held = second_drag || ctx.input(|i| i.pointer.primary_down());
             let mut q = Request {
+                mask_gesture: self.state.mask_gesture(),
                 eye: None,
                 baseline: self.named.baseline.clone(),
                 split: self.state.compare_loupe() && !self.before,

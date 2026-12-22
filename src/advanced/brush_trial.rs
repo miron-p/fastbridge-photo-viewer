@@ -13,6 +13,11 @@ pub(crate) fn prepare(s: &mut Controls, a: &mut Advanced) {
         kind: Kind::Brush,
         locked: true,
         radius: 5,
+        exposure: if std::env::var_os("FASTBRIDGE_BRUSH_EXPOSURE").is_some() {
+            25
+        } else {
+            0
+        },
         ..Default::default()
     };
     for i in 0..8 {
@@ -34,6 +39,8 @@ pub(crate) struct Trial {
     reference: Vec<f32>,
     times: Vec<f64>,
     hits: usize,
+    previous: Option<std::sync::Weak<egui::ColorImage>>,
+    updates: usize,
     pressure: bool,
 }
 
@@ -145,6 +152,13 @@ impl Trial {
         if self.index == 0 {
             self.pressure = editor.state.advanced_ui.pen_pressure;
         }
+        let current = std::sync::Arc::downgrade(&editor.mirror_source().unwrap());
+        if (1..=N).contains(&self.index)
+            && self.previous.as_ref().is_some_and(|p| !p.ptr_eq(&current))
+        {
+            self.updates += 1;
+        }
+        self.previous = Some(current);
         if (1..=N).contains(&self.index) {
             assert!(
                 editor.state.advanced_ui.painting,
@@ -153,6 +167,11 @@ impl Trial {
             );
         }
         if self.index > N + 1 {
+            if !editor.settled_for_test() {
+                ctx.request_repaint();
+                return;
+            }
+            println!("BRUSH_UPDATES,{}", self.updates);
             assert_eq!(editor.recipe.advanced.mask_at(0).strokes(), 9);
             assert!(!editor.state.advanced_ui.painting);
             let widths = editor.recipe.advanced.mask_at(0).starts;

@@ -99,6 +99,39 @@ support for force reporting, physical pen latency and panel scan-out.
 | 960 x 600 | 12.63 to 13.35 | 24.06 to 26.77 |
 | 760 x 420 | 10.46 to 10.73 | 11.83 to 14.50 |
 
+### Photo updates during a brush gesture
+
+Use `python tools/brush_trial.py target/release/fastbridge.exe --pressure`
+and repeat with `--exposure` to apply a local exposure adjustment. Use
+`--size compact` for the laptop check. The worker trace counts full photo
+preview renders, including initial load. A separate counter tracks changes
+to the editor's displayed photo buffer while the button is down. It uses
+weak references and does not retain prior pixels. The test waits for the
+final preview to match the released recipe at settled resolution. Overlay
+checks still compare screenshots. Buffer changes do not count physical
+display refreshes or measure panel latency.
+
+On Windows x64 DX12, the five public RAWs each took 102 photo renders on
+30935f3 for a 100-position pressure stroke without adjustments. The revised
+editor used one per photo. The slowest per-photo p95 for input through
+screenshot delivery fell from 17.58 to 14.62 ms in this comparison. With
+exposure enabled, an intermediate build with the same counters but strict
+recipe matching accepted only zero or one photo updates during each drag.
+
+| Final check | Photo renders | Live photo buffer updates | Slowest p95 (ms) |
+| --- | ---: | ---: | ---: |
+| 1440 x 870, overlay only | 1 | 0 | 14.62 |
+| 1440 x 870, exposure | 71 to 76 | 67 to 72 | 18.45 |
+| 760 x 420, exposure | 39 to 43 | 35 to 39 | 10.76 |
+
+Ranges span five files in one run per row. Faster overlay callbacks on a
+small window give the asynchronous worker less time per gesture. Each
+position waits for screenshot delivery, so these are workload observations,
+not a hardware frame-rate estimate. Intermediate previews retain their
+actual recipe. They cannot satisfy Done or the Browse handoff for a later
+edit. Subtract and intersect components of adjusted masks still invalidate
+the photo even if their own adjustments are neutral.
+
 ### Refinement after releasing the brush
 
 On the same Windows x64 machine, seven alternating runs of the brush frame test compared 7ea80ee with row-parallel overlay refinement. Each run uses 100 simulated updates, one release and eight existing strokes per layer, including erasers. The [individual measurements](brush-refinement.csv) are in milliseconds. Values below are medians across the seven runs.

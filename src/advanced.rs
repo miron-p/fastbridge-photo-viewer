@@ -559,6 +559,55 @@ pub fn apply(
 ) {
     apply_source(img, r, scale, area, source, output, None, None)
 }
+fn active(m: &Mask) -> bool {
+    m.operation == 0
+        && !m.hidden
+        && m.kind != Kind::Off
+        && (m.exposure != 0
+            || m.saturation != 0
+            || m.light != [0; 5]
+            || !m.local.empty()
+            || m.portrait.red > 0)
+}
+
+// Keep every constituent of an adjusted group. A subtract or intersect
+// component changes coverage even when its own adjustments are all zero.
+fn rendered_masks(a: &Advanced) -> impl Iterator<Item = &Mask> {
+    let mut enabled = false;
+    a.layer_refs().filter_map(move |(_, m)| {
+        if m.operation == 0 {
+            enabled = active(m);
+        }
+        (enabled && !m.hidden && m.kind != Kind::Off).then_some(m)
+    })
+}
+
+pub(crate) fn overlay_only(old: &Recipe, new: &Recipe) -> bool {
+    let a = &old.advanced;
+    let b = &new.advanced;
+    // Do not ignore depth maps or spot repairs when comparing the recipes.
+    let mut candidate = new.clone();
+    candidate.advanced.masks = a.masks;
+    candidate.advanced.more = a.more.clone();
+    candidate.advanced.groups = a.groups.clone();
+    if candidate != *old || linear(a) != linear(b) {
+        return false;
+    }
+    let mut previous = rendered_masks(a).peekable();
+    if previous.peek().is_some() {
+        // Match the source sampling decision in apply_source as well.
+        let source = |a: &Advanced| {
+            a.layer_refs().any(|(_, m)| {
+                (m.operation == 0 || (!m.hidden && m.kind != Kind::Off)) && m.needs_source()
+            })
+        };
+        if source(a) != source(b) {
+            return false;
+        }
+    }
+    previous.eq(rendered_masks(b))
+}
+
 pub fn apply_source(
     img: &mut Linear,
     r: Recipe,
@@ -613,16 +662,6 @@ pub fn apply_source(
         .point_color
         .filter(|p| p.active())
         .map(|p| (p, p.center()));
-    let active = |m: &Mask| {
-        m.operation == 0
-            && !m.hidden
-            && m.kind != Kind::Off
-            && (m.exposure != 0
-                || m.saturation != 0
-                || m.light != [0; 5]
-                || !m.local.empty()
-                || m.portrait.red > 0)
-    };
     let masks: Vec<_> = if a.layer_refs().any(|(_, m)| active(m)) {
         a.layer_refs()
             .map(|(_, m)| m)
