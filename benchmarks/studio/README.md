@@ -148,3 +148,13 @@ python tools/perf13_summary.py rounds.csv --trace visits.csv
 ```
 
 The trace reports each visit in selection order without image names. Ready is the first receipt by the UI. Frame checkpoints are inside the app update and do not measure display scanout. Update gaps include any time between calls, including waiting for the worker and OS scheduling. Source is the delivered preview. The queued bytes and cumulative skipped writes are sampled at delivery and include speculative work, so skipped writes cannot be assigned to a specific photo from these counters alone. The summary cache counters include prefetches, whereas the trace counts only selected visits.
+
+## Linked Develop detail
+
+The two editors exchange the requested centre as a fraction of image width and height. Each canvas resolves it independently at the current display scale. If an axis fits entirely in a window, that window centres the image on that axis without feeding the clamped position back into the other editor. When linked, switching filmstrip photos carries the requested point forward. Fit resets the centre.
+
+The Windows x64 native test used a disposable Nikon D40X NEF with a 3900 by 2613 developed image. The main and detached windows requested 566 by 528 and 758 by 676 detail textures respectively. Both were centred at (1560, 1568) for a requested point 40% across and 60% down. The test checked the resolved region and texture dimensions before saving. The two versions retained exposures of -1.0 and +0.75 EV. The working recipe table remained empty and the original file hash was unchanged. The process peaked at 867.59 MB during this two-editor session. This is separate from the 400 MB Browse target.
+
+To reproduce, copy the public Nikon sample into a photos folder inside a fresh isolated profile. Set both GRAINSTRIDE_DATA_HOME and GRAINSTRIDE_CACHE_HOME to that profile, GRAINSTRIDE_SMALL_TEST=1 and GRAINSTRIDE_RAW_TEST=linked-detail. Run fastbridge --smoke with the photos folder. The test saves disposable versions inside the profile and reports LINKED_DETAIL with x, y, width, height and full image dimensions.
+
+Additional egui tests simulate display scaling at 100%, 125%, 150% and 200%, a pointer drag on the second canvas, Fit, an aspect ratio change and focus reversal after clamping. Physical display transitions, monitor hot-plug and independent hardware colour profiles remain separate release checks.

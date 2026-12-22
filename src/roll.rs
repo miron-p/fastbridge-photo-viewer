@@ -517,6 +517,9 @@ impl Browser {
         new.named.reference = e.named.reference.take();
         new.named.target = e.named.target;
         new.state.inherit_panels(&mut e.state);
+        if self.studio.develop_views_linked() {
+            new.state.link_view(&e.state);
+        }
         self.editor = Some(new);
         ctx.request_repaint();
     }

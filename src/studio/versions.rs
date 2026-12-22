@@ -64,6 +64,7 @@ impl Session {
         &mut self,
         main: &mut develop::Editor,
         step: &mut u32,
+        inspect: bool,
     ) -> bool {
         match *step {
             0 => {
@@ -87,11 +88,35 @@ impl Session {
                     child.original.as_ref().unwrap()
                 ));
                 if *step == 1 {
+                    if inspect {
+                        self.linked_zoom = true;
+                        main.state.native_focus_smoke();
+                        child.state.link_view(&main.state);
+                    }
                     main.recipe.exposure = 0.75;
                     child.recipe.exposure = -1.;
                     // Give both editors a frame to submit their next render.
                     bench::sample("two-versions", 0.);
                 } else {
+                    if inspect {
+                        for editor in [&*main, &**child] {
+                            let Some((area, texture)) = &editor.detail else {
+                                return false;
+                            };
+                            if Some(*area) != editor.region {
+                                return false;
+                            }
+                            let [x, y, w, h] = *area;
+                            let [width, height] = editor.dimensions;
+                            assert_eq!(texture.size(), [w as usize, h as usize]);
+                            // Two windows of different sizes should resolve the same
+                            // off-centre photo point, to within one sensor pixel.
+                            assert!((x as f32 + 0.5 * w as f32 - 0.4 * width as f32).abs() <= 1.);
+                            assert!((y as f32 + 0.5 * h as f32 - 0.6 * height as f32).abs() <= 1.);
+                            println!("LINKED_DETAIL,{x},{y},{w},{h},{width},{height}");
+                        }
+                        self.linked_zoom = false;
+                    }
                     bench::sample("versions-adjusted", 0.);
                     child.roll.done = true;
                 }

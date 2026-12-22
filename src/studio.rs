@@ -101,6 +101,9 @@ impl Session {
     pub(crate) fn editing_elsewhere(&self) -> bool {
         self.child.is_some() || !self.root_busy.is_empty()
     }
+    pub(crate) fn develop_views_linked(&self) -> bool {
+        self.linked_zoom && self.editing_elsewhere()
+    }
     pub(crate) fn show_workflow(&mut self) {
         self.page = Page::Workflow;
     }
@@ -725,6 +728,7 @@ impl Browser {
                         if let Some(other) = root.as_mut() {
                             if ui
                                 .toggle_value(&mut self.studio.linked_zoom, "Link zoom and pan")
+                                .on_hover_text("Keep the same point in view when changing photos. At 100%, each screen shows native pixels.")
                                 .changed()
                                 && self.studio.linked_zoom
                             {

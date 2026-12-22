@@ -50,6 +50,9 @@ pub struct State {
     touch_start: Option<Box<Recipe>>,
     zoom: f32,
     pan: Vec2,
+    // Preserve the requested image-relative centre even if this particular
+    // window has to clamp it. Only a local gesture should move that centre.
+    focus_offset: Option<Vec2>,
     native: bool,
     pub(crate) tab: u8,
     initialized: bool,
@@ -89,24 +92,15 @@ pub struct State {
 
 mod quick;
 impl State {
-    /// Synchronise the image-relative centre even on displays with different DPI.
     pub(crate) fn link_view(&mut self, source: &Self) -> bool {
-        let (Some(a), Some(b)) = (source.sample_rect, self.sample_rect) else {
+        let Some(offset) = source.focus_offset else {
+            // A newly opened editor hasn't drawn its first image yet.
             return false;
         };
-        if !a.is_positive() || !b.is_positive() {
-            return false;
-        }
         let zoom = source.zoom.max(1.);
-        let scale = if source.native {
-            1.
-        } else {
-            zoom / self.zoom.max(1.)
-        };
-        let pan = source.pan / a.size() * b.size() * scale;
         if self.native == source.native
             && (source.native || self.zoom == zoom)
-            && (self.pan - pan).length() < 0.05
+            && self.focus_offset == Some(offset)
         {
             return false;
         }
@@ -114,9 +108,16 @@ impl State {
         if !self.native {
             self.zoom = zoom;
         }
-        self.pan = pan;
+        // Resolve against this viewport's current dimensions and DPI in canvas.
+        // On entry to 100% its last drawn rectangle can still be Fit-sized.
+        self.focus_offset = Some(offset);
         true
     }
+    pub(crate) fn native_focus_smoke(&mut self) {
+        self.native = true;
+        self.focus_offset = Some(vec2(0.1, -0.1));
+    }
+
     pub(crate) fn compare_loupe(&self) -> bool {
         self.loupe && self.split_loupe
     }
@@ -191,6 +192,7 @@ impl State {
         self.native = false;
         self.zoom = 1.;
         self.pan = Vec2::ZERO;
+        self.focus_offset = Some(Vec2::ZERO);
     }
 
     fn magnify(&mut self, factor: f32, anchor: Vec2) {
@@ -261,6 +263,16 @@ impl State {
             vec2(dims[0] as f32, dims[1] as f32)
         };
         let fit = (r.width() / full.x).min(r.height() / full.y);
+        if let Some(offset) = self.focus_offset {
+            let extent = if self.native {
+                full / ppp
+            } else {
+                full * fit * self.zoom.max(1.)
+            };
+            let range = (extent - r.size()).max(Vec2::ZERO) * 0.5;
+            self.pan = (offset * extent).clamp(-range, range);
+        }
+        let mut moved = false;
         if !touch.multi && !pointer_tool && response.double_clicked() {
             self.toggle_native();
         }
@@ -268,10 +280,12 @@ impl State {
             let next = 1. / (fit * ppp);
             if !touch.multi && !pointer_tool && response.double_clicked() {
                 self.pan = anchor + (self.pan - anchor) * (next / self.zoom.max(1.));
+                moved = true;
             }
             self.zoom = next;
         }
         if let Some(p) = touch.pinch {
+            moved = true;
             let old = self.zoom.max(1.);
             self.zoom = (old * p.factor).clamp(1., 16.);
             self.pan = p.pan(r.center(), self.pan, self.zoom / old);
@@ -280,6 +294,7 @@ impl State {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0. {
                 self.magnify((scroll * 0.004).exp(), anchor);
+                moved = true;
             }
         }
         let adjusting =
@@ -287,6 +302,7 @@ impl State {
                 .gesture(ui, &response, recipe, touch.multi || pointer_tool || before);
         if !touch.multi && !pointer_tool && !adjusting && response.dragged() {
             self.pan += response.drag_delta();
+            moved |= response.drag_delta() != Vec2::ZERO;
         }
         if pointer_tool {
             response
@@ -302,6 +318,9 @@ impl State {
         };
         let range = (size - r.size()).max(Vec2::ZERO) * 0.5;
         self.pan = self.pan.clamp(-range, range);
+        if moved || self.focus_offset.is_none() {
+            self.focus_offset = Some(self.pan / size);
+        }
         let mut origin = r.center() + self.pan - size * 0.5;
         if self.native {
             origin.x = (origin.x * ppp).round() / ppp;
@@ -983,6 +1002,7 @@ impl develop::Editor {
             self.state.native = false;
             self.state.zoom = 1.;
             self.state.pan = Vec2::ZERO;
+            self.state.focus_offset = Some(Vec2::ZERO);
         }
     }
     fn toggle_picker(&mut self) {
@@ -1244,7 +1264,7 @@ impl develop::Editor {
                     .as_ref()
                     .filter(|f| Some(f.target) == self.state.advanced_ui.eyes.target);
                 if let Some(t) = eye.map(|f| &f.texture).or(self.texture.as_ref()) {
-                    let framing = (self.state.pan, self.state.zoom);
+                    let framing = (self.state.pan, self.state.zoom, self.state.focus_offset);
                     self.region = self.state.canvas(
                         ui,
                         Canvas {
@@ -1262,7 +1282,7 @@ impl develop::Editor {
                     if eye.is_some()
                         && self.state.advanced_ui.eyes.target == Some(eyes::Target::Basic(2))
                     {
-                        (self.state.pan, self.state.zoom) = framing;
+                        (self.state.pan, self.state.zoom, self.state.focus_offset) = framing;
                     }
                     self.state.advanced_ui.eyes.banner(ui, eye.is_some());
                     if self.state.sampler
@@ -1359,19 +1379,161 @@ impl develop::Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn draw_view(state: &mut State, viewport: Vec2, dims: [u32; 2], dpi: f32) -> Option<[u32; 4]> {
+        draw_input(
+            state,
+            viewport,
+            dims,
+            dpi,
+            &egui::Context::default(),
+            vec![],
+        )
+    }
+
+    fn draw_input(
+        state: &mut State,
+        viewport: Vec2,
+        dims: [u32; 2],
+        dpi: f32,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Option<[u32; 4]> {
+        let texture = ctx.load_texture(
+            "focus test",
+            egui::ColorImage::new([2, 2], C::WHITE),
+            Default::default(),
+        );
+        let mut input = egui::RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, viewport)),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(dpi);
+        let mut region = None;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    region = state.canvas(
+                        ui,
+                        Canvas {
+                            texture: &texture,
+                            dims,
+                            grid: false,
+                            detail: None,
+                            recipe: &mut Recipe::default(),
+                            source: dims,
+                            original: None,
+                            loupe_size: 128,
+                            before: false,
+                        },
+                    );
+                });
+        });
+        region
+    }
+
     #[test]
     fn linked_views_preserve_relative_focus_across_different_window_sizes() {
         let mut a = State::default();
-        a.sample_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(2000., 1000.)));
+        let mut b = State::default();
+        assert!(!b.link_view(&a));
         a.pan = vec2(200., -50.);
         a.zoom = 2.;
-        let mut b = State::default();
-        b.sample_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(500., 250.)));
+        draw_view(&mut a, vec2(1000., 500.), [4000, 2000], 1.);
         assert!(b.link_view(&a));
+        draw_view(&mut b, vec2(500., 250.), [4000, 2000], 1.5);
         assert_eq!(b.pan, vec2(100., -25.));
         assert_eq!(b.zoom, 2.);
-        b.sample_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000., 500.)));
         assert!(!b.link_view(&a));
+        draw_view(&mut b, vec2(800., 400.), [4000, 2000], 1.25);
+        assert_eq!(b.pan, vec2(160., -40.));
+        b.fit();
+        draw_view(&mut b, vec2(800., 400.), [4000, 2000], 1.25);
+        assert!(a.link_view(&b));
+        draw_view(&mut a, vec2(1000., 500.), [4000, 2000], 1.);
+        assert_eq!(a.pan, Vec2::ZERO);
+    }
+
+    #[test]
+    fn first_linked_native_frame_tracks_same_photo_point_after_dpi_change() {
+        let mut a = State::default();
+        let mut b = State::default();
+        let dims = [6000, 4000];
+        let viewport = vec2(800., 600.);
+        draw_view(&mut b, viewport, dims, 1.);
+        a.native = true;
+        a.pan = vec2(1200., -400.);
+        draw_view(&mut a, viewport, dims, 1.);
+        assert!(b.link_view(&a));
+        for dpi in [1.5, 2., 1.25, 1.] {
+            let [x, y, w, h] = draw_view(&mut b, viewport, dims, dpi).unwrap();
+            assert!((x as f32 + w as f32 * 0.5 - 1800.).abs() <= 1.);
+            assert!((y as f32 + h as f32 * 0.5 - 2400.).abs() <= 1.);
+            assert_eq!(b.sample_rect.unwrap().size() * dpi, vec2(6000., 4000.));
+            assert!(!b.link_view(&a));
+        }
+    }
+
+    #[test]
+    fn drag_on_second_display_relinks_main_and_next_filmstrip_photo() {
+        let ctx = egui::Context::default();
+        let mut main = State::default();
+        main.native = true;
+        let mut child = State::default();
+        let dims = [6000, 4000];
+        let viewport = vec2(800., 600.);
+        draw_view(&mut main, viewport, dims, 1.);
+        assert!(child.link_view(&main));
+        let a = egui::pos2(360., 240.);
+        let b = a + vec2(80., 40.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        for events in [
+            vec![],
+            vec![egui::Event::PointerMoved(a), button(a, true)],
+            vec![egui::Event::PointerMoved(b)],
+            vec![button(b, false)],
+        ] {
+            draw_input(&mut child, viewport, dims, 1.5, &ctx, events);
+        }
+        assert!((child.pan - vec2(80., 40.)).length() < 0.1);
+        assert!(main.link_view(&child));
+        draw_view(&mut main, viewport, dims, 1.);
+        assert!((main.pan - vec2(120., 60.)).length() < 0.1);
+        let mut next = State::default();
+        next.inherit_panels(&mut child);
+        assert!(!next.native && next.focus_offset.is_none());
+        assert!(next.link_view(&child));
+        draw_view(&mut next, viewport, [4000, 6000], 2.);
+        assert!((next.pan - vec2(40., 45.)).length() < 0.1);
+        assert!(!main.link_view(&next));
+        assert!(main.undo.is_empty() && child.undo.is_empty() && next.undo.is_empty());
+    }
+
+    #[test]
+    fn linked_portrait_clamping_does_not_echo_or_request_endless_repaint() {
+        let mut a = State::default();
+        let mut b = State::default();
+        a.zoom = 2.;
+        a.pan = vec2(300., 0.);
+        draw_view(&mut a, vec2(1000., 500.), [4000, 2000], 1.);
+        assert!(b.link_view(&a));
+        draw_view(&mut b, vec2(1000., 500.), [2000, 4000], 1.);
+        assert_eq!(b.pan, Vec2::ZERO);
+        assert!(!b.link_view(&a));
+        assert!(!a.link_view(&b));
+        assert_eq!(a.pan, vec2(300., 0.));
+        draw_view(&mut b, vec2(500., 1000.), [2000, 4000], 1.);
+        assert_eq!(b.pan, vec2(150., 0.));
     }
     #[test]
     fn loupe_clamps_and_slider_defaults() {
