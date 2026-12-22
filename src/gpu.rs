@@ -222,7 +222,7 @@ impl Engine {
         });
         let mut max = 0;
         for ev in [-1.25, 0., 0.75] {
-            if crate::compact_dx12(&self.rs.adapter) {
+            if ev != -1.25 {
                 f.replace(&img);
             }
             self.adjust(&f, ev);
