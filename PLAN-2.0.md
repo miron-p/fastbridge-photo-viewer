@@ -35,6 +35,8 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [x] Reuse mask overlay textures across tone edits and update only affected coverage thumbnails. Check 64 adjustment changes, subtraction, projection, adjusted colour sampling and release of inactive overlays.
 - [x] Add mask tree keyboard navigation and adjustable Foreground boxes that preserve Keep and Remove marks. Record [brush and guided preview CPU timings](benchmarks/studio/README.md) with simulated gestures and verify seed placement on five RAW files.
 - [ ] Measure input through display presentation on real devices, assess selection quality, colour accuracy, export consistency and inactive resource use. Texture generation timings cover only part of the interaction.
+- [x] Run [50 four-module cycles](benchmarks/studio/README.md) with and without grouped masks on five RAWs. Measure peak and idle memory and verify Undo and source hashes.
+- [ ] Reduce retained memory after RAW editing. The seven-second Browse readings of 524 MB and 509 MB still exceed the soft 400 MB target.
 - [ ] Run the complete release evidence matrix below. Keep browsing performance first, track the 400 MB soft target and avoid adding any AI or background image analysis.
 
 ## Navigation and named views

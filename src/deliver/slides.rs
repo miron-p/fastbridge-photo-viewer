@@ -17,6 +17,22 @@ impl Drop for Slide {
         }
     }
 }
+impl Workspace {
+    pub(crate) fn cycle_preview(&mut self, path: &std::path::Path) -> bool {
+        if self
+            .project
+            .items
+            .first()
+            .is_none_or(|item| item.path != path)
+        {
+            self.leave_view();
+            self.include(vec![path.to_owned()], true);
+            self.page = Some(0);
+        }
+        self.view.prefs.pages = false;
+        self.slide.as_deref().is_some_and(Slide::ready_for_capture)
+    }
+}
 impl Slide {
     pub(super) fn ready_for_capture(&self) -> bool {
         match &self.image {
@@ -26,7 +42,12 @@ impl Slide {
         }
     }
 
-    pub(super) fn present(&mut self, ui: &mut egui::Ui, item: &Item) -> bool {
+    pub(super) fn present(
+        &mut self,
+        ui: &mut egui::Ui,
+        item: &Item,
+        cache: Option<&crate::disk::Cache>,
+    ) -> bool {
         if !self.key.as_ref().is_some_and(|(id, path, version)| {
             *id == item.id && path == &item.path && version == &item.version
         }) {
@@ -52,14 +73,13 @@ impl Slide {
         }
         if self.pending.is_none() && self.image.is_none() {
             let item = item.clone();
+            let cache = cache.cloned();
             let cancel: speed::Cancel = Default::default();
             let ctx = ui.ctx().clone();
             let (tx, rx) = mpsc::channel();
             self.pending = Some((cancel.clone(), rx));
             std::thread::spawn(move || {
-                let result = item.current(1600).and_then(|(_, recipe)| {
-                    develop::edited_pixels(&item.path, recipe, 1600, &cancel)
-                });
+                let result = slide_pixels(&item, cache.as_ref(), &cancel);
                 let _ = tx.send(result);
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             });
@@ -135,10 +155,11 @@ impl Workspace {
             }
             ui.weak("Space to play or pause · Arrows to step · Esc for overview");
         });
-        let shown = self
-            .slide
-            .get_or_insert_with(Default::default)
-            .present(ui, &self.project.items[i]);
+        let shown = self.slide.get_or_insert_with(Default::default).present(
+            ui,
+            &self.project.items[i],
+            self.preview_cache.as_ref(),
+        );
         if let Some(start) = self.playing {
             let interval = Duration::from_secs(self.view.prefs.seconds as u64);
             if !shown {
@@ -158,4 +179,38 @@ impl Workspace {
         }
         self.page = Some(i);
     }
+}
+
+// Resolve the version and validate its saved digest even on a cache hit.
+// This is exclusively for the 1600-pixel photo view and slideshow.
+fn slide_pixels(
+    item: &Item,
+    cache: Option<&crate::disk::Cache>,
+    cancel: &speed::Cancel,
+) -> Result<image::RgbaImage> {
+    let path = &item.path;
+    let cache = cache.filter(|_| crate::decode::raw(path));
+    let before = cache
+        .and_then(|_| develop::file_id(path).ok())
+        .filter(|id| id.1 != 0);
+    let (_, recipe) = item.current(1600)?;
+    let Some((cache, id)) = cache.zip(before) else {
+        return develop::edited_pixels(path, recipe, 1600, cancel);
+    };
+    let Some(key) = crate::disk::Cache::key(path).map(|key| key.delivery(&recipe, id)) else {
+        return develop::edited_pixels(path, recipe, 1600, cancel);
+    };
+    let hit = cache.read_payload(&key, false).map(|(img, _, _)| img);
+    let found = hit.is_some();
+    let pixels = match hit {
+        Some(img) => img,
+        None => develop::edited_pixels(path, recipe, 1600, cancel)?,
+    };
+    if speed::cancelled(cancel) || develop::file_id(path)? != id {
+        return Err("Photo changed during preview".into());
+    }
+    if !found {
+        cache.write(&key, false, &pixels, "", "");
+    }
+    Ok(pixels)
 }

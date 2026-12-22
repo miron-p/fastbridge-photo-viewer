@@ -34,6 +34,7 @@ pub(crate) struct Workspace {
     drawer: Option<bool>,
     playing: Option<std::time::Instant>,
     slide: Option<Box<slides::Slide>>,
+    preview_cache: Option<crate::disk::Cache>,
     proxies: Option<Box<proof::Proxies>>,
     strip: filmstrip::Strip,
     project: Project,
@@ -633,6 +634,11 @@ impl Workspace {
 impl Browser {
     pub(crate) fn deliver_ui(&mut self, ui: &mut egui::Ui) {
         let d = &mut self.delivery;
+        if !self.store.enabled {
+            d.preview_cache = None;
+        } else if d.preview_cache.is_none() {
+            d.preview_cache = self.store.disk.clone();
+        }
         d.poll(ui.ctx());
         if d.show_reply_review(ui.ctx()) || d.show_web_review(ui.ctx()) {
             return;

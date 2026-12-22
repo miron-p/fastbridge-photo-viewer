@@ -14,7 +14,29 @@ fn reusable(w: u32, h: u32, limit: u32) -> bool {
         && u64::from(w) * u64::from(h) >= 6_000_000
 }
 // Shared only by editors on the same device. The slot is empty while in use.
-pub type Slot = std::sync::Arc<std::sync::Mutex<Option<Texture>>>;
+pub type Slot = std::sync::Arc<std::sync::Mutex<Option<(Texture, Instant)>>>;
+
+// A short reuse window avoids repeated DX12 allocations while stepping through
+// RAWs. An unused surface should not stay resident for a whole browsing session.
+pub(crate) fn release_idle(slot: &Slot, ctx: &eframe::egui::Context) {
+    let Ok(mut free) = slot.try_lock() else {
+        return;
+    };
+    let Some((_, since)) = free.as_ref() else {
+        return;
+    };
+    let remaining = Duration::from_secs(5).saturating_sub(since.elapsed());
+    if remaining.is_zero() {
+        let (texture, _) = free.take().unwrap();
+        drop(free);
+        texture.destroy();
+        ctx.request_repaint();
+    } else {
+        drop(free);
+        ctx.request_repaint_after(remaining);
+    }
+}
+
 pub struct Adjust {
     slot: Option<Slot>,
     device: Device,
@@ -209,7 +231,7 @@ impl Adjust {
                 && let Ok(mut free) = slot.lock()
                 && free.is_none()
             {
-                *free = Some(texture);
+                *free = Some((texture, Instant::now()));
             } else {
                 texture.destroy();
             }
@@ -238,7 +260,7 @@ impl Adjust {
             .slot
             .as_ref()
             .filter(|_| reuse)
-            .and_then(|slot| slot.lock().ok()?.take());
+            .and_then(|slot| slot.lock().ok()?.take().map(|(texture, _)| texture));
         let texture = cached.unwrap_or_else(|| {
             self.device.create_texture(&TextureDescriptor {
                 label: Some("Linear RGB16"),

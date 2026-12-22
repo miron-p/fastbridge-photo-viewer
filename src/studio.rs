@@ -5,6 +5,8 @@ mod handoff;
 mod hover;
 mod layout;
 mod mirror;
+mod module_trip;
+pub(crate) use module_trip::ModuleTrip;
 mod transfer;
 mod versions;
 mod views;
@@ -415,6 +417,28 @@ impl Browser {
         }
         let mut inline = false;
         self.module_menu(ctx, current, &mut target, &mut detach, blocked, &mut inline);
+        if let Some(run) = self.bench.as_mut().and_then(|b| b.endurance.as_mut())
+            && let Some(trip) = run.trip.as_mut()
+        {
+            let path = &self.paths[self.selected];
+            let ready = match current {
+                Page::Deliver => self.delivery.cycle_preview(path),
+                Page::Workflow => {
+                    assert!(
+                        self.desk
+                            .export_job
+                            .as_ref()
+                            .is_some_and(|job| &job.0 == path)
+                    );
+                    true
+                }
+                Page::Browse => self.photo.is_some() && !self.pending,
+                Page::Develop => unreachable!(),
+            };
+            if trip.advance(ctx, current, ready, &mut target) {
+                run.trip = None;
+            }
+        }
         if current == Page::Browse && self.editor.is_some() {
             ctx.request_repaint();
             return true;

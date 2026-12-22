@@ -631,7 +631,7 @@ impl Workspace {
         } else {
             self.slide
                 .get_or_insert_with(Default::default)
-                .present(ui, &self.project.items[index]);
+                .present(ui, &self.project.items[index], self.preview_cache.as_ref());
         }
     }
 }

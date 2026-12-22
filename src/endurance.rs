@@ -15,6 +15,9 @@ pub(crate) struct Endurance {
     original: Option<Box<crate::develop::Recipe>>,
     last_report: Instant,
     finished: bool,
+    modules: bool,
+    cooling: bool,
+    pub(crate) trip: Option<crate::studio::ModuleTrip>,
 }
 fn number(key: &str) -> usize {
     std::env::var(key)
@@ -53,6 +56,9 @@ impl Endurance {
             original: None,
             last_report: start,
             finished: false,
+            cooling: false,
+            modules: number("GRAINSTRIDE_EDITOR_MODULES") == 1,
+            trip: None,
         })
     }
     pub fn editor_tick(&mut self, e: &mut crate::develop::Editor, ctx: &egui::Context) -> bool {
@@ -91,6 +97,9 @@ impl Endurance {
             return false;
         }
         self.edits += 1;
+        if self.modules {
+            self.trip = Some(Default::default());
+        }
         bench::sample("cycle", self.next.elapsed().as_secs_f64() * 1000.);
         self.editing = false;
         self.next = Instant::now() + Duration::from_millis(200);
@@ -99,7 +108,7 @@ impl Endurance {
 }
 impl Browser {
     pub(super) fn endurance_step(&mut self, r: &mut Endurance, ctx: &egui::Context) {
-        if r.finished {
+        if r.finished || r.trip.is_some() {
             return;
         }
         let now = Instant::now();
@@ -124,7 +133,7 @@ impl Browser {
                 r.visits,
                 r.edits
             );
-            bench::sample("settled", 0.);
+            bench::sample(if r.cooling { "idle" } else { "settled" }, 0.);
             if let Some(report) = self
                 .engine
                 .as_ref()
@@ -136,11 +145,24 @@ impl Browser {
                     .filter(|a| a.name.contains("Linear RGB16"))
                     .count();
                 println!(
-                    "ENDURANCE_GPU,{},{},{sensors}",
-                    report.total_allocated_bytes, report.total_reserved_bytes
+                    "{},{},{},{sensors}",
+                    if r.cooling {
+                        "IDLE_GPU"
+                    } else {
+                        "ENDURANCE_GPU"
+                    },
+                    report.total_allocated_bytes,
+                    report.total_reserved_bytes
                 );
             }
             r.last_report = now;
+        }
+        if done && r.modules && !r.cooling {
+            r.cooling = true;
+            let delay = Duration::from_secs(7);
+            r.next = Instant::now() + delay;
+            ctx.request_repaint_after(delay);
+            return;
         }
         if done {
             r.finished = true;

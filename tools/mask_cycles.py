@@ -2,19 +2,25 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import sqlite3
 import statistics
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def fixture(folder, home, grouped):
+def fixture(folder, home, grouped, raw=False):
     photos = sorted((ROOT / "target").glob("reference-*.png"))
+    if raw:
+        photos = [ROOT / "samples" / name for name in (
+            "Canon EOS 350D.CR2", "Nikon D40X.NEF", "Olympus E-P3.ORF",
+            "Pentax K-7.DNG", "Sony ILCE-7SM2.ARW")]
     if len(photos) != 5:
         raise ValueError("Run the ignored camera_families release test first")
     folder.mkdir()
@@ -40,18 +46,58 @@ def fixture(folder, home, grouped):
     return originals
 
 
-def run(binary, grouped, count, undo):
+def module_report(rows, count):
+    metrics = [row for row in rows if row[0] == "METRIC"]
+    labels = ("deliver", "workflow", "returned")
+    samples = {label: [row for row in metrics if row[1] == label] for label in labels}
+    for label, series in samples.items():
+        if len(series) != count:
+            raise RuntimeError(f"Expected {count} {label} samples, got {len(series)}")
+    for label, series in samples.items():
+        times = sorted(float(row[2]) for row in series)
+        p95 = times[math.ceil(0.95 * count) - 1]
+        print(label, "ms, median / p95", round(statistics.median(times), 2), round(p95, 2))
+    visits = [float(row[2]) for row in samples["deliver"]]
+    print("Deliver ms, median first five / subsequent visits",
+          round(statistics.median(visits[:5]), 2), round(statistics.median(visits[5:]), 2))
+    if sys.platform not in ("win32", "linux"):
+        print("Process memory unavailable on this platform")
+        return
+    print("Process peak working set MB", round(max(int(row[4]) for row in metrics) / 1e6, 2))
+    idle, = [row for row in metrics if row[1] == "idle"]
+    print("Browse after seven seconds, working set MB", round(int(idle[3]) / 1e6, 2))
+    for row in rows:
+        if row[0] == "IDLE_GPU":
+            print("Idle GPU allocations MB", round(int(row[1]) / 1e6, 2), "sensor textures", row[3])
+            if int(row[3]):
+                raise RuntimeError("Unused sensor texture retained")
+    private = "private commit" if sys.platform == "win32" else "anonymous RSS"
+    for label, series in samples.items():
+        for column, name in [(3, "working set"), (5, private)]:
+            values = [int(row[column]) / 1e6 for row in series]
+            print(label, name, "MB, median first / last ten, sampled max",
+                  round(statistics.median(values[:10]), 2),
+                  round(statistics.median(values[-10:]), 2), round(max(values), 2))
+
+
+def run(binary, grouped, count, undo, modules=False, raw=False):
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="mask-check-") as temp:
         home = Path(temp).resolve()
         folder = home / "photos"
-        originals = fixture(folder, home, grouped)
+        originals = fixture(folder, home, grouped, raw)
         env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
         env.update(GRAINSTRIDE_BENCH="1", GRAINSTRIDE_EDITOR_CYCLES=str(count),
                    GRAINSTRIDE_EDITOR_UNDO=str(int(undo)),
                    GRAINSTRIDE_CACHE_HOME=str(home), GRAINSTRIDE_DATA_HOME=str(home))
-        result = subprocess.run([binary, folder], cwd=home, env=env, text=True,
-                                capture_output=True, timeout=600, check=True)
-        rows = [line.split(",") for line in result.stdout.splitlines()]
+        if modules:
+            env["GRAINSTRIDE_EDITOR_MODULES"] = "1"
+        log = home / "cycles.log"
+        with log.open("wb") as stream:
+            result = subprocess.run([binary, folder], cwd=home, env=env, text=True,
+                                    stdout=stream, stderr=subprocess.PIPE, timeout=1800 if raw else 600)
+        if result.returncode:
+            raise RuntimeError(f"FastBridge exited {result.returncode}\n{result.stderr[-1200:]}")
+        rows = [line.split(",") for line in log.read_text(encoding="utf-8").splitlines() if line]
         settled = [int(r[3]) / 1e6 for r in rows if r[:2] == ["METRIC", "settled"]]
         gpu = [int(r[1]) / 1e6 for r in rows if r[0] == "ENDURANCE_GPU"]
         cycles = [float(r[2]) for r in rows if r[:2] == ["METRIC", "cycle"]]
@@ -64,10 +110,13 @@ def run(binary, grouped, count, undo):
             raise RuntimeError("Fixture changed")
         if grouped:
             proxies = (home / "Grainstride").rglob("*.proxy")
-            if not any(b'"groups":' in f.read_bytes()[:65536] for f in proxies):
+            headers = (f.read_bytes()[:65536] for f in proxies)
+            if not any(b'"groups":' in header and b'/delivery-' not in header for header in headers):
                 raise RuntimeError("Could not verify the grouped preview cache")
         print("Grouped" if grouped else "Control", len(cycles), "cycles with undo" if undo else "cycles",
               "median ms", round(statistics.median(cycles), 2))
+        if modules:
+            module_report(rows, count)
         for label, series in [("working set", settled), ("GPU allocations", gpu)]:
             if series:
                 print(label, "MB, median first / last ten, max",
@@ -80,8 +129,11 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--cycles", type=int, default=50)
     parser.add_argument("--undo", action="store_true", help="Restore and verify every edit before closing")
+    parser.add_argument("--modules", action="store_true",
+                        help="Visit Deliver and Workflow each cycle and measure the return to Browse")
+    parser.add_argument("--raw", action="store_true", help="Use the five public RAW samples instead of reduced PNGs")
     args = parser.parse_args()
     if not 10 <= args.cycles <= 500:
         parser.error("Choose between 10 and 500 cycles")
     for grouped in (False, True):
-        run(args.binary.resolve(strict=True), grouped, args.cycles, args.undo)
+        run(args.binary.resolve(strict=True), grouped, args.cycles, args.undo, args.modules, args.raw)

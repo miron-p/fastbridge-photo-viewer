@@ -726,6 +726,11 @@ impl Browser {
                 return;
             }
         }
+        if self.editor.is_none()
+            && let Some(engine) = &self.engine
+        {
+            adjust::release_idle(&engine.sensor, ctx);
+        }
         if self.workspace_frame(ctx) {
             return;
         }

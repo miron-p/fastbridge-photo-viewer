@@ -164,3 +164,31 @@ Additional egui tests simulate display scaling at 100%, 125%, 150% and 200%, a p
 In an isolated profile, run the small-window test above with GRAINSTRIDE_RAW_TEST set to copy-workflow or copy-deliver. Use a fresh profile for each. Both routes save the Light version of a Nikon D40X NEF with +0.8 exposure and a horizontal crop. The first leaves the working edit empty and opens Flowchart with one named input. The second explicitly saves a pending -0.75 working edit and opens the Light version in Deliver. Check the original file hash before and after each run.
 
 The native tests call the send action directly. A separate simulated pointer test checks the compact confirmation dialog, including cancellation, blocked actions and both save choices. The local proof test sends a cropped version with a radial adjustment through Workflow to a temporary proofing site. It checks the output dimensions, brightness difference and untouched source files. No images are uploaded. These tests do not establish parity with Adobe rendering or cover physical drive removal.
+
+## Repeated RAW editing and module switches
+
+On Windows x64 with DX12, run the following from the repository after building the release executable and preparing the five public samples. Omit `--raw` for the smaller reference PNGs.
+
+```
+python tools/mask_cycles.py target/release/fastbridge.exe --modules --undo --raw --cycles 50
+```
+
+The two profiles use copies of the Canon CR2, Nikon NEF, Olympus ORF, Pentax DNG and Sony ARW files. One starts without saved edits and the other with grouped luminance and colour masks. Each cycle changes three sliders, waits for a preview, restores the complete recipe through Undo and closes Develop. It then uses the normal module routing to open Deliver, wait for the photo preview, open Workflow on the same file and return to Browse. The harness checks the input hashes and counts each stage. It never runs the export. Times cover application frames and exclude physical display presentation. The first five Deliver visits use five different files. The next 45 revisit them in the same profile.
+
+The initial diagnostic run overlapped local compilation. Median Deliver time across all 50 visits was 2,201 ms without edits and 2,268 ms with grouped masks. The median working set immediately after the final ten returns to Browse was 817 MB and 910 MB respectively. Use the measurements below to distinguish initial from repeat visits within the revised build. The two runs had different background load and cannot establish a controlled speedup.
+
+| Revised build, 50 cycles each | No saved edits | Grouped masks |
+| --- | ---: | ---: |
+| Deliver first five, median ms | 1933.24 | 1931.73 |
+| Deliver subsequent visits, median ms | 13.59 | 15.15 |
+| Deliver all visits, p95 ms | 1933.24 | 1931.73 |
+| Workflow median / p95 ms | 5.70 / 7.54 | 6.04 / 8.37 |
+| Return to Browse median / p95 ms | 3.26 / 4.26 | 3.12 / 5.08 |
+| Process peak MB including editing | 873.08 | 892.85 |
+| Browse working set first / last ten returns, median MB | 601.96 / 647.51 | 620.67 / 612.97 |
+| Browse after seven idle seconds MB | 523.53 | 508.97 |
+| GPU allocations after seven idle seconds MB | 16.12 | 16.25 |
+
+Both runs passed all 50 undo checks. The native test found zero remaining sensor textures after the idle period. The editing session still leaves Browse above the 400 MB target. This is a five-photo endurance test on one Windows machine, separate from a large-folder Browse benchmark. GPU allocation totals can overlap process memory.
+
+Deliver's photo view and slideshow use a 1600-pixel RAW preview in the existing disk cache when enabled. Each lookup checks the saved version first. The cache key includes file identity and recipe and uses a separate revision from Browse, so an embedded or paired JPEG cannot substitute for the developed preview. Changes to the source or edits cause a fresh render. Exports always use the source. DX12 keeps a free sensor texture available for five seconds for rapid editing and releases it after inactivity.

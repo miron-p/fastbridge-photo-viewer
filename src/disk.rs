@@ -59,6 +59,19 @@ impl Key {
         }
         self
     }
+    // Deliver uses the processed RAW even when Browse displays a paired JPEG.
+    // Keep these display-only pixels distinct from Browse and export data.
+    pub(crate) fn delivery(
+        self,
+        recipe: &crate::develop::Recipe,
+        id: crate::metadata::PhotoId,
+    ) -> Self {
+        let mut key = self.at(1600).edited(Some(recipe));
+        if let Some(revision) = &mut key.revision {
+            revision.push_str(&format!("/delivery-1/{id:?}"));
+        }
+        key
+    }
     fn valid(&self) -> bool {
         self.unchanged(&self.path)
     }
@@ -387,6 +400,37 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn delivery_pixels_are_isolated_by_file_and_edits() {
+        let root = std::env::temp_dir().join(format!("delivery-cache-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let cache = Cache {
+            root: root.clone(),
+            credit: Default::default(),
+            policy: Default::default(),
+            limit: std::sync::Arc::new(AtomicU64::new(1024 * 1024)),
+        };
+        let path = root.join("sample.nef");
+        fs::write(&path, b"photo").unwrap();
+        let source = Cache::key(&path).unwrap();
+        let mut recipe = crate::develop::Recipe::default();
+        let id = (1, 23, 5, 6);
+        let key = source.clone().delivery(&recipe, id);
+        let image = image::RgbaImage::from_pixel(17, 16, image::Rgba([6, 9, 2, 255]));
+        cache.write(&key, false, &image, "", "");
+        assert_eq!(cache.read(&key, false).unwrap().0, image);
+        let miss = |key| assert!(cache.read(&key, false).is_none());
+        miss(source.clone().at(1600).edited(Some(&recipe)));
+        miss(source.clone().delivery(&recipe, (1, 45, 5, 6)));
+        recipe.crop = [0.1, 0., 0.1, 0.];
+        miss(source.delivery(&recipe, id));
+        cache.set_policy(false, &Default::default());
+        miss(key.clone());
+        cache.set_policy(true, &Default::default());
+        fs::write(cache.file(&key, false), b"truncated").unwrap();
+        miss(key);
+        fs::remove_dir_all(&root).unwrap();
+    }
     #[test]
     fn byte_budget_is_shared_and_reconciles_other_writers() {
         let dir = std::env::temp_dir().join(format!("grain-credit-{}", std::process::id()));
