@@ -120,8 +120,74 @@ fn run(
     Ok(Some(changes))
 }
 
+// A reservation lasts from confirmation through installation of the
+// committed edit index. The write transaction separately checks each file.
+#[derive(Default)]
+struct Targets {
+    paths: std::collections::HashSet<PathBuf>,
+    files: std::collections::HashSet<(u64, u64)>,
+}
+
+impl Targets {
+    fn insert(&mut self, path: &Path, id: crate::metadata::PhotoId) {
+        self.paths.insert(path.to_owned());
+        // Some network shares report zero for every file index.
+        if id.1 != 0 {
+            self.files.insert((id.0, id.1));
+        }
+    }
+    fn contains(&self, path: &Path, id: crate::metadata::PhotoId) -> bool {
+        self.paths.contains(path) || self.files.contains(&(id.0, id.1))
+    }
+    fn reserve(p: &Paste, session: &crate::studio::Session) -> Result<Self> {
+        let mut targets = Self::default();
+        if let Some(undo) = &p.undo {
+            if !undo.ready() {
+                return Err("Check all photos before restoring.".into());
+            }
+            for (path, id) in undo.sources() {
+                targets.insert(path, id);
+            }
+        } else {
+            for (path, id) in p.plan.approved_sources() {
+                targets.insert(path, id);
+            }
+        }
+        if targets.paths.is_empty() {
+            return Err("Review the photos and include at least one target.".into());
+        }
+        if let Some((path, _)) = session
+            .editing_sources()
+            .find(|(path, id)| targets.contains(path, *id))
+        {
+            return Err(format!(
+                "{} is in use in Develop. Finish editing it before applying this batch.",
+                name(path)
+            ));
+        }
+        Ok(targets)
+    }
+}
+
+impl Paste {
+    fn targets(&self) -> Option<&Targets> {
+        self.running.as_ref()?.targets.as_deref()
+    }
+    pub(crate) fn writing(&self) -> bool {
+        self.targets().is_some()
+    }
+    pub(crate) fn includes_path(&self, path: &Path) -> bool {
+        self.targets().is_some_and(|t| t.paths.contains(path))
+    }
+    pub(crate) fn includes_file(&self, id: crate::metadata::PhotoId) -> bool {
+        self.targets()
+            .is_some_and(|t| t.files.contains(&(id.0, id.1)))
+    }
+}
+
 type Reply = (Box<Paste>, Result<Option<Changes>>);
 pub(super) struct Job {
+    targets: Option<Box<Targets>>,
     rx: mpsc::Receiver<Reply>,
     progress: Arc<Progress>,
     title: &'static str,
@@ -134,7 +200,17 @@ impl Drop for Job {
 }
 
 impl Job {
-    pub(super) fn start(slot: &mut Box<Paste>, ctx: &egui::Context, review: bool) {
+    pub(super) fn start(
+        slot: &mut Box<Paste>,
+        ctx: &egui::Context,
+        review: bool,
+        session: &crate::studio::Session,
+    ) -> Result<()> {
+        let targets = if review {
+            None
+        } else {
+            Some(Box::new(Targets::reserve(slot, session)?))
+        };
         let mut p = std::mem::replace(slot, Box::new(Paste::new(Default::default(), vec![])));
         let (title, count) = if review {
             ("Reviewing photos", p.files.len())
@@ -155,11 +231,13 @@ impl Job {
             ctx.request_repaint();
         });
         slot.running = Some(Job {
+            targets,
             rx,
             progress,
             title,
             count,
         });
+        Ok(())
     }
 
     fn panel(&self, ctx: &egui::Context) {
@@ -250,8 +328,19 @@ mod tests {
             .unwrap();
         c
     }
+    #[test]
+    fn reservations_include_aliases_and_ignore_unknown_file_indices() {
+        let mut t = Targets::default();
+        t.insert(Path::new("one"), (2, 4, 10, 500));
+        t.insert(Path::new("share"), (3, 0, 10, 500));
+        assert!(t.contains(Path::new("one"), (9, 0, 0, 0)));
+        assert!(t.contains(Path::new("alias"), (2, 4, 11, 700)));
+        assert!(!t.contains(Path::new("other"), (3, 4, 10, 500)));
+        assert!(!t.contains(Path::new("other"), (3, 0, 10, 500)));
+    }
     fn escape(progress: Arc<Progress>) {
         let job = Job {
+            targets: None,
             rx: mpsc::channel().1,
             progress,
             title: "Applying settings",

@@ -472,4 +472,24 @@ Five alternating Windows x64 trials per implementation used new profiles. Both b
 | Three reads | 190.37 | 115.09 | 48.02 | 71.04 | 202.78 |
 | Single read | 106.24 | 110.12 | 42.99 | 70.70 | 202.50 |
 
-This measures local settings transfers on previously unedited targets. RAW decoding, full photo exports, physical drive removal and network latency require separate measurements. The review dialog remains modal. Applying a reviewed paste with a detached editor open still checks reservations and writes synchronously. Quick Develop continues to apply small relative adjustments immediately.
+This measures local settings transfers on previously unedited targets. RAW decoding, full photo exports, physical drive removal and network latency require separate measurements. The review dialog remains modal. Quick Develop continues to apply small relative adjustments immediately.
+
+### Settings with a separate Develop window
+
+Add `--detached` to the large test above. The native test keeps the last photo in a separate editor, attempts to navigate to a reserved target during both writes and adjusts the unrelated photo during each operation. It verifies the unsaved value survives, the saved value remains unchanged and the original hashes still match.
+
+Five Windows x64 runs with 800 targets measured median review at 106.38 ms, apply at 117.53 ms (104.19 to 128.19 ms), undo inspection at 39.84 ms and restore at 66.48 ms. The highest process peak through restore was 217.31 MB. These measurements cover settings on small PNG charts. They do not measure simultaneous full-resolution RAW processing or a speedup over the former synchronous path.
+
+The UI checks reviewed paths and file identities in memory against open documents, unsaved drafts and approved Sync targets. The worker rechecks files before committing. The Browse progress dialog remains modal while the separate editor can update an unrelated document.
+
+### Browse and export after the detached batch update
+
+Repeated the [same-process test](#same-process-browse-and-web-export) on Windows x64 after adding detached batch reservations. The five rotating rounds covered 128 cached visits per condition per round. No input changed and the JPEG checks passed. Values are medians across the five rounds. Peak memory is the process working set in decimal MB.
+
+| Activity | Median visit ms | p95 visit ms | Peak during visits MB | Five web JPEGs in seconds | Peak through export MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Browse alone | 5.145 | 8.822 | 268.76 | — | — |
+| Serial export | 5.550 | 9.206 | 325.27 | 10.882 | 456.90 |
+| Scheduled export | 6.339 | 12.011 | 587.35 | 4.663 | 632.23 |
+
+Keep scheduled export for this workload. The extra 175 MB over serial saved 6.22 seconds and added 0.79 ms to median navigation and 2.81 ms at p95. Ordinary Browse stayed below the 400 MB target. The test stops after export and does not measure subsequent idle recovery.

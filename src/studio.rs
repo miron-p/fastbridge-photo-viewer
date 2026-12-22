@@ -143,31 +143,32 @@ impl Session {
     pub(crate) fn show_workflow(&mut self) {
         self.page = Page::Workflow;
     }
+    // Use identities already captured by Develop. Never stat every target
+    // on the UI thread when the user confirms a large settings batch.
+    pub(crate) fn editing_sources(
+        &self,
+    ) -> impl Iterator<Item = (&Path, crate::metadata::PhotoId)> + '_ {
+        self.root_busy
+            .iter()
+            .map(|(p, id)| (p.as_path(), *id))
+            .chain(self.child.iter().flat_map(|e| {
+                std::iter::once((e.file.as_path(), e.photo_id))
+                    .chain(e.roll.drafts.iter().map(|(p, d)| (p.as_path(), d.photo_id)))
+                    .chain(e.sync.approved_sources())
+            }))
+    }
     pub(crate) fn reserved(&self, path: &Path) -> bool {
         if !self.editing_elsewhere() {
             return false;
         }
-        if self.root_busy.contains_key(path)
-            || self
-                .child
-                .as_ref()
-                .is_some_and(|e| e.file == path || e.roll.drafts.contains_key(path))
-        {
+        if self.editing_sources().any(|(active, _)| active == path) {
             return true;
         }
         let Ok(id) = develop::file_id(path) else {
             return false;
         };
-        self.root_busy
-            .values()
-            .any(|&active| develop::same_photo(active, id))
-            || self.child.as_ref().is_some_and(|e| {
-                develop::same_photo(e.photo_id, id)
-                    || e.roll
-                        .drafts
-                        .values()
-                        .any(|d| develop::same_photo(d.photo_id, id))
-            })
+        self.editing_sources()
+            .any(|(_, active)| develop::same_photo(active, id))
     }
 }
 impl Browser {
@@ -866,6 +867,7 @@ impl Browser {
             return;
         };
         let copy = child.named.separate;
+        let batch_writing = self.paste_plan.as_ref().is_some_and(|p| p.writing());
         let title = match child.named.editing_name() {
             Some(label) => format!(
                 "FastBridge · Develop · {} · {label} · {}",
@@ -898,6 +900,7 @@ impl Browser {
                 *detached_focus = ctx.input(|i| i.focused);
                 let (_restore, changed) = self.studio.profile.enter(ctx);
                 let editor = self.editor.as_mut().unwrap();
+                editor.browse_writing = batch_writing;
                 if changed || std::mem::take(&mut self.studio.refresh_profile) {
                     editor.invalidate_display();
                 }
@@ -935,7 +938,7 @@ impl Browser {
                         self.studio.routing.menu(ui, &mut self.studio.mirror);
                         if ui
                             .add_enabled(
-                                !copy && root.is_none() && self.studio.page == Page::Browse,
+                                !copy && root.is_none() && self.studio.page == Page::Browse && self.paste_plan.is_none(),
                                 egui::Button::new("Dock"),
                             )
                             .clicked()
@@ -943,6 +946,9 @@ impl Browser {
                             dock = true;
                         }
                     });
+                    if batch_writing {
+                        ui.small("Browse is updating settings. Batch photos and Sync will be available when it finishes.");
+                    }
                     if self.studio.follow && root.is_none() && !copy
                         && let Some(path) = self.paths.get(self.selected)
                         && self.studio.tracking.failed(path) {
@@ -959,6 +965,7 @@ impl Browser {
                 self.view_bar(ctx, Page::Develop, true);
 
                 if !copy
+                    && !batch_writing
                     && root.is_none()
                     && !self.studio.views.editing(true)
                     && self.studio.follow
@@ -981,6 +988,12 @@ impl Browser {
                     let pinned = !self.studio.follow || root.is_some() || self.studio.tracking.error.is_some();
                     self.editor.as_mut().unwrap().pin_strip(&self.paths,self.selected,pinned);
                 }
+                if self.smoke && batch_writing
+                    && std::env::var_os("FASTBRIDGE_BATCH_DETACHED").is_some()
+                    && std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("done-strip")
+                {
+                    self.check_batch_child(ctx);
+                }
                 let previous = self.editor.as_ref().unwrap().file.clone();
                 if self.studio.linked_zoom
                     && let Some(other) = &root
@@ -994,6 +1007,7 @@ impl Browser {
                     self.edit_film(ctx);
                 }
                 let e = self.editor.as_mut().unwrap();
+                e.browse_writing = batch_writing;
                 if e.file != previous {
                     self.studio.follow = false;
                     self.studio.tracking = FollowState::default();
@@ -1009,6 +1023,7 @@ impl Browser {
                 }
             },
         );
+        self.editor.as_mut().unwrap().browse_writing = false;
         self.studio.root_busy.clear();
         std::mem::swap(&mut self.desk.multi, &mut self.studio.child_multi);
         if dock && !closed {

@@ -2,6 +2,43 @@
 use super::*;
 
 impl Browser {
+    pub(crate) fn prepare_batch_child(&mut self, ctx: &egui::Context) -> bool {
+        if self.studio.child.is_none() {
+            self.detach_editor(ctx);
+            self.studio.follow = false;
+        }
+        let child = self.studio.child.as_ref().unwrap();
+        assert_eq!(Some(&child.file), self.paths.last());
+        child.settled_for_test()
+    }
+
+    pub(super) fn check_batch_child(&mut self, ctx: &egui::Context) {
+        let (before, after) = match self.review_frames {
+            6 => (0.75, 0.875),
+            8 => (0.875, 1.125),
+            _ => unreachable!(),
+        };
+        if self.editor.as_ref().unwrap().recipe.exposure == before {
+            assert!(matches!(
+                self.switch_editor(ctx, 1),
+                crate::roll::Switch::Deferred
+            ));
+            let e = self.editor.as_mut().unwrap();
+            assert!(e.status.starts_with("Browse is updating"));
+            assert_eq!(Some(&e.file), self.paths.last());
+            e.recipe.exposure = after;
+        }
+    }
+
+    pub(crate) fn verify_batch_child(&mut self) {
+        let child = self.studio.child.take().unwrap();
+        assert_eq!(Some(&child.file), self.paths.last());
+        assert_eq!(child.recipe.exposure, 1.125);
+        assert_eq!(develop::saved_recipe(&child.file).unwrap().exposure, 0.75);
+        assert!(!child.browse_writing);
+        println!("DONE_CHILD,protected,unsaved");
+    }
+
     pub(crate) fn pinned_strip_smoke(&mut self, ctx: &egui::Context) -> bool {
         assert!(std::env::var_os("GRAINSTRIDE_DATA_HOME").is_some());
         assert!(self.paths.len() >= 5 && self.selected + 1 < self.paths.len());

@@ -510,6 +510,11 @@ impl Browser {
         {
             return Switch::Deferred;
         }
+        let batch = self.paste_plan.as_deref().filter(|batch| batch.writing());
+        if batch.is_some_and(|batch| batch.includes_path(&p)) {
+            e.status = "Browse is updating this photo. Try again when the batch finishes.".into();
+            return Switch::Deferred;
+        }
         if self.studio.working_reserved(&p) {
             e.status = "Already open in another Develop window".into();
             return Switch::Failed(e.status.clone());
@@ -540,6 +545,11 @@ impl Browser {
                 return Switch::Failed(msg);
             }
         };
+        // A second path may refer to a target through a hard link.
+        if batch.is_some_and(|batch| batch.includes_file(new.photo_id)) {
+            e.status = "Browse is updating this photo. Try again when the batch finishes.".into();
+            return Switch::Deferred;
+        }
         let drafts = &mut e.roll.drafts;
         if e.recipe != e.initial
             || !e.state.undo.is_empty()

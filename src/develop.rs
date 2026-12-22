@@ -1305,6 +1305,7 @@ pub struct Editor {
     pub(crate) named: versions::Named,
     pub sync_count: usize,
     pub(crate) sync: batch::Plan,
+    pub(crate) browse_writing: bool,
     pub(crate) sync_from: Option<Box<Recipe>>,
     pub(crate) copied: Option<Recipe>,
     pub(crate) single_paste: Option<Box<batch::Transfer>>,
@@ -1625,6 +1626,7 @@ impl Editor {
             sync_count: others.len(),
             others,
             sync: Default::default(),
+            browse_writing: false,
             sync_from: None,
             copied: None,
             single_paste: None,
@@ -1685,6 +1687,12 @@ impl Editor {
         paths
     }
     pub fn save(&mut self) -> Result<()> {
+        if self.browse_writing && self.sync.active() {
+            return Err(
+                "Finish the Browse batch before saving another Sync. Your edits are still open."
+                    .into(),
+            );
+        }
         if self.named.separate || self.named.branch.is_some() {
             return Err("Use Save version to keep changes to this copy.".into());
         }

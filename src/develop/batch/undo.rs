@@ -200,6 +200,14 @@ impl Dialog {
             message: String::new(),
         }
     }
+    pub(super) fn sources(&self) -> impl Iterator<Item = (&Path, PhotoId)> + '_ {
+        self.review.iter().flat_map(|review| {
+            review
+                .rows
+                .iter()
+                .filter_map(|row| Some((row.path.as_path(), row.identity?)))
+        })
+    }
     pub(super) fn paths(&self) -> Vec<PathBuf> {
         self.review
             .iter()
@@ -490,10 +498,16 @@ impl Browser {
         };
         let large = std::env::var_os("FASTBRIDGE_BATCH_STRESS").is_some();
         assert!(self.smoke && self.paths.len() == if large { 802 } else { 24 });
+        let detached = std::env::var_os("FASTBRIDGE_BATCH_DETACHED").is_some();
+        if detached && matches!(self.review_frames, 4 | 10) && !self.prepare_batch_child(&ctx) {
+            self.review_frames = 10;
+            ctx.request_repaint();
+            return;
+        }
         let files = &self.paths[1..if large { 801 } else { 3 }];
         ctx.request_repaint();
         match self.review_frames {
-            4 => {
+            4 | 10 => {
                 let home = PathBuf::from(std::env::var_os("GRAINSTRIDE_DATA_HOME").unwrap());
                 let folder = home.join("photos").canonicalize().unwrap();
                 assert!(
@@ -501,6 +515,22 @@ impl Browser {
                         .iter()
                         .all(|p| p.canonicalize().unwrap().parent() == Some(&folder))
                 );
+                if detached {
+                    // The other editor is already open before review begins.
+                    let mut busy = Box::new(Paste::relative(
+                        vec![self.paths.last().unwrap().clone()],
+                        [0., 5., 0.],
+                    ));
+                    busy.plan.review = Some(
+                        busy.plan
+                            .stage(&desk::db().unwrap(), &busy.files, &busy.source)
+                            .unwrap(),
+                    );
+                    let conflict =
+                        job::Job::start(&mut busy, &ctx, false, &self.studio).unwrap_err();
+                    assert!(conflict.contains("in use in Develop"));
+                    assert!(busy.running.is_none());
+                }
                 let snapshot = (
                     self.selected,
                     self.photo.as_ref().unwrap().img.clone(),
@@ -510,7 +540,7 @@ impl Browser {
                 ctx.data_mut(|d| d.insert_temp(key, snapshot));
                 let mut paste = Box::new(Paste::relative(files.to_vec(), [0., 5., 0.]));
                 start();
-                job::Job::start(&mut paste, &ctx, true);
+                job::Job::start(&mut paste, &ctx, true, &self.studio).unwrap();
                 self.paste_plan = Some(paste);
                 self.review_frames = 5;
             }
@@ -519,7 +549,7 @@ impl Browser {
                 let paste = self.paste_plan.as_mut().unwrap();
                 assert_eq!(paste.plan.approved_paths().collect::<Vec<_>>(), files);
                 start();
-                job::Job::start(paste, &ctx, false);
+                job::Job::start(paste, &ctx, false, &self.studio).unwrap();
                 self.review_frames = 6;
             }
             6 => {
@@ -552,7 +582,7 @@ impl Browser {
                         .all(|t| files.contains(&t.path) && t.reset)
                 );
                 start();
-                job::Job::start(paste, &ctx, false);
+                job::Job::start(paste, &ctx, false, &self.studio).unwrap();
                 self.review_frames = 8;
             }
             8 => {
@@ -567,6 +597,9 @@ impl Browser {
                 assert!(!self.pending && Arc::ptr_eq(&preview, &self.photo.as_ref().unwrap().img));
                 assert!(self.nav.tiles.len() >= tiles.saturating_sub(files.len()));
                 println!("DONE_BATCH,{tiles},{}", self.nav.tiles.len());
+                if detached {
+                    self.verify_batch_child();
+                }
                 self.review_frames = 9;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }

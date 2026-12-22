@@ -256,6 +256,16 @@ impl Plan {
     pub(crate) fn approved(&self) -> usize {
         self.review.as_ref().map_or(0, |r| r.approved.len())
     }
+    pub(crate) fn approved_sources(
+        &self,
+    ) -> impl Iterator<Item = (&Path, crate::metadata::PhotoId)> + '_ {
+        self.review.iter().flat_map(|v| {
+            v.approved.iter().map(|&i| {
+                let row = &v.rows[i];
+                (row.path.as_path(), row.identity)
+            })
+        })
+    }
     pub(crate) fn approved_paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.review
             .iter()
@@ -467,6 +477,7 @@ impl Plan {
         files: &[PathBuf],
         request: Option<&mut bool>,
     ) {
+        let inline_error = request.is_none();
         self.controls(ui, src);
         if self
             .review
@@ -495,7 +506,7 @@ impl Plan {
                 Err(e) => self.error = e,
             }
         }
-        if !self.error.is_empty() {
+        if inline_error && !self.error.is_empty() {
             ui.label(&self.error);
         }
         let Some(v) = &mut self.review else { return };
@@ -718,14 +729,14 @@ impl Browser {
         if paths.is_empty() {
             return Err("Select photos first.".into());
         }
-        if paths.iter().any(|p| self.studio.reserved(p)) {
-            return Err("Finish editing the selected photo in Develop first.".into());
-        }
         let count = paths.len();
         let mut paste = Paste::relative(paths, delta);
         if count > 24 {
             self.paste_plan = Some(Box::new(paste));
             return Ok("Review large batches before applying.".into());
+        }
+        if paste.files.iter().any(|p| self.studio.reserved(p)) {
+            return Err("Finish editing the selected photo in Develop first.".into());
         }
         let changed = paste.quick(&mut desk::db()?)?;
         self.refresh_batch(&changed);
@@ -779,6 +790,9 @@ impl Browser {
                     ui.label(format!("Previous · {label}"));
                 }
                 if p.undo.is_none() {
+                    if !p.plan.error.is_empty() {
+                        ui.colored_label(ui.visuals().warn_fg_color, &p.plan.error);
+                    }
                     ui.small(format!(
                         "{} targets · Choose settings, then review below",
                         p.files.len()
@@ -816,38 +830,12 @@ impl Browser {
                 }
             });
         });
-        if !close && (review || (commit && !self.studio.editing_elsewhere())) {
-            // With a separate editor open, retain synchronous reservation
-            // checks so navigating its strip cannot race the write.
-            job::Job::start(p, ctx, review);
-            return true;
-        }
-        if commit && !close {
-            let result = (|| -> Result<()> {
-                if p.undo.is_some() {
-                    return Err(
-                        "Finish editing in the other window before restoring a batch.".into(),
-                    );
-                }
-                if p.plan
-                    .approved_paths()
-                    .any(|path| self.studio.reserved(&path))
-                {
-                    return Err("Finish editing the selected photo in Develop first.".into());
-                }
-                let mut c = desk::db()?;
-                let tx = c.transaction().map_err(err)?;
-                p.plan.apply(&tx, &p.files, &p.source)?;
-                tx.commit().map_err(err)
-            })();
-            match result {
-                Ok(()) => {
-                    close = true;
-                    let changed = p.plan.approved_paths().collect::<Vec<_>>();
-                    self.refresh_batch(&changed);
-                }
-                Err(e) => p.plan.error = e,
+        if !close && (review || commit) {
+            if let Err(message) = job::Job::start(p, ctx, review, &self.studio) {
+                p.plan.error = message;
+                ctx.request_repaint();
             }
+            return true;
         }
         if close {
             self.paste_plan = None;

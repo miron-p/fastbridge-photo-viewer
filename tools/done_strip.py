@@ -9,7 +9,7 @@ import tempfile
 from proof_smoke import chart
 
 
-def run(binary, large=False):
+def run(binary, large=False, detached=False):
     with tempfile.TemporaryDirectory(prefix="done-strip-") as temp:
         home = Path(temp).resolve()
         folder = home / "photos"
@@ -26,6 +26,9 @@ def run(binary, large=False):
                 originals[path] = originals[source]
         env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
         env.pop("FASTBRIDGE_BATCH_STRESS", None)
+        env.pop("FASTBRIDGE_BATCH_DETACHED", None)
+        if detached:
+            env["FASTBRIDGE_BATCH_DETACHED"] = "1"
         if large:
             env["FASTBRIDGE_BATCH_STRESS"] = "1"
         env.update(GRAINSTRIDE_DATA_HOME=str(home), GRAINSTRIDE_CACHE_HOME=str(home),
@@ -42,7 +45,9 @@ def run(binary, large=False):
         if [line.split(",")[1] for line in metrics] != ["batch-review", "batch-apply", "batch-inspect", "batch-undo"]:
             raise RuntimeError(f"Missing batch timings {metrics}")
         print(*metrics, sep="\n")
-        print(*events[:3], sep="\n")
+        if detached and events[3:] != ["DONE_CHILD,protected,unsaved"]:
+            raise RuntimeError(f"Missing concurrent edit check {events}")
+        print(*events, sep="\n")
         print(f"Both edits, selection, batch undo, retained preview, grid scroll and {count} original hashes verified")
 
 
@@ -50,5 +55,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--large", action="store_true", help="Apply settings to 800 disposable targets")
+    parser.add_argument("--detached", action="store_true", help="Keep a separate Develop window editing throughout")
     args = parser.parse_args()
-    run(args.binary.resolve(strict=True), args.large)
+    run(args.binary.resolve(strict=True), args.large, args.detached)
