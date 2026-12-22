@@ -195,6 +195,8 @@ struct Peek {
     shown: Option<Result<Photo, String>>,
     texture: colour::ViewportTexture,
     stale: bool,
+    requested_edge: u32,
+    upgrade_failed: bool,
 }
 impl Drop for Peek {
     fn drop(&mut self) {
@@ -215,6 +217,8 @@ impl Peek {
         if self.path.as_deref() != Some(path) {
             self.path = Some(path.to_owned());
             self.shown = None;
+            self.requested_edge = 0;
+            self.upgrade_failed = false;
             self.texture = Default::default();
             if let Some((cancel, _)) = &self.pending {
                 speed::stop(cancel);
@@ -227,14 +231,27 @@ impl Peek {
                 result => {
                     self.pending = None;
                     if !self.stale {
-                        self.shown =
-                            Some(result.unwrap_or_else(|_| Err("Preview interrupted".into())))
+                        let result = result.unwrap_or_else(|_| Err("Preview interrupted".into()));
+                        if result.is_err() && self.shown.is_some() {
+                            self.upgrade_failed = true;
+                        } else {
+                            self.shown = Some(result);
+                        }
                     }
                     self.stale = false;
                 }
             }
         }
-        if self.shown.is_none() && self.pending.is_none() {
+        // A resize or DPI change can make the current preview visibly soft.
+        // Keep it on screen during the read and never alternate sizes while
+        // dragging the window or toggling the filmstrip.
+        let pixels = ui.available_size() * ui.ctx().pixels_per_point();
+        let upgrade = self.requested_edge == 1024
+            && matches!(&self.shown, Some(Ok(photo))
+            if photo.img.width().max(photo.img.height()) == 1024
+                && pixels.x > photo.img.width() as f32 * 1.075
+                && pixels.y > photo.img.height() as f32 * 1.075);
+        if self.pending.is_none() && (self.shown.is_none() || upgrade) {
             let mut reader = store.clone();
             // The main grid may be expanded or browsing a different folder.
             if reader.pairs.get(path).map(PathBuf::as_path) != pair {
@@ -243,20 +260,25 @@ impl Peek {
                     None => Default::default(),
                 };
             }
-            reader.edge = if ui.available_width() * ui.ctx().pixels_per_point() > 1100. {
+            reader.edge = if upgrade || pixels.x > 1100. {
                 2560
             } else {
                 1024
             };
+            self.requested_edge = reader.edge;
             reader.enabled &= !excluded;
             let path = path.to_owned();
             let token: speed::Cancel = Default::default();
             let (tx, rx) = mpsc::channel();
             self.pending = Some((token.clone(), rx));
             let ctx = ui.ctx().clone();
+            let viewport = ctx.viewport_id();
             std::thread::spawn(move || {
                 let _ = tx.send(reader.read(&path, false, false, &token));
-                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                ctx.request_repaint_of(viewport);
+                if viewport != egui::ViewportId::ROOT {
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
             });
         }
         match &self.shown {
@@ -267,6 +289,10 @@ impl Peek {
             }
             Some(Err(e)) => {
                 ui.label(e);
+                if ui.button("Retry preview").clicked() {
+                    self.shown = None;
+                    ui.ctx().request_repaint();
+                }
             }
             Some(Ok(photo)) => {
                 let texture = self.texture.get(ui.ctx(), &photo.img, 0, 0.);
@@ -279,6 +305,11 @@ impl Peek {
                     egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
                     C::WHITE,
                 );
+                if self.upgrade_failed && ui.button("Retry higher resolution").clicked() {
+                    self.upgrade_failed = false;
+                    self.requested_edge = 1024;
+                    ui.ctx().request_repaint();
+                }
             }
         }
     }
@@ -1444,6 +1475,93 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn second_preview_upgrades_in_place_on_dpi_change() {
+        let dir = std::env::temp_dir().join(format!("pane-dpi-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let photo = dir.join("wide.png");
+        let ctx = egui::Context::default();
+        let store = speed::Store::new();
+        let draw = |peek: &mut Peek, scale: f32, events| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900., 610.),
+                )),
+                events,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    peek.show(ui, &photo, None, &store, true);
+                });
+            })
+        };
+        let settle = |peek: &mut Peek, scale| {
+            let start = Instant::now();
+            loop {
+                let frame = draw(peek, scale, vec![]);
+                if peek.pending.is_none() {
+                    break frame;
+                }
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let mut peek = Peek::default();
+        let make = || image::RgbImage::new(1600, 900).save(&photo).unwrap();
+        make();
+        settle(&mut peek, 1.);
+        let pixels = |p: &Peek| p.shown.as_ref().unwrap().as_ref().unwrap().img.clone();
+        let small = pixels(&peek);
+        assert_eq!(small.width(), 1024);
+        std::fs::remove_file(&photo).unwrap();
+        draw(&mut peek, 1.5, vec![]);
+        assert!(peek.pending.is_some() && Arc::ptr_eq(&small, &pixels(&peek)));
+        let frame = settle(&mut peek, 1.5);
+        assert!(peek.upgrade_failed && Arc::ptr_eq(&small, &pixels(&peek)));
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let egui::Shape::Text(t) = &s.shape else {
+                    return None;
+                };
+                (t.galley.text() == "Retry higher resolution")
+                    .then(|| egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+            })
+            .unwrap();
+        make();
+        for pressed in [true, false] {
+            draw(
+                &mut peek,
+                1.5,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        settle(&mut peek, 1.5);
+        let large = pixels(&peek);
+        assert_eq!(large.width(), 1600);
+        for scale in [1., 1.25, 1.5, 1.] {
+            draw(&mut peek, scale, vec![]);
+            assert!(peek.pending.is_none() && Arc::ptr_eq(&large, &pixels(&peek)));
+        }
+        std::fs::remove_file(&photo).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn preview_esc_preserves_selection_and_does_not_open_parent() {
         let mut pane = Pane {

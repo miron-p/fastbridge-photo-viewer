@@ -543,3 +543,13 @@ set after the 20 transitions, 372.8 MB peak and 255.9 MB private commit.
 The test uses three copies of the Nikon fixture and five JPEGs on one
 disconnected Windows desktop. It exercises application key handlers and
 cannot establish physical display latency or mixed-DPI behaviour.
+
+The second window can now request a larger preview when a resize or DPI
+change would stretch a 1,024-pixel preview by more than 7.5% after fitting
+both dimensions. The 2,560-pixel limit applies to the long edge. The current
+photo stays visible until the replacement arrives. If the read fails,
+**Retry higher resolution** retries on demand. Shrinking the window keeps
+the better preview until the user moves on. The simulated DPI test uses a
+1,600 by 900 PNG in a 900 by 610 point viewport. It removes the source before
+enlargement, restores it, clicks Retry and verifies pixel buffer reuse on
+subsequent scale changes.
