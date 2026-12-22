@@ -34,7 +34,12 @@ impl Page {
         ["Browse", "Develop", "Deliver", "Workflow"][self as usize]
     }
     fn valid(self, v: &View) -> bool {
-        if !valid_name(&v.name) || v.base >= self.names().len() || v.options.len() > 65536 {
+        if !v.recall.valid()
+            || (!v.recall.empty() && (self != Page::Browse || v.base >= 8))
+            || !valid_name(&v.name)
+            || v.base >= self.names().len()
+            || v.options.len() > 65536
+        {
             return false;
         }
         if v.options.is_empty() {
@@ -62,17 +67,98 @@ struct View {
     name: String,
     base: usize,
     options: String,
+    #[serde(default, skip_serializing_if = "Recall::empty")]
+    recall: Recall,
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Recall {
+    filter: Option<Box<organize::Filter>>,
+    zoom: Option<f32>,
+}
+impl Recall {
+    fn empty(&self) -> bool {
+        self.filter.is_none() && self.zoom.is_none()
+    }
+    fn valid(&self) -> bool {
+        self.zoom.is_none_or(|z| (0.0..=32.).contains(&z))
+            && self
+                .filter
+                .as_ref()
+                .is_none_or(|f| f.roots.is_empty() && f.gallery.is_none())
+    }
+    fn configure(
+        &mut self,
+        ui: &mut egui::Ui,
+        filter: &organize::Filter,
+        zoom: Option<f32>,
+        focus: bool,
+    ) {
+        ui.separator();
+        ui.small("Remember on this computer only");
+        let mut remember = self.filter.is_some();
+        let label = if remember {
+            "Saved filter"
+        } else {
+            "Remember current filter"
+        };
+        let hint = "Keep search, ratings, labels and other criteria. The current folders and client picks stay in place.";
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(&mut remember, label)
+                .on_hover_text(hint)
+                .changed()
+            {
+                self.filter = remember.then(|| Box::new(filter.view_criteria()));
+            }
+            if remember && ui.small_button("Use current filter").clicked() {
+                self.filter = Some(Box::new(filter.view_criteria()));
+            }
+        });
+        if !focus {
+            self.zoom = None;
+            return;
+        }
+        let mut restore = self.zoom.is_some();
+        ui.horizontal_wrapped(|ui| {
+            if ui.checkbox(&mut restore, "Remember preview zoom").changed() {
+                self.zoom = restore.then_some(zoom.unwrap_or(0.).clamp(0., 32.));
+            }
+            if let Some(z) = self.zoom {
+                ui.label(if z == 0. {
+                    "Fit".into()
+                } else {
+                    format!("{:.0}%", z * 100.)
+                });
+                if ui.small_button("Use current zoom").clicked() {
+                    self.zoom = Some(zoom.unwrap_or(0.).clamp(0., 32.));
+                }
+            }
+        });
+    }
+}
+fn portable_view<S: serde::Serializer>(view: &View, serializer: S) -> Result<S::Ok, S::Error> {
+    View {
+        name: view.name.clone(),
+        base: view.base,
+        options: view.options.clone(),
+        recall: Default::default(),
+    }
+    .serialize(serializer)
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Portable {
     module: String,
     method: String,
+    #[serde(serialize_with = "portable_view")]
     view: View,
 }
 impl Portable {
     fn unpack(self, page: Page) -> Result<View, String> {
-        if self.module != page.title()
+        if !self.view.recall.empty()
+            || self.module != page.title()
             || !page.valid(&self.view)
             || self.method != page.names()[self.view.base]
         {
@@ -119,6 +205,7 @@ impl Library {
             name: self.name(p, i).into(),
             base: i.min(p.names().len() - 1),
             options: String::new(),
+            recall: Default::default(),
         }
     }
     fn unique(&self, p: Page, name: &str, except: Option<usize>) -> bool {
@@ -208,7 +295,7 @@ struct Edit {
     view: View,
     delete: bool,
     focus: bool,
-    opening: Option<String>,
+    opening: Option<(String, Recall)>,
 }
 #[derive(Clone, Copy)]
 enum Action {
@@ -297,6 +384,7 @@ impl Browser {
                     name,
                     base: 0,
                     options: serde_json::to_string(l).unwrap_or_default(),
+                    recall: Default::default(),
                 });
             }
             s.migrated = true;
@@ -406,6 +494,11 @@ impl Browser {
                 });
             });
         }
+        self.apply_pending_view(ctx, p, slot);
+    }
+
+    fn apply_pending_view(&mut self, ctx: &egui::Context, p: Page, slot: usize) {
+        let m = &mut self.studio.views;
         if m.applied[slot] {
             return;
         }
@@ -418,6 +511,7 @@ impl Browser {
         }
         match p {
             Page::Browse => {
+                self.studio.pending_zoom = None;
                 if v.base == 8 || v.base == 9 {
                     let settings = desk::Layout::for_view(v.base, &v.options)
                         .review_options
@@ -428,7 +522,13 @@ impl Browser {
                         self.named_review(ctx, settings);
                     }
                 } else if let Ok(layout) = serde_json::from_str::<desk::Layout>(&v.options) {
-                    self.load_layout(layout)
+                    if let Some(f) = v.recall.filter.as_deref() {
+                        self.org.filter.recall_criteria(f);
+                    }
+                    self.load_layout(layout);
+                    if self.nav.focus {
+                        self.studio.pending_zoom = v.recall.zoom;
+                    }
                 } else if v.base != 0 || self.studio.explicit_browse {
                     self.standard_workspace(desk::Workspace::ORDER[v.base])
                 }
@@ -442,6 +542,39 @@ impl Browser {
         }
         ctx.request_repaint();
     }
+    // Exercised only by --smoke with an isolated, pre-seeded profile.
+    pub(crate) fn view_recall_smoke(&mut self, ctx: &egui::Context) -> bool {
+        assert!(std::env::var_os("GRAINSTRIDE_DATA_HOME").is_some());
+        if self.review_frames == 0 {
+            self.ensure_views();
+            assert!(self.paths.len() >= 5);
+            let first = self
+                .paths
+                .iter()
+                .position(|p| !name(p).starts_with("proof-target"))
+                .unwrap();
+            self.select(first);
+            self.develop = false;
+            let index = self.studio.views.active[0];
+            assert_eq!(index, BROWSE.len());
+            self.view_action(Page::Browse, 0, Action::Use(index));
+            self.apply_pending_view(ctx, Page::Browse, 0);
+            self.review_frames = 1;
+            return false;
+        }
+        assert_eq!(self.paths.len(), 1);
+        assert!(name(&self.paths[0]).starts_with("proof-target"));
+        assert!(self.nav.focus && self.desk.film);
+        assert_eq!(self.review.zoom, Some(2.));
+        assert!(self.studio.pending_zoom.is_none());
+        assert!(self.inspect.error.is_none());
+        if self.inspect.img.is_none() {
+            return false;
+        }
+        println!("VIEW_RECALL_OK filtered=1 zoom=200 native=true");
+        true
+    }
+
     fn view_action(&mut self, p: Page, slot: usize, a: Action) {
         let m = &mut self.studio.views;
         let b = &mut m.shelf.as_mut().unwrap().books[p as usize];
@@ -463,6 +596,16 @@ impl Browser {
                     m.notice = "Switch to this view before updating it.".into();
                     return;
                 }
+                let specialized = p == Page::Browse && view.base >= 8;
+                if capture
+                    && p == Page::Browse
+                    && view.base == 8
+                    && let Some(settings) = self.desk.compare.view_options()
+                {
+                    let mut layout = desk::Layout::for_view(view.base, &view.options);
+                    layout.review_options = Some(settings);
+                    view.options = serde_json::to_string(&layout).unwrap_or_default();
+                }
                 m.edit = Some(Box::new(Edit {
                     slot,
                     original: (!copy).then_some(i),
@@ -471,7 +614,7 @@ impl Browser {
                     focus: true,
                     opening: None,
                 }));
-                if capture && !(p == Page::Browse && m.edit.as_ref().unwrap().view.base >= 8) {
+                if capture && !specialized {
                     let options = match p {
                         Page::Browse => serde_json::to_string(&self.layout()).unwrap_or_default(),
                         Page::Develop => self
@@ -565,7 +708,7 @@ impl Browser {
         }
         let mut edit = m.edit.take().unwrap();
         let b = &mut m.shelf.as_mut().unwrap().books[p as usize];
-        let (save, cancel) = edit.dialog(ctx, p, b);
+        let (save, cancel) = edit.dialog(ctx, p, b, &self.org.filter, self.review.zoom);
         if save {
             edit.view.name = edit.view.name.trim().into();
             if edit.delete {
@@ -660,6 +803,7 @@ fn view_names_and_deletion_keep_defaults() {
             name: name.into(),
             base: 0,
             options: String::new(),
+            recall: Default::default(),
         })
     }
     assert!(!b.unique(p, "travel", None));
@@ -684,6 +828,7 @@ fn browse_import_checks_geometry_columns_and_private_fields() {
                 name: "Travel".into(),
                 base: 0,
                 options: options.into(),
+                recall: Default::default(),
             },
         }
         .unpack(Page::Browse)
@@ -723,6 +868,7 @@ fn incompatible_views_do_not_apply() {
                 name: "test".into(),
                 base,
                 options: String::new(),
+                recall: Default::default(),
             },
         };
         assert!(file.unpack(p).is_err());
@@ -763,6 +909,7 @@ fn named_views_survive_restart_for_all_modules() {
             name: "My layout".into(),
             base: 1,
             options: String::new(),
+            recall: Default::default(),
         });
         b.default = b.count(*p) - 1;
         b.unpinned.push(0);
@@ -785,11 +932,13 @@ fn older_delivery_views_keep_their_default_and_pin_choices() {
         name: "Book".into(),
         base: 1,
         options: String::new(),
+        recall: Default::default(),
     });
     b.custom.push(View {
         name: "Book 1".into(),
         base: 4,
         options: String::new(),
+        recall: Default::default(),
     });
     b.default = 7;
     b.unpinned = vec![6, 8];
@@ -804,7 +953,14 @@ fn older_delivery_views_keep_their_default_and_pin_choices() {
 }
 
 impl Edit {
-    fn dialog(&mut self, ctx: &egui::Context, p: Page, b: &Library) -> (bool, bool) {
+    fn dialog(
+        &mut self,
+        ctx: &egui::Context,
+        p: Page,
+        b: &Library,
+        filter: &organize::Filter,
+        zoom: Option<f32>,
+    ) -> (bool, bool) {
         let edit = self;
         let slot = edit.slot;
         let mut save = false;
@@ -834,7 +990,7 @@ impl Edit {
                 }
                 let opening = edit
                     .opening
-                    .get_or_insert_with(|| edit.view.options.clone());
+                    .get_or_insert_with(|| (edit.view.options.clone(), edit.view.recall.clone()));
                 let mut before = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.small("Layout preview");
@@ -844,7 +1000,8 @@ impl Edit {
                         .on_hover_text("Reset layout settings and keep the typed name")
                         .clicked()
                     {
-                        edit.view.options.clone_from(opening);
+                        edit.view.options.clone_from(&opening.0);
+                        edit.view.recall.clone_from(&opening.1);
                     }
                 });
                 let height = (ctx.screen_rect().height() * 0.16).clamp(86., 135.);
@@ -859,14 +1016,19 @@ impl Edit {
                     .show(ui, |ui| {
                         let v = &mut edit.view;
                         match p {
-                            Page::Browse => Browser::view_options(ui, v.base, &mut v.options),
+                            Page::Browse => {
+                                let focus = Browser::view_options(ui, v.base, &mut v.options);
+                                if v.base < 8 {
+                                    v.recall.configure(ui, filter, zoom, focus);
+                                }
+                            }
                             Page::Develop => camera::views::configure(ui, v.base, &mut v.options),
                             Page::Deliver => deliver::views::configure(ui, v.base, &mut v.options),
                             Page::Workflow => output::views::configure(ui, v.base, &mut v.options),
                         }
                     });
                 let options = if before {
-                    opening.as_str()
+                    opening.0.as_str()
                 } else {
                     edit.view.options.as_str()
                 };
@@ -943,7 +1105,7 @@ fn view_dialog_fits_compact_screens_and_keeps_actions_in_reach() {
                         ..Default::default()
                     },
                     |ctx| {
-                        actions = edit.dialog(ctx, p, &book);
+                        actions = edit.dialog(ctx, p, &book, &Default::default(), None);
                     },
                 );
                 (out, actions)
@@ -1034,4 +1196,111 @@ fn review_options_are_portable_bounded_and_do_not_change_browse_presets() {
         assert_eq!(value["preset"], *preset);
         assert!(value.get("review_options").is_none());
     }
+}
+
+#[test]
+fn recalled_filters_stay_local_and_preserve_the_destination_source() {
+    let mut source = organize::Filter::default();
+    source.text = "private client".into();
+    source.keyword = "family".into();
+    source.roots.push("private folder".into());
+    source.gallery = Some(Default::default());
+    let mut view = Library::default().view(Page::Browse, 1);
+    view.name = "Proofs".into();
+    view.options = serde_json::to_string(&desk::Layout::for_view(1, "")).unwrap();
+    view.recall.filter = Some(Box::new(source.view_criteria()));
+    view.recall.zoom = Some(2.);
+    assert!(Page::Browse.valid(&view));
+    let local = serde_json::to_string(&view).unwrap();
+    assert!(local.contains("private client") && !local.contains("private folder"));
+    let saved: View = serde_json::from_str(&local).unwrap();
+    assert_eq!(saved.recall.zoom, Some(2.));
+    let mut target = organize::Filter::default();
+    target.roots.push("current source".into());
+    target.gallery = Some(Default::default());
+    target.recall_criteria(saved.recall.filter.as_deref().unwrap());
+    assert_eq!(target.text, source.text);
+    assert_eq!(target.keyword, source.keyword);
+    assert_eq!(target.roots, [std::path::PathBuf::from("current source")]);
+    assert!(target.gallery.is_some());
+    let file = Portable {
+        module: "Browse".into(),
+        method: "Filmstrip".into(),
+        view,
+    };
+    let json = serde_json::to_string(&file).unwrap();
+    assert!(!json.contains("private") && !json.contains("family") && !json.contains("recall"));
+    let clean = serde_json::from_str::<Portable>(&json)
+        .unwrap()
+        .unpack(Page::Browse)
+        .unwrap();
+    assert!(clean.recall.empty());
+    assert!(file.unpack(Page::Browse).is_err());
+    let mut invalid = saved;
+    invalid.recall.zoom = Some(99.);
+    assert!(!Page::Browse.valid(&invalid));
+}
+
+#[test]
+fn view_restore_resets_options_without_replacing_name_or_saving() {
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect, vec2};
+    let ctx = egui::Context::default();
+    let book = Library::default();
+    let mut view = book.view(Page::Browse, 0);
+    view.name = "My custom grid".into();
+    let mut edit = Edit {
+        slot: 0,
+        original: None,
+        view,
+        delete: false,
+        focus: true,
+        opening: None,
+    };
+    let mut step = |events| {
+        let mut actions = (false, false);
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 600.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| actions = edit.dialog(ctx, Page::Browse, &book, &Default::default(), Some(2.)),
+        );
+        (
+            output,
+            actions,
+            serde_json::to_value(desk::Layout::for_view(0, &edit.view.options)).unwrap()["focus"]
+                .as_bool()
+                .unwrap(),
+        )
+    };
+    step(vec![]);
+    step(vec![]);
+    let mut press = |text: &str| {
+        let out = step(vec![]).0;
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {text}"));
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let down = step(vec![Event::PointerMoved(pos), button(true)]);
+        let up = step(vec![button(false)]);
+        (down.2, up.2, up.1)
+    };
+    assert_eq!(press("Large preview"), (false, true, (false, false)));
+    assert_eq!(press("Hold for original"), (true, true, (false, false)));
+    assert_eq!(press("Restore"), (true, false, (false, false)));
+    assert_eq!(press("Save and use"), (false, false, (true, false)));
+    assert_eq!(edit.view.name, "My custom grid");
 }

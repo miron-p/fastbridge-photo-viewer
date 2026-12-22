@@ -12,7 +12,9 @@ These are development checkpoints. Hardware checks and release gates below remai
 - [x] Preserve final gesture positions and the starting point of a foreground box. Keep the requested output module across a multi-frame save. Stage proof derivatives before publication and test a 12-of-800 update.
 - [ ] Check the carousel on a physical display with a large mixed selection and native-resolution loupes. Include pointer, pen, touch, degraded files, multi-screen focus and removal of the last candidate on a Survey page.
 - [ ] Verify desktop handoff from Develop through Workflow and Deliver with virtual copies, mixed aspect ratios, local edits, interrupted writes and a disconnected destination. Add stable version identity across rename, web change previews, local proof branches and opt-in post-import dry runs.
-- [ ] Finish independent second Browse layouts, version-aware shared document state and linked edit review, non-Windows display recovery, reversible view previews and optional filter and zoom recall.
+- [x] Add reversible layout diagrams to all four custom-view dialogs. Test action visibility and cancellation in simulated 760 × 460 windows including detached Develop. Offer named Compare and Review options.
+- [x] Check opt-in filter and zoom recall with a preconfigured local view, a native restart and a changed folder. Exercise private criteria exclusion from shared views. Repeat on actual touch and mixed-DPI displays before release.
+- [ ] Finish independent second Browse layouts, version-aware shared document state and linked edit review. Exercise display recovery on actual Windows and Linux X11 monitors, including unplugging. Leave Wayland placement to the compositor.
 - [ ] Improve mask tree access and overlay reuse, then measure gesture latency, selection quality, colour accuracy, export consistency and inactive resource use.
 - [ ] Run the complete release evidence matrix below. Keep browsing performance first, track the 400 MB soft target and avoid adding any AI or background image analysis.
 

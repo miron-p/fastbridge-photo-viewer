@@ -794,7 +794,7 @@ impl Browser {
         layout.edge = self.nav.edge;
         self.load_layout(layout);
     }
-    pub(crate) fn view_options(ui: &mut Ui, base: usize, options: &mut String) {
+    pub(crate) fn view_options(ui: &mut Ui, base: usize, options: &mut String) -> bool {
         let mut layout = Layout::for_view(base, options);
         if matches!(base, 8 | 9) {
             let o = layout.review_options.get_or_insert_default();
@@ -818,7 +818,7 @@ impl Browser {
                 ui.small("Select two or more photos before starting Review.");
             }
             *options = serde_json::to_string(&layout).unwrap_or_default();
-            return;
+            return false;
         }
         ui.label("The current panel arrangement is included.");
         ui.checkbox(&mut layout.details, "Show details");
@@ -829,6 +829,7 @@ impl Browser {
         });
         ui.add(egui::Slider::new(&mut layout.edge, 130.0..=300.0).text("Thumbnail size"));
         *options = serde_json::to_string(&layout).unwrap_or_default();
+        layout.focus
     }
     fn standard_workspaces(&mut self, ui: &mut Ui) {
         for (i, preset) in Workspace::ORDER.into_iter().enumerate() {

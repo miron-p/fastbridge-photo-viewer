@@ -1006,6 +1006,17 @@ impl Browser {
         self.receive_pages();
         self.update_facts(ctx);
         self.update_catalog(ctx);
+        // Filtering can select another photo and reset its pan and zoom.
+        // Restore only once, after the new selection is known.
+        if self.nav.scan.is_none()
+            && let Some(z) = self.studio.pending_zoom.take()
+            && self.nav.focus
+            && !self.desk.compare.active()
+            && !self.paths.is_empty()
+        {
+            self.review.reset();
+            self.review.zoom = (z > 0.).then_some(z);
+        }
         if self.survey_ui(ctx) || self.paste_ui(ctx) {
             return;
         }

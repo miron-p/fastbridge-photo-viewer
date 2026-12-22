@@ -81,6 +81,31 @@ pub struct Filter {
     kind: u8,
 }
 impl Filter {
+    /// A named view changes criteria within the current source. Never clone
+    /// the folder list or a client shortlist, even temporarily.
+    pub(crate) fn view_criteria(&self) -> Self {
+        Self {
+            rule: self.rule.clone(),
+            facets: self.facets.clone(),
+            text: self.text.clone(),
+            rating: self.rating,
+            exact: self.exact,
+            label: self.label.clone(),
+            rejected: self.rejected,
+            keyword: self.keyword.clone(),
+            collection: self.collection.clone(),
+            kind: self.kind,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn recall_criteria(&mut self, saved: &Self) {
+        let mut next = saved.view_criteria();
+        next.roots = std::mem::take(&mut self.roots);
+        next.gallery = self.gallery.take();
+        *self = next;
+    }
+
     fn uses_marks(&self) -> bool {
         self.rating != 0
             || self.rejected != 0

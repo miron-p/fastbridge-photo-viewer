@@ -275,6 +275,13 @@ impl Drop for Comparison {
     }
 }
 impl Comparison {
+    pub(crate) fn view_options(&self) -> Option<desk::ReviewOptions> {
+        self.active().then(|| desk::ReviewOptions {
+            quad: self.quad.is_some(),
+            independent: self.independent,
+            ..Default::default()
+        })
+    }
     pub(crate) fn reviewing(&self) -> bool {
         self.survey.is_some()
     }
@@ -308,8 +315,14 @@ impl Browser {
             self.toggle_compare(ctx);
         }
         if self.desk.compare.active() {
-            self.desk.compare.independent = o.independent;
-            if o.quad && self.desk.compare.quad.is_none() {
+            if self.desk.compare.independent != o.independent {
+                self.desk.compare.independent = o.independent;
+                self.desk.compare.b_offset = self.desk.compare.offset;
+            }
+            if o.quad && self.paths.len() < 4 {
+                self.desk.compare.quad = None;
+                self.desk.message = "Four photos needed for 4-up. Showing two instead.".into();
+            } else if o.quad && self.desk.compare.quad.is_none() {
                 self.start_quad(ctx);
             } else if !o.quad {
                 self.desk.compare.quad = None;
@@ -621,6 +634,9 @@ impl Browser {
 
 impl Browser {
     pub fn desk_smoke(&mut self, ctx: &egui::Context, mode: &str) -> bool {
+        if mode == "view-recall" {
+            return self.view_recall_smoke(ctx);
+        }
         if mode == "second" {
             return self.pane_smoke();
         }

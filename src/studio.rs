@@ -20,6 +20,7 @@ pub(crate) struct Session {
     after_editor: Option<Page>,
     clean_exit: bool,
     explicit_browse: bool,
+    pub(crate) pending_zoom: Option<f32>,
     child: Option<Box<develop::Editor>>,
     child_multi: BTreeSet<PathBuf>,
     follow: bool,
