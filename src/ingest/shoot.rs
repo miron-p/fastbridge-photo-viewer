@@ -285,7 +285,7 @@ impl Presets {
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, s: &mut Settings, status: &mut String) -> bool {
         let mut changed = false;
         let old = (s.prefix.clone(), s.template.clone(), s.by_date);
-        ui.collapsing("Session, naming and XMP presets",|ui|{
+        ui.collapsing("Naming and XMP",|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.label("Preset / camera");
                 ui.text_edit_singleline(&mut self.name);

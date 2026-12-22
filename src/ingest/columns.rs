@@ -1,0 +1,72 @@
+//! One import session, with independent scroll positions for each panel.
+use super::*;
+use egui::{Rect, Ui, Vec2};
+
+pub(super) fn fits(screen: Vec2) -> bool {
+    screen.x >= 880. && screen.y >= 470.
+}
+
+fn panel(parent: &mut Ui, rect: Rect, title: &str, center: bool, draw: impl FnOnce(&mut Ui)) {
+    let mut ui = parent.new_child(
+        egui::UiBuilder::new()
+            .id_salt(title)
+            .max_rect(rect.shrink(9.)),
+    );
+    ui.set_clip_rect(parent.clip_rect().intersect(rect));
+    let bg = if center {
+        ui.visuals().extreme_bg_color
+    } else {
+        ui.visuals().faint_bg_color
+    };
+    ui.painter().rect_filled(rect, 4., bg);
+    ui.spacing_mut().item_spacing = egui::vec2(5., 5.);
+    ui.spacing_mut().text_edit_width = (ui.available_width() - 32.).max(90.);
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+    ui.label(egui::RichText::new(title).size(16.).strong());
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt("options")
+        .auto_shrink([false, false])
+        .show(&mut ui, draw);
+}
+
+impl Dialog {
+    pub(super) fn import_columns(&mut self, ui: &mut Ui, ready: &mut Option<bool>) {
+        let w = ui.available_width();
+        let reserve = if self.auto_review { 174. } else { 110. };
+        let h = (ui.available_height() - reserve).max(192.);
+        let (_, area) = ui.allocate_space(egui::vec2(w, h));
+        let left = (w * 0.19).clamp(170., 250.);
+        let right = (w * 0.23).clamp(205., 310.);
+        let source = Rect::from_min_size(area.min, egui::vec2(left, h));
+        let destination = Rect::from_min_max(area.right_top() - egui::vec2(right, 0.), area.max);
+        let center = Rect::from_min_max(
+            source.right_top() + egui::vec2(5., 0.),
+            destination.left_bottom() - egui::vec2(5., 0.),
+        );
+        panel(ui, source, "Source", false, |ui| {
+            self.source_options(ui, true);
+            ui.separator();
+            ui.weak("Originals stay on the card.");
+        });
+        if self.job.is_some() {
+            return;
+        }
+        // Apply destination changes before computing target examples and readiness.
+        panel(ui, destination, "Destination", false, |ui| {
+            self.destinations(ui);
+        });
+        panel(ui, center, "Preview", true, |ui| {
+            if self.files.is_empty() {
+                ui.add_space((h * 0.32).max(20.));
+                ui.vertical_centered(|ui| {
+                    ui.heading("Choose a card or folder");
+                    ui.label("Scan the source to preview photos here.");
+                    ui.weak("Originals stay on the card. Existing files are never overwritten.");
+                });
+            } else {
+                self.choose_files(ui, ready, false, true);
+            }
+        });
+    }
+}

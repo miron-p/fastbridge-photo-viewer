@@ -119,7 +119,7 @@ fn run_handoff(scale: f32) {
             .unwrap();
     }
     let files = scan(&settings, &Work::default()).unwrap();
-    // The compact import tabs must retain the user's chosen subset.
+    // Keep the chosen subset through the three panels and the narrow fallback.
     let ctx = Context::default();
     import.visible = true;
     import.settings = settings.clone();
@@ -127,10 +127,30 @@ fn run_handoff(scale: f32) {
     import.sheet.sort(&import.files, &import.settings);
     let mut draw = |events| frame(&ctx, scale, events, |ctx| import.ui(ctx));
     click("Select none", &mut draw);
-    click("Source & destinations", &mut draw);
+    let output = draw(vec![]);
+    let centers = ["Source", "Preview", "Destination"].map(|title| {
+        output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == title && s.clip_rect.contains(t.pos) => {
+                    Some(t.pos.x)
+                }
+                _ => None,
+            })
+            .expect("visible import panel")
+    });
+    assert!(centers[0] < centers[1] && centers[1] < centers[2]);
+    // Shrink the available width, check the fallback and expand again.
+    let narrow = Context::default();
+    click("Source & destinations", |events| {
+        frame(&narrow, 1.6, events, |ctx| import.ui(ctx))
+    });
     assert!(import.setup_page && import.files.iter().all(|f| !f.selected));
+    click("Choose files", |events| {
+        frame(&narrow, 1.6, events, |ctx| import.ui(ctx))
+    });
     let mut draw = |events| frame(&ctx, scale, events, |ctx| import.ui(ctx));
-    click("Choose files", &mut draw);
     click("Contact sheet", &mut draw);
     assert!(!import.setup_page && import.sheet.enabled && import.files.iter().all(|f| !f.selected));
     click("Select all", |events| {

@@ -441,7 +441,7 @@ impl Dialog {
         let mut discover = false;
         let mut scan = None;
         let mut transfer = None;
-        ui.collapsing("Windows portable devices • cameras and phones",|ui|{
+        ui.collapsing("Cameras and phones",|ui|{
             ui.small("Unlock the device and allow photo access. Scanning lists supported photos and XMP only. Download starts only when you choose Stage.");
             discover=ui.button("Find USB devices").clicked();
             ui.horizontal_wrapped(|ui|{

@@ -2,15 +2,17 @@
 
 Open **File → Import from Camera or Card**. For a mounted card, select its shortcut or browse to a folder. **Preferences → Import** controls automatic discovery, scanning, date folders, default save folders and prefix. Discovery runs only while opening import or explicitly looking for cards. Selecting a source does not start a copy.
 
+The import window keeps **Source** on the left, **Preview** in the centre and **Destination** on the right. Choose a card, camera or folder, check the thumbnails and set a primary folder and optional second copy. The selection total and **Copy and verify** stay below the panels. The contact sheet opens by default. Change thumbnail size with **Size**, or switch to **List** without changing the selection. Narrow windows use **Source & destinations** and **Choose files** tabs after scanning.
+
 ## Choosing a shoot
 
 The first scan collects file identity and modification dates. **Read shoot dates** adds a second background pass over supported photos and opens the contact sheet. It reads EXIF DateTimeOriginal, OffsetTimeOriginal and camera model when the EXIF reader supports the file. It sorts frames by day. A missing capture date falls back to the file modification date in UTC. Matching XMP sidecars follow the image date, preferring RAW over a same-stem JPEG.
 
-Use the date buttons to fill a single-day range, or enter two inclusive YYYY-MM-DD values and click **Select range**. The checkboxes control individual files. Clicking a thumbnail opens a scrollable preview with a zoom slider. The 1600-pixel preview is suitable for selection, not full-resolution focus inspection. Use List to see relative paths. Recheck the selection after **Select only new files**, which replaces the current selection. Matching sidecars have separate checkboxes.
+Expand **Dates and shoots** in Preview to see date and grouping controls. Use the date buttons to fill a single-day range, or enter two inclusive YYYY-MM-DD values and click **Select range**. The checkboxes control individual files. Clicking a thumbnail opens a scrollable preview with a zoom slider. The 1600-pixel preview is suitable for selection, not full-resolution focus inspection. Use List to see relative paths. Recheck the selection after **Select only new files**, which replaces the current selection. Matching sidecars have separate checkboxes.
 
 ## Naming, camera presets and metadata
 
-Enable **Date folders** for a dated destination. Under **Session, naming and XMP presets**, set a session subfolder and optionally shift dates to a fixed offset in minutes from UTC. Missing offsets preserve camera local time. No timezone or daylight-saving rules are inferred.
+Enable **Date folders** for a dated destination. Under **Naming and XMP**, set a session subfolder and optionally shift dates to a fixed offset in minutes from UTC. Missing offsets preserve camera local time. No timezone or daylight-saving rules are inferred.
 
 The prefix accepts {date}, {camera} and {session}. FastBridge preserves the original filename and source subdirectories. For example, prefix {camera}-{date}- and session Portraits can produce 2026-07-12/Portraits/DCIM/101PHOTO/E-P3-2026-07-12-P7120042.ORF. Inspect the first target before copying.
 
@@ -18,7 +20,7 @@ Reading shoot dates suggests the first available camera model as the preset name
 
 ### Mixed-camera cards
 
-After **Read shoot dates**, expand **Session, naming and XMP presets**. Each detected camera model has a dropdown. Link each exact EXIF model to one of the saved presets. Choose **Manual settings** to remove a link. The catalog remembers model links. Overwriting a preset also changes the settings used by its linked camera models.
+After **Read shoot dates**, expand **Naming and XMP**. Each detected camera model has a dropdown. Link each exact EXIF model to one of the saved presets. Choose **Manual settings** to remove a link. The catalog remembers model links. Overwriting a preset also changes the settings used by its linked camera models.
 
 Enable **Use linked presets for each camera model** for this import. The summary above the file list shows how many photographs use each model and which preset applies. Paired XMP sidecars inherit the photo’s model and date. Missing or unmatched models use the current manual settings. A preset button loads the manual settings. To apply a single template to the whole batch, turn off model matching.
 
@@ -45,7 +47,7 @@ Card cleanup remains optional and separately confirmed on eligible Windows remov
 
 ## Native Windows portable devices
 
-For a PTP camera or MTP phone that appears under This PC without a drive letter, expand **Windows portable devices • cameras and phones**. Unlock the device and allow photo access on it. No device action is triggered by connecting a cable or opening the panel.
+For a PTP camera or MTP phone that appears under This PC without a drive letter, expand **Cameras and phones**. Unlock the device and allow photo access on it. No device action is triggered by connecting a cable or opening the panel.
 
 1. Select **Find USB devices**. Windows may also list other registered portable devices.
 2. Click **Scan** beside the desired device. A background worker requests read-only WPD access. The list includes supported photographs and XMP sidecars. Other objects, inaccessible items, unsafe names and items without usable size or persistent identity information are excluded. The scan stops above 100,000 objects.

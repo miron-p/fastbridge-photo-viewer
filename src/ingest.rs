@@ -6,6 +6,7 @@ pub(crate) use drive::directory_id;
 #[cfg(test)]
 mod handoff;
 mod sheet;
+mod columns;
 mod shoot;
 mod storage;
 mod tether;
@@ -959,6 +960,7 @@ impl Dialog {
         if self.job.is_none() {
             self.reset();
             if !review {
+                self.sheet.enabled = true;
                 self.presets.load();
                 self.settings.destination = self.defaults.destination.clone();
                 self.settings.backup = self.defaults.backup.clone();
@@ -1113,7 +1115,10 @@ impl Dialog {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
         let modal = egui::Modal::new("grainstride_ingest".into()).show(ctx, |ui| {
-            ui.set_width((ctx.screen_rect().width() - 60.).clamp(240., 790.));
+            let screen = ctx.screen_rect().size();
+            let columns = !self.review && self.report.is_none() && self.job.is_none()
+                && columns::fits(screen);
+            ui.set_width(if columns { (screen.x - 36.).min(1680.) } else { (screen.x - 60.).clamp(240., 790.) });
             ui.set_max_height((ctx.screen_rect().height() - 56.).clamp(240., 840.));
             ui.heading(if self.review {
                 "Check duplicates and previews"
@@ -1162,41 +1167,45 @@ impl Dialog {
                 return;
             }
             let mut ready = None;
-            let actions = !self.review && self.report.is_none() && !self.files.is_empty();
-            let compact = actions && ctx.screen_rect().height() < 850.;
-            if compact {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.setup_page, true, "Source & destinations");
-                    ui.selectable_value(&mut self.setup_page, false, "Choose files");
-                    let root = self.settings.root.display().to_string();
-                    ui.add(egui::Label::new(&root).truncate()).on_hover_text(root);
-                });
+            if columns {
+                self.import_columns(ui, &mut ready);
+            } else {
+                let actions = !self.review && self.report.is_none() && !self.files.is_empty();
+                let compact = actions && ctx.screen_rect().height() < 850.;
+                if compact {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.setup_page, true, "Source & destinations");
+                        ui.selectable_value(&mut self.setup_page, false, "Choose files");
+                        let root = self.settings.root.display().to_string();
+                        ui.add(egui::Label::new(&root).truncate()).on_hover_text(root);
+                    });
+                }
+                let reserve = if !actions || (compact && self.setup_page) {
+                    170.
+                } else if ui.available_width() < 520. {
+                    if self.auto_review { 274. } else { 228. }
+                } else if self.auto_review { 226. } else { 198. };
+                egui::ScrollArea::vertical()
+                    .id_salt(("import_options", compact, self.setup_page, self.report.is_some()))
+                    .max_height((ctx.screen_rect().height() - reserve - if compact { 22. } else { 0. }).clamp(90., 720.))
+                    .show(ui, |ui| {
+                        if self.report.is_some() {
+                            self.results(ui)
+                        } else {
+                            if !compact || self.setup_page {
+                                self.source_options(ui, false);
+                            }
+                            if self.job.is_none() && !self.files.is_empty() && (!compact || !self.setup_page) {
+                                self.choose_files(ui, &mut ready, compact, false);
+                            }
+                        }
+                    });
             }
-            let reserve = if !actions || (compact && self.setup_page) {
-                170.
-            } else if ui.available_width() < 520. {
-                if self.auto_review { 274. } else { 228. }
-            } else if self.auto_review { 226. } else { 198. };
-            egui::ScrollArea::vertical()
-                .id_salt(("import_options", compact, self.setup_page, self.report.is_some()))
-                .max_height((ctx.screen_rect().height() - reserve - if compact { 22. } else { 0. }).clamp(90., 720.))
-                .show(ui, |ui| {
-                    if self.report.is_some() {
-                        self.results(ui)
-                    } else {
-                        if !compact || self.setup_page {
-                            self.source_options(ui);
-                        }
-                        if self.job.is_none() && !self.files.is_empty() && (!compact || !self.setup_page) {
-                            self.choose_files(ui, &mut ready, compact);
-                        }
-                    }
-                });
             if self.job.is_some() {
                 return;
             }
-            ui.separator();
-            if let Some((n, needs_dates)) = ready {
+            if let Some(needs_dates) = ready {
+                let n = self.selection_summary(ui);
                 ui.horizontal_wrapped(|ui| self.transfer_actions(ui, n, needs_dates));
                 if self.job.is_some() {
                     return;
@@ -1222,16 +1231,17 @@ impl Dialog {
             self.reset()
         }
     }
-    fn source_options(&mut self, ui: &mut egui::Ui) {
+    fn source_options(&mut self, ui: &mut egui::Ui, columns: bool) {
         let mut reset = false;
-        let mut replan = false;
         if self.review {
             ui.small("Read-only scan including subfolders. A failed preview may indicate unsupported encoding or corruption.");
         } else {
-            ui.small("Copy and verify • Originals stay on your card. Existing paths are never overwritten.");
-            ui.separator();
+            if !columns {
+                ui.small("Copy and verify • Originals stay on your card. Existing paths are never overwritten.");
+                ui.separator();
+            }
             ui.horizontal_wrapped(|ui| {
-                ui.strong("1   Source");
+                if !columns { ui.strong("1   Source"); }
                 for card in &self.cards {
                     if ui
                         .selectable_label(self.settings.root == *card, card.display().to_string())
@@ -1259,32 +1269,14 @@ impl Dialog {
         reset |= folder(ui, "Browse…", &mut self.settings.root);
         if !self.review {
             reset |= ui
-                .checkbox(&mut self.settings.all, "Include videos and all other files")
+                .checkbox(&mut self.settings.all, "Include all file types")
+                .on_hover_text("Also include videos and other files in the source folder")
                 .changed();
             ui.small("Photos and XMP sidecars are included by default. Keep matching files selected together.");
-            ui.separator();
-            ui.strong("2   Save to");
-            replan |= folder(ui, "Destination…", &mut self.settings.destination);
-            replan |= folder(ui, "Second copy…", &mut self.settings.backup);
-            if !self.settings.backup.as_os_str().is_empty()
-                && ui.button("Remove second destination").clicked()
-            {
-                self.settings.backup.clear();
-                replan = true;
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Filename prefix");
-                replan |= ui.add(egui::TextEdit::singleline(&mut self.settings.prefix).desired_width(140.)).changed();
-                replan |= ui.checkbox(&mut self.settings.by_date,"Date folders")
-                .on_hover_text("Matching XMP sidecars use the photo’s date. RAW takes priority over a same-name JPEG.").changed();
-            });
-            replan |= self.presets.ui(ui, &mut self.settings, &mut self.status);
-            ui.small("Subfolders preserved. Date folders use file dates until shoot data is read.");
-        }
-        if replan {
-            self.sheet.sort(&self.files, &self.settings);
-            for file in &mut self.files {
-                file.existing = None;
+            if !columns {
+                ui.separator();
+                ui.strong("2   Save to");
+                self.destinations(ui);
             }
         }
         if reset {
@@ -1334,11 +1326,38 @@ impl Dialog {
         }
     }
 
+    fn destinations(&mut self, ui: &mut egui::Ui) {
+        let mut replan = false;
+        replan |= folder(ui, "Destination…", &mut self.settings.destination);
+        replan |= folder(ui, "Second copy…", &mut self.settings.backup);
+        if !self.settings.backup.as_os_str().is_empty()
+            && ui.button("Remove second destination").clicked()
+        {
+            self.settings.backup.clear();
+            replan = true;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Filename prefix");
+            replan |= ui.add(egui::TextEdit::singleline(&mut self.settings.prefix).desired_width(140.)).changed();
+            replan |= ui.checkbox(&mut self.settings.by_date,"Date folders")
+            .on_hover_text("Matching XMP sidecars use the photo’s date. RAW takes priority over a same-name JPEG.").changed();
+        });
+        replan |= self.presets.ui(ui, &mut self.settings, &mut self.status);
+        ui.small("Subfolders preserved. Date folders use file dates until shoot data is read.");
+        if replan {
+            self.sheet.sort(&self.files, &self.settings);
+            for file in &mut self.files {
+                file.existing = None;
+            }
+        }
+    }
+
     fn choose_files(
         &mut self,
         ui: &mut egui::Ui,
-        ready: &mut Option<(usize, bool)>,
+        ready: &mut Option<bool>,
         compact: bool,
+        columns: bool,
     ) {
         if compact {
             if folder(ui, "Destination\u{2026}", &mut self.settings.destination) {
@@ -1352,7 +1371,7 @@ impl Dialog {
                 ui.add(egui::Label::new(&backup).truncate())
                     .on_hover_text(backup);
             }
-        } else {
+        } else if !columns {
             ui.separator();
             ui.strong("3   Choose files");
         }
@@ -1367,6 +1386,9 @@ impl Dialog {
             ui.selectable_value(&mut self.sheet.enabled,false,"List");
             ui.selectable_value(&mut self.sheet.enabled,true,"Contact sheet");
             read=ui.button("Read shoot dates").on_hover_text("Load EXIF dates and camera models. Group the contact sheet by capture time and gaps between shoots.").clicked();
+            if columns && self.sheet.enabled {
+                self.sheet.size_control(ui);
+            }
             if !self.settings.destination.as_os_str().is_empty(){
                 if ui.button("Review all copies…").on_hover_text("Compare every listed file, including unchecked rows, before deciding whether to repair.").clicked(){
                     repair=Some(false);
@@ -1427,14 +1449,14 @@ impl Dialog {
         }
         self.thumbs.poll(ui.ctx());
         if self.sheet.enabled {
-            self.contact(ui);
+            self.contact(ui, columns);
             if self.job.is_some() {
                 return;
             }
         } else {
             egui::ScrollArea::vertical()
                 .id_salt("import_files")
-                .max_height(280.)
+                .max_height(if columns {ui.available_height().clamp(120.,760.)} else {280.})
                 .show_rows(ui, 46., self.files.len(), |ui, range| {
                     for i in range {
                         let e = &mut self.files[i];
@@ -1464,6 +1486,10 @@ impl Dialog {
                     }
                 });
         }
+        *ready = Some(needs_dates);
+    }
+
+    fn selection_summary(&self, ui: &mut egui::Ui) -> usize {
         let (n, bytes) = self
             .files
             .iter()
@@ -1497,9 +1523,7 @@ impl Dialog {
                 }
             }
         }
-        if !self.review {
-            *ready = Some((n, needs_dates));
-        }
+        n
     }
 
     fn transfer_actions(&mut self, ui: &mut egui::Ui, n: usize, needs_dates: bool) {
@@ -1740,7 +1764,7 @@ impl Dialog {
 }
 fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    let row = |ui: &mut egui::Ui| {
         if ui.button(label).clicked()
             && let Some(p) = rfd::FileDialog::new().pick_folder()
         {
@@ -1756,9 +1780,14 @@ fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
         } else {
             path.display().to_string()
         };
-        ui.add(egui::Label::new(text).truncate())
-            .on_hover_text(path.display().to_string());
-    });
+        if ui.max_rect().width() < 320. {
+            ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
+        } else {
+            ui.add(egui::Label::new(text).truncate())
+                .on_hover_text(path.display().to_string());
+        }
+    };
+    if ui.available_width() < 320. { ui.vertical(row); } else { ui.horizontal(row); }
     changed
 }
 #[cfg(test)]
