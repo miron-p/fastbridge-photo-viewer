@@ -93,3 +93,17 @@ Windows x64 release builds, same folder with RAW+JPEG grouping on, 465 visible e
 Both runs stayed below the 400 MB browsing target. The mixed latency changes need repeated interleaved runs before attributing a speed difference to the feature. Both runs used one window. Active pointer tracking, display presentation latency and physical dual-monitor behaviour remain unmeasured.
 
 Separate tests exercise delayed JPEG companion reads, cancellation on rapid movement, release on pointer exit and locking a displayed frame via a simulated middle click. Pointer mode caps preview requests at 1024 pixels on the long side and waits 160 ms before starting a background read.
+
+## Survey with a pinned reference and two 100% loupes
+
+Windows x64, DX12, release build 00ed36e. The 960 by 600 native window opened 465 grouped photos from the same folder used for Browse timing. Survey pinned the first photo and opened a native loupe, moved to page two of 58, then opened a second loupe. The test cancelled Survey and checked the selection and restored Browse texture. It sampled the process working set in decimal MB. Peak is the lifetime high-water mark reported by Windows. The return column uses the first sample after cancellation.
+
+| Entry path | At entry | Two loupes | Back in Browse | Peak at entry | Peak by return |
+|---|---:|---:|---:|---:|---:|
+| Grid, pass 1 | 273.58 | 346.84 | 329.58 | 282.24 | 478.54 |
+| Grid, pass 2 | 273.50 | 339.02 | 321.51 | 282.09 | 479.08 |
+| After a 2560px preview and full RAW decode | 418.29 | 434.00 | 473.03 | 662.57 | 662.57 |
+
+The paired JPEGs supplied detail for these unedited photos. The native screenshots from the grid and RAW warm-up paths matched byte for byte. A separate mixed set of 17 entries included five RAW families, PNGs and a deliberately damaged JPEG. The damaged card showed Unavailable, both native RAW loupes rendered and the working set at capture was 391.34 MB. The mixed-set peak was 551.38 MB. The 400 MB target remains open for transient peaks and workflows involving full RAW development.
+
+To reproduce, use an isolated data and cache profile with a writable target directory. Set GRAINSTRIDE_SMALL_TEST=1 and GRAINSTRIDE_DESK_TEST=survey and run fastbridge --smoke on a disposable folder with at least eleven visible entries. Use readable photos in the first two positions and the tenth position. Set GRAINSTRIDE_SURVEY_FROM_GRID=1 for the grid path or leave it unset for the full RAW warm-up. The fixture writes target/survey.png locally and emits survey-entry, survey-two-loupes and survey-back-in-browse metrics. Keep captures private when using personal photos. These observations cover rendering and navigation through the native application on one machine. Pen, touch, physical focus changes and mixed-DPI displays require separate verification.
