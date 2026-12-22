@@ -89,6 +89,12 @@ jobs:
         if: runner.os == 'Linux'
         run: GRAINSTRIDE_X11_TEST=1 xvfb-run -a -s "-screen 0 1366x768x24" cargo test --release --locked private_x11_ -- --test-threads=1
 
+      - name: Exercise dual Develop saves and close prompts on the Nikon fixture
+        env:
+          GRAINSTRIDE_DATA_HOME: ${{ runner.temp }}/develop-test
+          GRAINSTRIDE_CACHE_HOME: ${{ runner.temp }}/develop-cache
+        run: cargo test --release --locked -- --ignored --test-threads=1 independent_copy_windows close_actions_preserve_drafts
+
       - name: Run RAW and printer reference tests
         if: runner.os == 'Linux'
         run: cargo test --release --locked -- --ignored --test-threads=1
