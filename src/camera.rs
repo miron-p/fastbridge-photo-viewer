@@ -42,7 +42,7 @@ pub struct State {
     view: views::View,
     pub(crate) scope: Option<egui::TextureHandle>,
     local_snapshot: Option<crate::advanced::LocalSnapshot>,
-    sample_rect: Option<Rect>,
+    pub(crate) sample_rect: Option<Rect>,
     canvas_bounds: Option<Rect>,
     pub(crate) undo: Vec<Recipe>,
     pub(crate) redo: Vec<Recipe>,

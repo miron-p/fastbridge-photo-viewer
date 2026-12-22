@@ -4,6 +4,7 @@ mod brush;
 #[cfg(test)]
 mod brush_frames;
 mod brush_geometry;
+pub(crate) mod brush_trial;
 #[cfg(test)]
 mod foreground_quality;
 #[cfg(test)]

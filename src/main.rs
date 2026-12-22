@@ -199,6 +199,7 @@ struct Browser {
     smoke: bool,
     shown: u32,
     review_frames: u32,
+    brush_trial: Option<Box<advanced::brush_trial::Trial>>,
     bench: Option<bench::Run>,
 }
 impl Browser {
@@ -270,6 +271,7 @@ impl Browser {
             smoke,
             shown: 0,
             review_frames: 0,
+            brush_trial: None,
             bench: std::env::var_os("GRAINSTRIDE_BENCH").map(|_| bench::Run {
                 rendered: std::env::var_os("FASTBRIDGE_FRAME_CHECK")
                     .map(|_| Box::new(bench::rendered::Check::new())),
@@ -669,6 +671,11 @@ impl eframe::App for Browser {
             }
         }
         if input.viewport_id == egui::ViewportId::ROOT
+            && let Some(trial) = &mut self.brush_trial
+        {
+            trial.input(input);
+        }
+        if input.viewport_id == egui::ViewportId::ROOT
             && let Some(check) = self.bench.as_mut().and_then(|b| b.rendered.as_mut())
         {
             check.input(
@@ -1048,6 +1055,14 @@ impl Browser {
                                     .gradient_smoke(&mut editor.recipe.advanced, false);
                                 editor.state.advanced_ui.open_mask_picker();
                             }
+                            "brush-trial" => {
+                                editor.state.tab = 3;
+                                editor.state.jump = true;
+                                advanced::brush_trial::prepare(
+                                    &mut editor.state.advanced_ui,
+                                    &mut editor.recipe.advanced,
+                                );
+                            }
                             "full-brush" => {
                                 editor.state.tab = 3;
                                 editor
@@ -1113,6 +1128,11 @@ impl Browser {
                         editor.state.toggle_native();
                     }
                     self.review_frames += 1;
+                    if test == "brush-trial" && self.review_frames > 8 {
+                        let trial = self.brush_trial.get_or_insert_with(Default::default);
+                        trial.draw(editor, ctx);
+                        return;
+                    }
                     let tools = std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() == Ok("tools");
                     if self.review_frames > 8 && ((!native && !tools) || editor.detail.is_some()) {
                         if let Some(img) = ctx.input(|i| {

@@ -43,6 +43,38 @@ Set `FASTBRIDGE_BRUSH_BENCH=1` and run `cargo test --release --locked brush_fram
 
 A separate test compares 48,471 coverage samples with the scalar renderer bit for bit across three aspect ratios, including erasers, per-stroke feather and flow, colour affinity, inversion and repeated points.
 
+### Native brush overlay check
+
+Run `python tools/brush_trial.py target/release/fastbridge.exe --size normal`
+and repeat with `small` and `compact`. Each launch opens a temporary copy
+of one of the five RAW fixtures in Develop with eight existing strokes,
+including erasers. The test simulates focused input, paints a ninth stroke
+along a sine wave and waits for a screenshot before injecting each next
+position. It verifies active painting throughout, nine strokes after release
+and unchanged source bytes with no extra files in the photo folder.
+
+Windows x64, DX12, one run per camera and requested window size. Each cell
+gives the 95th of 100 ordered input-to-screenshot times in milliseconds.
+The first event includes the press. The release is measured separately.
+
+| Window | Olympus ORF | Canon CR2 | Nikon NEF | Pentax DNG | Sony ARW | Release range (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1440 x 870 | 16.97 | 16.70 | 16.84 | 16.83 | 16.59 | 20.87 to 23.93 |
+| 960 x 600 | 13.65 | 13.21 | 13.42 | 13.51 | 13.64 | 17.65 to 22.80 |
+| 760 x 420 | 10.02 | 9.83 | 10.37 | 11.06 | 10.66 | 11.30 to 12.28 |
+
+Compare a 5 x 5 pixel patch offset from the white crosshair with the same
+location before pressing. The red channel minus the average of green and
+blue must increase by more than 12 levels for at least 90 positions per
+photo, both live and on the released frame. Across 1,500 positions, 1,497
+passed live and 1,497 after release. Colour and cursor edges can affect
+this check. It detects a missing overlay but does not certify every pixel.
+
+The observed p95 values were below 33 ms on this fixture. This measures a
+serial input and readback loop after RAW loading. High-rate hardware input,
+physical presentation latency, touch, pen pressure and OS focus behaviour
+require separate tests.
+
 ### Refinement after releasing the brush
 
 On the same Windows x64 machine, seven alternating runs of the brush frame test compared 7ea80ee with row-parallel overlay refinement. Each run uses 100 simulated updates, one release and eight existing strokes per layer, including erasers. The [individual measurements](brush-refinement.csv) are in milliseconds. Values below are medians across the seven runs.
