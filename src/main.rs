@@ -1178,7 +1178,7 @@ impl Browser {
         }
         if (self.photo.is_some() || self.busy.is_some())
             && self.budget > 0
-            && (!self.throttle || self.nav.focus)
+            && (!self.throttle || self.nav.focus || self.store.edge <= 1024)
             && n > 1
             && !self.develop
             && !self.desk.compare.native()
@@ -1186,8 +1186,14 @@ impl Browser {
             && !self.pending
             && self.nav.scan.is_none()
         {
-            self.ahead
-                .warm(ctx, &self.store, &self.paths, self.selected, self.pressure);
+            self.ahead.warm(
+                ctx,
+                &self.store,
+                &self.paths,
+                self.selected,
+                self.pressure,
+                self.throttle && !self.nav.focus,
+            );
         }
         if self.bench.is_some() && self.busy.is_none() && !self.pending {
             self.measure(ctx);

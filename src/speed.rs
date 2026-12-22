@@ -275,16 +275,30 @@ impl Store {
             && self.edits.get(path).is_none()
         {
             // Label the returned copy only. The cached JPEG also serves its own tile.
-            let result = self.read_source(jpeg, false, tile, token).map(|mut photo| {
-                photo.dims.insert_str(0, "JPEG preview · ");
-                photo
-            });
+            let result = self
+                .read_source(jpeg, false, tile, token, false)
+                .map(|mut photo| {
+                    photo.dims.insert_str(0, "JPEG preview · ");
+                    photo
+                });
             if result.is_ok() || cancelled(token) {
                 return result.map(|p| (p, jpeg.as_path()));
             }
         }
-        self.read_source(path, develop, tile, token)
+        self.read_source(path, develop, tile, token, false)
             .map(|p| (p, path))
+    }
+    // A pressure-mode miss must never start an unsolicited RAW render.
+    // Probe the same JPEG as Browse, leaving fallback to the foreground.
+    pub(crate) fn cached_preview(&self, path: &Path, token: &Cancel) -> Option<Photo> {
+        if let Some(jpeg) = self.pairs.get(path)
+            && self.edits.get(path).is_none()
+        {
+            let mut p = self.read_source(jpeg, false, false, token, true).ok()?;
+            p.dims.insert_str(0, "JPEG preview · ");
+            return Some(p);
+        }
+        self.read_source(path, false, false, token, true).ok()
     }
     fn read_source(
         &self,
@@ -292,6 +306,7 @@ impl Store {
         develop: bool,
         tile: bool,
         token: &Cancel,
+        cache_only: bool,
     ) -> Result<Photo, String> {
         let start = Instant::now();
         if develop && decode::raw(path) && self.edits.get(path).is_none() {
@@ -300,6 +315,9 @@ impl Store {
         let epoch = self.epoch.load(Ordering::Acquire);
         let edit = self.edits.get(path);
         let Some(key) = Cache::key(path).map(|k| k.at(self.edge).edited(edit.as_ref())) else {
+            if cache_only {
+                return Err("Preview not cached".into());
+            }
             return crate::render_at(path, false, tile, token, self.edge);
         };
         let cached = self.memory.lock().unwrap().get(&key);
@@ -310,6 +328,9 @@ impl Store {
             && let Some((img, metadata, dims)) = cache.read_payload(&key, false)
         {
             let Some((kind, dims)) = dims.split_once('|') else {
+                if cache_only {
+                    return Err("Preview not cached".into());
+                }
                 return crate::render_at(path, false, tile, token, self.edge);
             };
             (
@@ -323,6 +344,9 @@ impl Store {
                 1,
             )
         } else {
+            if cache_only {
+                return Err("Preview not cached".into());
+            }
             let photo = if let Some(r) = edit {
                 crate::develop::edited_photo(path, r, self.edge, false, token)?
             } else {
@@ -387,6 +411,7 @@ pub struct Ahead {
     pub reverse: bool,
     attempted: Vec<PathBuf>,
     jobs: Vec<PreviewJob>,
+    probe: Option<PreviewJob>,
 }
 impl Default for Ahead {
     fn default() -> Self {
@@ -395,6 +420,7 @@ impl Default for Ahead {
             reverse: false,
             attempted: vec![],
             jobs: vec![],
+            probe: None,
         }
     }
 }
@@ -420,6 +446,14 @@ impl Ahead {
         Some(token)
     }
     pub fn selected(&mut self, old: usize, index: usize, paths: &[PathBuf], develop: bool) {
+        if self.probe.is_some() {
+            self.poll(true);
+            if let Some((path, token, _)) = &self.probe
+                && paths.get(index) == Some(path)
+            {
+                stop(token);
+            }
+        }
         let previous_direction = self.reverse;
         if old != index {
             self.reverse = if old.abs_diff(index) > 1 && old.abs_diff(index) + 1 == paths.len() {
@@ -429,7 +463,7 @@ impl Ahead {
             };
         }
         self.attempted.clear();
-        for (p, c, _) in &self.jobs {
+        for (p, c, _) in self.jobs.iter().chain(&self.probe) {
             if develop
                 || (paths.get(index) != Some(p)
                     && (self.reverse != previous_direction
@@ -443,6 +477,19 @@ impl Ahead {
         }
     }
     pub fn poll(&mut self, keep_ready: bool) {
+        // Promote only completed cache hits. An unfinished probe or miss
+        // cannot delay the foreground reader or report a broken photo.
+        if let Some((path, token, rx)) = self.probe.take() {
+            match rx.try_recv() {
+                Ok(Ok(photo)) if keep_ready && !cancelled(&token) => {
+                    let (tx, ready) = mpsc::channel();
+                    let _ = tx.send(Ok(photo));
+                    self.jobs.push((path, token, ready));
+                }
+                Err(mpsc::TryRecvError::Empty) => self.probe = Some((path, token, rx)),
+                _ => {}
+            }
+        }
         // During rapid stepping retain ready replies for direct promotion. This
         // avoids spawning another worker to re-read the same hot entry.
         self.jobs.retain(|(_, c, rx)| {
@@ -464,7 +511,7 @@ impl Ahead {
         self.jobs.iter().any(|(p, c, _)| p == path && !cancelled(c))
     }
     pub fn cancel(&mut self) {
-        for (_, c, _) in &self.jobs {
+        for (_, c, _) in self.jobs.iter().chain(&self.probe) {
             stop(c);
         }
     }
@@ -475,8 +522,9 @@ impl Ahead {
         paths: &[PathBuf],
         index: usize,
         pressure: bool,
+        cache_only: bool,
     ) {
-        if self.jobs.len() >= 2 || paths.len() < 2 || self.depth == 0 {
+        if self.probe.is_some() || self.jobs.len() >= 2 || paths.len() < 2 || self.depth == 0 {
             return;
         }
         // Keep a single directional lookahead in Review even under pressure.
@@ -518,6 +566,19 @@ impl Ahead {
         let store = store.clone();
         let (tx, rx) = mpsc::channel();
         let token = Cancel::default();
+        if cache_only {
+            self.probe = Some((path.clone(), token.clone(), rx));
+            std::thread::spawn(move || {
+                if !cancelled(&token)
+                    && let Some(photo) = store.cached_preview(&path, &token)
+                {
+                    let _ = tx.send(Ok(photo));
+                }
+                drop(tx);
+                ctx.request_repaint();
+            });
+            return;
+        }
         self.jobs.push((path.clone(), token.clone(), rx));
         std::thread::spawn(move || {
             if !cancelled(&token) {
@@ -717,6 +778,52 @@ mod tests {
         hot.trim();
         assert_eq!(hot.bytes, 0);
         assert!(hot.entries.is_empty());
+    }
+    #[test]
+    fn cache_probe_never_decodes_or_substitutes_an_unedited_raw_for_a_pair() {
+        let mut store = Store::new();
+        store.enabled = false;
+        let raw = PathBuf::from("Cargo.toml");
+        let jpeg = PathBuf::from("Cargo.lock");
+        let token = Cancel::default();
+        let photo = Photo {
+            img: Arc::new(RgbaImage::new(2, 2)),
+            metadata: String::new(),
+            detail: "TEST".into(),
+            dims: "2 × 2".into(),
+            thumb: None,
+        };
+        let put = |store: &Store, path: &Path| {
+            let key = Cache::key(path).unwrap().at(store.edge);
+            store.memory.lock().unwrap().put(key, &photo);
+        };
+        put(&store, &raw);
+        assert!(store.cached_preview(&raw, &token).is_some());
+        store.pairs = Arc::new([(raw.clone(), jpeg.clone())].into());
+        assert!(store.cached_preview(&raw, &token).is_none());
+        put(&store, &jpeg);
+        let hit = store.cached_preview(&raw, &token).unwrap();
+        assert_eq!(hit.dims, "JPEG preview · 2 × 2");
+        assert_eq!(store.cached_preview(&jpeg, &token).unwrap().dims, "2 × 2");
+        assert_eq!(store.counts[2].load(Ordering::Relaxed), 0);
+        stop(&token);
+        assert!(store.cached_preview(&raw, &token).is_none());
+    }
+    #[test]
+    fn unfinished_or_missing_cache_probe_cannot_block_selection() {
+        let paths = ["a", "b", "c"].map(PathBuf::from);
+        let token = Cancel::default();
+        let (tx, rx) = mpsc::channel();
+        let mut ahead = Ahead {
+            probe: Some((paths[1].clone(), token.clone(), rx)),
+            ..Default::default()
+        };
+        ahead.selected(0, 1, &paths, false);
+        assert!(cancelled(&token));
+        assert!(ahead.take(&paths[1]).is_none());
+        drop(tx);
+        ahead.poll(true);
+        assert!(ahead.probe.is_none() && ahead.jobs.is_empty());
     }
     #[test]
     fn reversal_cancels_speculation_and_discards_late_detail() {

@@ -455,6 +455,8 @@ fn paired_preview_prefers_jpeg_until_raw_is_edited() {
     let token = Default::default();
     let (preview, origin) = store.read_with_origin(&raw, false, true, &token).unwrap();
     assert_eq!(origin, jpeg);
+    let warm = store.cached_preview(&raw, &token).unwrap();
+    assert!(Arc::ptr_eq(&warm.img, &preview.img));
     assert_eq!(preview.img.dimensions(), (32, 16));
     assert!(preview.dims.starts_with("JPEG preview"));
     assert!(
@@ -484,7 +486,10 @@ fn paired_preview_prefers_jpeg_until_raw_is_edited() {
         )]
         .into(),
     ));
+    assert!(store.cached_preview(&raw, &token).is_none());
     let (adjusted, origin) = store.read_with_origin(&raw, false, false, &token).unwrap();
+    let warm = store.cached_preview(&raw, &token).unwrap();
+    assert!(Arc::ptr_eq(&warm.img, &adjusted.img));
     assert_eq!(origin, raw);
     assert!(adjusted.detail.starts_with("ADJUSTED"));
     store.edits = Default::default();

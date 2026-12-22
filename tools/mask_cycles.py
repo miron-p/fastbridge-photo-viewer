@@ -89,7 +89,33 @@ def module_report(rows, count):
                   round(statistics.median(values[-10:]), 2), round(max(values), 2))
 
 
-def run(binary, grouped, count, undo, modules=False, raw=False, verify_gpu=False, prefer_vulkan=False):
+def follow_report(rows, photos):
+    steps = [r for r in rows if r[0] == "FOLLOW"]
+    visits = [r for r in rows if r[:2] == ["METRIC", "follow"]]
+    if len(steps) != 160 or len(visits) != len(steps):
+        raise RuntimeError("Incomplete post-edit navigation")
+    start = int(steps[0][2])
+    for i, step in enumerate(steps):
+        if int(step[1]) != i + 1 or int(step[2]) != (start + i) % photos:
+            raise RuntimeError("Unexpected post-edit selection order")
+    elapsed = [float(r[3]) / 1000 for r in steps]
+    if elapsed[-1] < 15 or any(b <= a for a, b in zip(elapsed, elapsed[1:])):
+        raise RuntimeError("Invalid post-edit timing")
+    print("Post-edit navigation seconds", round(elapsed[-1], 2))
+    for label, lo, hi in (("all", 0, len(steps)), ("first 40", 0, 40), ("last 40", 120, 160)):
+        times = sorted(float(r[2]) for r in visits[lo:hi])
+        print(label, "preview median / p95 / max ms", round(statistics.median(times), 2),
+              times[math.ceil(0.95 * len(times)) - 1], times[-1], "over 50 ms", sum(t > 50 for t in times))
+        print(label, "pressure / throttle visits", *(sum(int(r[k]) for r in steps[lo:hi]) for k in (4, 5)))
+    if sys.platform in ("win32", "linux"):
+        for second in (0, 7, 15):
+            i = next(i for i, t in enumerate(elapsed) if t >= second)
+            print("Active Browse", round(elapsed[i], 2), "s, working set MB", round(int(visits[i][3]) / 1e6, 2))
+        print("Active Browse sampled max MB", round(max(int(r[3]) for r in visits) / 1e6, 2))
+
+
+def run(binary, grouped, count, undo, modules=False, raw=False, verify_gpu=False,
+        prefer_vulkan=False, follow=False):
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="mask-check-") as temp:
         home = Path(temp).resolve()
         folder = home / "photos"
@@ -101,6 +127,8 @@ def run(binary, grouped, count, undo, modules=False, raw=False, verify_gpu=False
         if prefer_vulkan:
             env.pop("WGPU_BACKEND", None)
             env.pop("WGPU_POWER_PREF", None)
+        if follow:
+            env["GRAINSTRIDE_FOLLOW_BROWSE"] = "1"
         if modules:
             env["GRAINSTRIDE_EDITOR_MODULES"] = "1"
         if verify_gpu:
@@ -139,6 +167,8 @@ def run(binary, grouped, count, undo, modules=False, raw=False, verify_gpu=False
         if modules:
             if ["ENDURANCE_SOURCE_RELEASED"] not in rows:
                 raise RuntimeError("No confirmation that the decoded photo was released")
+            if follow:
+                follow_report(rows, len(originals))
             module_report(rows, count)
         for label, series in [("working set", settled), ("GPU allocations", gpu)]:
             if series:
@@ -159,11 +189,15 @@ if __name__ == "__main__":
                         help="Check DX12 texture reuse against CPU pixels on every edit. Exclude these runs from timings.")
     parser.add_argument("--prefer-vulkan", action="store_true",
                         help="Set the Windows Vulkan preference in a disposable profile and verify the backend")
+    parser.add_argument("--follow-browse", action="store_true",
+                        help="After the last module cycle visit 160 previews before measuring idle memory")
     args = parser.parse_args()
+    if args.follow_browse and not args.modules:
+        parser.error("--follow-browse requires --modules")
     if args.prefer_vulkan and (sys.platform != "win32" or args.verify_gpu):
         parser.error("--prefer-vulkan requires Windows and is incompatible with DX12 verification")
     if not 10 <= args.cycles <= 500:
         parser.error("Choose between 10 and 500 cycles")
     for grouped in (False, True):
         run(args.binary.resolve(strict=True), grouped, args.cycles, args.undo,
-            args.modules, args.raw, args.verify_gpu, args.prefer_vulkan)
+            args.modules, args.raw, args.verify_gpu, args.prefer_vulkan, args.follow_browse)

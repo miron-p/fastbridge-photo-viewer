@@ -243,7 +243,33 @@ On Windows x64 with integrated Radeon graphics, each profile completed 50 RAW cy
 
 Both profiles exceeded the 400 MB browsing target at seven seconds and fell below it by fifteen seconds. The GPU allocator reported zero sensor textures at seven seconds. A separate six-cycle diagnostic observed a 120.25 MiB private region disappear between the eight- and ten-second samples. Its size matches the reusable sensor surface. The timing suggests delayed memory release on this machine. It does not establish which driver component held the memory or predict behaviour while actively browsing.
 
-A trial with a 2.5-second texture reuse window measured 444.51 and 562.68 MB at seven seconds, with median edit and undo times of 1550.98 and 1662.96 ms. That change was discarded. FastBridge retains the five-second reuse window. Repeat on other hardware and measure active navigation immediately after editing before closing the memory checkpoint.
+A trial with a 2.5-second texture reuse window measured 444.51 and 562.68 MB at seven seconds, with median edit and undo times of 1550.98 and 1662.96 ms. That change was discarded. FastBridge retains the five-second reuse window. Repeat on other hardware before closing the memory checkpoint.
+
+### Active Browse after editing
+
+Run the following command to start selecting photos on the first settled Browse frame after the final module cycle. The test visits the same five RAWs in order 160 times in total, requesting a selection every 100 ms or after the last preview completes, whichever comes later. It checks the selection order. Timing ends at the second ready application frame and excludes pacing and physical display presentation. The usual idle checks start **after** the active sequence.
+
+```
+python tools/mask_cycles.py target/release/fastbridge.exe --modules --undo --raw --cycles 50 --follow-browse
+```
+
+On Windows x64 with integrated Radeon graphics and DX12, one short run per configuration used ten cycles before the 160 visits. The original memory throttle stopped all ordinary Browse lookahead. The revision allows a single directional lookup of an existing RAM or disk preview at up to 1024 pixels while throttled. Misses cannot initiate a speculative source decode. The preview cache limit remains unchanged.
+
+| Saved edits | First 40 median ms before / after | All 160 median ms before / after | Active peak MB before / after |
+| --- | ---: | ---: | ---: |
+| None | 9.02 / 5.47 | 8.53 / 5.31 | 539 / 664 |
+| Grouped masks | 9.11 / 5.72 | 8.63 / 5.48 | 540 / 623 |
+
+Those short runs had higher peak memory in the revised build. The first active samples already showed 660 MB and 619 MB, so the change in peak cannot be attributed to the lookahead alone. The following longer runs used the revised build and 50 cycles each. Working sets are decimal MB at the first preview, first preview at or after 7 and 15 seconds, and maximum sampled during the sequence.
+
+| Saved edits | Median / p95 / max ms | First MB | 7 s MB | 15 s MB | Active peak MB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 5.34 / 7.16 / 10.02 | 477 | 453 | 320 | 481 |
+| Grouped masks | 5.31 / 6.67 / 9.27 | 541 | 486 | 341 | 545 |
+
+All 320 previews finished in under 11 ms. The 400 MB target was met by 15 seconds in these runs, with an overshoot at seven seconds. These results cover a small warm working set on one PC. They do not measure uncached folder performance or establish results on other GPUs.
+
+A separate traced Browse run used 465 paired items and five rounds of 128 visits per pass. Fresh-cache median and p95 visit times were 64.32 and 180.49 ms with a 333.16 MB peak. Reopening the cache measured 4.90 and 10.39 ms with a 294.90 MB peak. No cached visit exceeded 50 ms in 640 visits. This separate check started a new process for each pass.
 
 ## Pinned Develop filmstrip
 

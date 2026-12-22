@@ -6,6 +6,14 @@ enum Idle {
     First(Instant),
     Late(Instant),
 }
+const FOLLOW_VISITS: usize = 160;
+struct Follow {
+    start: Instant,
+    selected: Instant,
+    index: usize,
+    visits: usize,
+    frames: u8,
+}
 pub(crate) struct Endurance {
     start: Instant,
     next: Instant,
@@ -22,6 +30,7 @@ pub(crate) struct Endurance {
     finished: bool,
     modules: bool,
     idle: Option<Idle>,
+    follow: Option<Follow>,
     last_source: Option<std::sync::Weak<crate::develop::Linear>>,
     pub(crate) trip: Option<crate::studio::ModuleTrip>,
 }
@@ -63,6 +72,7 @@ impl Endurance {
             last_report: start,
             finished: false,
             idle: None,
+            follow: None,
             last_source: None,
             modules: number("GRAINSTRIDE_EDITOR_MODULES") == 1,
             trip: None,
@@ -115,6 +125,55 @@ impl Endurance {
     }
 }
 impl Browser {
+    // Use the ordinary Browse selection path and the same two ready frames
+    // as the folder benchmark. Exclude the pacing delay from preview latency.
+    fn follow_step(&mut self, r: &mut Endurance, ctx: &egui::Context) -> bool {
+        let now = Instant::now();
+        let follow = r.follow.get_or_insert_with(|| Follow {
+            start: now,
+            selected: now,
+            index: self.selected,
+            visits: 0,
+            frames: 2,
+        });
+        if follow.frames < 2 {
+            assert_eq!(follow.index, self.selected, "Unexpected selection change");
+            follow.frames += 1;
+            if follow.frames == 1 {
+                ctx.request_repaint();
+                return true;
+            }
+            println!(
+                "FOLLOW,{},{},{:.3},{},{}",
+                follow.visits,
+                self.selected,
+                now.duration_since(follow.start).as_secs_f64() * 1000.,
+                self.pressure as u8,
+                self.throttle as u8
+            );
+            bench::sample(
+                "follow",
+                now.duration_since(follow.selected).as_secs_f64() * 1000.,
+            );
+            if follow.visits == FOLLOW_VISITS {
+                return false;
+            }
+            r.next = follow.selected + Duration::from_millis(100);
+            if r.next > now {
+                ctx.request_repaint_after(r.next - now);
+                return true;
+            }
+        }
+        let next = (self.selected + 1) % self.paths.len();
+        assert_ne!(next, self.selected);
+        follow.index = next;
+        follow.visits += 1;
+        follow.frames = 0;
+        follow.selected = Instant::now();
+        self.select(next);
+        ctx.request_repaint();
+        true
+    }
     pub(super) fn endurance_step(&mut self, r: &mut Endurance, ctx: &egui::Context) {
         if r.finished || r.trip.is_some() {
             return;
@@ -130,6 +189,14 @@ impl Browser {
         } else {
             r.start.elapsed() >= r.elapsed_limit
         };
+        if done
+            && r.modules
+            && r.idle.is_none()
+            && (r.follow.is_some() || number("GRAINSTRIDE_FOLLOW_BROWSE") == 1)
+            && self.follow_step(r, ctx)
+        {
+            return;
+        }
         // Preserve the original seven-second measurement. A second reading
         // distinguishes delayed driver retirement from a persistent allocation.
         if let Some(Idle::Late(start)) = r.idle {
