@@ -124,6 +124,18 @@ impl Lenses {
     pub(super) fn active(&self, index: usize) -> bool {
         self.lenses.iter().any(|l| l.index == index)
     }
+    pub(super) fn retry_detail(&mut self, index: usize) -> bool {
+        self.lenses
+            .iter_mut()
+            .find(|l| l.index == index)
+            .is_some_and(|lens| lens.error.take().is_some())
+    }
+    #[cfg(test)]
+    pub(super) fn failed(&self, index: usize) -> bool {
+        self.lenses
+            .iter()
+            .any(|l| l.index == index && l.error.is_some())
+    }
     fn cancel(&mut self) {
         self.owner = None;
         self.worker.release();
@@ -306,7 +318,9 @@ impl Lenses {
             )
             .on_hover_cursor(egui::CursorIcon::Grab);
         if !blocked && hit.clicked() {
-            self.toggle(index, Vec2::ZERO);
+            if !self.retry_detail(index) {
+                self.toggle(index, Vec2::ZERO);
+            }
             ui.ctx().request_repaint();
             return;
         }
@@ -353,6 +367,8 @@ impl Lenses {
                 let origin = rect.center().to_vec2() - extent * 0.5;
                 let at = Rect::from_min_size(((origin * ppp).round() / ppp).to_pos2(), extent);
                 painter.image(patch.texture.get().id(), at, uv, Color32::WHITE);
+                // Panning back onto an already loaded patch clears a stale failure.
+                lens.error = None;
                 ready = true;
             }
         }
@@ -372,8 +388,16 @@ impl Lenses {
                     move |img| Pixels::extract(img, uv),
                 );
             }
-            let message = if lens.error.is_some() {
-                "Detail unavailable"
+            let message = if let Some(error) = &lens.error {
+                hit.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!(
+                        "{error}\nClick to retry detail or press R on the selected photo."
+                    ));
+                if rect.width() >= 120. && rect.height() >= 44. {
+                    "Detail unavailable\nRetry"
+                } else {
+                    "Retry"
+                }
             } else {
                 "Loading detail…"
             };

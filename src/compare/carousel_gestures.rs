@@ -229,3 +229,74 @@ fn retry_reloads_only_the_reconnected_photo() {
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn retry_detail_preserves_pinned_reference_and_selection() {
+    let dir = std::env::temp_dir().join(format!("detail-retry-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let reference = dir.join("reference.png");
+    let photo = dir.join("offline.png");
+    image::RgbImage::new(240, 160).save(&reference).unwrap();
+    let mut review = Review::new(SCREENS[0], false);
+    let list = review.survey.list.included.clone();
+    for (i, path) in [reference.clone(), photo.clone()].into_iter().enumerate() {
+        review.survey.paths[i] = path.clone();
+        review
+            .survey
+            .images
+            .get_mut(&i)
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .1 = path;
+        review.survey.lenses.toggle(i, Vec2::splat(0.5));
+    }
+    review.survey.lenses.zoom = 1;
+    let wait = |r: &mut Review, ready: usize, failed: bool| {
+        let start = std::time::Instant::now();
+        loop {
+            r.frame(&[]);
+            if r.survey.lenses.ready_count() == ready && r.survey.lenses.failed(1) == failed {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 8, "detail did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    wait(&mut review, 1, true);
+    let at = review.center(1);
+    review.frame(&[(1, Start, at)]);
+    review.frame(&[(1, End, at)]);
+    assert!(!review.survey.lenses.failed(1));
+    assert!(review.survey.lenses.active(1));
+    wait(&mut review, 1, true);
+    image::RgbImage::new(240, 160).save(&photo).unwrap();
+    let _ = review.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(review.screen),
+            events: vec![Event::Key {
+                key: egui::Key::R,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            review_frame(&mut review.survey, ctx, &review.store, true, 0);
+        },
+    );
+    wait(&mut review, 2, false);
+    assert_eq!(review.survey.list.pin, Some(0));
+    assert_eq!(review.survey.list.included, list);
+    assert_eq!(review.survey.list.current(), 1);
+    assert_eq!(review.survey.lenses.zoom, 1);
+    review.frame(&[(1, Start, at)]);
+    review.frame(&[(1, End, at)]);
+    assert!(!review.survey.lenses.active(1));
+    assert!(review.survey.lenses.active(0));
+    std::fs::remove_file(photo).unwrap();
+    std::fs::remove_file(reference).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

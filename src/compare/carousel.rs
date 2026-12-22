@@ -795,6 +795,9 @@ fn review_frame(
                     target = Some(j);
                     ctx.request_repaint();
                 }
+                if front && !blocked && key(Key::R) && s.lenses.retry_detail(i) {
+                    ctx.request_repaint();
+                }
                 s.lenses.draw(ui, i, source, rect, store, blocked)
             }
             if front || s.list.pin == Some(i) {
