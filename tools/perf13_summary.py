@@ -38,7 +38,35 @@ def summarize(path):
             print(build, state, "{:.2f} | {:.2f} / {:.2f} | {:.2f} / {:.2f} | {:.2f} | {:.2f} | {:.0f} / {:.0f}".format(*values))
 
 
+def summarize_trace(path):
+    """Report source and queue pressure separately for every measured pass."""
+    groups = defaultdict(list)
+    with path.open(encoding="utf-8-sig", newline="") as src:
+        for row in csv.DictReader(src):
+            groups[row["round"], row["build"], row["cache"]].append(row)
+    if not groups:
+        raise ValueError("No trace rows found")
+    print("round build cache | visits | RAM/disk/render | >50ms RAM/disk/render"
+          " | max gap ms | queue high MB | skipped writes")
+    for group, rows in groups.items():
+        if [int(r["visit"]) for r in rows] != list(range(1, len(rows) + 1)):
+            raise ValueError("Missing or repeated visit in trace")
+        def sources(data):
+            return "/".join(str(sum(r["source"] == key for r in data))
+                            for key in ("ram", "disk", "render"))
+        slow = [r for r in rows if float(r["visit_ms"]) > 50]
+        gap = max(float(r["max_update_gap_ms"]) for r in rows)
+        high = max(int(r["queued_bytes"]) for r in rows) / 1e6
+        skipped = max(int(r["skipped_writes"]) for r in rows)
+        print(*group, f"| {len(rows)} | {sources(rows)} | {sources(slow)}"
+              f" | {gap:.2f} | {high:.2f} | {skipped}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv", type=Path)
-    summarize(parser.parse_args().csv)
+    parser.add_argument("--trace", type=Path, help="Additional visit detail from perf13.py --trace")
+    args = parser.parse_args()
+    summarize(args.csv)
+    if args.trace:
+        summarize_trace(args.trace)

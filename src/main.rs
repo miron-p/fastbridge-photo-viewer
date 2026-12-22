@@ -275,6 +275,7 @@ impl Browser {
             bench: std::env::var_os("GRAINSTRIDE_BENCH").map(|_| bench::Run {
                 endurance: endurance::Endurance::from_env(),
                 scan: Some(Instant::now()),
+                trace: std::env::var_os("FASTBRIDGE_VISIT_TRACE").map(|_| Box::default()),
                 selections: std::env::var("GRAINSTRIDE_VISITS")
                     .ok()
                     .and_then(|v| v.parse().ok())
@@ -417,6 +418,10 @@ impl Browser {
                 return;
             }
             run.frames += 1;
+            let ms = run.started.unwrap().elapsed().as_secs_f64() * 1000.;
+            if let Some(trace) = &mut run.trace {
+                trace.frame(run.frames, ms, self.pressure, self.throttle);
+            }
             if run.frames == 2 {
                 bench::sample(
                     if self.photo.is_some() {
@@ -424,7 +429,7 @@ impl Browser {
                     } else {
                         "failed"
                     },
-                    run.started.unwrap().elapsed().as_secs_f64() * 1000.,
+                    ms,
                 );
                 run.trimmed += usize::from(self.pressure);
                 run.throttled += usize::from(self.throttle);
@@ -541,6 +546,9 @@ impl Browser {
                                     && let Some(start) = run.started
                                 {
                                     run.first_delivery(start.elapsed().as_secs_f64() * 1000.);
+                                    if let Some(trace) = &mut run.trace {
+                                        trace.delivery(&photo.detail, self.store.write_pressure());
+                                    }
                                 }
                                 if let Some(tile) = photo.thumb.take() {
                                     self.nav.tiles.put(
@@ -611,6 +619,9 @@ impl Browser {
 }
 impl eframe::App for Browser {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(trace) = self.bench.as_mut().and_then(|b| b.trace.as_mut()) {
+            trace.begin_update(Instant::now());
+        }
         let guide = !self.smoke && self.bench.is_none();
         if guide {
             guidance::begin(ctx);
@@ -622,6 +633,9 @@ impl eframe::App for Browser {
         }
         if !self.smoke || std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() != Ok("shared-layout") {
             self.studio_windows(ctx);
+        }
+        if let Some(trace) = self.bench.as_mut().and_then(|b| b.trace.as_mut()) {
+            trace.end_update();
         }
     }
 }
@@ -1108,6 +1122,9 @@ impl Browser {
                 return;
             }
             bench::sample("empty", 0.);
+            if let Some(trace) = &mut run.trace {
+                trace.reset_visit();
+            }
             run.started = Some(Instant::now());
             run.frames = 0;
         }

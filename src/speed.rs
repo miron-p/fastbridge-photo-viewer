@@ -141,6 +141,7 @@ pub struct Store {
     memory: Arc<Mutex<Hot>>,
     writer: mpsc::SyncSender<Write>,
     queued: Arc<AtomicUsize>,
+    dropped_writes: Arc<AtomicUsize>,
     epoch: Arc<AtomicU64>,
     pub counts: Arc<[AtomicU64; 3]>,
     overlap: Arc<AtomicU64>,
@@ -155,19 +156,10 @@ impl Store {
             let guard = epoch.clone();
             let waiting = queued.clone();
             std::thread::spawn(move || {
-                // Background mode also throttles disk writes on Windows. The
-                // bounded preview queue can then overflow during rapid review.
-                // Keep CPU priority below the viewer with normal disk priority.
-                #[cfg(windows)]
-                {
-                    use windows_sys::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    // SAFETY: this pseudo-handle always refers to this writer.
-                    unsafe {
-                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
-                }
+                // Keep the OS default scheduling priority. On a busy Windows
+                // machine, lowering this worker's CPU priority can starve it
+                // for seconds, filling the bounded queue and forcing another
+                // decode on the next visit. Producers still never block.
                 for w in rx {
                     waiting.fetch_sub(w.bytes(), Ordering::Relaxed);
                     if w.epoch == guard.load(Ordering::Acquire) {
@@ -191,6 +183,7 @@ impl Store {
             enabled: std::env::var_os("GRAINSTRIDE_NO_DISK").is_none(),
             writer,
             queued,
+            dropped_writes: Default::default(),
             epoch,
             memory: Arc::new(Mutex::new(Hot {
                 limit: DEFAULT_MIB << 20,
@@ -206,9 +199,19 @@ impl Store {
             job.thumb = None;
         }
         let bytes = job.bytes();
-        if reserve_write(&self.queued, bytes) && self.writer.try_send(job).is_err() {
+        if reserve_write(&self.queued, bytes) {
+            if self.writer.try_send(job).is_ok() {
+                return;
+            }
             self.queued.fetch_sub(bytes, Ordering::Relaxed);
         }
+        self.dropped_writes.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn write_pressure(&self) -> (usize, usize) {
+        (
+            self.queued.load(Ordering::Relaxed),
+            self.dropped_writes.load(Ordering::Relaxed),
+        )
     }
     pub fn bytes(&self) -> usize {
         self.memory.lock().unwrap().bytes

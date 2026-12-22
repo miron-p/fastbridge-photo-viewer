@@ -40,8 +40,33 @@ def populate(folder):
             target.hardlink_to(folder / f"{index % 5:04}{suffix}")
 
 
-def trial(binary, folder, count, home, expected=2048):
+TRACE_FIELDS = ("round", "build", "cache", "visit", "ready_ms", "frame1_ms",
+                "visit_ms", "max_update_gap_ms", "update_gaps_ms", "updates",
+                "pressure", "throttled", "source", "queued_bytes", "skipped_writes",
+                "working_set_MB")
+
+
+def parse_trace(rows, visits):
+    records = [r for r in rows if r[0] == "VISIT_TRACE"]
+    if len(records) != len(visits):
+        raise ValueError("Missing visit trace. Check the FastBridge build.")
+    for i, (row, metric) in enumerate(zip(records, visits), 1):
+        if len(row) != 13 or int(row[1]) != i:
+            raise ValueError("Unexpected visit trace order or length")
+        if row[10] not in ("disk", "ram", "render") or min(map(int, row[11:])) < 0:
+            raise ValueError(f"Invalid cache trace at {i}")
+        ready, first, total, gap, gaps = map(float, row[2:7])
+        if not (0 <= ready <= first <= total == float(metric[2])
+                and 0 <= gap <= gaps <= total):
+            raise ValueError(f"Inconsistent visit timing at {i}")
+        yield (*row[1:], round(int(metric[3]) / 1e6, 3))
+
+
+def trial(binary, folder, count, home, expected=2048, trace=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
+    env.pop("FASTBRIDGE_VISIT_TRACE", None)
+    if trace is not None:
+        env["FASTBRIDGE_VISIT_TRACE"] = "1"
     env.update(GRAINSTRIDE_BENCH="1", GRAINSTRIDE_VISITS=str(count),
                GRAINSTRIDE_CACHE_HOME=home, GRAINSTRIDE_DATA_HOME=home)
     result = subprocess.run([binary, folder], cwd=home, env=env, timeout=1800,
@@ -62,6 +87,8 @@ def trial(binary, folder, count, home, expected=2048):
     visits = [r for r in rows if r[:2] == ["METRIC", "visit"]]
     if len(visits) != count or int(ready[1]) != count or (expected is not None and int(signature[1]) != expected):
         raise ValueError(f"Incomplete run. {len(visits)} visits, {ready[1]} deliveries")
+    if trace is not None:
+        trace.extend(parse_trace(rows, visits))
     times = sorted(float(r[2]) for r in visits)
     peak, private = (round(max(int(r[i]) for r in visits) / 1e6, 2) for i in [4, 5])
     start = next((round(int(r[3]) / 1e6, 2) for r in rows if r[:2] == ["METRIC", "empty"]), "")
@@ -89,6 +116,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", nargs="?", type=Path)
+    parser.add_argument("--trace", type=Path,
+                        help="Write per-visit timings without file names to a new CSV")
     parser.add_argument("--rounds", default=5, type=int)
     parser.add_argument("--visits", default=256, type=int)
     parser.add_argument("--folder", type=Path,
@@ -98,6 +127,9 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1 or not 1 <= args.visits <= 2048:
         parser.error("Use positive rounds and 1 to 2048 visits")
+    if args.trace and (args.trace.exists() or not args.trace.parent.is_dir()):
+        parser.error("Choose a new trace filename in an existing directory")
+    trace_rows = []
     builds = []
     for label, binary in (("baseline", args.baseline), ("candidate", args.candidate)):
         if binary:
@@ -132,8 +164,11 @@ def main():
                         finally:
                             db.close()
                     for state in ("fresh", "reopened"):
+                        trace = [] if args.trace else None
                         current, row = trial(binary, photos, args.visits, home,
-                                             None if args.folder else 2048)
+                                             None if args.folder else 2048, trace)
+                        if trace:
+                            trace_rows.extend((seq + 1, label, state, *v) for v in trace)
                         if args.folder and snapshot(photos) != before:
                             raise ValueError("Source folder changed during trial")
                         if signature and current != signature:
@@ -142,6 +177,11 @@ def main():
                         writer.writerow([seq + 1, label, state, digest, current[1],
                                          args.visits, *row, args.pairing])
                         sys.stdout.flush()
+    if args.trace:
+        with args.trace.open("x", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow(TRACE_FIELDS)
+            writer.writerows(trace_rows)
 
 
 if __name__ == "__main__":

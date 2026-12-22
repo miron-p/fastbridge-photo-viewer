@@ -9,6 +9,7 @@ pub struct Run {
     pub step: usize,
     pub frames: usize,
     pub slider: Option<Instant>,
+    pub trace: Option<Box<Trace>>,
     pub ready_ms: Vec<f64>,
     pub redisplays: usize,
     pub trimmed: usize,
@@ -16,6 +17,93 @@ pub struct Run {
     pub waits: usize,
     pub longest_wait_ms: f64,
     pub promotions: usize,
+}
+
+// Allocated only for an explicitly traced benchmark. No paths or metadata.
+#[derive(Default)]
+pub struct Trace {
+    rows: Vec<Visit>,
+    current: Visit,
+    last_end: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Visit {
+    source: &'static str,
+    queued_bytes: usize,
+    skipped_writes: usize,
+    first_frame_ms: f64,
+    total_ms: f64,
+    max_gap_ms: f64,
+    gaps_ms: f64,
+    updates: usize,
+    pressure: bool,
+    throttled: bool,
+}
+
+impl Trace {
+    pub fn begin_update(&mut self, now: Instant) {
+        if let Some(end) = self.last_end.take() {
+            let gap = now.duration_since(end).as_secs_f64() * 1000.;
+            self.current.max_gap_ms = self.current.max_gap_ms.max(gap);
+            self.current.gaps_ms += gap;
+        }
+        self.current.updates += 1;
+    }
+
+    pub fn end_update(&mut self) {
+        self.last_end = Some(Instant::now());
+    }
+
+    pub fn reset_visit(&mut self) {
+        self.last_end = None;
+        self.current = Visit::default();
+    }
+
+    // Store appends these markers to the cached preview description. Keep
+    // names and the actual description out of diagnostics.
+    pub fn delivery(&mut self, detail: &str, (bytes, skipped): (usize, usize)) {
+        if self.current.source.is_empty() {
+            self.current.source = match detail.split("   /   ").nth(1) {
+                Some("RAM") => "ram",
+                Some("DISK") => "disk",
+                _ => "render",
+            };
+            self.current.queued_bytes = bytes;
+            self.current.skipped_writes = skipped;
+        }
+    }
+
+    pub fn frame(&mut self, frame: usize, ms: f64, pressure: bool, throttled: bool) {
+        if frame == 1 {
+            self.current.first_frame_ms = ms;
+        } else if frame == 2 {
+            self.current.total_ms = ms;
+            self.current.pressure = pressure;
+            self.current.throttled = throttled;
+            self.rows.push(std::mem::take(&mut self.current));
+        }
+    }
+
+    fn report(&self, ready: &[f64]) {
+        for (i, (v, delivery)) in self.rows.iter().zip(ready).enumerate() {
+            println!(
+                "VISIT_TRACE,{},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{},{}",
+                i + 1,
+                delivery,
+                v.first_frame_ms,
+                v.total_ms,
+                v.max_gap_ms,
+                v.gaps_ms,
+                v.updates,
+                v.pressure as u8,
+                v.throttled as u8,
+                v.source,
+                v.queued_bytes,
+                v.skipped_writes
+            );
+        }
+    }
 }
 
 impl Run {
@@ -39,6 +127,9 @@ impl Run {
         let n = self.ready_ms.len();
         if n == 0 {
             return;
+        }
+        if let Some(trace) = &self.trace {
+            trace.report(&self.ready_ms);
         }
         self.ready_ms.sort_unstable_by(f64::total_cmp);
         let mean = self.ready_ms.iter().sum::<f64>() / n as f64;
@@ -142,4 +233,30 @@ fn ready_latency_counts_only_first_delivery_per_visit() {
     r.first_delivery(11.);
     assert_eq!(r.ready_ms, [14., 11.]);
     assert_eq!(r.redisplays, 1);
+}
+
+#[test]
+fn trace_keeps_gaps_with_their_own_visit() {
+    let mut trace = Trace::default();
+    let t = Instant::now();
+    trace.last_end = Some(t);
+    trace.begin_update(t + std::time::Duration::from_millis(100));
+    trace.reset_visit();
+    trace.delivery("JPEG   /   DISK   /   1 ms", (4096, 3));
+    trace.delivery("JPEG", (0, 4));
+    trace.frame(1, 4., false, false);
+    trace.last_end = Some(t);
+    trace.begin_update(t + std::time::Duration::from_millis(6));
+    trace.frame(2, 12., true, false);
+    trace.frame(1, 2., false, false);
+    trace.frame(2, 3., false, false);
+    assert_eq!(trace.rows.len(), 2);
+    assert_eq!(trace.rows[0].source, "disk");
+    assert_eq!(trace.rows[0].skipped_writes, 3);
+    assert_eq!(trace.rows[0].queued_bytes, 4096);
+    assert_eq!(trace.rows[0].first_frame_ms, 4.);
+    assert_eq!(trace.rows[0].max_gap_ms, 6.);
+    assert_eq!(trace.rows[0].gaps_ms, 6.);
+    assert!(trace.rows[0].pressure);
+    assert_eq!(trace.rows[1].gaps_ms, 0.);
 }

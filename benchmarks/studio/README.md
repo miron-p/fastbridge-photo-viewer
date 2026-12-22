@@ -119,3 +119,32 @@ Repeated the same 960 by 600 grid route with two unedited Sony JPEG companions. 
 | Mixed RAW after warm-up | 369.16 | 382.73 | 425.84 | 491.41 | 542.82 |
 
 The grid peak fell by about 26% across the two runs. Working set with both loupes already visible was slightly higher. The initial prototype peaked at 481.32 MB because the files had 31,599 and 26,442 trailing zero bytes respectively. Removing only trailing zeros before checking for the final JPEG end marker allowed both files through. Tests include a zero-padded truncated scan, all eight EXIF orientations and an embedded Adobe RGB profile. The two grid PNGs and the separate mixed RAW capture matched their respective pre-change PNGs byte for byte. This verifies those frames only. The mixed RAW route still exceeds 400 MB. Release test compilation ran concurrently with these checks, so these runs support no latency claim.
+
+## Reopening previews under CPU load
+
+On Windows x64, the previous preview writer ran below normal CPU priority. The bounded queue could fill while a compiler was busy. The viewer then skipped writing some previews and had to render those photos again after reopening. The writer now retains the default scheduling priority. It still uses nonblocking sends with eight waiting slots and a 25 MiB byte limit.
+
+Two three-round series ran alongside local release test compilation, on the same 465-photo folder with pairing on. Each round visited 128 photos and reopened those 128 with the same profile. Times are medians of the per-round visit percentiles. Memory is the highest process working set in decimal MB. Compiler load varied and was not synchronized, so the numbers describe these runs only.
+
+| Writer | Skipped writes by round | Reopened renders | Reopened visits over 50 ms | Fresh p50 / p95 ms | Reopened p50 / p95 ms | Peak fresh / reopened MB |
+|---|---|---:|---:|---:|---:|---:|
+| Below normal | 0, 14, 22 | 36 / 384 | 21 | 132.24 / 352.55 | 7.82 / 135.53 | 419.20 / 343.27 |
+| Normal | 0, 0, 0 | 0 / 384 | 2 | 99.91 / 290.70 | 8.67 / 20.29 | 395.21 / 322.42 |
+
+All 21 slow reopened visits with the original writer involved rendering. The two remaining outliers with normal priority were disk hits. The median reopened visit rose slightly in the second series. CPU load can still cause delays and these measurements do not establish an upper bound.
+
+Five alternating rounds per build without a concurrent FastBridge compilation used the same folder and trace settings. Both writers served all 640 selected reopened previews from disk with no visit over 50 ms. The candidate improved the median in this run, but its fresh p95 and fresh peak were higher. Investigate variation in cold reads before drawing a general speed conclusion.
+
+| Writer | Fresh p50 / p95 ms | Reopened p50 / p95 ms | Peak fresh / reopened MB |
+|---|---:|---:|---:|
+| Below normal | 91.32 / 136.48 | 5.34 / 10.24 | 368.90 / 321.98 |
+| Normal | 87.80 / 167.36 | 4.96 / 10.03 | 392.25 / 321.07 |
+
+For an opt-in diagnostic run use a new trace filename and a build that supports tracing.
+
+```text
+python tools/perf13.py target/release/fastbridge.exe --folder "<photo-folder>" --pairing on --rounds 5 --visits 128 --trace visits.csv > rounds.csv
+python tools/perf13_summary.py rounds.csv --trace visits.csv
+```
+
+The trace reports each visit in selection order without image names. Ready is the first receipt by the UI. Frame checkpoints are inside the app update and do not measure display scanout. Update gaps include any time between calls, including waiting for the worker and OS scheduling. Source is the delivered preview. The queued bytes and cumulative skipped writes are sampled at delivery and include speculative work, so skipped writes cannot be assigned to a specific photo from these counters alone. The summary cache counters include prefetches, whereas the trace counts only selected visits.
