@@ -527,3 +527,19 @@ In a Windows x64 release microbenchmark the same four standard TIFF-based sample
 The import handoff test supplies temporary source and destination paths and drives the real Scan source, List, Contact sheet, selection, Workflow and Copy and verify controls using synthetic pointer events. It checks both verified copies against each source at 100%, 125% and 150% scaling on a simulated 1350 by 720 screen. It also checks the narrow fallback. The test renames folders to simulate removal, verifies recovery from an unavailable Workflow preset and exercises a disconnected destination. Physical media and device pickers still need hardware testing.
 
 For a native compact layout check, use a temporary profile with copies of the five public samples. Set GRAINSTRIDE_DIALOG_TEST=shoot, GRAINSTRIDE_SMALL_TEST=1 and GRAINSTRIDE_IMPORT_REVIEW_TEST=1 for the smoke run. This populates example Primary and Backup paths and enables the Workflow picker without launching a transfer. At 960 by 600 the five thumbnails, both review buttons, selected bytes per destination, Workflow picker and copy action were visible together.
+
+### Second Browse window and Filmstrip preview
+
+Run `python tools/pane_pairs.py <release-executable>`. A separate native Browse
+window opens a saved Filmstrip layout. The test expands a RAW and JPEG pair,
+collapses it, shows a saved RAW edit and falls back to RAW for a damaged JPEG.
+It then alternates Space with Space or Escape to make ten round trips between
+Filmstrip and Preview. Each transition checks that the same decoded pixels
+remain available without launching another read. Closing a grid preview
+releases it. The fixture checks source hashes on exit.
+
+One Windows x64 run with the compact test profile measured 300.1 MB working
+set after the 20 transitions, 372.8 MB peak and 255.9 MB private commit.
+The test uses three copies of the Nikon fixture and five JPEGs on one
+disconnected Windows desktop. It exercises application key handlers and
+cannot establish physical display latency or mixed-DPI behaviour.

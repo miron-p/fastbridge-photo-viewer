@@ -68,12 +68,12 @@ def run(binary):
                    GRAINSTRIDE_DESK_TEST="second-pairs", GRAINSTRIDE_SMALL_TEST="1")
         proc = subprocess.run([binary, "--smoke", folder], env=env, cwd=home,
                               capture_output=True, timeout=120, text=True)
-        if proc.returncode or "BROWSE2_OK" not in proc.stdout:
+        if proc.returncode or "BROWSE2_OK jpeg raw jpeg adjusted fallback reuse=20" not in proc.stdout:
             raise RuntimeError(f"{proc.returncode} {proc.stdout[-700:]} {proc.stderr[-700:]}")
         if hashes(folder) != original:
             raise RuntimeError("The source folder changed during the pair check")
         print(next(line for line in proc.stdout.splitlines() if line.startswith("METRIC,second-pairs")))
-        print("Independent RAW expansion, collapse, saved edit, damaged JPEG fallback, hashes OK")
+        print("Independent RAW expansion, collapse, saved edit, damaged JPEG fallback, 20 preview transitions, hashes OK")
 
 
 if __name__ == "__main__":

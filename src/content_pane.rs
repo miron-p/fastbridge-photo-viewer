@@ -403,6 +403,18 @@ impl Pane {
             .map(|&i| self.files[self.view[i]].clone())
             .collect()
     }
+    // Filmstrip and Space show the same selection. Move the entire reader,
+    // including the display texture or in-flight read, between the two layouts.
+    fn toggle_preview(&mut self) {
+        if let Some(peek) = self.preview.take() {
+            if self.views.mode() == Mode::Filmstrip {
+                self.film_preview = Some(peek);
+            }
+        } else {
+            self.preview = Some(self.film_preview.take().unwrap_or_default());
+        }
+    }
+
     fn key(&mut self, k: Key, m: Modifiers) {
         let n = self.view.len();
         let cur = self.selected.cursor.unwrap_or(0);
@@ -421,16 +433,15 @@ impl Pane {
         if !m.command && !m.alt {
             match k {
                 Key::Escape => {
-                    if self.preview.take().is_some() {
+                    if self.preview.is_some() {
+                        self.toggle_preview();
                         return;
                     }
                     self.selected = Default::default();
                     self.focused = false;
                 }
                 Key::Space if self.selected.cursor.is_some() => {
-                    if self.preview.take().is_none() {
-                        self.preview = Some(Box::default())
-                    }
+                    self.toggle_preview();
                 }
                 Key::Enter => self.request = Some(Action::Open),
                 Key::X if !m.shift => self.request = Some(Action::Reject(true)),
@@ -885,6 +896,16 @@ impl Browser {
             }
 
             if let Some(i) = w.selected.cursor {
+                if ui
+                    .button(if w.preview.is_some() {
+                        "Back to view · Space"
+                    } else {
+                        "Preview · Space"
+                    })
+                    .clicked()
+                {
+                    w.toggle_preview();
+                }
                 let id = w.view[i];
                 let path = &w.files[id];
                 let pair = w.pairs.cover(id).map(|j| w.files[j].as_path());
@@ -894,17 +915,6 @@ impl Browser {
                     .excluded
                     .iter()
                     .any(|dir| path.starts_with(dir));
-                if ui
-                    .button(if w.preview.is_some() {
-                        "Back to view · Space"
-                    } else {
-                        "Preview · Space"
-                    })
-                    .clicked()
-                    && w.preview.take().is_none()
-                {
-                    w.preview = w.film_preview.take().or_else(|| Some(Box::default()));
-                }
                 if let Some(peek) = w.preview.as_mut() {
                     w.film_preview = None;
                     w.columns = 1;
@@ -1332,7 +1342,12 @@ impl Browser {
         assert_eq!(self.store.pairs.len(), 3);
         assert_eq!(w.views.mode(), Mode::Filmstrip);
         assert_eq!(w.view.len(), if self.review_frames == 1 { 6 } else { 5 });
-        let Some(peek) = w.film_preview.as_ref() else {
+        let peek = if self.review_frames > 4 && self.review_frames % 2 == 1 {
+            w.preview.as_ref()
+        } else {
+            w.film_preview.as_ref()
+        };
+        let Some(peek) = peek else {
             return false;
         };
         let path = &w.files[w.view[w.selected.cursor.unwrap()]];
@@ -1372,8 +1387,22 @@ impl Browser {
             _ => {
                 assert_eq!(name(path), "c.NEF");
                 assert!(!cover && !edited && image.img.width() > 64);
+                if self.review_frames < 24 {
+                    let pixels = image.img.clone();
+                    let key = if self.review_frames % 4 == 3 {
+                        Key::Escape
+                    } else {
+                        Key::Space
+                    };
+                    w.key(key, Modifiers::NONE);
+                    let moved = w.preview.as_ref().or(w.film_preview.as_ref()).unwrap();
+                    let shown = moved.shown.as_ref().unwrap().as_ref().unwrap();
+                    assert!(Arc::ptr_eq(&pixels, &shown.img) && moved.pending.is_none());
+                    self.review_frames += 1;
+                    return false;
+                }
                 bench::sample("second-pairs", 0.);
-                println!("BROWSE2_OK jpeg raw jpeg adjusted fallback");
+                println!("BROWSE2_OK jpeg raw jpeg adjusted fallback reuse=20");
                 self.extra.browse_detached = false;
                 self.extra.second = false;
                 self.extra.pane = Default::default();
@@ -1428,6 +1457,7 @@ mod tests {
         pane.key(Key::ArrowRight, Modifiers::NONE);
         pane.key(Key::Escape, Modifiers::NONE);
         assert!(pane.preview.is_none() && pane.request.is_none());
+        assert!(pane.film_preview.is_none());
         assert_eq!(pane.paths(), vec![PathBuf::from("b.nef")]);
     }
     #[test]
