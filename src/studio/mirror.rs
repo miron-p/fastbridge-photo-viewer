@@ -689,3 +689,77 @@ fn middle_press_on_hovered_thumbnail_holds_preview_after_pointer_exit() {
         matches!(session.routing.frame(|| None), Some(Frame::Browse(frame,42,_)) if Arc::ptr_eq(&frame,&img))
     );
 }
+
+#[test]
+fn preview_source_menu_routes_and_unlocks_on_small_screens() {
+    for scale in [1.25, 1.5] {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1366., 768.) / scale);
+        let mut r = Routing::default();
+        let mut open = false;
+        let mut click = |r: &mut Routing, label: &str| {
+            let mut draw = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::TopBottomPanel::top("test-menu").show(ctx, |ui| {
+                            egui::menu::bar(ui, |ui| r.menu(ui, &mut open));
+                        });
+                    },
+                )
+            };
+            for _ in 0..4 {
+                draw(vec![]);
+            }
+            let out = draw(vec![]);
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    let egui::Shape::Text(t) = &s.shape else {
+                        return None;
+                    };
+                    if t.galley.text() != label {
+                        return None;
+                    }
+                    let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    assert!(
+                        screen.contains_rect(rect) && s.clip_rect.contains_rect(rect),
+                        "{label} clipped"
+                    );
+                    Some(rect.center())
+                })
+                .unwrap_or_else(|| panic!("Missing {label}"));
+            draw(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                draw(vec![egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                }]);
+            }
+        };
+        let image = Arc::new(image::RgbaImage::new(4, 3));
+        r.frame(|| Some(Frame::Browse(image.clone(), 1, 0.)));
+        click(&mut r, "Preview source");
+        click(&mut r, "Lock reference photo");
+        assert!(r.locked());
+        for choice in [
+            Choice::Detached,
+            Choice::Main,
+            Choice::Hover,
+            Choice::Follow,
+        ] {
+            click(&mut r, "Preview source");
+            click(&mut r, choice.label());
+            assert_eq!(r.choice, choice);
+            assert!(!r.locked());
+        }
+        assert!(open);
+    }
+}

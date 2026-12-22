@@ -1,0 +1,179 @@
+//! Publish only the file created by this encoder in the reviewed directory.
+use super::*;
+use std::fs::File;
+
+#[cfg(unix)]
+fn handle_id(file: &File) -> Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().map_err(err)?;
+    Ok((m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn handle_id(file: &File) -> Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the encoder still owns the file and i is writable for this call.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut i) } == 0 {
+        return Err(err(std::io::Error::last_os_error()));
+    }
+    Ok((
+        u64::from(i.dwVolumeSerialNumber),
+        u64::from(i.nFileIndexHigh) << 32 | u64::from(i.nFileIndexLow),
+    ))
+}
+
+pub(crate) fn write(
+    path: &Path,
+    check: impl Fn() -> Result<()>,
+    encode: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let folder = || crate::ingest::directory_id(&parent.canonicalize().map_err(err)?).map_err(err);
+    let reviewed = folder()?;
+    check()?;
+    let temp = path.with_extension(format!(
+        "{}.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(err)?
+            .as_nanos(),
+        SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = File::create_new(&temp).map_err(err)?;
+    let id = handle_id(&file)?;
+    let ours = || {
+        folder().ok() == Some(reviewed) && rename::identity(&temp).is_ok_and(|t| (t.0, t.1) == id)
+    };
+    let result = encode(&mut file).and_then(|_| file.sync_all().map_err(err));
+    drop(file);
+    let result = result.and_then(|_| {
+        check()?;
+        if !ours() {
+            return Err(
+                "Export destination or temporary file changed. Check the drive and try again."
+                    .into(),
+            );
+        }
+        #[cfg(windows)]
+        {
+            rename::mv(&temp, path)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::hard_link(&temp, path).map_err(err)
+        }
+    });
+    if (result.is_err() || cfg!(not(windows))) && ours() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+#[test]
+fn export_does_not_publish_or_remove_replacement_files() {
+    let dir = std::env::temp_dir().join(format!("fb-stage-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let target = dir.join("proof.jpg");
+    let staged = || fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let mut replacement = PathBuf::new();
+    let result = write(
+        &target,
+        || Ok(()),
+        |file| {
+            file.write_all(b"first").map_err(err)?;
+            replacement = staged();
+            fs::rename(&replacement, dir.join("old")).unwrap();
+            fs::write(&replacement, b"new").unwrap();
+            Ok(())
+        },
+    );
+    assert!(result.is_err() && !target.exists());
+    assert_eq!(fs::read(&replacement).unwrap(), b"new");
+    fs::remove_file(replacement).unwrap();
+    fs::remove_file(dir.join("old")).unwrap();
+    let stopped = std::cell::Cell::new(false);
+    assert!(
+        write(
+            &target,
+            || if stopped.get() {
+                Err("Stopped".into())
+            } else {
+                Ok(())
+            },
+            |file| {
+                file.write_all(b"cancelled").map_err(err)?;
+                stopped.set(true);
+                Ok(())
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(
+        write(
+            &target,
+            || Ok(()),
+            |file| {
+                file.write_all(b"photo").map_err(err)?;
+                fs::write(&target, b"existing").unwrap();
+                Ok(())
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"existing");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replacing_folder_after_flush_protects_the_new_drives_matching_file() {
+    let dir = std::env::temp_dir().join(format!("fb-volume-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dest = dir.join("dest");
+    let old = dir.join("disconnected");
+    fs::create_dir(&dest).unwrap();
+    let target = dest.join("proof.pdf");
+    let flushed = std::cell::Cell::new(false);
+    let result = write(
+        &target,
+        || {
+            if flushed.get() {
+                let item = fs::read_dir(&dest)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .file_name();
+                fs::rename(&dest, &old).unwrap();
+                fs::create_dir(&dest).unwrap();
+                fs::write(dest.join(item), b"another drive").unwrap();
+            }
+            Ok(())
+        },
+        |out| {
+            out.write_all(b"first drive").map_err(err)?;
+            flushed.set(true);
+            Ok(())
+        },
+    );
+    assert!(result.is_err() && !target.exists());
+    for (folder, expected) in [(old, "first drive"), (dest, "another drive")] {
+        let path = fs::read_dir(folder)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(fs::read(path).unwrap(), expected.as_bytes());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

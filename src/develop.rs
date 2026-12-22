@@ -1170,6 +1170,16 @@ pub(crate) fn export_tagged(
     ppi: u16,
     fields: &crate::output::Fields,
 ) -> Result<()> {
+    export_tagged_checked(path, img, space, ppi, fields, || Ok(()))
+}
+pub(crate) fn export_tagged_checked(
+    path: &Path,
+    img: &Linear,
+    space: crate::colour::Space,
+    ppi: u16,
+    fields: &crate::output::Fields,
+    check: impl Fn() -> Result<()>,
+) -> Result<()> {
     use tiff::{
         encoder::{TiffEncoder, colortype::RGB16},
         tags::Tag,
@@ -1180,17 +1190,8 @@ pub(crate) fn export_tagged(
     if path.try_exists().map_err(err)? {
         return Err("File exists. Choose a new name.".into());
     }
-    let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(err)?
-            .as_nanos()
-    ));
-    let mut out = std::fs::File::create_new(&tmp).map_err(err)?;
-    let result = (|| -> Result<()> {
-        let mut encoder = TiffEncoder::new(&mut out).map_err(err)?;
+    crate::output::stage::write(path, check, |out| {
+        let mut encoder = TiffEncoder::new(&mut *out).map_err(err)?;
         let mut image = encoder
             .new_image::<RGB16>(img.width(), img.height())
             .map_err(err)?;
@@ -1222,23 +1223,8 @@ pub(crate) fn export_tagged(
             )
             .map_err(err)?;
         image.write_data(img.as_raw()).map_err(err)?;
-        out.flush().map_err(err)?;
-        out.sync_all().map_err(err)?;
-        Ok(())
-    })();
-    drop(out);
-    #[cfg(windows)]
-    let result = result.and_then(|_| rename::mv(&tmp, path));
-    #[cfg(not(windows))]
-    let result = result
-        .and_then(|_| std::fs::hard_link(&tmp, path).map_err(err))
-        .map(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        });
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp);
-    }
-    result
+        out.flush().map_err(err)
+    })
 }
 
 #[derive(Clone, PartialEq)]

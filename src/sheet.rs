@@ -154,6 +154,7 @@ impl Sheet {
             },
             cancel,
             before_photo,
+            || Ok(()),
         )
     }
     pub(super) fn make_with_edits(
@@ -163,6 +164,7 @@ impl Sheet {
         mut edits: impl FnMut(usize) -> Result<Recipe>,
         cancel: &speed::Cancel,
         mut before_photo: impl FnMut(usize) -> Result<()>,
+        check: impl Fn() -> Result<()>,
     ) -> Result<()> {
         if files.is_empty() {
             return Err("Select photos".into());
@@ -170,111 +172,88 @@ impl Sheet {
         if path.try_exists().map_err(err)? {
             return Err("Choose a new PDF filename".into());
         }
-        // A crash must not block a future run with the same process ID.
-        let temp = path.with_extension(format!(
-            "pdf.{}.{}.tmp",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(err)?
-                .as_nanos()
-        ));
-        let mut w = BufWriter::new(fs::File::create_new(&temp).map_err(err)?);
-        let result = (|| -> Result<()> {
-            let count = files.len().div_ceil(self.capacity());
-            let size = self.dimensions();
-            let dims = (size.0 * 2, size.1 * 2);
-            let mut offsets = vec![];
-            w.write_all(b"%PDF-1.4\n").map_err(err)?;
-            let mut object = |body: String, data: Option<&[u8]>| -> Result<()> {
-                offsets.push(w.stream_position().map_err(err)?);
-                writeln!(w, "{} 0 obj\n{body}", offsets.len()).map_err(err)?;
-                if let Some(bytes) = data {
-                    w.write_all(b"stream\n").map_err(err)?;
-                    w.write_all(bytes).map_err(err)?;
-                    w.write_all(b"\nendstream\n").map_err(err)?;
+        stage::write(
+            path,
+            || {
+                if speed::cancelled(cancel) {
+                    return Err("Stopped".into());
                 }
-                w.write_all(b"endobj\n").map_err(err)
-            };
-            object("<< /Type /Catalog /Pages 2 0 R >>".into(), None)?;
-            let kids = (0..count)
-                .map(|i| format!("{} 0 R", 3 + i * 3))
-                .collect::<Vec<_>>()
-                .join(" ");
-            object(
-                format!("<< /Type /Pages /Count {count} /Kids [{kids}] >>"),
-                None,
-            )?;
-            for (i, chunk) in files.chunks(self.capacity()).enumerate() {
-                let bytes = self.page(
-                    chunk,
-                    i * self.capacity(),
-                    &mut edits,
-                    cancel,
-                    &mut before_photo,
-                )?;
-                let id = 3 + i * 3;
+                check()
+            },
+            |file| {
+                let mut w = BufWriter::new(file);
+                let count = files.len().div_ceil(self.capacity());
+                let size = self.dimensions();
+                let dims = (size.0 * 2, size.1 * 2);
+                let mut offsets = vec![];
+                w.write_all(b"%PDF-1.4\n").map_err(err)?;
+                let mut object = |body: String, data: Option<&[u8]>| -> Result<()> {
+                    offsets.push(w.stream_position().map_err(err)?);
+                    writeln!(w, "{} 0 obj\n{body}", offsets.len()).map_err(err)?;
+                    if let Some(bytes) = data {
+                        w.write_all(b"stream\n").map_err(err)?;
+                        w.write_all(bytes).map_err(err)?;
+                        w.write_all(b"\nendstream\n").map_err(err)?;
+                    }
+                    w.write_all(b"endobj\n").map_err(err)
+                };
+                object("<< /Type /Catalog /Pages 2 0 R >>".into(), None)?;
+                let kids = (0..count)
+                    .map(|i| format!("{} 0 R", 3 + i * 3))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 object(
-                    format!(
-                        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /XObject << /Im {} 0 R >> >> /Contents {} 0 R >>",
-                        size.0,
-                        size.1,
-                        id + 2,
-                        id + 1
-                    ),
+                    format!("<< /Type /Pages /Count {count} /Kids [{kids}] >>"),
                     None,
                 )?;
-                let content = format!("q {} 0 0 {} 0 0 cm /Im Do Q", size.0, size.1);
-                object(
-                    format!("<< /Length {} >>", content.len()),
-                    Some(content.as_bytes()),
-                )?;
-                object(
-                    format!(
-                        "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>",
-                        dims.0,
-                        dims.1,
-                        bytes.len()
-                    ),
-                    Some(&bytes),
-                )?;
-            }
-            let xref = w.stream_position().map_err(err)?;
-            let n = offsets.len() + 1;
-            writeln!(w, "xref\n0 {n}\n0000000000 65535 f ").map_err(err)?;
-            for pos in offsets {
-                writeln!(w, "{pos:010} 00000 n ").map_err(err)?;
-            }
-            writeln!(
-                w,
-                "trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
-            )
-            .map_err(err)?;
-            w.flush().map_err(err)?;
-            w.get_ref().sync_all().map_err(err)?;
-            if speed::cancelled(cancel) {
-                return Err("Stopped".into());
-            }
-            Ok(())
-        })();
-        drop(w);
-        let result = result.and_then(|_| {
-            if speed::cancelled(cancel) {
-                return Err("Stopped".into());
-            }
-            #[cfg(windows)]
-            {
-                rename::mv(&temp, path)
-            }
-            #[cfg(not(windows))]
-            {
-                fs::hard_link(&temp, path).map_err(err)
-            }
-        });
-        if result.is_err() || cfg!(not(windows)) {
-            let _ = fs::remove_file(temp);
-        }
-        result
+                for (i, chunk) in files.chunks(self.capacity()).enumerate() {
+                    let bytes = self.page(
+                        chunk,
+                        i * self.capacity(),
+                        &mut edits,
+                        cancel,
+                        &mut before_photo,
+                    )?;
+                    let id = 3 + i * 3;
+                    object(
+                        format!(
+                            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /XObject << /Im {} 0 R >> >> /Contents {} 0 R >>",
+                            size.0,
+                            size.1,
+                            id + 2,
+                            id + 1
+                        ),
+                        None,
+                    )?;
+                    let content = format!("q {} 0 0 {} 0 0 cm /Im Do Q", size.0, size.1);
+                    object(
+                        format!("<< /Length {} >>", content.len()),
+                        Some(content.as_bytes()),
+                    )?;
+                    object(
+                        format!(
+                            "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>",
+                            dims.0,
+                            dims.1,
+                            bytes.len()
+                        ),
+                        Some(&bytes),
+                    )?;
+                }
+                let xref = w.stream_position().map_err(err)?;
+                let n = offsets.len() + 1;
+                writeln!(w, "xref\n0 {n}\n0000000000 65535 f ").map_err(err)?;
+                for pos in offsets {
+                    writeln!(w, "{pos:010} 00000 n ").map_err(err)?;
+                }
+                writeln!(
+                    w,
+                    "trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF"
+                )
+                .map_err(err)?;
+                w.flush().map_err(err)
+            },
+        )
     }
 }
 impl Sheet {

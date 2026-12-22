@@ -9,6 +9,7 @@ mod watermark;
 pub(crate) fn gallery_mark(text: &str, w: u32, h: u32) -> Result<image::RgbaImage> {
     watermark::lettering(text, w, h, false)
 }
+pub(crate) mod stage;
 mod studio;
 pub(crate) mod views;
 #[path = "workflows.rs"]
@@ -34,7 +35,7 @@ pub(crate) fn delivery_sheet_with_edits(
 ) -> Result<()> {
     prefs
         .sheet
-        .make_with_edits(path, files, edits, cancel, progress)
+        .make_with_edits(path, files, edits, cancel, progress, || Ok(()))
 }
 use crate::develop::{Linear, Recipe};
 use image::ImageEncoder;
@@ -540,7 +541,13 @@ fn encode<E: ImageEncoder>(
         )
         .map_err(err)
 }
-fn save(path: &Path, mut img: Linear, prefs: &Defaults, fields: &Fields) -> Result<()> {
+fn save(
+    path: &Path,
+    mut img: Linear,
+    prefs: &Defaults,
+    fields: &Fields,
+    check: impl Fn() -> Result<()>,
+) -> Result<()> {
     if prefs.sharpen != Sharpen::Off {
         let print = prefs.sharpen == Sharpen::Print;
         detail::apply(
@@ -563,18 +570,9 @@ fn save(path: &Path, mut img: Linear, prefs: &Defaults, fields: &Fields) -> Resu
     prefs.space.convert(&mut img)?;
     let ppi = prefs.ppi.clamp(1, 2400);
     if prefs.format == Format::Tiff {
-        return develop::export_tagged(path, &img, prefs.space, ppi, fields);
+        return develop::export_tagged_checked(path, &img, prefs.space, ppi, fields, check);
     }
-    let temp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(err)?
-            .as_nanos()
-    ));
-    let file = fs::File::create_new(&temp).map_err(err)?;
-    let result = (|| -> Result<()> {
+    stage::write(path, check, |file| {
         use image::codecs::{jpeg::JpegEncoder, png::PngEncoder, webp::WebPEncoder};
         let rgb = image::DynamicImage::ImageRgb16(img).into_rgb8();
         let mut out = BufWriter::new(file);
@@ -593,20 +591,8 @@ fn save(path: &Path, mut img: Linear, prefs: &Defaults, fields: &Fields) -> Resu
             Format::Png => encode(PngEncoder::new(&mut out), &rgb, prefs.space, fields),
             Format::Tiff => unreachable!(),
         }?;
-        out.flush().map_err(err)?;
-        out.get_ref().sync_all().map_err(err)?;
-        drop(out);
-        #[cfg(windows)]
-        {
-            rename::mv(&temp, path)
-        }
-        #[cfg(not(windows))]
-        fs::hard_link(&temp, path).map_err(err)
-    })();
-    if result.is_err() || cfg!(not(windows)) {
-        let _ = fs::remove_file(temp);
-    }
-    result
+        out.flush().map_err(err)
+    })
 }
 
 #[derive(Default, Clone)]
@@ -851,9 +837,15 @@ impl Batch {
         edits: &Result<Recipe>,
         before_photo: impl FnMut(usize) -> Result<()>,
     ) -> Result<PathBuf> {
-        if let Some(guard) = &self.placement {
-            guard.check(self, i)?;
-        }
+        let check = || {
+            if speed::cancelled(token) {
+                return Err("Stopped".into());
+            }
+            if let Some(guard) = &self.placement {
+                guard.check(self, i)?;
+            }
+            Ok(())
+        };
         if let Some(pdf) = &self.pdf {
             self.prefs.sheet.make_with_edits(
                 pdf,
@@ -870,9 +862,11 @@ impl Batch {
                 },
                 token,
                 before_photo,
+                check,
             )?;
             return Ok(pdf.clone());
         }
+        check()?;
         let path = &self.files[i];
         let dest = self.prefs.target(path, &self.folder, &self.custom, i)?;
         if dest.try_exists().map_err(err)? {
@@ -901,7 +895,13 @@ impl Batch {
             return Err("Stopped".into());
         }
         let rendered = started.elapsed();
-        save(&dest, img, &self.prefs, &Fields::read(path, &self.prefs)?)?;
+        save(
+            &dest,
+            img,
+            &self.prefs,
+            &Fields::read(path, &self.prefs)?,
+            check,
+        )?;
         if std::env::var_os("GRAINSTRIDE_EXPORT_TIMING").is_some() {
             eprintln!(
                 "Export decode {decode_time:?}, render {:?}, save {:?}",

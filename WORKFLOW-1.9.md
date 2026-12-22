@@ -39,6 +39,8 @@ On shorter screens, scanning opens **Choose files**. Switch between List and Con
 
 Before **Copy and verify**, select **Open a Workflow dry run after successful import**. Choose **Default export** or a saved workflow. The checkbox starts off for each import. After a clean transfer, **Batch Processing** previews the verified primary photos in transfer order. It excludes backups, sidecars and existing files. Both members of an imported RAW + JPEG pair are separate inputs here, even when Browse displays a collapsed stack.
 
+FastBridge checks the original files and destination folders again before starting the file queue. A new folder at the same path can belong to another drive. If a check fails, reconnect the intended drive, inspect any files already exported and repeat the dry run. Existing outputs are never overwritten.
+
 Check the destinations, conflicts and any placement warnings. Only **Run workflow** starts file output. The handoff leaves originals on the card.
 
 If an import stops or reports a problem, check the notices. On the results screen, choose a workflow and click **Dry run imported photos** to review just the verified copies. Finish any earlier export first. If a saved workflow disappeared, select a replacement or explicitly choose **Default export**. You can retry without reading the card again.
