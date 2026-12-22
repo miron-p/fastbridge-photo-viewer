@@ -93,6 +93,7 @@ fn move_button(ui: &mut egui::Ui, enabled: bool, earlier: bool) -> bool {
 }
 impl Workspace {
     pub(crate) fn leave_view(&mut self) {
+        self.cancel_web_review();
         self.copies = None;
         self.proxies = None;
         self.strip = Default::default();
@@ -112,6 +113,7 @@ impl Workspace {
     }
 
     pub(crate) fn request_close(&mut self, ctx: &egui::Context) -> bool {
+        self.cancel_web_review();
         if self.job.is_some() || self.web_job.is_some() || self.dirty {
             self.closing = true;
             ctx.request_repaint();
@@ -595,6 +597,9 @@ impl Browser {
     pub(crate) fn deliver_ui(&mut self, ui: &mut egui::Ui) {
         let d = &mut self.delivery;
         d.poll(ui.ctx());
+        if d.show_web_review(ui.ctx()) {
+            return;
+        }
         self.nav.tiles.poll(ui.ctx());
         let selection = welcome::Selection {
             paths: &self.paths,

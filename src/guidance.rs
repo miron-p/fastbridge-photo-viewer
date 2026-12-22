@@ -179,7 +179,7 @@ impl Tour {
                 (
                     "Build site",
                     "Review before sharing",
-                    "Build local gallery creates files on this computer. Open index.html to review the site. Save your project outside the site folder.",
+                    "Review local gallery lists the changes before you publish on this computer. Open index.html to check the result. Save your project outside the site folder.",
                 ),
                 (
                     "Web Gallery",
@@ -206,7 +206,7 @@ impl Tour {
                 (
                     "Build site",
                     "Check before sharing",
-                    "Build local proof creates the site locally. Check index.html. Save the project outside the proof folder so you can match replies to photo numbers.",
+                    "Review local proof lists the changes before publishing locally. Check index.html and save the project outside the proof folder to match replies to photo numbers.",
                 ),
                 (
                     "Import favourites",

@@ -1,0 +1,246 @@
+use super::super::tests::Lab;
+use super::*;
+
+struct Gallery {
+    lab: Lab,
+    dir: PathBuf,
+    project: Project,
+    view: views::View,
+}
+
+fn photo(path: &Path, width: u32) {
+    image::RgbImage::from_pixel(width, 70, image::Rgb([width as u8, 41, 118]))
+        .save(path)
+        .unwrap();
+}
+
+impl Gallery {
+    fn new(base: usize) -> Self {
+        let lab = Lab::new();
+        let dir = lab.0.join("public");
+        fs::create_dir(&dir).unwrap();
+        let mut project = Project::default();
+        project.web.id = "a".repeat(32);
+        let paths = [lab.0.join("private-a.png"), lab.0.join("private-b.png")];
+        photo(&paths[0], 95);
+        photo(&paths[1], 120);
+        project.include(paths.into(), false);
+        let mut workspace = Workspace::default();
+        views::apply(&mut workspace, base, "");
+        Self {
+            lab,
+            dir,
+            project,
+            view: workspace.view,
+        }
+    }
+
+    fn review(&self, changes: &[Change]) -> Staged {
+        let staged = prepare(
+            &self.project,
+            &self.dir,
+            &Default::default(),
+            &AtomicUsize::default(),
+            self.view,
+        )
+        .unwrap();
+        let actual: Vec<_> = staged.rows.iter().map(|r| r.2).collect();
+        assert_eq!(actual, changes);
+        for (row, item) in staged.rows.iter().zip(&self.project.items) {
+            assert_eq!(row.0, id(item.id));
+        }
+        staged
+    }
+
+    fn publish(&mut self, staged: Staged) {
+        let report = staged
+            .install(&self.project, &Default::default(), &AtomicUsize::default())
+            .unwrap();
+        self.project.web.sites = vec![report.site];
+    }
+
+    fn snapshot(&self) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
+        fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|entry| {
+                let e = entry.unwrap();
+                (e.file_name(), fs::read(e.path()).unwrap())
+            })
+            .collect()
+    }
+
+    fn reject_without_writes(&self, staged: Staged, token: speed::Cancel) {
+        let before = self.snapshot();
+        assert!(
+            staged
+                .install(&self.project, &token, &AtomicUsize::default())
+                .is_err()
+        );
+        assert_eq!(self.snapshot(), before);
+    }
+}
+
+#[test]
+fn first_review_can_be_dismissed_cancelled_or_invalidated_by_another_writer() {
+    let g = Gallery::new(2);
+    let prepare = || g.review(&[Change::Added; 2]);
+    let first = prepare();
+    assert!(first.index_changed);
+    assert!(g.snapshot().is_empty());
+    drop(first);
+    assert!(g.snapshot().is_empty());
+    let stop = speed::Cancel::default();
+    speed::stop(&stop);
+    g.reject_without_writes(prepare(), stop);
+    let stale = prepare();
+    fs::write(g.dir.join("external.txt"), b"keep me").unwrap();
+    g.reject_without_writes(stale, Default::default());
+}
+
+#[test]
+fn proof_review_separates_page_changes_repair_and_new_or_changed_photos() {
+    let mut g = Gallery::new(3);
+    g.publish(g.review(&[Change::Added; 2]));
+    let first = g.snapshot();
+    let unchanged = g.review(&[Change::Reused; 2]);
+    assert!(!unchanged.index_changed);
+    drop(unchanged);
+    g.project.web.title = "My edited title".into();
+    let title = g.review(&[Change::Reused; 2]);
+    assert!(title.index_changed);
+    assert_eq!(g.snapshot(), first);
+    g.publish(title);
+    let titled = g.snapshot();
+    let mut expected = first.clone();
+    let index = std::ffi::OsStr::new("index.html");
+    assert_ne!(first[index], titled[index]);
+    expected.insert(index.to_owned(), titled[index].clone());
+    assert_eq!(titled, expected);
+
+    let key = id(1);
+    let thumb = &g.project.web.sites[0].photos[&key].filenames(&key)[0];
+    let path = g.dir.join(thumb);
+    fs::remove_file(&path).unwrap();
+    let repair = g.review(&[Change::Repaired, Change::Reused]);
+    assert!(!repair.index_changed);
+    assert!(!path.exists());
+    g.publish(repair);
+    assert_eq!(g.snapshot(), titled);
+
+    let extra = g.lab.0.join("private-c.png");
+    photo(&extra, 220);
+    g.project.include(vec![extra], false);
+    photo(&g.project.items[0].path, 310);
+    g.project.items.reverse();
+    let mixed = g.review(&[Change::Added, Change::Reused, Change::Changed]);
+    assert!(mixed.index_changed);
+    assert_eq!(g.snapshot(), titled);
+    g.publish(mixed);
+    let page = fs::read_to_string(g.dir.join(index)).unwrap();
+    assert!(page.contains("My edited title") && !page.contains("private-"));
+    assert!(page.find("P0003").unwrap() < page.find("P0001").unwrap());
+}
+
+#[test]
+fn review_rechecks_originals_reused_derivatives_and_index_before_install() {
+    let mut g = Gallery::new(3);
+    g.publish(g.review(&[Change::Added; 2]));
+    let original = &g.project.items[1].path;
+    photo(original, 300);
+    let prepare = || g.review(&[Change::Reused, Change::Changed]);
+    let replaced = prepare();
+    // Keep an unchanged derivative in the review but replace its source.
+    let source = &g.project.items[0].path;
+    let backup = g.lab.0.join("original.png");
+    fs::rename(source, &backup).unwrap();
+    photo(source, 511);
+    g.reject_without_writes(replaced, Default::default());
+    fs::remove_file(source).unwrap();
+    fs::rename(backup, source).unwrap();
+
+    let stale_image = prepare();
+    let key = id(1);
+    let preview = g
+        .dir
+        .join(&g.project.web.sites[0].photos[&key].filenames(&key)[1]);
+    let bytes = fs::read(&preview).unwrap();
+    fs::write(&preview, b"external edit").unwrap();
+    g.reject_without_writes(stale_image, Default::default());
+    fs::write(&preview, bytes).unwrap();
+
+    let stale_page = prepare();
+    fs::write(g.dir.join("index.html"), b"external page").unwrap();
+    g.reject_without_writes(stale_page, Default::default());
+}
+
+#[test]
+fn web_worker_waits_for_explicit_publish_and_disposes_abandoned_review() {
+    let g = Gallery::new(3);
+    let ctx = egui::Context::default();
+    let mut w = Workspace::default();
+    w.activate(g.view);
+    w.project = g.project.clone();
+    w.web_destination = Some(g.dir.clone());
+    let wait = |w: &mut Workspace, review: bool| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(12);
+        loop {
+            w.poll_web(&ctx);
+            if w.web_job.as_ref().is_none_or(|job| job.review.is_some()) {
+                assert_eq!(w.web_job.is_some(), review, "{}", w.note);
+                return;
+            }
+            assert!(std::time::Instant::now() < until, "{}", w.note);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    w.start_web(g.dir.clone(), ctx.clone()).unwrap();
+    wait(&mut w, true);
+    w.leave_view();
+    assert!(w.web_job.is_none() && g.snapshot().is_empty());
+    w.start_web(g.dir.clone(), ctx.clone()).unwrap();
+    wait(&mut w, true);
+    let frame = |w: &mut Workspace, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960., 600.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                w.show_web_review(ctx);
+            },
+        )
+    };
+    for _ in 0..4 {
+        frame(&mut w, vec![]);
+    }
+    let pos = frame(&mut w, vec![])
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Publish local proof" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(g.snapshot().is_empty() && w.project.web.sites.is_empty());
+    frame(&mut w, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(
+            &mut w,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }],
+        );
+    }
+    wait(&mut w, false);
+    assert!(g.dir.join("index.html").is_file(), "{}", w.note);
+    assert!(w.dirty && w.project.web.sites.len() == 1);
+}

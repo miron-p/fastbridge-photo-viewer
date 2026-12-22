@@ -1,5 +1,17 @@
 # Web galleries and client proofs
 
+## Review a local site in the 2.0 development build
+
+In **Deliver → Web Gallery** or **Client Proofing**, arrange the photographs and choose a separate empty output folder. Keep the delivery project outside the site. Select **Review local gallery…** or **Review local proof…**. FastBridge prepares the JPEGs in temporary storage and leaves the destination unchanged until you approve.
+
+The review lists added photos, changed edits, missing previews that can be repaired and reused photos. **Changes only** starts enabled. Clear it to compare every public number with its private source filename. The summary shows the new JPEG count and size and whether the page itself will change. Changing the title or order can update just the page.
+
+Use **Cancel** or Escape to discard the preview. **Publish local gallery** or **Publish local proof** checks the inputs again and writes the local site. Open **index.html** to inspect the result. Save the private project to preserve the numbering and publication history for future updates.
+
+The project workflow creates **unwatermarked previews up to 1600 px**. Updates retain older image files. Use a fresh folder if a photo was removed or previous files must be excluded. Inspect every file before sharing the folder. Nothing uploads automatically.
+
+## Standalone website builder in 1.9
+
 Choose photographs in the browser and open **File → Web Gallery and Client Proofs…**. Each build creates a fresh folder in the parent directory you select. Open its **index.html** locally to preview it. At the bottom of the local page, **Preview phone width** opens the site in a 390 px frame. This simulates the layout only. The site needs JavaScript and keeps its images beside the page. You can host the finished folder independently of the desktop application.
 
 **FastBridge 1.9 does not publish or send anything.** A website can expose every file you upload. For private work, keep both the page and its assets behind access controls provided by your host. A folder name, a watermark or a hidden button does not prevent access. Visible photographs can be saved or captured.

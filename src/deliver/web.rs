@@ -1,6 +1,9 @@
 //! Project-managed offline proofs. Public files contain only numbered derivatives.
 //! The existing page remains live until every new asset has been verified.
 use super::*;
+mod review;
+#[cfg(test)]
+mod review_tests;
 use image::ImageEncoder;
 use serde_json::json;
 use std::{
@@ -266,13 +269,39 @@ struct Report {
     site: Site,
     reused: usize,
 }
-fn build(
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Change {
+    Added,
+    Changed,
+    Repaired,
+    Reused,
+}
+
+// Hold encoded bytes in the existing private spool. Only the small inventory
+// and generated page stay in RAM while the photographer reviews the changes.
+struct Staged {
+    dir: PathBuf,
+    canonical: PathBuf,
+    proof: bool,
+    project_id: String,
+    title: String,
+    rows: Vec<(String, String, Change)>,
+    sources: Vec<(PathBuf, crate::metadata::PhotoId)>,
+    index_changed: bool,
+    previous: Option<u64>,
+    pending: PendingAssets,
+    photos: BTreeMap<String, Asset>,
+    html: String,
+    reused: usize,
+}
+
+fn prepare(
     p: &Project,
     dir: &Path,
     token: &speed::Cancel,
     progress: &AtomicUsize,
     view: views::View,
-) -> Result<Report> {
+) -> Result<Staged> {
     if p.items.is_empty() || p.items.len() > 5000 {
         return Err("Choose 1–5000 photos".into());
     }
@@ -283,6 +312,7 @@ fn build(
     if !dir.is_dir() || crate::library::is_link(dir) {
         return Err("Choose a local folder without links".into());
     }
+    let canonical = dir.canonicalize().map_err(err)?;
     let old = p.web.sites.iter().find(|s| s.dir == dir);
     if old.is_none() && p.web.contains_folder(dir) {
         return Err("Choose a separate folder outside existing galleries and proofs.".into());
@@ -305,6 +335,8 @@ fn build(
     } else if fs::read_dir(dir).map_err(err)?.next().is_some() {
         return Err("Choose an empty folder or the original folder of this project.".into());
     }
+    let mut rows = Vec::with_capacity(p.items.len());
+    let mut sources = Vec::with_capacity(p.items.len());
     let mut thumbs = Vec::new();
     let mut photos = BTreeMap::new();
     let mut reused = 0;
@@ -325,6 +357,7 @@ fn build(
             return Err("Cancelled · Existing proof unchanged".into());
         }
         let key = id(item.id);
+        sources.push((item.path.clone(), crate::metadata::safe_id(&item.path)?));
         let (asset, hit) = render(
             item,
             dir,
@@ -334,6 +367,13 @@ fn build(
             token,
         )
         .map_err(|e| format!("{key} · {e}"))?;
+        let change = match old.and_then(|s| s.photos.get(&key)) {
+            None => Change::Added,
+            Some(_) if hit => Change::Reused,
+            Some(prev) if prev.revision == asset.revision => Change::Repaired,
+            Some(_) => Change::Changed,
+        };
+        rows.push((key.clone(), name(&item.path), change));
         reused += usize::from(hit);
         let [thumb, preview] = asset.filenames(&key);
         thumbs.push(json!({"id":key,"thumb":thumb,"preview":preview,"full":""}));
@@ -341,30 +381,141 @@ fn build(
         progress.fetch_add(1, Ordering::Relaxed);
     }
     let html = p.web.html(thumbs, view);
-    let digest = hash(html.as_bytes());
-    pending.install(token)?;
-    if speed::cancelled(token) {
-        return Err("Cancelled · Existing proof unchanged".into());
-    }
-    if old.map(|s| s.index) != Some(digest) {
-        stage(&index, html.as_bytes(), old.map(|s| s.index))?;
-    }
-    pending.installed.clear();
-    Ok(Report {
-        site: Site {
-            dir: dir.to_owned(),
-            proof: view.base == 3,
-            index: digest,
-            photos,
-        },
+    let previous = old.map(|s| s.index);
+    Ok(Staged {
+        dir: dir.to_owned(),
+        canonical,
+        proof: view.base == 3,
+        project_id: p.web.id.clone(),
+        title: p.web.title.clone(),
+        rows,
+        sources,
+        index_changed: previous != Some(hash(html.as_bytes())),
+        previous,
+        pending,
+        photos,
+        html,
         reused,
     })
 }
+
+impl Staged {
+    fn check_destination(&self) -> Result<()> {
+        if crate::library::is_link(&self.dir)
+            || self.dir.canonicalize().map_err(err)? != self.canonical
+        {
+            return Err("Web folder changed. Review again.".into());
+        }
+        if let Some(previous) = self.previous {
+            if fingerprint(&self.dir.join("index.html"))? != previous {
+                return Err(
+                    "The existing page changed during review. Choose an empty folder.".into(),
+                );
+            }
+        } else if fs::read_dir(&self.dir).map_err(err)?.next().is_some() {
+            return Err("The chosen folder is no longer empty. Review again.".into());
+        }
+        Ok(())
+    }
+
+    fn install(
+        mut self,
+        p: &Project,
+        token: &speed::Cancel,
+        progress: &AtomicUsize,
+    ) -> Result<Report> {
+        self.check_destination()?;
+        if self.project_id != p.web.id
+            || self.title != p.web.title
+            || self.rows.len() != p.items.len()
+            || self.previous
+                != p.web
+                    .sites
+                    .iter()
+                    .find(|s| s.dir == self.dir)
+                    .map(|s| s.index)
+        {
+            return Err("The project changed. Review again.".into());
+        }
+        let staged: HashSet<_> = self
+            .pending
+            .entries
+            .iter()
+            .map(|(path, _, _)| path.as_path())
+            .collect();
+        for ((item, (path, identity)), (key, _, _)) in
+            p.items.iter().zip(&self.sources).zip(&self.rows)
+        {
+            if speed::cancelled(token) {
+                return Err("Cancelled · Existing proof unchanged".into());
+            }
+            let asset = &self.photos[key];
+            if item.id == 0
+                || id(item.id) != *key
+                || item.path != *path
+                || crate::metadata::safe_id(path)? != *identity
+                || item.current(1600)?.0 != asset.revision
+            {
+                return Err(format!("{key} changed during review. Review again."));
+            }
+            // Existing derivatives can be edited or removed while the review
+            // dialog is open, including a reused thumbnail of a changed image.
+            for (file, digest) in asset
+                .filenames(key)
+                .into_iter()
+                .zip([asset.thumb, asset.preview])
+            {
+                let target = self.dir.join(file);
+                if !staged.contains(target.as_path()) && fingerprint(&target)? != digest {
+                    return Err(format!("{key} changed in the output folder. Review again."));
+                }
+            }
+            progress.fetch_add(1, Ordering::Relaxed);
+        }
+        self.check_destination()?;
+        self.pending.install(token)?;
+        if speed::cancelled(token) {
+            return Err("Cancelled · Existing proof unchanged".into());
+        }
+        let index = self.dir.join("index.html");
+        let digest = hash(self.html.as_bytes());
+        if self.index_changed {
+            stage(&index, self.html.as_bytes(), self.previous)?;
+        } else if fingerprint(&index)? != digest {
+            return Err("Index changed outside FastBridge. Review again.".into());
+        }
+        self.pending.installed.clear();
+        Ok(Report {
+            site: Site {
+                dir: self.dir,
+                proof: self.proof,
+                index: digest,
+                photos: self.photos,
+            },
+            reused: self.reused,
+        })
+    }
+}
+
+#[cfg(test)]
+fn build(
+    p: &Project,
+    dir: &Path,
+    token: &speed::Cancel,
+    progress: &AtomicUsize,
+    view: views::View,
+) -> Result<Report> {
+    prepare(p, dir, token, progress, view)?.install(p, token, &AtomicUsize::default())
+}
 enum Finished {
+    Review(Box<Staged>),
     Web(Report),
     Pdf(PathBuf),
 }
 pub(super) struct Build {
+    preparing: bool,
+    review: Option<Box<Staged>>,
+    changed_only: bool,
     pub cancel: speed::Cancel,
     progress: Arc<AtomicUsize>,
     rx: mpsc::Receiver<Result<Finished>>,
@@ -426,6 +577,9 @@ impl Workspace {
         let token: speed::Cancel = Default::default();
         let progress = Arc::new(AtomicUsize::new(0));
         self.web_job = Some(Build {
+            preparing: false,
+            review: None,
+            changed_only: false,
             cancel: token.clone(),
             progress: progress.clone(),
             rx,
@@ -451,10 +605,10 @@ impl Workspace {
             self.project.web.sites.iter().any(|s| s.dir == *dir),
             self.view.base == 3,
         ) {
-            (true, true) => "Update local proof",
-            (true, false) => "Update local gallery",
-            (false, true) => "Build local proof",
-            (false, false) => "Build local gallery",
+            (true, true) => "Review proof changes…",
+            (true, false) => "Review gallery changes…",
+            (false, true) => "Review local proof…",
+            (false, false) => "Review local gallery…",
         }
     }
     pub(super) fn start_web(&mut self, dir: PathBuf, ctx: egui::Context) -> Result<()> {
@@ -481,7 +635,10 @@ impl Workspace {
         let token: speed::Cancel = Default::default();
         let progress = Arc::new(AtomicUsize::new(0));
         self.web_job = Some(Build {
-            label: "Building gallery",
+            preparing: true,
+            review: None,
+            changed_only: true,
+            label: "Preparing site review",
             cancel: token.clone(),
             progress: progress.clone(),
             rx,
@@ -489,14 +646,68 @@ impl Workspace {
         self.note.clear();
         std::thread::spawn(move || {
             speed::background_io();
-            let _ = tx.send(build(&p, &dir, &token, &progress, view).map(Finished::Web));
+            let _ = tx.send(
+                prepare(&p, &dir, &token, &progress, view)
+                    .map(Box::new)
+                    .map(Finished::Review),
+            );
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
         Ok(())
     }
+    pub(super) fn cancel_web_review(&mut self) {
+        if self.web_job.as_ref().is_some_and(|job| job.preparing) {
+            self.web_job = None;
+            self.note = "Review cancelled. No files published.".into();
+        }
+    }
+
+    pub(super) fn show_web_review(&mut self, ctx: &egui::Context) -> bool {
+        let Some(job) = self.web_job.as_mut() else {
+            return false;
+        };
+        let Some(site) = job.review.as_ref() else {
+            return false;
+        };
+        match review::show(ctx, site, &mut job.changed_only) {
+            None => return true,
+            Some(review::Choice::Cancel) => self.cancel_web_review(),
+            Some(review::Choice::Publish) => {
+                let staged = job.review.take().unwrap();
+                let (tx, rx) = mpsc::channel();
+                job.preparing = false;
+                job.rx = rx;
+                job.label = "Verifying and publishing locally";
+                job.progress.store(0, Ordering::Relaxed);
+                let progress = job.progress.clone();
+                let token = job.cancel.clone();
+                let p = self.project.clone();
+                let wake = ctx.clone();
+                std::thread::spawn(move || {
+                    speed::background_io();
+                    let _ = tx.send(staged.install(&p, &token, &progress).map(Finished::Web));
+                    wake.request_repaint_of(egui::ViewportId::ROOT);
+                });
+            }
+        }
+        ctx.request_repaint();
+        true
+    }
+
     pub(super) fn poll_web(&mut self, ctx: &egui::Context) {
-        let Some(job) = &self.web_job else { return };
+        let Some(job) = &mut self.web_job else { return };
+        if job.review.is_some() {
+            return;
+        }
         match job.rx.try_recv() {
+            Ok(Ok(Finished::Review(staged))) => {
+                if !speed::cancelled(&job.cancel) && !self.closing {
+                    job.review = Some(staged);
+                    ctx.request_repaint();
+                    return;
+                }
+                self.note = "Review cancelled. No files published.".into();
+            }
             Ok(Ok(Finished::Pdf(path))) => self.note = format!("Saved {}", path.display()),
             Ok(Ok(Finished::Web(report))) => {
                 self.project
@@ -725,7 +936,30 @@ mod tests {
             changed.save(path).unwrap();
         }
         p.items.reverse();
-        let next = run(&p).unwrap();
+        let token = speed::Cancel::default();
+        let staged = prepare(&p, &dir, &token, &AtomicUsize::default(), w.view).unwrap();
+        assert_eq!(
+            staged
+                .rows
+                .iter()
+                .filter(|row| row.2 == Change::Changed)
+                .count(),
+            12
+        );
+        assert_eq!(
+            staged
+                .rows
+                .iter()
+                .filter(|row| row.2 == Change::Reused)
+                .count(),
+            788
+        );
+        assert_eq!(staged.pending.entries.len(), 24);
+        assert_eq!(
+            fingerprint(&dir.join("index.html")).unwrap(),
+            p.web.sites[0].index
+        );
+        let next = staged.install(&p, &token, &AtomicUsize::default()).unwrap();
         assert_eq!(next.reused, 788);
         assert_eq!(next.site.photos.len(), 800);
         let index = dir.join("index.html");
