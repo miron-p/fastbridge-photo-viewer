@@ -894,7 +894,7 @@ mod tests {
             paths[0].clone(),
             source.clone(),
             &Default::default(),
-            |path, version| {
+            |_, path, version| {
                 assert_eq!(path, paths[1]);
                 assert_eq!(version, "Print");
                 Ok(target.clone())
@@ -997,7 +997,7 @@ mod tests {
                 ..Default::default()
             },
             &Default::default(),
-            |p, v| {
+            |_, p, v| {
                 calls += 1;
                 assert_eq!(p, paths[1].as_path());
                 assert_eq!(v, "V1");
@@ -1020,8 +1020,8 @@ mod tests {
         assert_eq!(sheet.recipe_for(0).unwrap().exposure, -1.);
         assert_eq!(reference.recipe_for(0).unwrap().exposure, 1.);
         assert!(Arc::ptr_eq(
-            images.copies.as_ref().unwrap(),
-            sheet.copies.as_ref().unwrap()
+            &images.copies.as_ref().unwrap()[&1],
+            &sheet.copies.as_ref().unwrap()[&0]
         ));
         assert!(sheet.one(0, &Default::default()).unwrap().is_file());
         let original = fs::read(&paths[1]).unwrap();
@@ -1040,7 +1040,7 @@ mod tests {
             paths[0].clone(),
             Recipe::default(),
             &Default::default(),
-            |_, _| Err("missing version".into()),
+            |_, _, _| Err("missing version".into()),
         );
         assert!(fail.err().unwrap().contains("[V1]"));
         fs::remove_dir_all(dir).unwrap();

@@ -244,7 +244,7 @@ fn inspect_project(
     active: PathBuf,
     recipe: Recipe,
     stop: &speed::Cancel,
-    hashes: &BTreeMap<PathBuf, crate::deliver::CopyCheck>,
+    hashes: &BTreeMap<usize, crate::deliver::CopyCheck>,
     receipts: Option<&Receipts>,
 ) -> Result<Plan> {
     // Preserve the verified transfer order. Never substitute the current
@@ -277,11 +277,11 @@ fn inspect_project(
 }
 
 fn project_resolver<'a>(
-    hashes: &'a BTreeMap<PathBuf, crate::deliver::CopyCheck>,
+    hashes: &'a BTreeMap<usize, crate::deliver::CopyCheck>,
     mut versions: impl FnMut(&Path) -> Result<BTreeMap<String, Recipe>> + 'a,
-) -> impl FnMut(&Path, &str) -> Result<Recipe> + 'a {
-    move |path, version| {
-        crate::deliver::resolve_copy(path, version, hashes.get(path), &mut versions)
+) -> impl FnMut(usize, &Path, &str) -> Result<Recipe> + 'a {
+    move |index, path, version| {
+        crate::deliver::resolve_copy(path, version, hashes.get(&index), &mut versions)
     }
 }
 
@@ -293,7 +293,7 @@ fn inspect_with(
     active: PathBuf,
     recipe: Recipe,
     stop: &speed::Cancel,
-    resolve: impl FnMut(&Path, &str) -> Result<Recipe>,
+    resolve: impl FnMut(usize, &Path, &str) -> Result<Recipe>,
 ) -> Result<Plan> {
     inspect_guarded(
         inputs,
@@ -314,15 +314,13 @@ fn inspect_guarded(
     active: PathBuf,
     recipe: Recipe,
     stop: &speed::Cancel,
-    mut resolve: impl FnMut(&Path, &str) -> Result<Recipe>,
+    mut resolve: impl FnMut(usize, &Path, &str) -> Result<Recipe>,
     ids: &BTreeMap<&Path, crate::metadata::PhotoId>,
 ) -> Result<Plan> {
     let mut copies = BTreeMap::new();
     let mut shared_source = None;
-    let active_version = inputs
-        .iter()
-        .find(|i| i.path == active)
-        .and_then(|i| i.version.as_deref());
+    let active_index = inputs.iter().position(|i| i.path == active);
+    let active_version = active_index.and_then(|i| inputs[i].version.as_deref());
     let mut names = HashSet::new();
     let mut plan = Plan {
         placement: Default::default(),
@@ -371,6 +369,8 @@ fn inspect_guarded(
             .map(|stem| pdf_target(&dir, stem))
             .transpose()?;
         let mut files = vec![];
+        let mut branch_copies = BTreeMap::new();
+        let mut active_slot = None;
         for (i, input) in inputs.iter().enumerate() {
             if speed::cancelled(stop) {
                 return Err("Cancelled".into());
@@ -395,6 +395,9 @@ fn inspect_guarded(
             ) {
                 continue;
             }
+            if Some(i) == active_index {
+                active_slot = Some(files.len());
+            }
             let mut display = name(&input.path).to_owned();
             match b.edits {
                 flow::Edits::Saved | flow::Edits::Selective => {
@@ -402,11 +405,17 @@ fn inspect_guarded(
                         display.push_str(&format!("  [{version}]"));
                         // The active version was captured when leaving Deliver.
                         // Resolve others once on this dry-run worker, after filters.
-                        if input.path != active && !copies.contains_key(&input.path) {
-                            let snapshot = resolve(&input.path, version).map_err(|why| {
-                                format!("{display} - {why}. Check the version in Deliver.")
-                            })?;
-                            copies.insert(input.path.clone(), snapshot);
+                        if Some(i) != active_index {
+                            if let std::collections::btree_map::Entry::Vacant(slot) =
+                                copies.entry(i)
+                            {
+                                let snapshot = resolve(i, &input.path, version).map_err(|why| {
+                                    format!("{display} - {why}. Check the version in Deliver.")
+                                })?;
+                                slot.insert(Arc::new(snapshot));
+                            }
+                            // The output slot differs from the project index after filtering.
+                            branch_copies.insert(files.len(), Arc::clone(&copies[&i]));
                         }
                     }
                 }
@@ -442,7 +451,12 @@ fn inspect_guarded(
             let (problem, details) = if !input.path.is_file() {
                 (Some(flow::Node::Source), "Source missing".to_owned())
             } else if !names.insert(identity) {
-                (Some(flow::Node::Name), "Duplicate output".to_owned())
+                let hint = if b.output.numbering == Numbering::Document {
+                    "Duplicate output · Try Document Name + Serial"
+                } else {
+                    "Duplicate output · Choose a different branch suffix or folder"
+                };
+                (Some(flow::Node::Name), hint.to_owned())
             } else if target.try_exists().map_err(err)? {
                 (Some(flow::Node::Output), "Already exists".to_owned())
             } else {
@@ -532,18 +546,18 @@ fn inspect_guarded(
         };
         let (first, same) = match b.edits {
             flow::Edits::Saved | flow::Edits::Selective => {
-                ((files[0] == active).then(|| recipe.clone()), false)
+                ((active_slot == Some(0)).then(|| recipe.clone()), false)
             }
             flow::Edits::Global => (Some(develop::batch::global_only(&recipe)), true),
             flow::Edits::Active => {
                 if develop::batch::global_only(&recipe) != recipe
-                    && files.iter().any(|p| *p != active)
+                    && files.len() > usize::from(active_slot.is_some())
                 {
                     if placement.is_none() && plan.conflicts.is_empty() {
                         placement = Some(PlacementGuard::capture(&active, &files, canonical)?);
                     }
-                    for (i, p) in files.iter().enumerate() {
-                        if *p != active {
+                    for i in 0..files.len() {
+                        if Some(i) != active_slot {
                             if recipe.advanced.uses_depth() {
                                 return Err("Depth masks belong to the source file. Choose active global edits only or each photo’s saved edits.".into());
                             }
@@ -562,7 +576,7 @@ fn inspect_guarded(
         plan.batches.push_back(Batch {
             placement,
             sync,
-            copies: None,
+            copies: (!branch_copies.is_empty()).then(|| Arc::new(branch_copies)),
             adjust: b.adjust,
             pdf,
             files: files.into(),
@@ -573,14 +587,6 @@ fn inspect_guarded(
             source: None,
             prefs: b.output,
         });
-    }
-    if !copies.is_empty() {
-        let shared = Arc::new(copies);
-        for batch in &mut plan.batches {
-            if !batch.same {
-                batch.copies = Some(shared.clone());
-            }
-        }
     }
     Ok(plan)
 }
@@ -1299,7 +1305,7 @@ impl Dialog {
         if !self.project_versions.is_empty() {
             let active_version = self
                 .project_versions
-                .get(file)
+                .get(&0)
                 .map(String::as_str)
                 .unwrap_or("Working edit");
             ui.add(egui::Label::new(format!("{} virtual copies · Active: {active_version}",self.project_versions.len())).truncate())
@@ -1378,10 +1384,11 @@ impl Dialog {
                 self.notice.clear();
                 let inputs = std::iter::once(file)
                     .chain(others.iter().map(PathBuf::as_path))
-                    .map(|p| {
+                    .enumerate()
+                    .map(|(index, p)| {
                         let mark = org.mark(p);
                         Input {
-                            version: self.project_versions.get(p).cloned(),
+                            version: self.project_versions.get(&index).cloned(),
                             path: p.to_owned(),
                             stars: mark.map_or(0, |m| m.stars),
                             label: mark.map_or_else(String::new, |m| m.label.clone()),
@@ -1941,12 +1948,7 @@ fn workflow_dry_run_requires_confirmed_project_copy_before_snapshot() {
     let confirmed = crate::deliver::copy_hash(&recipe).unwrap();
     let review = |digest: Option<u64>| {
         let hashes = digest
-            .map(|digest| {
-                (
-                    target.clone(),
-                    crate::deliver::CopyCheck { digest, id: None },
-                )
-            })
+            .map(|digest| (1usize, crate::deliver::CopyCheck { digest, id: None }))
             .into_iter()
             .collect();
         let inputs = [&active, &target]

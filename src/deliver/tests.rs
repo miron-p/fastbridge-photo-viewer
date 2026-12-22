@@ -36,12 +36,21 @@ fn legacy_copy_requires_review_and_relinked_recipe_survives_reopen() {
         .into_iter()
         .collect::<std::collections::BTreeMap<_, _>>();
     assert!(verified_copy("Print", reopened.items[0].copy_hash, versions.clone()).is_err());
-    assert!(reopened.copy_checks().is_empty());
+    assert!(reopened.workflow_copies()[0].as_ref().unwrap().1.is_none());
     let digest = copy_hash(&recipe).unwrap();
     reopened.items[0].copy_hash = Some(digest);
     reopened.save(&file, Some(h)).unwrap();
     let (confirmed, _) = Project::load(&file).unwrap();
-    assert_eq!(confirmed.copy_checks()[&path].digest, digest);
+    assert_eq!(
+        confirmed.workflow_copies()[0]
+            .as_ref()
+            .unwrap()
+            .1
+            .as_ref()
+            .unwrap()
+            .digest,
+        digest
+    );
     assert!(verified_copy("Print", confirmed.items[0].copy_hash, versions).unwrap() == recipe);
 }
 
@@ -218,10 +227,10 @@ fn workflow_source_preserves_order_and_named_versions() {
     assert!(project.workflow_source().is_err());
     project.include(vec!["z.jpg".into(), "a.jpg".into()], false);
     project.items[1].version = Some("Proof".into());
-    let versions = project.workflow_versions();
-    assert_eq!(versions.len(), 1);
-    assert_eq!(versions[Path::new("a.jpg")], "Proof");
-    assert!(!versions.contains_key(Path::new("z.jpg")));
+    let versions = project.workflow_copies();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[1].as_ref().unwrap().0, "Proof");
+    assert!(versions[0].is_none());
     assert_eq!(project.items[0].path, Path::new("z.jpg"));
     assert_eq!(project.items[1].version.as_deref(), Some("Proof"));
 }
@@ -291,11 +300,14 @@ fn identified_delivery_survives_rename_and_rejects_reuse_after_restart() {
     record("Renamed", &recipe, Some(&id));
     let (p, _) = Project::load(&project_path).unwrap();
     assert_eq!(p.workflow_source().unwrap(), recipe);
-    let checks = p.copy_checks();
+    let checks = p.workflow_copies();
     assert_eq!(
-        resolve_copy(&file, "Proof", checks.get(&file), |_| panic!(
-            "name fallback"
-        ))
+        resolve_copy(
+            &file,
+            "Proof",
+            checks[0].as_ref().unwrap().1.as_ref(),
+            |_| panic!("name fallback")
+        )
         .unwrap(),
         recipe
     );
@@ -304,4 +316,67 @@ fn identified_delivery_survives_rename_and_rejects_reuse_after_restart() {
     record("Proof", &recipe, Some(&"f".repeat(32)));
     assert!(p.workflow_source().is_err());
     println!("VERIFIED_NAMED_COPY");
+}
+
+#[test]
+fn compact_project_menu_adds_a_separate_proof() {
+    use egui::{Event, PointerButton, Pos2, RawInput, Rect, vec2};
+    let mut w = Workspace::default();
+    let mut tiles = crate::library::Thumbs::default();
+    let ctx = egui::Context::default();
+    let file = PathBuf::from("portrait.nef");
+    w.include(vec![file.clone()], false);
+    w.view.prefs.compact = true;
+    w.project.items[0].caption = "First edit".into();
+    tiles.put(&ctx, file.clone(), Err("Test".to_owned()));
+    let mut frame = |w: &mut Workspace, events: Vec<Event>| {
+        w.copies = Some((1, vec![("Print".into(), 32, "a".repeat(32))]));
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., 460.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::SidePanel::left("project-menu-test")
+                    .exact_width(244.)
+                    .show(ctx, |ui| {
+                        w.rows(ui, &mut tiles);
+                    });
+            },
+        )
+    };
+    for label in ["Edit", "+"] {
+        frame(&mut w, vec![]);
+        let out = frame(&mut w, vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let center = t.pos + t.galley.size() * 0.5;
+                    s.clip_rect.contains(center).then_some(center)
+                }
+                _ => None,
+            })
+            .next_back()
+            .unwrap_or_else(|| panic!("Missing visible {label}"));
+        let click = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(&mut w, vec![Event::PointerMoved(pos), click(true)]);
+        frame(&mut w, vec![click(false)]);
+    }
+    assert_eq!(w.project.items.len(), 2, "{}", w.note);
+    assert_eq!(w.page, Some(1));
+    let row = &w.project.items[1];
+    assert_eq!(row.path, file);
+    assert_eq!(row.id, 2);
+    assert_eq!(row.version.as_deref(), Some("Print"));
+    assert!(row.caption.is_empty() && row.published.is_empty());
+    assert_eq!(w.project.items[0].caption, "First edit");
+    assert!(w.project.items[0].version.is_none());
 }

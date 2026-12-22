@@ -392,7 +392,7 @@ impl Workspace {
             if base == 3 {
                 ui.label(format!(
                     "{} client favourites",
-                    self.project.web.picks.len()
+                    self.project.items.iter().filter(|row| self.project.web.picked(row.id).is_some()).count()
                 ));
             }
             if ui

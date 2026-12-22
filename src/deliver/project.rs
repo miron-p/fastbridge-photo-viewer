@@ -89,7 +89,26 @@ pub(crate) fn verified_copy(
     }
     Ok(recipe)
 }
+pub(super) type Choice = Option<(String, u64, String)>;
+
 impl Item {
+    pub fn display_label(&self) -> String {
+        match &self.version {
+            Some(v) => format!("{v} · {}", name(&self.path)),
+            None => name(&self.path),
+        }
+    }
+
+    pub fn matches_choice(&self, choice: &Choice) -> bool {
+        match choice {
+            None => self.version.is_none(),
+            Some((name, _, id)) => self
+                .copy_id
+                .as_ref()
+                .map_or_else(|| self.version.as_ref() == Some(name), |old| old == id),
+        }
+    }
+
     pub fn file(&self, dir: &Path) -> PathBuf {
         dir.join(format!("Photo-{:05}.jpg", self.id))
     }
@@ -172,38 +191,73 @@ impl Project {
             .ok_or("Add photos before starting Workflow.")?;
         first.current(self.edge).map(|(_, recipe)| recipe)
     }
-    pub fn workflow_versions(&self) -> std::collections::BTreeMap<PathBuf, String> {
+    pub fn workflow_copies(&self) -> Vec<Option<(String, Option<CopyCheck>)>> {
         self.items
             .iter()
-            .filter_map(|item| Some((item.path.clone(), item.version.clone()?)))
+            .map(|item| Some((item.version.clone()?, item.copy_check())))
             .collect()
     }
-    pub fn copy_checks(&self) -> std::collections::BTreeMap<PathBuf, CopyCheck> {
-        self.items
-            .iter()
-            .filter_map(|item| {
-                item.version.as_ref()?;
-                Some((item.path.clone(), item.copy_check()?))
-            })
-            .collect()
+
+    pub fn choose(&mut self, index: usize, choice: Choice, alongside: bool) -> Result<usize> {
+        let source = self.items.get(index).ok_or("Select a photo first.")?;
+        if self.items.iter().any(|other| {
+            (alongside || other.id != source.id)
+                && other.path == source.path
+                && other.matches_choice(&choice)
+        }) {
+            return Err("That edit is already in this project.".into());
+        }
+        let target = if alongside {
+            if self.next >= u32::MAX as u64 {
+                return Err("No proof numbers left in this project.".into());
+            }
+            let item = Item {
+                id: self.next,
+                path: source.path.clone(),
+                caption: String::new(),
+                published: vec![],
+                version: None,
+                copy_hash: None,
+                copy_id: None,
+            };
+            self.next += 1;
+            self.items.insert(index + 1, item);
+            index + 1
+        } else {
+            if (!source.published.is_empty() || self.web.issued(source.id))
+                && !source.matches_choice(&choice)
+            {
+                return Err(
+                    "This proof number has already been used. Add the edit alongside it instead."
+                        .into(),
+                );
+            }
+            index
+        };
+        let row = &mut self.items[target];
+        (row.version, row.copy_hash, row.copy_id) = match choice {
+            Some((name, hash, id)) => (Some(name), Some(hash), Some(id)),
+            None => (None, None, None),
+        };
+        Ok(target)
     }
     pub fn include(&mut self, paths: Vec<PathBuf>, replace: bool) {
         // Preserve client IDs and notes even if the new selection is reordered.
-        let mut old = if replace {
-            std::mem::take(&mut self.items)
-                .into_iter()
-                .map(|i| (i.path.clone(), i))
-                .collect()
-        } else {
-            HashMap::new()
-        };
+        let mut old: HashMap<PathBuf, Vec<Item>> = HashMap::new();
+        if replace {
+            for item in std::mem::take(&mut self.items) {
+                old.entry(item.path.clone()).or_default().push(item);
+            }
+        }
         let mut known: HashSet<_> = self.items.iter().map(|i| i.path.clone()).collect();
         for path in paths {
             if known.insert(path.clone()) {
-                let item = old.remove(&path).unwrap_or_else(|| {
+                if let Some(group) = old.remove(&path) {
+                    self.items.extend(group);
+                } else {
                     let id = self.next;
                     self.next += 1;
-                    Item {
+                    self.items.push(Item {
                         id,
                         path,
                         version: None,
@@ -211,9 +265,8 @@ impl Project {
                         copy_id: None,
                         caption: String::new(),
                         published: vec![],
-                    }
-                });
-                self.items.push(item);
+                    });
+                }
             }
         }
     }
@@ -273,7 +326,15 @@ impl Project {
             if item.id == 0
                 || item.id >= p.next
                 || !ids.insert(item.id)
-                || !paths.insert(item.path.clone())
+                || !paths.insert((
+                    item.path.clone(),
+                    item.copy_id.clone(),
+                    if item.copy_id.is_none() {
+                        item.version.clone()
+                    } else {
+                        None
+                    },
+                ))
             {
                 return Err("Duplicate source or invalid proof number".into());
             }

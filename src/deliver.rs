@@ -348,6 +348,7 @@ impl Workspace {
     }
     fn rows(&mut self, ui: &mut egui::Ui, tiles: &mut crate::library::Thumbs) {
         let mut menu_open = false;
+        let mut choice = None;
         let count = self.project.items.len();
         if count == 0 {
             return;
@@ -445,7 +446,7 @@ impl Workspace {
                                 let label = format!(
                                     "#{:05}   {}    {}",
                                     item.id,
-                                    name(&item.path),
+                                    item.display_label(),
                                     if self.web_mode {
                                         if pick.is_some() { "Chosen" } else { "" }
                                     } else {
@@ -513,32 +514,32 @@ impl Workspace {
                                                     && !versions.iter().any(|(name, hash, id)| name == selected && Some(*hash) == item.copy_hash && item.copy_id.as_ref() == Some(id)) {
                                                     ui.label(format!("Review “{selected}” and choose a copy to confirm it."));
                                                 }
-                                                for (choice, digest, stable) in std::iter::once((None, None, None))
-                                                    .chain(versions.iter().map(|(name, digest, id)| (Some(name.clone()), Some(*digest), Some(id.clone()))))
-                                                {
-                                                    let label = match choice.as_deref() {
-                                                        None => "Working edit".to_owned(),
-                                                        Some(name) if choice != item.version && digest == item.copy_hash => format!("{name} · matching edits"),
-                                                        Some(name) => name.to_owned(),
-                                                    };
-                                                    if ui
-                                                        .selectable_label(
-                                                            choice == item.version && digest == item.copy_hash && stable == item.copy_id,
-                                                            label,
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        item.version = choice;
-                                                        item.copy_hash = digest;
-                                                        item.copy_id = stable;
-                                                        self.proxies = None;
-                                                        self.slide = None;
-                                                        self.playing = None;
-                                                        self.dirty = true;
-                                                        self.status.remove(&item.id);
-                                                        ui.close_menu();
-                                                    }
+                                                let issued = !item.published.is_empty() || self.project.web.issued(item.id);
+                                                if issued {
+                                                    ui.weak("Published proof · add other edits under a new number.");
                                                 }
+                                                ui.label("Use this edit or add it alongside with +");
+                                                egui::ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                                                    for candidate in std::iter::once(None).chain(versions.iter().cloned().map(Some)) {
+                                                        let same = item.matches_choice(&candidate);
+                                                        let (label, current) = match &candidate {
+                                                            None => ("Working edit", same),
+                                                            Some((label, digest, stable)) => (label.as_str(), same && Some(*digest) == item.copy_hash && item.copy_id.as_ref() == Some(stable)),
+                                                        };
+                                                        ui.horizontal(|ui| {
+                                                            if ui.add_enabled(!same, egui::Button::new("+"))
+                                                                .on_hover_text("Add alongside as a separate proof").clicked() {
+                                                                choice = Some((index, candidate.clone(), true));
+                                                                ui.close_menu();
+                                                            }
+                                                            if ui.add_enabled(!issued || same, egui::SelectableLabel::new(current, label))
+                                                                .on_hover_text("Use for this proof number").clicked() {
+                                                                choice = Some((index, candidate.clone(), false));
+                                                                ui.close_menu();
+                                                            }
+                                                        });
+                                                    }
+                                                });
                                             }
                                         },
                                     );
@@ -578,6 +579,23 @@ impl Workspace {
                 }
             }
         });
+        if let Some((index, edit, alongside)) = choice {
+            match self.project.choose(index, edit, alongside) {
+                Ok(target) => {
+                    self.page = Some(target);
+                    self.reveal = self.page;
+                    self.playing = None;
+                    self.slide = None;
+                    self.proxies = None;
+                    self.dirty = true;
+                    self.status.remove(&self.project.items[target].id);
+                    self.note.clear();
+                    self.copies = None;
+                    ui.ctx().request_repaint();
+                }
+                Err(e) => self.note = e,
+            }
+        }
         if !menu_open {
             self.copies = None;
         }
@@ -646,9 +664,7 @@ impl Browser {
                                 .export_dialog
                                 .open_browser(&self.desk.output_defaults);
                             self.desk.export_dialog.project_unrated = project_unrated;
-                            self.desk.export_dialog.project_versions =
-                                d.project.workflow_versions();
-                            self.desk.export_dialog.project_copy_checks = d.project.copy_checks();
+                            self.desk.export_dialog.set_project_copies(d.project.workflow_copies());
                             d.leave_view();
                             self.studio.project_flow();
                             ui.ctx().request_repaint();

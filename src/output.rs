@@ -650,7 +650,7 @@ impl Drop for Running {
 struct Batch {
     placement: Option<studio::PlacementGuard>,
     // All saved-edit branches share one immutable review snapshot, including retries.
-    copies: Option<Arc<BTreeMap<PathBuf, Recipe>>>,
+    copies: Option<Arc<BTreeMap<usize, Arc<Recipe>>>>,
     sync: Option<(develop::batch::GlobalFields, Arc<Recipe>)>,
     adjust: studio::Adjust,
     // A contact sheet commits as one file. Retry it as one operation too.
@@ -797,8 +797,11 @@ impl Batch {
             .recipe
             .as_ref()
             .filter(|_| i == 0 || self.same)
-            .or_else(|| self.copies.as_ref().and_then(|c| c.get(&self.files[i])))
-        {
+            .or_else(|| {
+                self.copies
+                    .as_ref()
+                    .and_then(|c| c.get(&i).map(Arc::as_ref))
+            }) {
             Some(r) => r.clone(),
             None => develop::saved_recipe(&self.files[i])?,
         };
@@ -1450,8 +1453,8 @@ pub struct Dialog {
     imported_sources: Option<studio::Receipts>,
     import_review: bool,
     pub(crate) project_unrated: bool,
-    pub(crate) project_versions: BTreeMap<PathBuf, String>,
-    pub(crate) project_copy_checks: BTreeMap<PathBuf, crate::deliver::CopyCheck>,
+    project_versions: BTreeMap<usize, String>,
+    project_copy_checks: BTreeMap<usize, crate::deliver::CopyCheck>,
     local: Option<Arc<Vec<PathBuf>>>,
     scanning: Option<mpsc::Receiver<Result<Vec<PathBuf>>>>,
     workflows: workflows::Workflows,
@@ -1480,6 +1483,24 @@ pub struct Dialog {
     last: Option<PathBuf>,
 }
 impl Dialog {
+    // Slots follow the Deliver project order, including working edits.
+    // Two rows may deliberately use the same path with different versions.
+    pub(crate) fn set_project_copies(
+        &mut self,
+        rows: Vec<Option<(String, Option<crate::deliver::CopyCheck>)>>,
+    ) {
+        self.project_versions.clear();
+        self.project_copy_checks.clear();
+        for (index, row) in rows.into_iter().enumerate() {
+            if let Some((name, check)) = row {
+                self.project_versions.insert(index, name);
+                if let Some(check) = check {
+                    self.project_copy_checks.insert(index, check);
+                }
+            }
+        }
+    }
+
     pub(crate) fn open_version(&mut self, prefs: &Defaults, file: &Path, name: &str, print: bool) {
         self.open(prefs);
         if print {

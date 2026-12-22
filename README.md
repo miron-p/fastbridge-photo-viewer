@@ -34,6 +34,12 @@ On a narrow screen, docking the second grid temporarily hides the inspector, the
 
 For a second view of **the same edit**, open **Window → Preview source → Edit in live preview**. Choose Main Develop, Detached Develop or Follow focused editor. The preview has independent magnification and pan. Wheel or pinch to zoom relative to Fit, drag to move and double-click to fit. This magnifies the preview pixels. Use Develop for full-resolution inspection. Both windows edit the same Light, Color, Detail, Optics and Perspective settings and share Undo and Redo. Save or discard in the owning Develop window. Press **L** in the preview to freeze a reference and pause editing, then **L** again to resume. **Hide tools** restores the clean preview.
 
+### Offer several edits of a photo
+
+Save each look in **Develop → History → Named versions**. In Deliver, open **Edit** or **Copy** beside the photo. Click a version name to use it for that row, or click **+** beside the name to add a separate proof with a new number. For example, put a colour edit beside a monochrome version. Each keeps its own private caption and client selection. Once a number has been published, add a different look under a new number. You can still confirm a revision to the same named version.
+
+The project can include those versions in a web proof, gallery, book or contact sheet. Use **Open in Workflow** for individual JPEGs and select **Document Name + Serial** to keep their filenames distinct. Keep a backup of the project before opening it in an older build, since earlier builds reject repeated source paths.
+
 Open documents and their filmstrip drafts check file identity before saving. Opening a second path to a file already in another editor focuses that window. Ordinary copies with their own file identity remain independent. This protection applies while a document is open. It does not merge old settings stored under different paths.
 
 When two Develop windows are open, use **Sync from main** or **Sync to main** in the second window. The destination shows both filenames and lets you choose adjustment groups. Select **Preview result**, then use **Current** and **Result** to compare placement. To apply a crop, mask or repair, keep **Result** visible. **Escape** cancels the review and keeps the photo open. **Undo** reverses the transfer in the destination window. The review keeps the settings as they were when you opened it, even if you keep editing the source. Both windows retain their copied settings.

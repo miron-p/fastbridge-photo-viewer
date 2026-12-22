@@ -213,7 +213,10 @@ impl Review {
                     .target(path, &job.folder, &job.custom, file)
                     .unwrap_or_else(|_| job.folder.clone())
             };
-            let destination = format!("Output {} · {}", batch + 1, output.display());
+            let destination = format!(
+                "Output {} · Photo {} · {}",
+                batch + 1, file + 1, output.display()
+            );
             ui.add(egui::Label::new(&destination).truncate())
                 .on_hover_text(&destination);
             if self.preview.is_none() {
@@ -519,4 +522,93 @@ fn check_comparison(review: &mut Review, batches: &VecDeque<Batch>) {
         frame(review, vec![]);
     }
     click(review, "Approve placement");
+}
+
+#[test]
+fn repeated_source_uses_project_slots_for_images_sheets_and_placement() {
+    let dir = std::env::temp_dir().join(format!("fb-proof-versions-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("portrait.png");
+    image::RgbImage::from_pixel(48, 36, image::Rgb([64, 80, 90]))
+        .save(&path)
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let first = Recipe {
+        turns: 1,
+        ..Default::default()
+    };
+    let copies = BTreeMap::from([
+        (
+            "Bright".to_owned(),
+            Recipe {
+                exposure: 1.,
+                ..Default::default()
+            },
+        ),
+        (
+            "Dark".to_owned(),
+            Recipe {
+                exposure: -1.,
+                ..Default::default()
+            },
+        ),
+    ]);
+    let mut dialog = Dialog::default();
+    let choice = |name: &str| {
+        Some((
+            name.to_owned(),
+            Some(crate::deliver::CopyCheck {
+                digest: crate::deliver::copy_hash(&copies[name]).unwrap(),
+                id: None,
+            }),
+        ))
+    };
+    dialog.set_project_copies(vec![None, choice("Bright"), choice("Dark")]);
+    let inputs = (0..3)
+        .map(|i| Input {
+            path: path.clone(),
+            stars: i as u8,
+            label: String::new(),
+            version: dialog.project_versions.get(&i).cloned(),
+        })
+        .collect();
+    let mut images = Branch::default();
+    images.output.numbering = Numbering::Append;
+    let mut sheet = Branch::proof();
+    sheet.stars = 1;
+    let mut local = Branch::proof();
+    local.pdf = Some("Local".into());
+    local.edits = flow::Edits::Active;
+    let mut calls = 0;
+    let plan = inspect_with(
+        inputs,
+        vec![images, sheet, local],
+        dir.clone(),
+        path.clone(),
+        first.clone(),
+        &Default::default(),
+        project_resolver(&dialog.project_copy_checks, |_| {
+            calls += 1;
+            Ok(copies.clone())
+        }),
+    )
+    .unwrap();
+    assert_eq!(calls, 2);
+    assert!(plan.conflicts.is_empty());
+    assert_eq!(plan.placement.targets, [(2, 1), (2, 2)]);
+    let images = &plan.batches[0];
+    let sheet = &plan.batches[1];
+    assert_eq!(images.recipe_for(0).unwrap(), first);
+    for (i, label) in ["Bright", "Dark"].into_iter().enumerate() {
+        assert_eq!(images.recipe_for(i + 1).unwrap(), copies[label]);
+        assert_eq!(sheet.recipe_for(i).unwrap(), copies[label]);
+    }
+    let bright = images.one(1, &Default::default()).unwrap();
+    let dark = images.one(2, &Default::default()).unwrap();
+    assert_ne!(bright, dark);
+    let sample = |p| image::open(p).unwrap().to_rgb8().get_pixel(16, 16)[0];
+    assert!(sample(bright) > sample(dark));
+    assert!(sheet.one(0, &Default::default()).unwrap().is_file());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::remove_dir_all(dir).unwrap();
 }

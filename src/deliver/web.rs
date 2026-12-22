@@ -72,6 +72,10 @@ fn within(dir: &Path, site: &Path) -> bool {
         || matches!((dir.canonicalize(), site.canonicalize()), (Ok(d), Ok(s)) if d.starts_with(&s))
 }
 impl Proof {
+    pub(super) fn issued(&self, number: u64) -> bool {
+        let key = id(number);
+        self.picks.contains_key(&key) || self.sites.iter().any(|site| site.photos.contains_key(&key))
+    }
     pub fn contains_folder(&self, dir: &Path) -> bool {
         self.sites.iter().any(|site| within(dir, &site.dir))
     }
@@ -373,7 +377,7 @@ fn prepare(
             Some(prev) if prev.revision == asset.revision => Change::Repaired,
             Some(_) => Change::Changed,
         };
-        rows.push((key.clone(), name(&item.path), change));
+        rows.push((key.clone(), item.display_label(), change));
         reused += usize::from(hit);
         let [thumb, preview] = asset.filenames(&key);
         thumbs.push(json!({"id":key,"thumb":thumb,"preview":preview,"full":""}));
@@ -565,14 +569,7 @@ impl Workspace {
             return Err("Save the PDF outside the web gallery folder.".into());
         }
         let prefs = self.view.output(&Default::default())?;
-        let versions = self.project.workflow_versions();
-        let expected = self.project.copy_checks();
-        let files = self
-            .project
-            .items
-            .iter()
-            .map(|i| i.path.clone())
-            .collect::<Vec<_>>();
+        let items = self.project.items.clone();
         let (tx, rx) = mpsc::channel();
         let token: speed::Cancel = Default::default();
         let progress = Arc::new(AtomicUsize::new(0));
@@ -588,7 +585,7 @@ impl Workspace {
         self.note.clear();
         std::thread::spawn(move || {
             speed::background_io();
-            let result = render_pdf(&prefs, &path, &files, &versions, &expected, &token, |i| {
+            let result = render_pdf(&prefs, &path, &items, &token, |i| {
                 progress.store(i + 1, Ordering::Relaxed);
                 Ok(())
             });
@@ -1068,33 +1065,30 @@ mod tests {
 pub(super) fn render_pdf(
     prefs: &crate::output::Defaults,
     path: &Path,
-    files: &[PathBuf],
-    versions: &BTreeMap<PathBuf, String>,
-    expected: &BTreeMap<PathBuf, CopyCheck>,
+    items: &[Item],
     token: &speed::Cancel,
     progress: impl FnMut(usize) -> Result<()>,
 ) -> Result<()> {
-    if versions.is_empty() {
-        return crate::output::delivery_sheet(prefs, path, files, token, progress);
+    let files: Vec<_> = items.iter().map(|item| item.path.clone()).collect();
+    if items.iter().all(|item| item.version.is_none()) {
+        return crate::output::delivery_sheet(prefs, path, &files, token, progress);
     }
+    // A project may place several edits of one original on the same sheet.
+    // The global slot index survives page breaks and determines copy identity.
     crate::output::delivery_sheet_with_edits(
         prefs,
         path,
-        files,
+        &files,
         token,
         |i| {
-            let file = &files[i];
-            match versions.get(file) {
-                Some(version) => resolve_copy(
-                    file,
-                    version,
-                    expected.get(file),
-                    develop::versions::delivery_versions,
-                )
-                .map_err(|why| format!("Page {} · {why}", i + 1)),
-                None => develop::saved_recipe(file),
-            }
+            let item = &items[i];
+            item.current(0)
+                .map(|(_, recipe)| recipe)
+                .map_err(|why| format!("Photo {} · {why}", i + 1))
         },
         progress,
     )
 }
+
+#[cfg(test)]
+mod pdf_tests;

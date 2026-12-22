@@ -256,20 +256,12 @@ mod tests {
             w.project.items[i].caption = "private client caption".into();
         }
         w.move_frame(2, 0);
-        let files = w
-            .project
-            .items
-            .iter()
-            .map(|p| p.path.clone())
-            .collect::<Vec<_>>();
         let output = lab.0.join("book.pdf");
         let mut visited = vec![];
         web::render_pdf(
             &prefs,
             &output,
-            &files,
-            &w.project.workflow_versions(),
-            &w.project.copy_checks(),
+            &w.project.items,
             &Default::default(),
             |i| {
                 visited.push(i);
@@ -299,9 +291,7 @@ mod tests {
             web::render_pdf(
                 &prefs,
                 &target,
-                &files,
-                &w.project.workflow_versions(),
-                &w.project.copy_checks(),
+                &w.project.items,
                 &Default::default(),
                 |_| Ok(())
             )
