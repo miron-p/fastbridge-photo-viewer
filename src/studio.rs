@@ -73,6 +73,7 @@ pub(crate) struct Session {
     preview: Option<Box<colour::ViewportTexture>>,
     mirror_cache: Option<Box<Mirror>>,
     fits: [Option<layout::PendingFit>; 4],
+    restoring: [Option<layout::Restore>; 4],
     pending_layout: Option<(layout::Layout, u8)>,
     detach_requested: bool,
 }

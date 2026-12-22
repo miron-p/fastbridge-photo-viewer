@@ -250,6 +250,61 @@ pub(super) struct PendingFit {
     requested: Bounds,
     due: std::time::Instant,
 }
+// A minimised window may report sentinel coordinates. A full-screen window
+// reports the size of the whole display. Wait for normal bounds before fitting.
+#[derive(Clone, Copy)]
+pub(super) struct Restore {
+    origin: [f32; 2],
+    until: std::time::Instant,
+}
+
+fn request_restore(
+    ctx: &egui::Context,
+    id: ViewportId,
+    origin: [f32; 2],
+    automatic: Option<&[Screen]>,
+) -> Option<Restore> {
+    let zoom = ctx.zoom_factor();
+    let (minimized, fullscreen) = ctx.input(|i| {
+        let v = i.raw.viewports.get(&id)?;
+        let minimized = v.minimized == Some(true);
+        let fullscreen = v.fullscreen == Some(true);
+        if !minimized && !fullscreen {
+            return None;
+        }
+        if let Some(displays) = automatic {
+            if minimized || displays.is_empty() {
+                return None;
+            }
+            // Full-screen windows have no title bar and can cover taskbars.
+            let scale = v.native_pixels_per_point.unwrap_or(1.) * zoom;
+            let rect = v.outer_rect.or(v.inner_rect)?;
+            if !rect.is_positive()
+                || displays.iter().any(|&[l, t, r, b]| {
+                    rect.left() * scale < r as f32
+                        && rect.right() * scale > l as f32
+                        && rect.top() * scale < b as f32
+                        && rect.bottom() * scale > t as f32
+                })
+            {
+                return None;
+            }
+        }
+        Some((minimized, fullscreen))
+    })?;
+    if minimized {
+        ctx.send_viewport_cmd_to(id, Cmd::Minimized(false));
+    }
+    if fullscreen {
+        ctx.send_viewport_cmd_to(id, Cmd::Fullscreen(false));
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    Some(Restore {
+        origin,
+        until: std::time::Instant::now() + std::time::Duration::from_secs(2),
+    })
+}
+
 fn fit(mut requested: Bounds, target: Screen, scale: f32, chrome: [f32; 2]) -> Bounds {
     for axis in 0..2 {
         let start = target[axis] as f32;
@@ -283,6 +338,7 @@ impl Browser {
     ) {
         let id = ids()[index];
         let [x, y] = requested.origin;
+        self.studio.restoring[index] = None;
         self.studio.fits[index] = None;
         let target = displays
             .iter()
@@ -315,6 +371,34 @@ impl Browser {
         }
     }
 
+    fn finish_restores(&mut self, ctx: &egui::Context) {
+        for (index, id) in ids().into_iter().enumerate() {
+            let Some(job) = self.studio.restoring[index].take() else {
+                continue;
+            };
+            if !ctx.input(|i| i.raw.viewports.contains_key(&id)) {
+                continue;
+            }
+            if let Some(window) = bounds(ctx, id)
+                && window.size.iter().all(|n| *n > 0.)
+                && !ctx.input(|i| i.pointer.any_down())
+            {
+                self.place_window(
+                    ctx,
+                    index,
+                    Bounds {
+                        origin: job.origin,
+                        ..window
+                    },
+                    &display_list(ctx),
+                );
+            } else if std::time::Instant::now() < job.until {
+                self.studio.restoring[index] = Some(job);
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+
     fn finish_moves(&mut self, ctx: &egui::Context) {
         for (index, pending) in self.studio.fits.iter_mut().enumerate() {
             let Some(job) = pending.take() else { continue };
@@ -324,6 +408,8 @@ impl Browser {
                 continue;
             }
             let id = ids()[index];
+            // A short click or temporarily unavailable frame bounds during a
+            // DPI change must not discard the resize after the initial move.
             let zoom = ctx.zoom_factor();
             let Some((scale, chrome)) = ctx.input(|i| {
                 let v = i.raw.viewports.get(&id)?;
@@ -336,6 +422,16 @@ impl Browser {
                     chrome.into(),
                 ))
             }) else {
+                if job.due.elapsed() < std::time::Duration::from_secs(1)
+                    && ctx.input(|i| {
+                        i.raw.viewports.get(&id).is_some_and(|v| {
+                            v.minimized != Some(true) && v.fullscreen != Some(true)
+                        })
+                    })
+                {
+                    *pending = Some(job);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
                 continue;
             };
             let fitted = fit(job.requested, job.target, scale, chrome);
@@ -377,8 +473,19 @@ impl Browser {
             return;
         }
         for (index, id) in ids().into_iter().enumerate() {
-            if self.studio.fits[index].is_none()
-                && let Some(window) = bounds(ctx, id)
+            if self.studio.fits[index].is_some() || self.studio.restoring[index].is_some() {
+                continue;
+            }
+            let Some(origin) = fallback(index, &displays) else {
+                continue;
+            };
+            if index != 0
+                && let Some(job) = request_restore(ctx, id, origin, Some(&displays))
+            {
+                self.studio.restoring[index] = Some(job);
+                continue;
+            }
+            if let Some(window) = bounds(ctx, id)
                 && !reachable(
                     window,
                     ctx.input(|i| {
@@ -390,7 +497,6 @@ impl Browser {
                     }) * ctx.zoom_factor(),
                     &displays,
                 )
-                && let Some(origin) = fallback(index, &displays)
             {
                 self.place_window(ctx, index, Bounds { origin, ..window }, &displays);
                 self.desk.message = format!("Moved {} onto a connected display", NAMES[index]);
@@ -547,25 +653,71 @@ impl Browser {
                 });
             }
         }
-        if ui.button("Bring windows here").clicked() {
-            let origin = bounds(&ctx, ViewportId::ROOT).unwrap_or_default().origin;
-            for (i, id) in ids().into_iter().enumerate().skip(1) {
-                if let Some(window) = bounds(&ctx, id) {
-                    self.place_window(
-                        &ctx,
-                        i,
-                        Bounds {
-                            origin: origin.map(|x| x + 24. * i as f32),
-                            ..window
-                        },
-                        &displays,
-                    );
-                }
-            }
+        if ui
+            .button("Bring windows here")
+            .on_hover_text("Restore minimized or full-screen companion windows and move them beside the main window")
+            .clicked()
+        {
+            self.bring_here(&ctx, &displays);
             ui.close_menu();
         }
     }
+    fn bring_here(&mut self, ctx: &egui::Context, displays: &[Screen]) {
+        let origin = bounds(ctx, ViewportId::ROOT).unwrap_or_default().origin;
+        for (i, id) in ids().into_iter().enumerate().skip(1) {
+            let origin = origin.map(|x| x + 24. * i as f32);
+            if let Some(job) = request_restore(ctx, id, origin, None) {
+                self.studio.fits[i] = None;
+                self.studio.restoring[i] = Some(job);
+            } else if let Some(window) = bounds(ctx, id) {
+                self.place_window(ctx, i, Bounds { origin, ..window }, displays);
+            }
+        }
+    }
+
+    pub(crate) fn restore_smoke(&mut self, ctx: &egui::Context) {
+        let id = viewport();
+        let phase = egui::Id::new("recover-develop");
+        let fullscreen = ctx.input(|i| i.raw.viewports.get(&id).and_then(|v| v.fullscreen));
+        let step = ctx.data(|d| d.get_temp::<u8>(phase)).unwrap_or_default();
+        match step {
+            0 if bounds(ctx, id).is_some() => {
+                ctx.send_viewport_cmd_to(id, Cmd::Fullscreen(true));
+                println!("RECOVERY,requested");
+            }
+            1 if fullscreen == Some(true) => {
+                self.bring_here(ctx, &display_list(ctx));
+                assert!(self.studio.restoring[1].is_some());
+                println!("RECOVERY,fullscreen");
+            }
+            5 if ctx.input(|i| i.raw.viewports.get(&id).and_then(|v| v.minimized))
+                == Some(true) =>
+            {
+                self.bring_here(ctx, &display_list(ctx));
+                assert!(self.studio.restoring[1].is_some());
+                println!("RECOVERY,minimized");
+            }
+            2 | 6 if self.studio.restoring[1].is_none() && self.studio.fits[1].is_some() => {
+                assert_eq!(fullscreen, Some(false));
+                println!("RECOVERY,restored");
+            }
+            4 => {
+                ctx.send_viewport_cmd_to(id, Cmd::Minimized(true));
+            }
+            3 | 7 if self.studio.fits[1].is_none() => {
+                let window = bounds(ctx, id).unwrap();
+                assert!(visible(window.origin, &display_list(ctx)));
+                println!("RECOVERY,visible");
+            }
+            _ => return,
+        }
+        ctx.data_mut(|d| d.insert_temp(phase, step + 1));
+    }
+
     pub(super) fn apply_layout(&mut self, ctx: &egui::Context) {
+        if self.studio.restoring.iter().any(Option::is_some) {
+            self.finish_restores(ctx);
+        }
         if self.studio.fits.iter().any(Option::is_some) {
             self.finish_moves(ctx);
         }
@@ -713,4 +865,49 @@ fn negative_monitor_with_left_taskbar_retains_size_and_fits_position() {
         fit(fitted, [-1860, -200, 0, 880], 1.25, [16., 40.]).origin,
         fitted.origin
     );
+}
+
+#[test]
+fn recover_only_stranded_fullscreen_windows_unless_explicitly_requested() {
+    // At 150% the secondary screen spans logical x = -1280..0. Its
+    // full-screen preview overlaps the taskbar outside the work area.
+    let both = [[0, 0, 1920, 1040], [-1920, 60, 0, 1080]];
+    let run = |minimized, fullscreen, displays: Option<&[Screen]>| {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        let id = ViewportId::ROOT;
+        let v = input.viewports.get_mut(&id).unwrap();
+        v.native_pixels_per_point = Some(1.5);
+        v.minimized = Some(minimized);
+        v.fullscreen = Some(fullscreen);
+        v.outer_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(-1280., 0.),
+            egui::vec2(1280., 720.),
+        ));
+        let mut pending = None;
+        let out = ctx.run(input, |ctx| {
+            pending = request_restore(ctx, id, [56., 56.], displays);
+        });
+        let commands = &out.viewport_output[&id].commands;
+        assert!(
+            !commands
+                .iter()
+                .any(|c| matches!(c, Cmd::Close | Cmd::OuterPosition(_) | Cmd::InnerSize(_)))
+        );
+        (
+            pending.map(|job| job.origin),
+            commands.iter().any(|c| matches!(c, Cmd::Minimized(false))),
+            commands.iter().any(|c| matches!(c, Cmd::Fullscreen(false))),
+        )
+    };
+    let nothing = (None, false, false);
+    assert_eq!(run(false, true, Some(&both)), nothing);
+    assert_eq!(run(false, true, Some(&[])), nothing);
+    assert_eq!(run(true, true, Some(&both[..1])), nothing);
+    assert_eq!(run(false, false, None), nothing);
+    let restored = Some([56., 56.]);
+    assert_eq!(run(false, true, Some(&both[..1])), (restored, false, true));
+    assert_eq!(run(true, false, None), (restored, true, false));
+    assert_eq!(run(true, true, None), (restored, true, true));
+    assert_eq!(run(false, true, None), (restored, false, true));
 }

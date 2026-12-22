@@ -64,6 +64,8 @@ By default, Sync takes a snapshot. If you edit the source during review, **Refre
 
 **Window → Window layouts** saves positions and views. Windows and Linux X11 can target displays and recover an off-screen studio window when another studio window is active. X11 needs RandR monitor support. On Wayland, window placement follows the compositor.
 
+After undocking, use **Window → Bring windows here** to restore minimized companion windows, exit full screen on secondary windows and gather them beside the main window. Automatic recovery leaves minimized windows alone and keeps a full-screen companion in place if any part is still visible.
+
 ## FastBridge 1.9.1
 
 Camera Raw reserves room for scrollbars and makes the ends of the tone curve easier to grab on small displays. Use the window close button to choose between returning to the browser and keeping your edit open. **Quit FastBridge…** asks for a second choice. Finish an active crop or virtual copy first. The browser still closes normally.
