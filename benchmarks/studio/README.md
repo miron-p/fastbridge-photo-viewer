@@ -246,9 +246,12 @@ For a native compact smoke run use `GRAINSTRIDE_SMALL_TEST=compact` with
 and menu rows. With five public RAWs the grid requested four tiles, so
 the smoke harness explicitly requested the remaining tile before checking
 the import window. `GRAINSTRIDE_RAW_TEST=full-brush` showed the photo,
-brush controls and Done and Cancel at 760 by 420. The histogram was absent
-at that height with the filmstrip open. Check access to scopes in short
-windows separately.
+brush controls and Done and Cancel at 760 by 420. With the filmstrip open,
+the Scopes button beside Masking provides access to charts in short panels.
+The same native window showed Source, Preview and Destination together with
+five RAW samples, the thumbnail size control, two folders and the Workflow
+dry run selector. This was a layout check with local copies. It did not
+exercise a physical card or a camera disconnect.
 
 ## Develop to Workflow and Deliver
 

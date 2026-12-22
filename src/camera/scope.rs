@@ -148,6 +148,20 @@ fn scope_height(available: f32, both: bool) -> f32 {
     (available - if both { 192. } else { 170. }).clamp(0., if both { 174. } else { 206. })
 }
 impl develop::Editor {
+    pub(super) fn scope_menu(&mut self, ui: &mut Ui) {
+        let menu = ui.menu_button("Scopes", |ui| {
+            ui.set_width(290.);
+            ui.set_max_height(385.);
+            ui.spacing_mut().item_spacing.y = 3.;
+            self.charts(ui);
+        });
+        if menu.inner.is_none() {
+            self.state.scope = None;
+        }
+        menu.response
+            .on_hover_text("Histogram, clipping warnings and vectorscope");
+    }
+
     pub(super) fn charts(&mut self, ui: &mut Ui) {
         let view = &mut self.state.view;
         if !view.histogram || ui.available_height() < 225. {
@@ -238,6 +252,94 @@ mod tests {
         assert_ne!(neutral.pixels[bin([120; 3])], C::TRANSPARENT);
         let regular = source_plot(&warning, None);
         assert_ne!(regular.pixels[bin([255, 0, 0])], C::TRANSPARENT);
+    }
+    #[test]
+    fn short_panel_scope_menu_handles_clipping_and_mode_changes() {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join(format!(
+            "fb-scope-{}-{}.jpg",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        image::RgbImage::new(16, 16).save(&path).unwrap();
+        let mut editor = develop::Editor::new(
+            path.clone(),
+            ctx.clone(),
+            None,
+            vec![],
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        editor.state.view.histogram = true;
+        editor.state.view.scope = Mode::Histogram;
+        editor.clipping = [false; 2];
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 420.));
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_space(120.);
+                        ui.horizontal(|ui| {
+                            ui.add_space(595.);
+                            editor.scope_menu(ui);
+                        });
+                    });
+                },
+            )
+        };
+        for target in ["Scopes", "left", "right", "Both"] {
+            for _ in 0..4 {
+                frame(vec![]);
+            }
+            let output = frame(vec![]);
+            let mut hits = output.shapes.iter().filter_map(|s| {
+                let r = match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == target => {
+                        Rect::from_min_size(t.pos, t.galley.size())
+                    }
+                    egui::Shape::Rect(r)
+                        if matches!(target, "left" | "right")
+                            && r.rect.size() == vec2(22., 20.) =>
+                    {
+                        r.rect
+                    }
+                    _ => return None,
+                };
+                assert!(
+                    screen.contains_rect(r) && s.clip_rect.contains(r.center()),
+                    "{target} {r:?}"
+                );
+                Some(r.center())
+            });
+            // Each clipping triangle has both a fill and a stroke at the same position.
+            let pos = if target == "right" {
+                hits.next_back()
+            } else {
+                hits.next()
+            }
+            .unwrap_or_else(|| panic!("Missing {target}"));
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                }]);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(editor.clipping, [true, true]);
+        assert!(editor.state.view.scope == Mode::Both);
     }
     #[test]
     fn short_panels_keep_room_for_tools() {

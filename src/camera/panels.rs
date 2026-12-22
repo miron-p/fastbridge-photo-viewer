@@ -602,7 +602,12 @@ impl develop::Editor {
         let height = ui.available_height();
         let short = height < 550. || (ui.spacing().interact_size.y >= 30. && height < 690.);
         // Keep the working scope and tool switcher independent of both scroll areas.
-        self.charts(ui);
+        let popup = self.state.view.histogram && height < 375.;
+        if !popup {
+            self.charts(ui);
+        } else if height >= 225. && self.state.view.scope != super::scope::Mode::Scope {
+            self.clipping_buttons(ui);
+        }
         let local = self.state.local_section();
         let mut activate = None;
         ui.horizontal(|ui| {
@@ -646,6 +651,9 @@ impl develop::Editor {
                 {
                     activate = Some(id);
                 }
+            }
+            if popup {
+                self.scope_menu(ui);
             }
         });
         if let Some(id) = activate {
