@@ -166,13 +166,20 @@ struct PendingAssets {
 }
 impl PendingAssets {
     fn open_spool() -> Result<fs::File> {
+        let tick = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(err)?
+            .as_nanos();
+        Self::open_spool_at(tick)
+    }
+    fn open_spool_at(tick: u128) -> Result<fs::File> {
+        // Several reviews in a single process can start within one clock tick.
+        // Keep exclusive creation and never reopen another review's staging file.
+        static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "fastbridge-proof-{}-{}.tmp",
+            "fastbridge-proof-{}-{tick}-{}.tmp",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(err)?
-                .as_nanos()
+            SERIAL.fetch_add(1, Ordering::Relaxed)
         ));
         let mut options = fs::OpenOptions::new();
         options.read(true).write(true).create_new(true);

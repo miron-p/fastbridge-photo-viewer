@@ -3,8 +3,10 @@ use std::fs;
 pub(super) struct Lab(pub(super) PathBuf);
 impl Lab {
     pub(super) fn new() -> Self {
+        static SERIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "fastbridge-project-{}-{}",
+            "fastbridge-project-{}-{}-{}",
+            SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

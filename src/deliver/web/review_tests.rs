@@ -244,3 +244,17 @@ fn web_worker_waits_for_explicit_publish_and_disposes_abandoned_review() {
     assert!(g.dir.join("index.html").is_file(), "{}", w.note);
     assert!(w.dirty && w.project.web.sites.len() == 1);
 }
+
+#[test]
+fn same_tick_reviews_stage_separate_private_files() {
+    let mut a = PendingAssets::open_spool_at(12345).unwrap();
+    let mut b = PendingAssets::open_spool_at(12345).unwrap();
+    a.write_all(b"first").unwrap();
+    b.write_all(b"other").unwrap();
+    for (mut file, expected) in [(a, "first"), (b, "other")] {
+        file.rewind().unwrap();
+        let mut contents = String::new();
+        file.read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, expected);
+    }
+}
