@@ -7,7 +7,17 @@ $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 function Get-FastBridgeAsset($Url, $Path, $Hash) {
     if (!(Test-Path -LiteralPath $Path)) {
-        Invoke-WebRequest -Uri $Url -OutFile "$Path.partial"
+        for ($attempt = 1; $attempt -le 4; $attempt++) {
+            try {
+                Invoke-WebRequest -Uri $Url -OutFile "$Path.partial" -TimeoutSec 120 -ErrorAction Stop
+                break
+            } catch {
+                if ($attempt -eq 4) { throw "Download failed for $Path after $attempt attempts. $($_.Exception.Message)" }
+                $delay = 2 -shl ($attempt - 1)
+                Write-Warning "Download failed for $Path (attempt $attempt). Retrying in $delay seconds."
+                Start-Sleep -Seconds $delay
+            }
+        }
         if ((Get-FileHash -LiteralPath "$Path.partial").Hash -ne $Hash) { throw "Download checksum mismatch for $Path" }
         Move-Item -LiteralPath "$Path.partial" -Destination $Path
     }
