@@ -977,6 +977,22 @@ impl develop::Editor {
         self.state.loupe = false;
     }
     pub fn ui(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(review) = &mut self.single_paste {
+            let action = review.show(ctx, &self.file, &self.recipe, self.texture.as_ref());
+            if !matches!(action, develop::batch::Decision::Pending) {
+                self.single_paste = None;
+                if let develop::batch::Decision::Apply(next) = action {
+                    let previous = std::mem::replace(&mut self.recipe, *next);
+                    self.sync_chart(&previous);
+                    self.state.advanced_ui.eyes.clear();
+                    self.before = false;
+                    self.state.dragging = false;
+                    self.state.record(previous, false);
+                }
+                ctx.request_repaint();
+            }
+            return false;
+        }
         self.restore_pins();
         self.state.layout.load();
         let requested_width = views::consume(self, ctx);
@@ -1258,34 +1274,9 @@ impl develop::Editor {
         if std::mem::take(&mut self.state.quick.paste) && self.single_paste.is_none() {
             if let Some(src) = &self.copied {
                 self.single_paste = Some(develop::batch::Transfer::new(src, None));
+                ctx.request_repaint();
             } else {
                 self.status = "Copy settings from a photo or version first.".into();
-            }
-        }
-        if let Some(transfer) = &mut self.single_paste {
-            let mut open = true;
-            let mut next = None;
-            egui::Window::new("Paste editing settings")
-                .open(&mut open)
-                .default_width(345.)
-                .vscroll(true)
-                .show(ctx, |ui| {
-                    if let Some(path) = &transfer.origin {
-                        ui.add(egui::Label::new(format!("From   {}", name(path))).truncate())
-                            .on_hover_text(path.display().to_string());
-                        ui.add(egui::Label::new(format!("To       {}", name(&self.file))).truncate())
-                            .on_hover_text(self.file.display().to_string());
-                        ui.small("Snapshot from the other window. Only checked groups will change.");
-                    }
-                    next = transfer.plan.single(ui, &transfer.source, &self.recipe, &self.file);
-                });
-            if let Some(r) = next {
-                self.recipe = r;
-                self.before = false;
-                open = false;
-            }
-            if !open {
-                self.single_paste = None;
             }
         }
         if ready && let Some(rect) = self.state.sample_rect {

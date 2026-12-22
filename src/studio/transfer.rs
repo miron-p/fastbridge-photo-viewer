@@ -47,29 +47,8 @@ fn both_directions_preserve_clipboards_and_freeze_source() {
         return;
     }
     let ctx = egui::Context::default();
-    let make = |file: &str| {
-        let mut editor = Editor::new(
-            file.into(),
-            ctx.clone(),
-            None,
-            vec![],
-            &Default::default(),
-            &Default::default(),
-        )
-        .unwrap();
-        editor.texture = Some(ctx.load_texture(
-            "sample",
-            egui::ColorImage::new([2, 2], egui::Color32::BLACK),
-            Default::default(),
-        ));
-        editor.copied = Some(develop::Recipe {
-            exposure: 2.,
-            ..Default::default()
-        });
-        editor
-    };
-    let mut main = make("samples/Nikon D40X.NEF");
-    let mut detached = make("samples/Canon EOS 350D.CR2");
+    let mut main = sample_editor(&ctx, "samples/Nikon D40X.NEF");
+    let mut detached = sample_editor(&ctx, "samples/Canon EOS 350D.CR2");
     let frame = |a: &mut Editor, b: &mut Editor, events| {
         ctx.run(
             egui::RawInput {
@@ -139,4 +118,159 @@ fn both_directions_preserve_clipboards_and_freeze_source() {
     for e in [&main, &detached] {
         assert_eq!(e.copied.as_ref().unwrap().exposure, 2.);
     }
+}
+
+#[cfg(test)]
+fn sample_editor(ctx: &egui::Context, file: &str) -> Editor {
+    let mut editor = Editor::new(
+        file.into(),
+        ctx.clone(),
+        None,
+        vec![],
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+    editor.texture = Some(ctx.load_texture(
+        "sample",
+        egui::ColorImage::new([2, 2], egui::Color32::BLACK),
+        Default::default(),
+    ));
+    editor.dimensions = [2, 2];
+    editor.source = [2, 2];
+    editor.copied = Some(develop::Recipe {
+        exposure: 2.,
+        ..Default::default()
+    });
+    editor
+}
+
+#[test]
+#[ignore = "Use an isolated profile and the public camera samples"]
+fn compact_transfer_review_isolates_keys_and_target_history() {
+    use egui::{Event, Key, Modifiers};
+    if std::env::var_os("GRAINSTRIDE_DATA_HOME").is_none() {
+        return;
+    }
+    let ctx = egui::Context::default();
+    let mut source = sample_editor(&ctx, "samples/Canon EOS 350D.CR2");
+    let mut target = sample_editor(&ctx, "samples/Nikon D40X.NEF");
+    source.recipe.exposure = -1.;
+    target.recipe.exposure = 0.25;
+    target.recipe.temperature = 15.;
+    let original = source.recipe.clone();
+    let draft = target.recipe.clone();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760., 460.));
+    let frame = |e: &mut Editor, modifiers, events| {
+        let out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                modifiers,
+                events,
+                ..Default::default()
+            },
+            |ctx| assert!(!e.ui(ctx), "Review should never close Develop"),
+        );
+        assert!(!e.saved && !e.finishing && !e.roll.done && !e.roll.close);
+        out
+    };
+    let key = |e: &mut Editor, key, modifiers| {
+        let events = [true, false]
+            .into_iter()
+            .map(|pressed| Event::Key {
+                key,
+                physical_key: Some(key),
+                modifiers,
+                pressed,
+                repeat: false,
+            })
+            .collect();
+        frame(e, modifiers, events);
+    };
+    let click = |e: &mut Editor, label: &str| {
+        let out = frame(e, Modifiers::NONE, vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let rect = egui::Rect::from_min_size(t.pos, t.galley.size());
+                    assert!(
+                        screen.contains_rect(rect) && s.clip_rect.contains(rect.center()),
+                        "{label} clipped"
+                    );
+                    Some(rect.center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        frame(e, Modifiers::NONE, vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                e,
+                Modifiers::NONE,
+                vec![Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+    };
+    begin(&source, &mut target);
+    frame(&mut target, Modifiers::NONE, vec![]);
+    key(&mut target, Key::Enter, Modifiers::NONE);
+    assert!(target.single_paste.is_some());
+    click(&mut target, "Light");
+    assert!(target.single_paste.as_ref().unwrap().plan.active());
+    key(&mut target, Key::Escape, Modifiers::NONE);
+    assert!(target.single_paste.is_none() && target.recipe == draft);
+    begin(&source, &mut target);
+    frame(&mut target, Modifiers::NONE, vec![]);
+    click(&mut target, "Light");
+    click(&mut target, "Apply settings");
+    assert!(target.single_paste.is_none());
+    let applied = target.recipe.clone();
+    assert_eq!(applied.exposure, original.exposure);
+    assert_eq!(applied.temperature, draft.temperature);
+    let command = Modifiers::COMMAND | Modifiers::CTRL;
+    key(&mut target, Key::Z, command);
+    assert!(target.recipe == draft && source.recipe == original);
+    key(&mut target, Key::Y, command);
+    assert!(target.recipe == applied && source.recipe == original);
+
+    // Request a real small preview from the camera sample. Only the result can
+    // approve a spatial transfer, even after toggling back to the current view.
+    source.recipe.crop = [0.12, 0.1, 0.05, 0.08];
+    begin(&source, &mut target);
+    frame(&mut target, Modifiers::NONE, vec![]);
+    click(&mut target, "Crop / geometry");
+    click(&mut target, "Apply settings");
+    assert!(target.single_paste.is_some() && target.recipe == applied);
+    click(&mut target, "Preview result");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        frame(&mut target, Modifiers::NONE, vec![]);
+        if let Some(size) = target.single_paste.as_mut().unwrap().result_size() {
+            assert_eq!(size.into_iter().max(), Some(640));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "No rendered placement preview"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    click(&mut target, "Current");
+    click(&mut target, "Apply settings");
+    assert!(target.single_paste.is_some() && target.recipe == applied);
+    click(&mut target, "Result");
+    click(&mut target, "Apply settings");
+    assert!(target.single_paste.is_none());
+    assert_eq!(target.recipe.crop, source.recipe.crop);
+    key(&mut target, Key::Z, command);
+    assert!(target.recipe == applied);
+    key(&mut target, Key::Z, command);
+    assert!(target.recipe == draft);
 }

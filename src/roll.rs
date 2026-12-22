@@ -113,6 +113,7 @@ impl Browser {
             return;
         };
         if e.named.branch.is_some()
+            || e.single_paste.is_some()
             || e.output.visible()
             || e.finishing
             || e.state.framing.is_some()

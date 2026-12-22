@@ -836,6 +836,14 @@ impl Browser {
                             "mask" | "advanced" | "mixer" | "grading" | "split-toning"
                         );
                         match test.as_str() {
+                            "transfer" => {
+                                let mut source = editor.recipe.clone();
+                                source.exposure = 0.75;
+                                editor.single_paste = Some(develop::batch::Transfer::new(
+                                    &source,
+                                    Some("Reference image.NEF".into()),
+                                ));
+                            }
                             "export" => editor.output.open(&editor.defaults),
                             "mask" => {
                                 editor.state.tab = 3;

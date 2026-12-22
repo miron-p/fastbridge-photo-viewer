@@ -1,7 +1,9 @@
 //! Staged, explicitly selected transfers. No thumbnail worker until Preview.
 use super::*;
+mod transfer;
 use rusqlite::{Connection, params};
 use std::collections::BTreeSet;
+pub(crate) use transfer::Decision;
 const LABELS: [&str; 13] = [
     "Light",
     "Colour",
@@ -143,6 +145,13 @@ impl Preview {
         self.show_fitted(ui, 380.)
     }
     pub(crate) fn show_fitted(&mut self, ui: &mut egui::Ui, height: f32) -> bool {
+        let Some(t) = self.texture(ui) else {
+            return false;
+        };
+        ui.add(egui::Image::new(t).max_size(egui::vec2(ui.available_width(), height)));
+        true
+    }
+    fn texture(&mut self, ui: &mut egui::Ui) -> Option<&egui::TextureHandle> {
         if let Ok(r) = self.rx.try_recv() {
             match r {
                 Ok(img) => {
@@ -152,16 +161,14 @@ impl Preview {
             }
         }
         if let Some(t) = &mut self.image {
-            let t = t.get();
-            ui.add(egui::Image::new(&*t).max_size(egui::vec2(ui.available_width(), height)));
-            true
+            Some(t.get())
         } else {
             if self.error.is_empty() {
                 ui.spinner();
             } else {
                 ui.label(&self.error);
             }
-            false
+            None
         }
     }
 }
@@ -193,6 +200,7 @@ pub(crate) struct Transfer {
     pub(crate) source: Recipe,
     pub(crate) origin: Option<PathBuf>,
     pub(crate) plan: Plan,
+    showing_target: bool,
 }
 impl Transfer {
     pub(crate) fn new(source: &Recipe, origin: Option<PathBuf>) -> Box<Self> {
@@ -200,6 +208,7 @@ impl Transfer {
             source: source.clone(),
             origin,
             plan: Plan::default(),
+            showing_target: false,
         })
     }
 }
@@ -318,17 +327,15 @@ impl Plan {
                 *self = Default::default();
             }
         });
-        ui.strong("Replace on selected photos");
-        for (i, label) in LABELS.iter().enumerate() {
+        ui.strong("Global adjustments");
+        for i in GlobalFields::INDEX.into_iter().chain(9..12) {
             if i == 9 {
                 ui.separator();
                 ui.strong("Placement review required");
             }
-            if i == 12 {
-                ui.separator();
-            }
-            ui.checkbox(&mut self.fields.pick[i], *label);
+            ui.checkbox(&mut self.fields.pick[i], LABELS[i]);
         }
+        ui.separator();
         ui.strong("Add after replacement");
         for (i, label) in ["Exposure EV", "Shadows", "Temperature offset"]
             .iter()
@@ -348,6 +355,36 @@ impl Plan {
             self.error.clear();
         }
     }
+    fn candidate(&mut self, source: &Recipe, target: &Recipe) -> Result<Option<Recipe>> {
+        if !self.active() {
+            return Ok(None);
+        }
+        if self.fields.pick[10] && source.advanced.uses_depth() {
+            return Err("Deselect masks. Depth is photo-specific.".into());
+        }
+        if self
+            .one
+            .as_ref()
+            .is_some_and(|(s, t, _)| s != source || t != target)
+        {
+            self.one = None;
+        }
+        self.fields.merge(source, target).validate().map(Some)
+    }
+    fn preview(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        source: &Recipe,
+        target: &Recipe,
+        next: &Recipe,
+    ) {
+        self.one = Some((
+            source.clone(),
+            target.clone(),
+            Preview::new(path.to_owned(), next.clone(), ctx.clone()),
+        ));
+    }
     pub(crate) fn single(
         &mut self,
         ui: &mut egui::Ui,
@@ -356,27 +393,16 @@ impl Plan {
         path: &Path,
     ) -> Option<Recipe> {
         self.controls(ui, source);
-        if !self.active() {
-            return None;
-        }
-        if self.fields.pick[10] && source.advanced.uses_depth() {
-            ui.label("Deselect masks. Depth is photo-specific.");
-            return None;
-        }
-        let next = self.fields.merge(source, target).validate().ok()?;
-        if self
-            .one
-            .as_ref()
-            .is_some_and(|(s, t, _)| s != source || t != target)
-        {
-            self.one = None
-        }
+        let next = match self.candidate(source, target) {
+            Ok(Some(recipe)) => recipe,
+            Ok(None) => return None,
+            Err(e) => {
+                ui.label(e);
+                return None;
+            }
+        };
         if ui.button("Preview result").clicked() {
-            self.one = Some((
-                source.clone(),
-                target.clone(),
-                Preview::new(path.to_owned(), next.clone(), ui.ctx().clone()),
-            ));
+            self.preview(ui.ctx(), path, source, target, &next);
         }
         let seen = self.one.as_mut().is_some_and(|(_, _, p)| p.show(ui));
         if self.fields.spatial() {

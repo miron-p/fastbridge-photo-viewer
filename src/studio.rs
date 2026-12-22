@@ -287,7 +287,7 @@ impl Browser {
             editor.is_some_and(|e| e.saved),
             editor.is_some_and(|e| e.finishing),
         );
-        if self.smoke || self.fullscreen {
+        if self.smoke || self.fullscreen || editor.is_some_and(|e| e.single_paste.is_some()) {
             return false;
         }
         let current = if self.editor.is_some() {
@@ -635,6 +635,10 @@ impl Browser {
                     editor.invalidate_display();
                 }
                 if editor.guard_window_close(ctx) {
+                    return;
+                }
+                if editor.single_paste.is_some() {
+                    closed = editor.tick(ctx);
                     return;
                 }
                 fullscreen_key(ctx);
