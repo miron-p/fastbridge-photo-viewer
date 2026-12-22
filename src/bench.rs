@@ -1,7 +1,9 @@
 use std::time::Instant;
+pub(crate) mod rendered;
 
 #[derive(Default)]
 pub struct Run {
+    pub rendered: Option<Box<rendered::Check>>,
     pub web: Option<Box<crate::output::WebTrial>>,
     pub endurance: Option<crate::endurance::Endurance>,
     pub started: Option<Instant>,

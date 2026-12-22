@@ -1,6 +1,6 @@
 use eframe::{egui, egui_wgpu::RenderState};
 use image::RgbaImage;
-use wgpu::{util::DeviceExt, *};
+use wgpu::*;
 
 // All windows share one device. wgpu-hal 24 on DX12 uses a single
 // auto-reset event for blocking fence waits. Overlapping waits can lose a
@@ -41,12 +41,42 @@ pub struct Frame {
     size: [u32; 2],
     belt: util::StagingBelt,
     upload: Option<SubmissionIndex>,
+    staged: Option<CommandEncoder>,
     texture: Texture,
-    gain: Buffer,
-    group: BindGroup,
+    exposure: Option<Exposure>,
     pub id: egui::TextureId,
     rs: RenderState,
 }
+struct Exposure {
+    gain: Buffer,
+    output: Buffer,
+    group: BindGroup,
+}
+
+fn stride(width: u32) -> u32 {
+    (width * 4).next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT)
+}
+
+fn pack(img: &RgbaImage, output: &mut [u8]) {
+    let line = img.width() as usize * 4;
+    for (src, dst) in img
+        .as_raw()
+        .chunks_exact(line)
+        .zip(output.chunks_exact_mut(stride(img.width()) as usize))
+    {
+        // Match the opaque Browse preview on the CPU path, including PNGs.
+        for (p, q) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
+            // Write whole words to the mapped upload buffer.
+            *q = (u32::from_le_bytes(*p) | 0xff00_0000).to_le_bytes();
+        }
+    }
+}
+
 impl Frame {
     pub fn uv(&self) -> egui::Pos2 {
         egui::pos2(
@@ -66,24 +96,27 @@ impl Frame {
     pub fn replace(&mut self, img: &RgbaImage) {
         self.size = [img.width(), img.height()];
         let d = &self.rs.device;
-        // Reuse a single staging allocation. Only the previous photo copy must
-        // finish, later compute and presentation can remain in flight.
+        // Reuse a single staging allocation. Wait for its last upload,
+        // leaving later adjustments and presentation in flight.
         if let Some(copy) = self.upload.take() {
             crate::gpu::wait(d, Maintain::WaitForSubmissionIndex(copy));
         }
         let mut encoder = d.create_command_encoder(&Default::default());
-        self.belt
-            .write_buffer(
+        let bytes = u64::from(stride(img.width())) * u64::from(img.height());
+        pack(
+            img,
+            &mut self.belt.write_buffer(
                 &mut encoder,
                 &self.pixels,
                 0,
-                BufferSize::new(img.len() as u64).unwrap(),
+                BufferSize::new(bytes).unwrap(),
                 d,
-            )
-            .copy_from_slice(img.as_raw());
+            ),
+        );
         self.belt.finish();
-        self.upload = Some(self.rs.queue.submit([encoder.finish()]));
-        self.belt.recall();
+        // Submit the upload and display copy together in adjust.
+        debug_assert!(self.staged.is_none());
+        self.staged = Some(encoder);
     }
 }
 impl Drop for Frame {
@@ -125,30 +158,15 @@ impl Engine {
         } else {
             img.height()
         };
-        let capacity = u64::from(width) * u64::from(height) * 4;
-        // Frame::replace can refresh an existing preview on any backend,
-        // including frames initialized directly from the first image.
-        let usage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
-        let pixels = if reuse {
-            d.create_buffer(&BufferDescriptor {
-                label: None,
-                size: capacity,
-                usage,
-                mapped_at_creation: false,
-            })
-        } else {
-            d.create_buffer_init(&util::BufferInitDescriptor {
-                label: None,
-                contents: img.as_raw(),
-                usage,
-            })
-        };
-        let gain = d.create_buffer(&BufferDescriptor {
-            label: None,
-            size: 16,
-            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        let capacity = u64::from(stride(width)) * u64::from(height);
+        let pixels = d.create_buffer(&BufferDescriptor {
+            label: Some("Browse source"),
+            size: capacity,
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        // egui samples in linear light and encodes for presentation. Use a
+        // sampled sRGB texture so encoded preview bytes aren't encoded twice.
         let texture = d.create_texture(&TextureDescriptor {
             label: None,
             size: Extent3d {
@@ -159,13 +177,47 @@ impl Engine {
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::STORAGE_BINDING
+            format: TextureFormat::Rgba8UnormSrgb,
+            usage: TextureUsages::COPY_DST
                 | TextureUsages::TEXTURE_BINDING
                 | TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let view = texture.create_view(&Default::default());
+        let display = texture.create_view(&Default::default());
+        let id = self
+            .rs
+            .renderer
+            .write()
+            .register_native_texture(d, &display, FilterMode::Linear);
+        let mut f = Frame {
+            pixels,
+            size: [width, height],
+            belt: util::StagingBelt::new(capacity),
+            upload: None,
+            staged: None,
+            texture,
+            exposure: None,
+            id,
+            rs: self.rs.clone(),
+        };
+        f.replace(img);
+        f
+    }
+
+    fn exposure(&self, pixels: &Buffer) -> Exposure {
+        let d = &self.rs.device;
+        let output = d.create_buffer(&BufferDescriptor {
+            label: Some("Exposure result"),
+            size: pixels.size(),
+            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let gain = d.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let group = d.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &self.pipeline.get_bind_group_layout(0),
@@ -176,7 +228,7 @@ impl Engine {
                 },
                 BindGroupEntry {
                     binding: 1,
-                    resource: BindingResource::TextureView(&view),
+                    resource: output.as_entire_binding(),
                 },
                 BindGroupEntry {
                     binding: 2,
@@ -184,51 +236,67 @@ impl Engine {
                 },
             ],
         });
-        let id = self
-            .rs
-            .renderer
-            .write()
-            .register_native_texture(d, &view, FilterMode::Linear);
-        let mut f = Frame {
-            pixels,
-            size: [width, height],
-            belt: util::StagingBelt::new(capacity),
-            upload: None,
-            texture,
+        Exposure {
+            output,
             gain,
             group,
-            id,
-            rs: self.rs.clone(),
-        };
-        if reuse {
-            f.replace(img);
         }
-        f
     }
-    pub fn adjust(&self, f: &Frame, ev: f32) {
-        let mut params = [0; 12];
-        params[..4].copy_from_slice(&ev.exp2().to_le_bytes());
-        params[4..8].copy_from_slice(&f.size[0].to_le_bytes());
-        params[8..].copy_from_slice(&f.size[1].to_le_bytes());
-        self.rs.queue.write_buffer(&f.gain, 0, &params);
-        let mut enc = self.rs.device.create_command_encoder(&Default::default());
-        {
+
+    pub fn adjust(&self, f: &mut Frame, ev: f32) {
+        let [w, h] = f.size;
+        let pitch = stride(w);
+        let uploading = f.staged.is_some();
+        let mut enc = f
+            .staged
+            .take()
+            .unwrap_or_else(|| self.rs.device.create_command_encoder(&Default::default()));
+        let source = if ev == 0. {
+            &f.pixels
+        } else {
+            let e = f.exposure.get_or_insert_with(|| self.exposure(&f.pixels));
+            let params = [ev.exp2().to_bits(), w, h, pitch / 4].map(u32::to_le_bytes);
+            self.rs
+                .queue
+                .write_buffer(&e.gain, 0, params.as_flattened());
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &f.group, &[]);
-            pass.dispatch_workgroups(f.size[0].div_ceil(8), f.size[1].div_ceil(8), 1);
+            pass.set_bind_group(0, &e.group, &[]);
+            pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
+            &e.output
+        };
+        enc.copy_buffer_to_texture(
+            TexelCopyBufferInfo {
+                buffer: source,
+                layout: TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch),
+                    rows_per_image: None,
+                },
+            },
+            f.texture.as_image_copy(),
+            Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let submission = self.rs.queue.submit([enc.finish()]);
+        if uploading {
+            f.upload = Some(submission);
+            f.belt.recall();
         }
-        self.rs.queue.submit([enc.finish()]);
     }
     pub fn verify(&self) -> Result<u8, String> {
-        let img = RgbaImage::from_fn(256, 1, |x, _| {
-            image::Rgba([x as u8, 255 - x as u8, (x / 2) as u8, 255])
+        let img = RgbaImage::from_fn(253, 2, |x, y| {
+            let x = x + 3 * y;
+            image::Rgba([x as u8, 255 - x as u8, (x / 2) as u8, 0])
         });
         let mut f = self.upload(&img);
         let d = &self.rs.device;
         let buf = d.create_buffer(&BufferDescriptor {
             label: None,
-            size: 1024,
+            size: 2048,
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -237,7 +305,7 @@ impl Engine {
             if ev != -1.25 {
                 f.replace(&img);
             }
-            self.adjust(&f, ev);
+            self.adjust(&mut f, ev);
             let mut enc = d.create_command_encoder(&Default::default());
             enc.copy_texture_to_buffer(
                 f.texture.as_image_copy(),
@@ -265,8 +333,9 @@ impl Engine {
                 let actual = buf.slice(..).get_mapped_range();
                 max = max.max(
                     actual
-                        .iter()
-                        .zip(reference.as_raw())
+                        .chunks_exact(1024)
+                        .zip(reference.as_raw().chunks_exact(253 * 4))
+                        .flat_map(|(row, expected)| row.iter().zip(expected))
                         .map(|(a, b)| a.abs_diff(*b))
                         .max()
                         .unwrap(),
@@ -275,5 +344,22 @@ impl Engine {
             buf.unmap();
         }
         Ok(max)
+    }
+}
+
+#[test]
+fn browse_upload_preserves_colour_and_aligns_each_row() {
+    for width in [1, 63, 64, 65, 683, 1024] {
+        let img = RgbaImage::from_fn(width, 3, |x, y| image::Rgba([x as u8, y as u8, 111, 0]));
+        let pitch = stride(width) as usize;
+        assert_eq!(pitch % 256, 0);
+        let mut bytes = vec![17; pitch * 3];
+        pack(&img, &mut bytes);
+        for (y, row) in bytes.chunks_exact(pitch).enumerate() {
+            for x in 0..width as usize {
+                assert_eq!(&row[x * 4..x * 4 + 4], &[x as u8, y as u8, 111, 255]);
+            }
+            assert!(row[width as usize * 4..].iter().all(|v| *v == 17));
+        }
     }
 }

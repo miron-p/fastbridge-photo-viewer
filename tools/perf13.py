@@ -19,13 +19,13 @@ FIELDS = ("round", "build", "cache", "sha256", "files", "visits", "scan_ms",
           "prefetch_promotions", "redisplays", "start_MB", "median_MB", "end_MB", "pairing")
 
 
-def populate(folder):
-    """Five verified public RAW captures, cycled over 2048 distinct paths."""
+def populate(folder, count=2048):
+    """Five verified public RAW captures, cycled over distinct paths."""
     with (ROOT / "samples.csv").open(encoding="utf-8-sig", newline="") as src:
         fixtures = list(csv.DictReader(src))
     if len(fixtures) != 5:
         raise ValueError("Expected five public RAW fixtures")
-    for index in range(2048):
+    for index in range(count):
         row = fixtures[index % 5]
         if Path(row["File"]).name != row["File"] or row["License"] != "CC0-1.0":
             raise ValueError("Invalid fixture manifest")
@@ -66,6 +66,7 @@ def trial(binary, folder, count, home, expected=2048, trace=None, backend=None,
           web_mode=None, web_metrics=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GRAINSTRIDE_")}
     env.pop("FASTBRIDGE_BENCH_WEB", None)
+    env.pop("FASTBRIDGE_FRAME_CHECK", None)
     if web_mode:
         env["FASTBRIDGE_BENCH_WEB"] = web_mode
     if backend:

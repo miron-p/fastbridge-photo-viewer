@@ -421,3 +421,25 @@ With both executables named `fastbridge.exe`, compare 9233be1 against the higher
 | Mixed fixture, reopened | 4.91 / 4.92 | 8.87 / 8.43 | 281.58 / 281.71 |
 
 Fresh median latency fell in every paired round for both folders. In the real folder, uncached visits over 50 ms fell from 367 to 292 out of 640. The slowest uncached visit still took 213 ms. All 640 reopened visits on the updated build completed within 14 ms. Reopened performance varied by workload. The change permits overlapping a second read below 315 MB rather than 280 MB, only for eligible unedited JPEG or RAW previews up to 1,024 pixels on Windows. The existing slow-read checks, two-job bound, pressure mode and 320 MB cache trim point still apply.
+
+
+## Browse preview colour and frame timing
+
+Run `python tools/rendered.py target/release/fastbridge.exe` after verifying the five CC0 samples. The test opens a disposable folder with 33 names cycling through five captures. Each of five rounds starts with an empty application cache and then reopens it. After checking the initial frame the test injects 32 Right Arrow events through egui. For every visit it checks selection order, a change from the previous frame and 576 sampled pixels against the colour-mapped preview. It checks the hashes of all five sources after the runs. The test only requests screenshots when both benchmark and frame checking are enabled.
+
+The previous DX12 GPU preview encoded sRGB twice. The first Sony image gave a mean absolute difference of 52.56 per channel on a 0–255 scale. The CPU reference passed. A check of exposure computation alone missed the problem because it occurred later, when the UI sampled the texture. Browse now uses a sampled sRGB texture, skips exposure processing at zero EV and allocates an adjustment buffer on demand. The startup check includes row padding, alpha and a return to zero EV.
+
+Readback measures the interval from synthetic input through delivery of the GPU screenshot event. It includes a frame copy and excludes hardware input and physical display latency. The reference samples nearest pixels while the UI interpolates, so small differences are expected. This test detects gross colour shifts and stale frames. It does not establish camera profile accuracy or monitor calibration.
+
+On Windows x64 DX12, the corrected build returned 160 fresh and 160 reopened frames. Median / p95 readback was 17.75 / 38.03 ms fresh and 11.08 / 12.73 ms reopened. Maximum working sets were 315.12 and 301.36 MB respectively. Mean channel differences ranged from 1.27 to 3.41, matching the range in the five-visit CPU reference. Small-window DX12 and Vulkan checks each passed five visits per cache state with differences from 1.34 to 4.77. All checks used synthetic input.
+
+Separate ordinary Browse runs compared the previous renderer with the correction on a real folder of 465 items with pairing enabled. Both binaries contained the diagnostic, disabled here. Five alternating rounds of 128 visits per cache state and build used the standard two-frame visit metric. Values are medians across rounds and maximum process working sets.
+
+| Renderer | Cache | Visit median ms | Visit p95 ms | Peak MB |
+| --- | --- | ---: | ---: | ---: |
+| Previous | Fresh | 45.32 | 174.27 | 336.81 |
+| Corrected | Fresh | 41.07 | 187.38 | 335.16 |
+| Previous | Reopened | 4.41 | 9.95 | 294.80 |
+| Corrected | Reopened | 5.02 | 10.35 | 290.46 |
+
+Earlier trials with separate submissions and then a combined upload and display copy showed reopened median penalties of 0.86 and 0.91 ms respectively. Writing whole RGBA words with the combined submission reduced the observed gap to 0.61 ms. Fresh p95 varied across trials. Keep the corrected colours and investigate cached presentation overhead and slow fresh visits on additional hardware.

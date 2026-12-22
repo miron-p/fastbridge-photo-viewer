@@ -208,10 +208,7 @@ impl Browser {
         let adapter = format!("{}  ·  {:?}", a.name, a.backend);
         println!("{adapter}");
         let mut engine = None;
-        if !cpu
-            && rs.device.limits().max_storage_buffers_per_shader_stage > 0
-            && rs.device.limits().max_storage_textures_per_shader_stage > 0
-        {
+        if !cpu && rs.device.limits().max_storage_buffers_per_shader_stage >= 2 {
             let e = gpu::Engine::new(rs);
             match e.verify() {
                 Ok(n) if n <= 1 => {
@@ -273,6 +270,7 @@ impl Browser {
             shown: 0,
             review_frames: 0,
             bench: std::env::var_os("GRAINSTRIDE_BENCH").map(|_| bench::Run {
+                rendered: std::env::var_os("FASTBRIDGE_FRAME_CHECK").map(|_| Box::default()),
                 endurance: endurance::Endurance::from_env(),
                 scan: Some(Instant::now()),
                 trace: std::env::var_os("FASTBRIDGE_VISIT_TRACE").map(|_| Box::default()),
@@ -401,6 +399,15 @@ impl Browser {
         let Some(mut run) = self.bench.take() else {
             return;
         };
+        if let Some(check) = &run.rendered {
+            if check.finished() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                self.bench = Some(run);
+                ctx.request_repaint();
+            }
+            return;
+        }
         if let Some(test) = &mut run.endurance {
             self.endurance_step(test, ctx);
             self.bench = Some(run);
@@ -631,6 +638,14 @@ impl Browser {
     }
 }
 impl eframe::App for Browser {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        if input.viewport_id == egui::ViewportId::ROOT
+            && let Some(check) = self.bench.as_mut().and_then(|b| b.rendered.as_mut())
+        {
+            check.input(input, self.photo.as_ref(), self.selected, self.paths.len());
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(trace) = self.bench.as_mut().and_then(|b| b.trace.as_mut()) {
             trace.begin_update(Instant::now());

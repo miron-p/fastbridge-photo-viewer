@@ -787,9 +787,17 @@ impl Browser {
             };
             let size = vec2(p.img.width() as f32, p.img.height() as f32);
             let scale = (r.width() / size.x).min(r.height() / size.y).min(1.);
+            let image_rect = Rect::from_center_size(r.center(), size * scale);
+            if !floating
+                && !self.pending
+                && self.busy.is_none()
+                && let Some(check) = self.bench.as_mut().and_then(|b| b.rendered.as_mut())
+            {
+                check.request(ui.ctx(), image_rect, self.selected);
+            }
             ui.painter().image(
                 id,
-                Rect::from_center_size(r.center(), size * scale),
+                image_rect,
                 Rect::from_min_max(
                     egui::Pos2::ZERO,
                     if floating {
