@@ -864,13 +864,19 @@ fn browse_import_checks_geometry_columns_and_private_fields() {
         r#"{"edge":-5}"#,
         r#"{"captions":{"columns":[10]}}"#,
         r#"{"captions":{"columns":[0,0]}}"#,
-        r#"{"captions":{"order":{"field":9,"reverse":false}}}"#,
+        r#"{"captions":{"order":{"field":13,"reverse":false}}}"#,
         r#"{"dock":{"widths":[1e100,250]}}"#,
         r#"{"dock":{"splits":[0,0.5]}}"#,
         r#"{"dock":{"groups":[["Preview"],[],["Preview"],[]]}}"#,
         r#"{"dock":{"floating":[["Preview",[0,0,-1,300]]]}}"#,
     ] {
         assert!(import(data).is_err(), "{data}");
+    }
+    for field in 9..=12 {
+        let options = serde_json::json!({"captions":{"order":{"field":field,"reverse":true}}});
+        let view = import(&options.to_string()).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&view.options).unwrap();
+        assert_eq!(saved["captions"]["order"], options["captions"]["order"]);
     }
     let view =
         import(r#"{"dock":{"floating":[["Preview",[-1920,0,500,450]]]},"private":"secret"}"#)
