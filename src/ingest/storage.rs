@@ -141,7 +141,7 @@ fn inspect(dirs: &[PathBuf], settings: &Settings, e: &Entry, work: &Work) -> Res
 }
 struct Repair {
     primary: (PathBuf, Id),
-    completed: Vec<(bool, PathBuf)>,
+    completed: Vec<(bool, PathBuf, Id)>,
 }
 
 fn copy_plan(roots: &[drive::Root], e: &Entry, plan: Vec<Target>, work: &Work) -> Result<Repair> {
@@ -165,7 +165,7 @@ fn copy_plan(roots: &[drive::Root], e: &Entry, plan: Vec<Target>, work: &Work) -
                 work,
                 t.prefix.as_ref().map(|(p, id)| (p.as_path(), *id)),
             )?;
-            completed.push((t.prefix.is_some(), t.path.clone()));
+            completed.push((t.prefix.is_some(), t.path.clone(), id));
             id
         };
         verified.push((t.path, id));
@@ -219,6 +219,7 @@ impl Review {
             transfer_root: Some(self.dirs[0].clone()),
             ..Default::default()
         };
+        let mut imports = crate::order::ImportTimes::default();
         let mut repaired = 0;
         let mut resumed = 0;
         work.total.store(self.plans.len(), Ordering::Relaxed);
@@ -242,7 +243,8 @@ impl Review {
                     if decode::supported(&repair.primary.0) {
                         report.recovered.push(repair.primary);
                     }
-                    for (recovery, p) in repair.completed {
+                    for (recovery, p, id) in repair.completed {
+                        imports.verified(&p, id);
                         if recovery {
                             resumed += 1;
                         } else {
@@ -264,6 +266,7 @@ impl Review {
                 break;
             }
         }
+        imports.save();
         report.lines.insert(0, format!("{repaired} missing copies filled • {resumed} partials recovered separately • originals retained"));
         if work.active().is_err() {
             report.stopped = true;

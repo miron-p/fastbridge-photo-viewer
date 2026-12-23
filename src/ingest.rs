@@ -609,6 +609,7 @@ fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Repor
         requested: files.len(),
         ..Default::default()
     };
+    let mut imports = crate::order::ImportTimes::default();
     work.total.store(files.len(), Ordering::Relaxed);
     for e in files {
         if report.checked == 0 {
@@ -645,6 +646,9 @@ fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Repor
                         }
                     }
                 }
+                for (file, id) in &copies {
+                    imports.verified(file, *id);
+                }
                 report.receipts.push(Receipt { entry: e, copies })
             }
             Err(msg) => report.lines.push(format!("{} • {msg}", e.src.display())),
@@ -658,9 +662,11 @@ fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Repor
                 "Transfer stopped. Reconnect the original drives and check copies before retrying."
                     .into(),
             );
+            imports.save();
             return Ok(report);
         }
     }
+    imports.save();
     if work.active().is_err() {
         report.stopped = true;
         report.lines.insert(

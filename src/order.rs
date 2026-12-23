@@ -13,8 +13,102 @@ struct Counts {
     records: usize,
     values: std::collections::BTreeMap<String, usize>,
 }
+// Numeric identifiers are persisted in named layouts. Keep the original
+// identifiers even when moving common choices up the menu.
+const IMPORT_TIME: usize = 9;
+const FILE_SIZE: usize = 10;
+const MODIFIED: usize = 11;
+const CREATED: usize = 12;
+const FIELDS: [(usize, &str); 13] = [
+    (1, "Filename"),
+    (5, "Capture time"),
+    (IMPORT_TIME, "Import time"),
+    (MODIFIED, "Date modified"),
+    (CREATED, "Date created"),
+    (FILE_SIZE, "File size"),
+    (2, "Type"),
+    (3, "Rating"),
+    (4, "Label"),
+    (6, "Lens"),
+    (7, "Camera"),
+    (0, "Path"),
+    (8, "Manual (drag thumbnails)"),
+];
+
+type Time = std::time::SystemTime;
+type FileRows = HashMap<PathBuf, FileFacts>;
+#[derive(Default)]
+struct FileFacts {
+    size: Option<u64>,
+    modified: Option<Time>,
+    created: Option<Time>,
+    imported: Option<Time>,
+}
+
+// Match a verified receipt after rename but reject a replacement at the
+// same path. No photo paths, sidecars or image data go into this table.
+fn receipt_key(id: metadata::PhotoId) -> [u8; 32] {
+    let mut key = [0; 32];
+    for (bytes, value) in key.chunks_exact_mut(8).zip([id.0, id.1, id.2, id.3]) {
+        bytes.copy_from_slice(&value.to_le_bytes());
+    }
+    key
+}
+
+#[derive(Default)]
+pub(crate) struct ImportTimes(Vec<(metadata::PhotoId, i64)>);
+impl ImportTimes {
+    pub(crate) fn verified(&mut self, p: &Path, id: metadata::PhotoId) {
+        if id.1 != 0
+            && decode::supported(p)
+            && let Some(nanos) = Time::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        {
+            self.0.push((id, nanos));
+        }
+    }
+
+    fn write(&self, db: &mut rusqlite::Connection) -> rusqlite::Result<()> {
+        let tx = db.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS import_times (identity BLOB PRIMARY KEY, ns INTEGER NOT NULL) WITHOUT ROWID")?;
+        {
+            let mut add = tx.prepare("INSERT OR REPLACE INTO import_times VALUES (?,?)")?;
+            for &(id, time) in &self.0 {
+                add.execute(rusqlite::params![receipt_key(id).as_slice(), time])?;
+            }
+        }
+        tx.commit()
+    }
+
+    // One transaction on the import worker, never block browsing on a receipt.
+    pub(crate) fn save(self) {
+        if self.0.is_empty() {
+            return;
+        }
+        #[cfg(not(test))]
+        let db = desk::db();
+        #[cfg(test)]
+        let db = rusqlite::Connection::open_in_memory();
+        if let Ok(mut db) = db {
+            let _ = self.write(&mut db);
+        }
+    }
+}
+
+fn lookup_import(q: &mut rusqlite::Statement<'_>, id: metadata::PhotoId) -> Option<Time> {
+    let ns = q
+        .query_row([receipt_key(id).as_slice()], |r| r.get::<_, u64>(0))
+        .ok()?;
+    std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ns))
+}
+
 #[derive(Default)]
 pub struct Facts {
+    files: FileRows,
+    files_job: Option<mpsc::Receiver<(FileRows, bool)>>,
+    checked_imports: bool,
     pub requested: bool,
     manual_ready: bool,
     counts: HashMap<usize, Counts>,
@@ -47,27 +141,25 @@ fn info(p: &Path) -> [String; 5] {
 }
 impl Browser {
     pub fn order_menu(&mut self, ui: &mut egui::Ui) {
+        self.sort_button(ui, "Sort");
+    }
+    pub(crate) fn sort_button(&mut self, ui: &mut egui::Ui, title: &str) {
         let order = &mut self.desk.captions.order;
         let old = *order;
-        ui.menu_button("Sort", |ui| {
-            for (i, s) in [
-                "Path",
-                "Filename",
-                "Type",
-                "Rating",
-                "Label",
-                "Capture time",
-                "Lens",
-                "Camera",
-                "Manual (drag thumbnails)",
-            ]
-            .iter()
-            .enumerate()
-            {
-                ui.selectable_value(&mut order.field, i, *s);
+        ui.menu_button(title, |ui| {
+            for (field,label) in FIELDS {
+                let response=ui.selectable_value(&mut order.field, field, label);
+                if response.clicked() {
+                    ui.close_menu();
+                }
+                if field==IMPORT_TIME {
+                    response.on_hover_text("FastBridge import time when recorded. Other photos use file creation time when available.");
+                }
             }
-            ui.checkbox(&mut order.reverse, "Descending");
-            ui.small("Camera fields are read in the background on demand.");
+            ui.separator();
+            for (reverse,label) in [(false,"Ascending"),(true,"Descending")] {
+                if ui.selectable_value(&mut order.reverse, reverse,label).clicked(){ui.close_menu();}
+            }
         });
         if order.field == 8 && (old.field != 8 || !self.nav.facts.manual_ready) {
             self.org.dirty = true;
@@ -92,6 +184,62 @@ impl Browser {
             return;
         }
         let facts = &mut self.nav.facts;
+        let field = self.desk.captions.order.field;
+        if let Some(rx) = &facts.files_job {
+            match rx.try_recv() {
+                Ok((rows, imports)) => {
+                    facts.files = rows;
+                    facts.checked_imports = imports;
+                    facts.files_job = None;
+                    self.org.dirty |= (IMPORT_TIME..=CREATED).contains(&field);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => facts.files_job = None,
+                _ => {}
+            }
+        }
+        if facts.files_job.is_none()
+            && (IMPORT_TIME..=CREATED).contains(&field)
+            && (facts.files.is_empty() || field == IMPORT_TIME && !facts.checked_imports)
+        {
+            let paths = self.org.all.as_ref().unwrap_or(&self.paths).clone();
+            if paths.is_empty() {
+                return;
+            }
+            let cancel = self.nav.fact_cancel.clone();
+            let ctx = ctx.clone();
+            let (tx, rx) = mpsc::channel();
+            facts.files_job = Some(rx);
+            std::thread::spawn(move || {
+                speed::background_io();
+                let imports = field == IMPORT_TIME;
+                let db = imports.then(desk::db).and_then(Result::ok);
+                let mut query = db.as_ref().and_then(|db| {
+                    db.prepare("SELECT ns FROM import_times WHERE identity=?")
+                        .ok()
+                });
+                let mut rows = HashMap::with_capacity(paths.len());
+                for path in paths {
+                    if speed::cancelled(&cancel) {
+                        return;
+                    }
+                    let meta = path.metadata().ok();
+                    let imported = query
+                        .as_mut()
+                        .and_then(|q| lookup_import(q, develop::file_id(&path).ok()?));
+                    rows.insert(
+                        path,
+                        FileFacts {
+                            size: meta.as_ref().map(|m| m.len()),
+                            modified: meta.as_ref().and_then(|m| m.modified().ok()),
+                            created: meta.as_ref().and_then(|m| m.created().ok()),
+                            imported,
+                        },
+                    );
+                }
+                let _ = tx.send((rows, imports));
+                ctx.request_repaint();
+            });
+        }
         if let Some(rx) = &facts.job {
             match rx.try_recv() {
                 Ok(map) => {
@@ -146,7 +294,7 @@ impl Browser {
 }
 impl Facts {
     pub(crate) fn loading(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.files_job.is_some()
     }
     pub fn caption(&self, p: &Path) -> String {
         self.rows
@@ -169,13 +317,52 @@ impl Order {
         self != Self::default()
     }
     pub fn sort(self, paths: &mut [PathBuf], org: &organize::Organizer, facts: &Facts) {
+        // Missing timestamps always come last. Equal keys retain folder
+        // order in either direction, including bursts captured in one second.
+        fn by_value<T: Ord>(
+            paths: &mut [PathBuf],
+            reverse: bool,
+            key: impl Fn(&Path) -> Option<T>,
+        ) {
+            if reverse {
+                paths.sort_by_cached_key(|p| std::cmp::Reverse(key(p)));
+            } else {
+                paths.sort_by_cached_key(|p| {
+                    let value = key(p);
+                    (value.is_none(), value)
+                });
+            }
+        }
         match self.field {
+            IMPORT_TIME | MODIFIED | CREATED => {
+                return by_value(paths, self.reverse, |p| {
+                    let row = facts.files.get(p)?;
+                    match self.field {
+                        IMPORT_TIME => row.imported.or(row.created),
+                        MODIFIED => row.modified,
+                        _ => row.created,
+                    }
+                });
+            }
+            FILE_SIZE => return by_value(paths, self.reverse, |p| facts.files.get(p)?.size),
+            5 => {
+                return by_value(paths, self.reverse, |p| {
+                    let capture = &facts.rows.get(p)?[0];
+                    // EXIF dates, displayed dates and local overrides use different separators.
+                    let digits: String = capture
+                        .chars()
+                        .filter(char::is_ascii_digit)
+                        .take(14)
+                        .collect();
+                    (digits.len() >= 8).then_some(digits)
+                });
+            }
             1 => paths.sort_by_cached_key(|p| name(p).to_lowercase()),
             2 => paths.sort_by_cached_key(|p| decode::extension(p).to_ascii_lowercase()),
             3 => paths.sort_by_key(|p| org.mark(p).map_or(0, |m| m.stars)),
             4 => paths.sort_by_cached_key(|p| org.mark(p).map(|m| m.label.clone())),
             8 => paths.sort_by_key(|p| facts.manual.get(p).copied().unwrap_or(usize::MAX)),
-            5..=7 => {
+            6..=7 => {
                 paths.sort_by_cached_key(|p| facts.rows.get(p).map(|v| v[self.field - 5].clone()))
             }
             _ => {}
@@ -219,7 +406,7 @@ pub fn columns_ui(ui: &mut egui::Ui, cols: &mut Vec<usize>) {
 }
 impl Order {
     pub(crate) fn valid_layout(self, columns: &[usize]) -> bool {
-        self.field <= 8
+        self.field <= CREATED
             && columns.len() <= COLS.len()
             && columns
                 .iter()
@@ -385,4 +572,111 @@ fn filtered_reorder_preserves_hidden_slots() {
     let mut all = ["a", "hidden", "b", "c"].map(PathBuf::from);
     merge_visible(&mut all, vec!["c".into(), "a".into(), "b".into()]);
     assert_eq!(all, ["c", "hidden", "a", "b"].map(PathBuf::from));
+}
+
+#[cfg(test)]
+mod sort_tests {
+    use super::*;
+    #[test]
+    fn import_index_rejects_replaced_files_and_sidecars() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let mut ledger = ImportTimes::default();
+        let id = (1, 2, 3, 4);
+        ledger.verified(Path::new("IMG.NEF"), id);
+        ledger.verified(Path::new("IMG.xmp"), (1, 3, 3, 4));
+        ledger.verified(Path::new("IMG.jpg"), (1, 0, 3, 4));
+        assert_eq!(ledger.0.len(), 1);
+        ledger.write(&mut db).unwrap();
+        let mut query = db
+            .prepare("SELECT ns FROM import_times WHERE identity=?")
+            .unwrap();
+        assert_eq!(
+            lookup_import(&mut query, id)
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            ledger.0[0].1 as u128
+        );
+        for changed in [(1, 3, 3, 4), (1, 2, 3, 5), (2, 2, 3, 4), (1, 2, 4, 4)] {
+            assert_eq!(lookup_import(&mut query, changed), None);
+        }
+    }
+
+    #[test]
+    fn import_time_prefers_receipts_and_unavailable_dates_stay_last() {
+        let org = organize::Organizer::isolated(egui::Context::default());
+        let initial = ["z.nef", "a.nef", "m.nef"].map(PathBuf::from);
+        let mut facts = Facts::default();
+        let early = std::time::UNIX_EPOCH;
+        let mid = early + std::time::Duration::from_secs(10);
+        let late = early + std::time::Duration::from_secs(20);
+        facts.files.insert(
+            initial[0].clone(),
+            FileFacts {
+                size: Some(1024),
+                created: Some(early),
+                modified: Some(early),
+                imported: Some(late),
+            },
+        );
+        facts.files.insert(
+            initial[1].clone(),
+            FileFacts {
+                size: Some(21),
+                created: Some(mid),
+                modified: Some(mid),
+                imported: None,
+            },
+        );
+        for (i, capture) in ["2026-03-01T04:30:00", "2026:03:01 02:10:00"]
+            .iter()
+            .enumerate()
+        {
+            let mut row: [String; 5] = Default::default();
+            row[0] = capture.to_string();
+            facts.rows.insert(initial[i].clone(), row);
+        }
+        for (field, first) in [
+            (IMPORT_TIME, 1),
+            (FILE_SIZE, 1),
+            (MODIFIED, 0),
+            (CREATED, 0),
+            (5, 1),
+        ] {
+            for reverse in [false, true] {
+                let mut paths = initial.clone();
+                Order { field, reverse }.sort(&mut paths, &org, &facts);
+                assert_eq!(paths[0], initial[if reverse { 1 - first } else { first }]);
+                assert_eq!(paths[2], initial[2]);
+            }
+        }
+        let mut paths = initial.clone();
+        Order {
+            field: 1,
+            reverse: false,
+        }
+        .sort(&mut paths, &org, &facts);
+        assert_eq!(paths, ["a.nef", "m.nef", "z.nef"].map(PathBuf::from));
+    }
+    #[test]
+    fn all_sort_fields_survive_layout_serialization() {
+        for (field, _) in FIELDS {
+            let order = Order {
+                field,
+                reverse: true,
+            };
+            let saved = serde_json::to_string(&order).unwrap();
+            let loaded: Order = serde_json::from_str(&saved).unwrap();
+            assert!(loaded == order && loaded.valid_layout(&[1, 2]));
+            assert_eq!(loaded.manual(), field == 8);
+        }
+        assert!(
+            !Order {
+                field: CREATED + 1,
+                reverse: false
+            }
+            .valid_layout(&[])
+        );
+    }
 }

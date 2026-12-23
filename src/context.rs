@@ -11,6 +11,7 @@ pub struct ImageMenu {
     menu: MenuRootManager,
     target: Option<PathBuf>,
     opening: Option<Pos2>,
+    background: bool,
     keyboard: bool,
     anchor: Option<Pos2>,
 }
@@ -18,7 +19,12 @@ impl ImageMenu {
     pub fn is_open(&self) -> bool {
         self.menu.is_some()
     }
+    pub fn grid_menu(&mut self, at: Pos2) {
+        self.background = true;
+        self.opening = Some(at);
+    }
     pub fn keyboard(&mut self) {
+        self.background = false;
         self.keyboard = true;
     }
     pub fn anchor(&mut self, p: Pos2) {
@@ -89,6 +95,7 @@ impl Browser {
             self.choose(i, egui::Modifiers::NONE);
         }
         self.nav.reveal = false;
+        self.desk.popup.background = false;
         self.desk.popup.opening = Some(at);
     }
     pub fn render_context(&mut self, ui: &mut Ui) {
@@ -116,9 +123,14 @@ impl Browser {
         } else {
             MenuRoot::context_click_interaction(&hit, &mut popup.menu);
         }
-        popup
-            .menu
-            .show(&hit, |ui| self.image_actions(ui, &mut popup.workflows));
+        popup.menu.show(&hit, |ui| {
+            if popup.background {
+                self.sort_button(ui, "Sort by");
+                self.content_view_menu(ui);
+            } else {
+                self.image_actions(ui, &mut popup.workflows);
+            }
+        });
         if popup.is_open() {
             self.desk.popup = popup;
         }
@@ -194,6 +206,7 @@ impl Browser {
                 }
             }
         });
+        self.sort_button(ui, "Sort by");
         if action(ui, true, "Review Mode", "Ctrl+B") {
             self.begin_review(ui.ctx());
         }

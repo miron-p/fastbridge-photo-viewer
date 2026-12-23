@@ -9,6 +9,8 @@ Open a folder and start reviewing photos. FastBridge uses embedded previews, a l
 
 Browse loads visible thumbnails in parallel, prepares nearby rows in memory and builds distant thumbnails on disk while idle. Develop can keep a matching preview visible while the full image loads. See [large-folder measurements and limitations](benchmarks/pipeline/remote03/README.md).
 
+Use the Browse footer to resize thumbnails, switch between Compact grid, Thumbnails, Details and List, or hide captions with Thumbnails Only. Right-click a photo or the space between photos and choose **Sort by**. Import time uses the recorded FastBridge transfer time when available, falling back to the file creation time. Photos with neither date appear last.
+
 ## Identifying your build
 
 The title bar shows the version and short Git revision. In any module, choose **Help → About FastBridge → Copy build info** to include the platform and build type in a test report. “Local edits” means the source differs from the displayed commit.

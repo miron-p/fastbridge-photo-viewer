@@ -2,6 +2,7 @@ use super::*;
 use egui::{Align2, FontId, Key, Rect, Sense, Stroke, StrokeKind, Ui, vec2};
 use library::{Page, Thumbs};
 mod quick;
+mod views;
 #[derive(Default)]
 struct Paint {
     words: String,
@@ -45,6 +46,7 @@ pub struct Navigation {
     pub switched: usize,
     pub last_selection: Instant,
     viewport: std::ops::Range<usize>,
+    resize_anchor: Option<usize>,
     scrolled: Instant,
     backwards: bool,
     pub focus: bool,
@@ -80,6 +82,7 @@ impl Navigation {
             switched: 0,
             last_selection: Instant::now(),
             viewport: 0..0,
+            resize_anchor: None,
             scrolled: Instant::now(),
             backwards: false,
             columns: 1,
@@ -774,7 +777,7 @@ impl Browser {
                     ui.small(format!("{} unreadable", self.nav.skipped));
                 }
                 ui.separator();
-                let info_width = (ui.available_width() - 325.).max(0.);
+                let info_width = (ui.available_width() - 660.).max(0.);
                 if info_width > 48. {
                     ui.allocate_ui(vec2(info_width, 22.), |ui| {
                         let mut text = self.info.clone();
@@ -794,18 +797,8 @@ impl Browser {
                     });
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Preferences").clicked() {
-                        self.settings = !self.settings;
-                    }
-                    ui.separator();
-                    if ui
-                        .add(egui::Slider::new(&mut self.nav.edge, 130.0..=300.).show_value(false))
-                        .on_hover_text("Thumbnail size")
-                        .changed()
-                    {
-                        self.nav.reveal = true;
-                    }
-                    if ui.available_width() > 99. {
+                    self.content_footer(ui);
+                    if ui.available_width() > 67. {
                         let quality = match self.desk.captions.preview_quality {
                             1 => "Fast",
                             2 => "HQ",
@@ -989,23 +982,12 @@ impl Browser {
             }
             if ui.available_width() < 220. {
                 self.order_menu(ui);
-                let next = if self.desk.details { "Grid" } else { "Details" };
-                if ui.button(next).clicked() {
-                    self.desk.details = !self.desk.details;
-                    self.nav.reveal = true;
-                }
+                self.content_view_menu(ui);
                 return;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.order_menu(ui);
-                for (value, label) in [(true, "Details"), (false, "Thumbnails")] {
-                    if ui
-                        .selectable_value(&mut self.desk.details, value, label)
-                        .changed()
-                    {
-                        self.nav.reveal = true;
-                    }
-                }
+                self.content_view_menu(ui);
             });
         });
         if self.paths.is_empty() {
@@ -1023,7 +1005,11 @@ impl Browser {
         }
         let touch = crate::touch::gesture(ui, ui.available_rect_before_wrap(), "grid");
         if let Some(p) = touch.pinch {
-            self.nav.edge = (self.nav.edge * p.factor).clamp(130., 300.);
+            let next = (self.nav.edge * p.factor).clamp(90., 300.);
+            if next != self.nav.edge {
+                self.nav.edge = next;
+                self.keep_grid_position();
+            }
         }
         use crate::desk::Caption;
         let mut captions = self.desk.captions.clone();
@@ -1041,24 +1027,38 @@ impl Browser {
                     + u8::from(captions.extra != Caption::None)
                     + u8::from(captions.second != Caption::None)) as f32;
         let details = self.desk.details;
-        let gap = if details { 2. } else { 7. };
+        let list = details && captions.list;
+        let compact = !details && captions.compact_grid;
+        let gap = if list {
+            1.
+        } else if details || compact {
+            2.
+        } else {
+            7.
+        };
         let available = (ui.available_width() - 12.).max(96.);
         let edge = if ui.ctx().screen_rect().width() < 1050. {
             112. + (self.nav.edge - 130.) * 0.9
         } else {
             self.nav.edge
         };
+        let edge = if compact { edge * 0.72 } else { edge };
         let columns = ((available + gap) / (edge + gap)).floor().max(1.) as usize;
-        let columns = columns
-            .min(104 / ((ui.available_height() / 132.).ceil() as usize + 2))
-            .max(1);
+        // Keep the visible tiles inside the texture budget even in a dense grid.
+        let min_height = edge * 0.72 + if compact { 5. } else { 15. } + caption_height + gap;
+        let rows = (ui.available_height() / min_height).ceil() as usize + 2;
+        let columns = columns.min(156 / rows).max(1);
         let columns = if details { 1 } else { columns };
         let w = ((available + gap) / columns as f32 - gap).floor();
-        let h = if details {
-            (self.nav.edge * 0.36).clamp(54., 104.)
+        let h = if list {
+            34. + (self.nav.edge - 90.) * 20. / 210.
+        } else if details {
+            54. + (self.nav.edge - 90.) * 50. / 210.
         } else {
-            w * 0.72 + 15. + caption_height
+            w * 0.72 + if compact { 5. } else { 15. } + caption_height
         };
+        let row_thumb = ((h - 8.) * 1.4).min(w * 0.36);
+        let text_start = row_thumb + 12.;
         self.nav.columns = columns;
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("photos")
@@ -1089,6 +1089,8 @@ impl Browser {
         {
             self.nav.reveal = false;
             scroll = scroll.vertical_scroll_offset(y);
+        } else if let Some(first) = self.nav.resize_anchor.take() {
+            scroll = scroll.vertical_scroll_offset((first / columns) as f32 * (h + gap));
         } else if self.nav.reveal {
             self.nav.reveal = false;
             let y = (self.selected / columns) as f32 * (h + gap);
@@ -1212,7 +1214,9 @@ impl Browser {
                         } else {
                             panel()
                         };
-                        painter.rect_filled(r, 2., tile_fill);
+                        if captions.tiles || touched || selected || response.hovered() {
+                            painter.rect_filled(r, 2., tile_fill);
+                        }
                         if selected {
                             painter.rect_stroke(
                                 r,
@@ -1225,11 +1229,18 @@ impl Browser {
                             );
                         }
                         let pic = if details {
-                            Rect::from_min_size(r.min + vec2(4., 4.), vec2(84., h - 8.))
+                            Rect::from_min_size(
+                                r.min + vec2(4., 4.),
+                                vec2(row_thumb, h - 8.),
+                            )
                         } else {
                             Rect::from_min_max(
-                                r.min + vec2(8., 8.),
-                                r.max - vec2(8., 9. + caption_height),
+                                r.min + vec2(1., 1.) * if compact { 2. } else { 8. },
+                                r.max
+                                    - vec2(
+                                        if compact { 2. } else { 8. },
+                                        caption_height + if compact { 3. } else { 9. },
+                                    ),
                             )
                         };
 
@@ -1278,7 +1289,7 @@ impl Browser {
                         } else {
                             pic
                         };
-                        if details || captions.badges {
+                        if (details && (!list || w > 340.)) || (captions.badges && !details) {
                             self.org.badge(path, painter, badge_area);
                         }
                         if (details || captions.badges) && self.is_edited(path) {
@@ -1290,9 +1301,22 @@ impl Browser {
                             self.org.dirty = true;
                             ui.ctx().request_repaint();
                         }
-                        if details {
-                            let text_width = (w - if w > 340. { 248. } else { 106. }).max(20.);
-                            let pos = r.left_center() + vec2(96., -19.);
+                        if list {
+                            let width = (w - text_start - 8.).max(1.);
+                            let text = egui::WidgetText::from(name(path)).into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Truncate),
+                                width,
+                                FontId::proportional(14.),
+                            );
+                            painter.galley(
+                                r.left_center() + vec2(text_start, -text.size().y * 0.5),
+                                text,
+                                fg(),
+                            );
+                        } else if details {
+                            let text_width = (w - text_start - if w > 340. { 152. } else { 10. }).max(20.);
+                            let pos = r.left_center() + vec2(text_start, -19.);
                             let columns = self.nav.facts.columns(
                                 path,
                                 &captions.columns,
@@ -1390,6 +1414,14 @@ impl Browser {
             }
         });
         self.desk.scroll = painted.state.offset.y;
+        if secondary.is_none()
+            && !touch.multi
+            && ui.rect_contains_pointer(painted.inner_rect)
+            && ui.input(|i| i.pointer.secondary_clicked())
+            && let Some(at) = ui.input(|i| i.pointer.interact_pos())
+        {
+            self.desk.popup.grid_menu(at);
+        }
         if let Some(mode) = &mut self.nav.paint {
             if touch.multi || !ui.input(|i| i.focused) {
                 mode.touched.clear();

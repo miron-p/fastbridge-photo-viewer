@@ -200,7 +200,7 @@ impl Layout {
         }
     }
     pub(crate) fn valid(&self) -> bool {
-        (130.0..=300.0).contains(&self.edge)
+        (90.0..=300.0).contains(&self.edge)
             && self.captions.order.valid_layout(&self.captions.columns)
             && self.dock.valid_layout()
             && self.review_options.is_none_or(|o| o.zoom <= 2)
@@ -227,6 +227,9 @@ pub struct Captions {
     pub order: order::Order,
     pub columns: Vec<usize>,
     pub only: bool,
+    pub tiles: bool,
+    pub compact_grid: bool,
+    pub list: bool,
     pub filename: bool,
     pub badges: bool,
     pub advance: bool,
@@ -245,6 +248,9 @@ impl Default for Captions {
             order: Default::default(),
             columns: vec![0, 1],
             only: false,
+            tiles: true,
+            compact_grid: false,
+            list: false,
             filename: true,
             badges: true,
             advance: false,
@@ -298,6 +304,7 @@ impl Captions {
             &mut self.only,
             format!("Thumbnails Only   {}", keys.tab_hint(TabAction::Thumbnails)),
         );
+        ui.checkbox(&mut self.tiles, "Show tile backgrounds");
         ui.checkbox(&mut self.filename, "Show filenames");
         ui.checkbox(&mut self.advance, "Advance after keyboard rating or reject");
         ui.checkbox(&mut self.badges, "Show ratings, labels and edit badges");
@@ -718,7 +725,7 @@ impl Browser {
         self.org.dirty = true;
         self.desk.details = l.details;
         self.nav.focus = l.focus;
-        self.nav.edge = l.edge.clamp(130., 300.);
+        self.nav.edge = l.edge.clamp(90., 300.);
         self.desk.hidden = l.hidden;
         self.desk.film = l.film;
         self.nav.reveal = true;
@@ -938,7 +945,7 @@ impl Browser {
         ui.add_enabled_ui(layout.focus && !layout.hidden, |ui| {
             ui.checkbox(&mut layout.film, "Show filmstrip");
         });
-        ui.add(egui::Slider::new(&mut layout.edge, 130.0..=300.0).text("Thumbnail size"));
+        ui.add(egui::Slider::new(&mut layout.edge, 90.0..=300.0).text("Thumbnail size"));
         *options = serde_json::to_string(&layout).unwrap_or_default();
         layout.focus
     }
@@ -1120,7 +1127,7 @@ impl Browser {
             return;
         }
         let len = self.desk.tabs.len();
-        if !m.command && !m.shift && key(Key::D) {
+        if !m.command && !m.shift && !m.alt && key(Key::D) {
             self.raw_editor(ctx);
             return;
         }
@@ -1166,8 +1173,8 @@ impl Browser {
             let sign = if key(Key::Minus) { -1. } else { 1. };
             if m.command && !self.nav.focus {
                 self.nav.edge =
-                    (self.nav.edge + sign * if m.shift { 40. } else { 12. }).clamp(130., 300.);
-                self.nav.reveal = true;
+                    (self.nav.edge + sign * if m.shift { 40. } else { 12. }).clamp(90., 300.);
+                self.keep_grid_position();
             } else if self.desk.compare.active() {
                 self.desk.compare.zoom(sign)
             } else {
@@ -1351,17 +1358,7 @@ impl Browser {
                         ui.menu_button("Thumbnail captions", |ui| {
                             self.desk.captions.ui(ui, &self.desk.keys);
                         });
-                        if command(ui, "As Details", "") {
-                            self.desk.details = true;
-                            self.nav.focus = false;
-                            self.nav.reveal = true;
-                        }
-                        if command(ui, "As Thumbnails", "") {
-                            self.desk.captions.only = false;
-                            self.desk.details = false;
-                            self.nav.focus = false;
-                            self.nav.reveal = true;
-                        }
+                        self.content_view_menu(ui);
                         if command(ui, "Full Screen Preview", "Space") {
                             self.desk.return_focus = self.nav.focus;
                             self.fullscreen = true;
@@ -2134,7 +2131,7 @@ impl Browser {
                             ui.checkbox(&mut p.layout.hidden, "Hide side panels");
 
                             ui.add(
-                                egui::Slider::new(&mut p.layout.edge, 130.0..=300.)
+                                egui::Slider::new(&mut p.layout.edge, 90.0..=300.)
                                     .text("Thumbnail size"),
                             );
                         }
