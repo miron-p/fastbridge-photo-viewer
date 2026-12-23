@@ -1037,19 +1037,15 @@ impl Browser {
             7.
         };
         let available = (ui.available_width() - 12.).max(96.);
-        let edge = if ui.ctx().screen_rect().width() < 1050. {
-            112. + (self.nav.edge - 130.) * 0.9
-        } else {
-            self.nav.edge
-        };
-        let edge = if compact { edge * 0.72 } else { edge };
+        let edge = thumbnail_width(self.nav.edge, available, compact);
         let columns = ((available + gap) / (edge + gap)).floor().max(1.) as usize;
         // Keep the visible tiles inside the texture budget even in a dense grid.
         let min_height = edge * 0.72 + if compact { 5. } else { 15. } + caption_height + gap;
         let rows = (ui.available_height() / min_height).ceil() as usize + 2;
         let columns = columns.min(156 / rows).max(1);
         let columns = if details { 1 } else { columns };
-        let w = ((available + gap) / columns as f32 - gap).floor();
+        let w = if details { available } else { edge };
+        let margin = ((available + gap - columns as f32 * (w + gap)) * 0.5).max(0.);
         let h = if list {
             34. + (self.nav.edge - 90.) * 20. / 210.
         } else if details {
@@ -1126,6 +1122,7 @@ impl Browser {
             }
             for row in range {
                 ui.horizontal(|ui| {
+                    ui.add_space(margin);
                     for i in row * columns..((row + 1) * columns).min(self.paths.len()) {
                         let path = &self.paths[i];
                         let selected = i == self.selected || self.desk.multi.contains(path);
@@ -1839,6 +1836,28 @@ impl StackFace {
                 .is_some_and(|pt| badge.contains(pt))
     }
 }
+// Keep size independent of the number of columns. Stretching a row to fit
+// makes the slider appear stuck between successive column changes.
+fn thumbnail_width(size: f32, available: f32, compact: bool) -> f32 {
+    let scale = if compact { 0.72 } else { 1. };
+    let max = (300_f32 * scale).min(available);
+    let min = (90_f32 * scale).min(max * 0.75);
+    egui::remap_clamp(size, 90.0..=300.0, min..=max)
+}
+
+#[test]
+fn thumbnail_size_changes_even_with_the_same_column_count() {
+    for available in [96., 220., 868., 1390., 3200.] {
+        for compact in [false, true] {
+            let width = |size| thumbnail_width(size, available, compact);
+            for size in 90..300 {
+                assert!(width(size as f32) < width((size + 1) as f32));
+            }
+            assert!(width(300.) <= available);
+        }
+    }
+}
+
 #[test]
 fn badge_never_covers_a_stacked_image() {
     for w in [64., 90., 96., 128., 168., 220., 256.] {

@@ -84,7 +84,7 @@ impl Browser {
             .on_hover_text("Larger thumbnails")
             .clicked()
         {
-            self.nav.edge = (old + 16.).min(300.);
+            self.nav.edge = step_size(old, 1.);
         }
         ui.spacing_mut().slider_width = (ui.available_width() - 32.).clamp(50., 110.);
         ui.add(
@@ -98,13 +98,18 @@ impl Browser {
             .on_hover_text("Smaller thumbnails")
             .clicked()
         {
-            self.nav.edge = (old - 16.).max(90.);
+            self.nav.edge = step_size(old, -1.);
         }
         if self.nav.edge != old {
             self.keep_grid_position();
         }
     }
 }
+fn step_size(old: f32, direction: f32) -> f32 {
+    let next = old + direction * 15.;
+    if next < 97. { 90. } else if next > 293. { 300. } else { next }
+}
+
 fn view_icon(ui: &mut Ui, mode: usize, active: bool) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(27., 24.), Sense::click());
     response.widget_info(|| {
