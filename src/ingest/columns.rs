@@ -22,7 +22,7 @@ fn panel(parent: &mut Ui, rect: Rect, title: &str, center: bool, draw: impl FnOn
     ui.spacing_mut().item_spacing = egui::vec2(5., if rect.height() < 300. { 3. } else { 5. });
     ui.spacing_mut().text_edit_width = (ui.available_width() - 32.).max(90.);
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-    ui.label(egui::RichText::new(title).size(16.).strong());
+    ui.label(egui::RichText::new(title).size(18.).strong());
     ui.separator();
     egui::ScrollArea::vertical()
         .id_salt("options")
@@ -40,7 +40,7 @@ impl Dialog {
         } else {
             110.
         };
-        let h = (ui.available_height() - reserve).max(192.);
+        let h = (ui.available_height() - reserve).max(170.);
         let (_, area) = ui.allocate_space(egui::vec2(w, h));
         let left = (w * 0.19).clamp(170., 250.);
         let right = (w * 0.23).clamp(205., 310.);
@@ -52,8 +52,6 @@ impl Dialog {
         );
         panel(ui, source, "Source", false, |ui| {
             self.source_options(ui, true);
-            ui.separator();
-            ui.weak("Originals stay on the card.");
         });
         if self.job.is_some() {
             return;
@@ -104,12 +102,17 @@ impl Dialog {
             return;
         }
         panel(ui, center, "Preview", true, |ui| {
+            #[cfg(windows)]
+            if self.camera_selected() {
+                self.native.grid(ui);
+                return;
+            }
             if self.files.is_empty() {
                 ui.add_space((h * 0.32).max(20.));
                 ui.vertical_centered(|ui| {
-                    ui.heading("Choose a card or folder");
-                    ui.label("Scan the source to preview photos here.");
-                    ui.weak("Originals stay on the card. Existing files are never overwritten.");
+                    ui.heading("Choose a camera, card or folder");
+                    ui.label("Your photos will appear here.");
+                    ui.label("Originals stay on the device.");
                 });
             } else {
                 self.choose_files(ui, ready, false, true, repair);

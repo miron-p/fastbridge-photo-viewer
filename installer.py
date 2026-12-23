@@ -14,15 +14,18 @@ from notices import notices, source
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--arch", choices=["arm64","x64"],
                     default="arm64" if platform.machine().lower()=="arm64" else "x64")
-ARCH = parser.parse_args().arch
+parser.add_argument("--autoplay", action="store_true", help="Build an all-users installer with Windows camera and card AutoPlay support")
+args = parser.parse_args()
+ARCH = args.arch
+AUTOPLAY = args.autoplay
 NAME = "FastBridge Photo Viewer"
 VERSION = tomllib.loads(source("Cargo.toml").decode())["package"]["version"]
 UPGRADE = uuid.UUID("2f2bfa8d-fc99-4c12-838e-4d54787429f0")
 WIX = Path("target/wix")
-OUT = Path("target/installer")
+OUT = Path("target/installer-autoplay" if AUTOPLAY else "target/installer")
 OUT.mkdir(parents=True, exist_ok=True)
 STEM = f"FastBridge-Photo-Viewer-{VERSION}-{ARCH}"
-OUTFILE = OUT / (STEM + ".msi")
+OUTFILE = OUT / (STEM + ("-AutoPlay.msi" if AUTOPLAY else ".msi"))
 PORTABLE = OUT / (STEM + ".zip")
 for filename in ("fastbridge.exe", "libraw.dll"):
     data = source("target/release/" + filename)
@@ -49,7 +52,7 @@ def add(parent, tag, **attrs):
 xml = ET.Element("Wix", xmlns="http://schemas.microsoft.com/wix/2006/wi")
 product = add(xml, "Product", Id="*", Name=NAME, Manufacturer="miron-p", Language="1033",
               Version=VERSION, UpgradeCode=str(UPGRADE))
-add(product, "Package", InstallerVersion="500", Compressed="yes", InstallScope="perUser", Platform=ARCH)
+add(product, "Package", InstallerVersion="500", Compressed="yes", InstallScope="perMachine" if AUTOPLAY else "perUser", Platform=ARCH)
 add(product, "MajorUpgrade", DowngradeErrorMessage="A newer version is already installed.")
 add(product, "MediaTemplate", EmbedCab="yes", CompressionLevel="high")
 add(product, "Icon", Id="App.ico", SourceFile="assets/fastbridge.ico")
@@ -60,8 +63,11 @@ add(product, "WixVariable", Id="WixUILicenseRtf", Value=str(OUT/"license.rtf"))
 root = add(product, "Directory", Id="TARGETDIR", Name="SourceDir")
 add(root, "Directory", Id="DesktopFolder")
 add(root, "Directory", Id="ProgramMenuFolder")
-local = add(root, "Directory", Id="LocalAppDataFolder")
-programs = add(local, "Directory", Id="UserPrograms", Name="Programs")
+if AUTOPLAY:
+    programs = add(root, "Directory", Id="ProgramFiles64Folder")
+else:
+    local = add(root, "Directory", Id="LocalAppDataFolder")
+    programs = add(local, "Directory", Id="UserPrograms", Name="Programs")
 app = add(programs, "Directory", Id="INSTALLDIR", Name=NAME)
 legal = add(app, "Directory", Id="Notices", Name="notices")
 feature = add(product, "Feature", Id="Main", Title=NAME, Level="1")
@@ -75,8 +81,8 @@ add(product, "Condition", Message="Remove the existing FastBridge installation b
 
 def component(directory):
     key = directory.get("Id")
-    item = add(directory, "Component", Id="Cmp"+key, Guid=str(uuid.uuid5(UPGRADE,key if ARCH=="x64" else ARCH+key)), Win64="yes")
-    add(item, "RegistryValue", Root="HKCU", Key=r"Software\FastBridge Photo Viewer",
+    item = add(directory, "Component", Id="Cmp"+key, Guid=str(uuid.uuid5(UPGRADE, "machine"+ARCH+key if AUTOPLAY else (key if ARCH=="x64" else ARCH+key))), Win64="yes")
+    add(item, "RegistryValue", Root="HKLM" if AUTOPLAY else "HKCU", Key=r"Software\FastBridge Photo Viewer",
         Name=key, Value=VERSION, Type="string", KeyPath="yes")
     add(item, "RemoveFolder", Id="Clean"+key, On="uninstall")
     add(feature, "ComponentRef", Id="Cmp"+key)
@@ -93,6 +99,31 @@ def install(item, path, name=None):
 
 main = component(app)
 exe = install(main, "target/release/fastbridge.exe")
+if AUTOPLAY:
+    # MSI owns the registration and removes it on uninstall. Windows owns the user's choice.
+    flag = OUT/"autoplay.flag"
+    flag.write_text("Windows AutoPlay registration", encoding="ascii")
+    add(main, "File", Id="AutoplayFlag", Name=flag.name, Source=str(flag))
+    base = r"Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers"
+    def reg(key, value, name=None):
+        attrs = dict(Root="HKLM", Key=key, Value=value, Type="string")
+        if name is not None:
+            attrs["Name"] = name
+        add(main, "RegistryValue", **attrs)
+    prog = "FastBridge.PhotoImport"
+    binary = "[#" + exe.get("Id") + "]"
+    reg("Software\\Classes\\" + prog + r"\shell\import\command", '"' + binary + '" --autoplay')
+    for handler, events in {
+        "FastBridgeImportCard": ["ShowPicturesOnArrival", "MixedContentOnArrival", "StorageOnArrival"],
+        "FastBridgeImportCamera": [r"WPD\Source\{"+guid+"}" for guid in (
+            "4AD2C85E-5E2D-45E5-8864-4F229E3C6CF0", "9261B03C-3D78-4519-85E3-02C5E1F50BB9",
+            "EF2107D5-A52A-4243-A26B-62D4176D7603")],
+    }.items():
+        for label, value in dict(Action="Import photos", Provider=NAME, DefaultIcon=binary+",0",
+                                 InvokeProgID=prog, InvokeVerb="import").items():
+            reg(base+"\\Handlers\\"+handler, value, label)
+        for event in events:
+            reg(base+"\\EventHandlers\\"+event, "", handler)
 for dest in ["ProgramMenuFolder", "DesktopFolder"]:
     add(exe, "Shortcut", Id="Launch"+dest, Directory=dest, Name=NAME, WorkingDirectory="INSTALLDIR",
         Icon="App.ico", Description="A fast desktop photo viewer, built with Rust.")

@@ -28,6 +28,9 @@ pub(super) struct Native {
     pub items: Vec<Object>,
     pub selected: Option<Device>,
     pub omitted: usize,
+    pub thumbnails: Thumbnails,
+    search: Option<thread::JoinHandle<Result<Vec<Device>>>>,
+    message: String,
 }
 struct Apartment;
 impl Apartment {
@@ -68,7 +71,10 @@ fn owned(p: PWSTR) -> Result<String> {
     let strings = Strings(vec![p]);
     text(strings.0[0])
 }
-fn devices() -> Result<Outcome> {
+pub(super) fn names() -> Result<HashMap<String, String>> {
+    Ok(devices()?.into_iter().map(|d| (d.id, d.name)).collect())
+}
+fn devices() -> Result<Vec<Device>> {
     let _apartment = Apartment::start()?;
     // SAFETY: all COM calls stay on this worker. In/out buffer capacities
     // are set before each call and returned counts checked before use.
@@ -116,7 +122,7 @@ fn devices() -> Result<Outcome> {
                 ),
             });
         }
-        Ok(Outcome::Devices(list))
+        Ok(list)
     }
 }
 struct Session {
@@ -215,6 +221,9 @@ impl Session {
         }
     }
     fn stream(&self, obj: &Object) -> Result<Reader> {
+        self.resource(obj, false)
+    }
+    fn resource(&self, obj: &Object, thumbnail: bool) -> Result<Reader> {
         let id = wide(&obj.id);
         let mut stream = None;
         let mut hint = 0;
@@ -223,7 +232,11 @@ impl Session {
         unsafe {
             self.content.Transfer().map_err(err)?.GetStream(
                 PCWSTR(id.as_ptr()),
-                &WPD_RESOURCE_DEFAULT,
+                if thumbnail {
+                    &WPD_RESOURCE_THUMBNAIL
+                } else {
+                    &WPD_RESOURCE_DEFAULT
+                },
                 0,
                 &mut hint,
                 &mut stream,
@@ -370,7 +383,7 @@ fn staging(base: &Path, bytes: u64) -> Result<PathBuf> {
     fs::create_dir(&dir).map_err(err)?;
     Ok(dir)
 }
-fn stage_item(session: &Session, item: &Object, root: &Path, w: &Work) -> Result<()> {
+fn stage_item(session: &Session, item: &Object, root: &Path, w: &Work) -> Result<Id> {
     session.check(item)?;
     let dir = root.join(format!("Folder-{:04}", item.group));
     if root.ancestors().any(library::is_link) {
@@ -398,26 +411,32 @@ fn stage_item(session: &Session, item: &Object, root: &Path, w: &Work) -> Result
     check(&partial, id)?;
     w.active()?;
     crate::rename::mv(&partial, &target)?;
-    check(&target, id)
+    check(&target, id)?;
+    Ok(id)
 }
-fn stage(device: Device, items: Vec<Object>, base: PathBuf, w: &Work) -> Result<Outcome> {
+fn stage(session: &Session, items: &[Object], base: PathBuf, w: &Work) -> Result<Outcome> {
     let bytes = items
         .iter()
         .try_fold(0u64, |sum, obj| sum.checked_add(obj.bytes))
         .ok_or("Invalid total size")?;
-    let session = Session::open(&device)?;
     let dir = staging(&base, bytes)?;
     w.total.store(items.len(), Ordering::Relaxed);
-    for item in &items {
+    let mut verified = HashMap::new();
+    for item in items {
         w.active()?;
         w.progress(Path::new(&item.filename));
-        stage_item(&session, item, &dir, w).map_err(|why| {
+        let id = stage_item(session, item, &dir, w).map_err(|why| {
             format!(
                 "{} • {why} • local copies remain at {}",
                 item.filename,
                 dir.display()
             )
         })?;
+        verified.insert(
+            dir.join(format!("Folder-{:04}", item.group))
+                .join(&item.filename),
+            id,
+        );
         w.tick();
     }
     let settings = Settings {
@@ -431,71 +450,400 @@ fn stage(device: Device, items: Vec<Object>, base: PathBuf, w: &Work) -> Result<
             ..Default::default()
         },
     )?;
-    if files.len() != items.len() {
+    if files.len() != items.len() || files.iter().any(|f| verified.get(&f.src) != Some(&f.id)) {
         return Err(format!("Review interrupted staging at {}", dir.display()));
     }
     Ok(Outcome::Camera(dir, files))
 }
-impl Dialog {
-    pub(super) fn wpd_ui(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut discover = false;
-        let mut scan = None;
-        let mut transfer = None;
-        ui.collapsing("Cameras and phones",|ui|{
-            ui.small("Unlock the device and allow photo access. Scanning lists supported photos and XMP only. Download starts only when you choose Stage.");
-            discover=ui.button("Find USB devices").clicked();
-            ui.horizontal_wrapped(|ui|{
-                for device in &self.native.devices{
-                    if ui.button(format!("Scan {}",device.name)).clicked(){scan=Some(device.clone())}
-                }
-            });
-            if let Some(device)=&self.native.selected{
-                ui.label(format!("{} • {} supported • {} other or unavailable",device.name,self.native.items.len(),self.native.omitted));
-                if self.native.items.is_empty(){return}
-                folder(ui,"Local staging…",&mut self.camera.staging);
-                ui.horizontal(|ui|{
-                    for (title,state) in [("All",true),("None",false)]{
-                        if ui.button(title).clicked(){
-                            for item in &mut self.native.items{item.selected=state;}
-                        }
-                    }
-                    ui.small("Keep matching sidecars selected.");
-                });
-                egui::ScrollArea::vertical().id_salt("portable_files").max_height(185.).show_rows(ui,23.,self.native.items.len(),|ui,range|{
-                    for i in range{
-                        let item=&mut self.native.items[i];
-                        ui.horizontal(|ui|{
-                            ui.checkbox(&mut item.selected,"");
-                            ui.small(format!("Folder {} • {}",item.group,size(item.bytes)));
-                            ui.add(egui::Label::new(&item.filename).truncate()).on_hover_text(&item.filename);
-                        });
-                    }
-                });
-                let (n,bytes)=self.native.items.iter().filter(|o|o.selected).fold((0usize,0u64),|(n,b),item|(n+1,b.saturating_add(item.bytes)));
-                ui.small("Each file is read twice to verify it. Local staging files remain on disk. No camera deletion.");
-                if ui.add_enabled(n>0&&self.camera.staging.is_absolute(),egui::Button::new(format!("Stage and verify {n} files • {}",size(bytes)))).clicked(){
-                    transfer=Some((device.clone(),self.native.items.iter().filter(|o|o.selected).cloned().collect::<Vec<_>>()));
-                }
+static BUSY: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+struct DeviceLease(String);
+impl DeviceLease {
+    fn acquire(device: &Device, work: &Work) -> Result<Self> {
+        loop {
+            work.active()?;
+            if BUSY.lock().unwrap().insert(device.id.clone()) {
+                return Ok(Self(device.id.clone()));
             }
-        });
-        if discover {
-            self.run("Finding portable devices", |_| devices());
-        } else if let Some(device) = scan {
-            self.run("Reading camera inventory", move |w| inventory(device, &w));
-        } else if let Some((device, items)) = transfer {
-            let base = self.camera.staging.clone();
-            self.run("Staging and verifying", move |w| {
-                stage(device, items, base, &w)
-            });
-        } else {
-            return false;
+            *work.current.lock().unwrap() = format!("Waiting for {}", device.name);
+            thread::sleep(Duration::from_millis(200));
         }
-        true
     }
 }
+impl Drop for DeviceLease {
+    fn drop(&mut self) {
+        BUSY.lock().unwrap().remove(&self.0);
+    }
+}
+fn transfer_camera(
+    device: Device,
+    items: Vec<Object>,
+    mut settings: Settings,
+    work: &Work,
+) -> Result<Outcome> {
+    let mut report = Report {
+        requested: items.len(),
+        ..Default::default()
+    };
+    work.total.store(items.len(), Ordering::Relaxed);
+    let _lease = DeviceLease::acquire(&device, work)?;
+    let session = Session::open(&device)?;
+    let mut start = 0;
+    while start < items.len() {
+        work.active()?;
+        // Never split matching JPEG, RAW and sidecars across verification batches.
+        let mut end = (start + 8).min(items.len());
+        while end < items.len()
+            && items[end - 1].group == items[end].group
+            && items[end - 1].filename.split('.').next() == items[end].filename.split('.').next()
+        {
+            end += 1;
+        }
+        let child = Work {
+            stop: work.stop.clone(),
+            paused: work.paused.clone(),
+            current: work.current.clone(),
+            ..Default::default()
+        };
+        let Outcome::Camera(root, files) =
+            stage(&session, &items[start..end], std::env::temp_dir(), &child)?
+        else {
+            return Err("Camera verification interrupted".into());
+        };
+        settings.root = root.clone();
+        let result = (|| {
+            let Outcome::Dates(files) = shoot::enrich(files.clone(), &child)? else {
+                return Err("Could not read shoot dates".into());
+            };
+            settings.template.capture = true;
+            transfer(&settings, files, &child)
+        })();
+        // Remove only unchanged temporary files created for this batch.
+        for f in &files {
+            if f.src.ancestors().any(library::is_link) || check(&f.src, f.id).is_err() {
+                continue;
+            }
+            if items[start..end].iter().any(|o| {
+                root.join(format!("Folder-{:04}", o.group))
+                    .join(&o.filename)
+                    == f.src
+            }) {
+                let _ = fs::remove_file(&f.src);
+                if let Some(parent) = f.src.parent() {
+                    let _ = fs::remove_dir(parent);
+                }
+            }
+        }
+        let _ = fs::remove_dir(root);
+        let chunk = result?;
+        report.checked += chunk.checked;
+        report.transfer_root = chunk.transfer_root;
+        report.lines.extend(chunk.lines);
+        report.receipts.extend(chunk.receipts);
+        work.count.store(report.checked, Ordering::Relaxed);
+        if chunk.stopped {
+            report.stopped = true;
+            break;
+        }
+        start = end;
+    }
+    Ok(Outcome::Report(report))
+}
+type Snapshot = Vec<(usize, Option<egui::ColorImage>)>;
+#[derive(Default)]
+pub(super) struct Thumbnails {
+    cache: HashMap<usize, Option<egui::TextureHandle>>,
+    pending: Option<thread::JoinHandle<Snapshot>>,
+}
+fn thumbnails(device: Device, batch: Vec<(usize, Object)>) -> Snapshot {
+    let session = Session::open(&device).ok();
+    batch
+        .into_iter()
+        .map(|(i, item)| {
+            let photo = (|| {
+                let mut data = vec![];
+                session
+                    .as_ref()?
+                    .resource(&item, true)
+                    .ok()?
+                    .take(1024 * 1024)
+                    .read_to_end(&mut data)
+                    .ok()?;
+                let mut reader = image::ImageReader::with_format(
+                    io::Cursor::new(data),
+                    image::ImageFormat::Jpeg,
+                );
+                let mut limits = image::Limits::default();
+                limits.max_image_width = Some(2048);
+                limits.max_image_height = Some(2048);
+                limits.max_alloc = Some(16 * 1024 * 1024);
+                reader.limits(limits);
+                let img = reader.decode().ok()?.thumbnail(180, 120).to_rgb8();
+                Some(egui::ColorImage::from_rgb(
+                    [img.width() as usize, img.height() as usize],
+                    img.as_raw(),
+                ))
+            })();
+            (i, photo)
+        })
+        .collect()
+}
+impl Native {
+    #[cfg(test)]
+    pub(super) fn sample_inventory(&mut self) {
+        let camera = Device {
+            id: "test".into(),
+            name: "Nikon Z f (sample)".into(),
+        };
+        self.devices = vec![camera.clone()];
+        self.selected = Some(camera);
+        for (i, name) in ["DSC_1234.NEF", "DSC_1234.NEF.xmp"].iter().enumerate() {
+            self.items.push(Object {
+                id: i.to_string(),
+                persistent: i.to_string(),
+                filename: name.to_string(),
+                group: 1,
+                bytes: 1024,
+                selected: true,
+            });
+            self.thumbnails.cache.insert(i, None);
+        }
+    }
+    pub(super) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.items.clear();
+        self.thumbnails = Default::default();
+    }
+    pub(super) fn refresh(&mut self) {
+        if self.search.is_none() {
+            self.search = Some(thread::spawn(devices));
+        }
+    }
+    pub(super) fn poll(&mut self, ctx: &egui::Context) {
+        if self.search.as_ref().is_some_and(|j| j.is_finished()) {
+            match self
+                .search
+                .take()
+                .unwrap()
+                .join()
+                .unwrap_or_else(|_| Err("Device search interrupted".into()))
+            {
+                Ok(list) => {
+                    self.devices = list;
+                    self.message = if self.devices.is_empty() {
+                        "No camera found. Check the cable and camera power, then refresh.".into()
+                    } else {
+                        String::new()
+                    };
+                }
+                Err(e) => self.message = e,
+            }
+        }
+        if self.search.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(180));
+        }
+    }
+    pub(super) fn grid(&mut self, ui: &mut egui::Ui) {
+        let Some(device) = self.selected.clone() else {
+            return;
+        };
+        if self.items.is_empty() {
+            ui.label("No supported photos found. Check access and select the camera again.");
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (name, on) in [("Select all", true), ("Select none", false)] {
+                if ui.button(name).clicked() {
+                    for file in &mut self.items {
+                        file.selected = on;
+                    }
+                }
+            }
+            ui.label(format!(
+                "{} files · {} unavailable",
+                self.items.len(),
+                self.omitted
+            ));
+        });
+        let t = &mut self.thumbnails;
+        if t.pending.as_ref().is_some_and(|j| j.is_finished()) {
+            for (i, pixels) in t.pending.take().unwrap().join().unwrap_or_default() {
+                t.cache.insert(
+                    i,
+                    pixels.map(|img| {
+                        ui.ctx()
+                            .load_texture("camera thumbnail", img, Default::default())
+                    }),
+                );
+            }
+        }
+        let cols = ((ui.available_width() - 12.) / 158.).floor().max(1.) as usize;
+        let mut batch = vec![];
+        egui::ScrollArea::vertical()
+            .id_salt("camera_grid")
+            .max_height(ui.available_height().clamp(145., 690.))
+            .show_rows(ui, 154., self.items.len().div_ceil(cols), |ui, range| {
+                let visible = range.start * cols..range.end * cols;
+                if t.cache.len() > 128 {
+                    t.cache.retain(|i, _| visible.contains(i));
+                }
+                for row in range {
+                    ui.horizontal(|ui| {
+                        for i in row * cols..((row + 1) * cols).min(self.items.len()) {
+                            let item = &mut self.items[i];
+                            ui.vertical(|ui| {
+                                ui.set_width(150.);
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(&mut item.selected, "");
+                                    ui.add(egui::Label::new(&item.filename).truncate())
+                                        .on_hover_text(&item.filename);
+                                });
+                                let (rect, hit) = ui.allocate_exact_size(
+                                    egui::vec2(148., 90.),
+                                    egui::Sense::click(),
+                                );
+                                if hit.clicked() {
+                                    item.selected = !item.selected
+                                }
+                                ui.painter().rect_filled(
+                                    rect,
+                                    3.,
+                                    if item.selected {
+                                        ui.visuals().selection.bg_fill
+                                    } else {
+                                        ui.visuals().faint_bg_color
+                                    },
+                                );
+                                let sidecar = decode::extension(Path::new(&item.filename)) == "xmp";
+                                if let Some(Some(texture)) = t.cache.get(&i) {
+                                    egui::Image::new(texture)
+                                        .fit_to_exact_size(rect.shrink(3.).size())
+                                        .maintain_aspect_ratio(true)
+                                        .paint_at(ui, rect.shrink(3.));
+                                } else {
+                                    let caption = if sidecar {
+                                        "XMP"
+                                    } else if t.cache.contains_key(&i) {
+                                        "No preview"
+                                    } else {
+                                        if batch.len() < 10 && t.pending.is_none() {
+                                            batch.push((i, item.clone()));
+                                        }
+                                        "Loading…"
+                                    };
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        caption,
+                                        egui::FontId::proportional(14.),
+                                        ui.visuals().text_color(),
+                                    );
+                                }
+                                ui.small(format!("Folder {} · {}", item.group, size(item.bytes)));
+                            });
+                        }
+                    });
+                }
+            });
+        if !batch.is_empty() {
+            t.pending = Some(thread::spawn(move || thumbnails(device, batch)))
+        }
+        if t.pending.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+}
+impl Dialog {
+    pub(super) fn wpd_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        ui.strong("Cameras and phones");
+        if self.native.search.is_some() {
+            ui.spinner();
+        }
+        if !self.native.message.is_empty() {
+            ui.label(&self.native.message);
+        }
+        let mut scan = None;
+        for d in &self.native.devices {
+            let selected = self
+                .native
+                .selected
+                .as_ref()
+                .is_some_and(|item| item.id == d.id);
+            if ui.selectable_label(selected, &d.name).clicked() {
+                scan = Some(d.clone());
+            }
+        }
+        if let Some(device) = scan {
+            self.run("Finding photos", move |w| inventory(device, &w));
+            return true;
+        }
+        false
+    }
+    pub(super) fn camera_actions(&mut self, ui: &mut egui::Ui) {
+        let (n, bytes) = self
+            .native
+            .items
+            .iter()
+            .filter(|o| o.selected)
+            .fold((0usize, 0u64), |(n, b), item| {
+                (n + 1, b.saturating_add(item.bytes))
+            });
+        ui.strong(format!(
+            "{n} selected · {} · Originals stay on camera",
+            size(bytes)
+        ));
+        let destination_missing = self.settings.destination.as_os_str().is_empty();
+        import_actions(ui, |ui| {
+            if ui
+                .add_enabled(
+                    n > 0 && !destination_missing,
+                    egui::Button::new(format!("Import {n} files")).min_size(egui::vec2(125.,29.)).fill(ui.visuals().selection.bg_fill),
+                )
+                .clicked()
+            {
+                let device = self.native.selected.clone().unwrap();
+                let items = self
+                    .native
+                    .items
+                    .iter()
+                    .filter(|o| o.selected)
+                    .cloned()
+                    .collect();
+                let settings = self.settings.clone();
+                let pending = self.native.thumbnails.pending.take();
+                self.run("Copying and verifying", move |work| {
+                    if let Some(j) = pending {
+                        let _ = j.join();
+                    }
+                    transfer_camera(device, items, settings, &work)
+                });
+            }
+            if destination_missing {
+                ui.label("Choose a destination first");
+            } else {
+                ui.label("Temporary space on this PC is needed for verification.");
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancellation_interrupts_a_wait_for_the_same_camera() {
+        let device = Device {
+            id: "fake-camera-for-test".into(),
+            name: "Test camera".into(),
+        };
+        let work = Work::default();
+        let lease = DeviceLease::acquire(&device, &work).unwrap();
+        assert!(BUSY.lock().unwrap().contains(&device.id));
+        speed::stop(&work.stop);
+        assert!(DeviceLease::acquire(&device, &work).is_err());
+        drop(lease);
+        assert!(!BUSY.lock().unwrap().contains(&device.id));
+    }
     #[test]
     fn reject_unsafe_device_names() {
         for name in [

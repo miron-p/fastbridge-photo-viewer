@@ -1,4 +1,4 @@
-//! Fixed-capacity photographic tools to keep recipes copyable and previews bounded.
+//! Photographic finish and non-destructive repairs.
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -35,7 +35,14 @@ impl Finish {
     pub fn active(self) -> bool {
         self.grain > 0 || self.vignette != 0 || self.amount > 0
     }
-    pub fn apply(self, mut c: [f32; 3], xy: Vec2, size: Vec2, scale: f32) -> [f32; 3] {
+    pub fn apply(
+        self,
+        mut c: [f32; 3],
+        xy: Vec2,
+        size: Vec2,
+        scale: f32,
+        edge: impl FnOnce() -> f32,
+    ) -> [f32; 3] {
         let y = luma(c).clamp(0., 1.);
         if self.amount > 0 {
             let [h, s, _] = hsl(c.map(|v| v.clamp(0., 1.)));
@@ -44,7 +51,10 @@ impl Finish {
                 * self.amount as f32
                 * 0.01
                 * smooth(s * 10.);
-            c = c.map(|v| v + (y - v) * w);
+            if w > 0. {
+                let w = w * edge();
+                c = c.map(|v| v + (y - v) * w);
+            }
         }
         if self.vignette != 0 {
             let distance = (xy / size * 2. - Vec2::splat(1.)).length() / std::f32::consts::SQRT_2;
@@ -91,6 +101,8 @@ pub(super) struct Spot {
     pub opacity: u8,
     pub feather: u8,
     pub heal: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub patch: bool,
 }
 impl Default for Spot {
     fn default() -> Self {
@@ -104,10 +116,176 @@ impl Default for Spot {
             opacity: 100,
             feather: 40,
             heal: true,
+            patch: false,
         }
     }
 }
+
+// Empty slots are virtual. Undo entries and unmodified copies share the allocation.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Repairs(Option<std::sync::Arc<Vec<Spot>>>);
+impl Repairs {
+    fn slice(&self) -> &[Spot] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+    pub fn iter(&self) -> std::slice::Iter<'_, Spot> {
+        self.slice().iter()
+    }
+    pub fn len(&self) -> usize {
+        self.slice().len()
+    }
+    pub fn remove(&mut self, i: usize) {
+        if let Some(v) = &mut self.0 {
+            let v = std::sync::Arc::make_mut(v);
+            v.remove(i);
+            while v.last() == Some(&Spot::default()) {
+                v.pop();
+            }
+            if v.is_empty() {
+                self.0 = None;
+            }
+        }
+    }
+}
+impl PartialEq for Repairs {
+    fn eq(&self, b: &Self) -> bool {
+        matches!((&self.0,&b.0),(Some(a),Some(b)) if std::sync::Arc::ptr_eq(a,b))
+            || self.slice() == b.slice()
+    }
+}
+impl std::ops::Index<usize> for Repairs {
+    type Output = Spot;
+    fn index(&self, i: usize) -> &Spot {
+        static EMPTY: std::sync::LazyLock<Spot> = std::sync::LazyLock::new(Spot::default);
+        self.slice().get(i).unwrap_or(&EMPTY)
+    }
+}
+impl std::ops::IndexMut<usize> for Repairs {
+    fn index_mut(&mut self, i: usize) -> &mut Spot {
+        let v = std::sync::Arc::make_mut(self.0.get_or_insert_with(Default::default));
+        if i >= v.len() {
+            v.resize(i + 1, Spot::default());
+        }
+        &mut v[i]
+    }
+}
+impl Serialize for Repairs {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // Keep the old six-element JSON shape for small recipes.
+        s.collect_seq((0..self.len().max(6)).map(|i| &self[i]))
+    }
+}
+impl<'de> Deserialize<'de> for Repairs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut v = Vec::<Spot>::deserialize(d)?;
+        while v.last() == Some(&Spot::default()) {
+            v.pop();
+        }
+        Ok(Self((!v.is_empty()).then(|| std::sync::Arc::new(v))))
+    }
+}
 impl Spot {
+    // Match the stroke perimeter, excluding internal arcs and the painted area.
+    // Called only on release or Refresh. Persist the offset for full-size export.
+    pub fn match_source(&mut self, src: &Linear, refresh: bool) {
+        let Some(to) = self.to else { return };
+        let size = vec2(src.width() as f32, src.height() as f32);
+        let origin = point(to) * size;
+        let r = (size.min_elem() * self.radius as f32 * 0.001).max(1.);
+        let mut path = vec![origin];
+        path.extend(
+            self.path
+                .iter()
+                .take(self.used as usize)
+                .map(|p| point(*p) * size),
+        );
+        let mut bounds = Rect::from_center_size(origin.to_pos2(), Vec2::ZERO);
+        for p in &path {
+            bounds.extend_with(p.to_pos2());
+        }
+        let mut ring = Vec::new();
+        let stride = if self.patch { 24 } else { 12 };
+        for &p in &path {
+            for i in 0..stride {
+                let q =
+                    p + Vec2::angled(std::f32::consts::TAU * i as f32 / stride as f32) * (r + 1.);
+                if q.x < 0. || q.y < 0. || q.x >= size.x || q.y >= size.y {
+                    continue;
+                }
+                if path.windows(2).any(|w| {
+                    let v = w[1] - w[0];
+                    let t = ((q - w[0]).dot(v) / v.length_sq().max(0.001)).clamp(0., 1.);
+                    (q - w[0] - v * t).length_sq() < r * r
+                }) {
+                    continue;
+                }
+                ring.push((q, read(src, q)));
+            }
+        }
+        let previous = self.from.map(|p| point(p) * size - origin);
+        let mut best = (f32::INFINITY, Vec2::ZERO);
+        // Small marks near a seam may need a sample beyond the nearest edge.
+        let passes = if self.patch { 10 } else { 7 };
+        if ring.is_empty() {
+            return;
+        }
+        // A nearby seam can cover a minority of the perimeter. Estimate
+        // the dominant surface without letting that seam set the tolerance.
+        let mut values = Vec::with_capacity(ring.len());
+        let mid = ring.len() / 2;
+        let mut surface = [0.; 3];
+        for k in 0..3 {
+            values.clear();
+            values.extend(ring.iter().map(|(_, v)| v[k]));
+            surface[k] = *values.select_nth_unstable_by(mid, f32::total_cmp).1;
+        }
+        let distance = |v: [f32; 3]| (0..3).map(|k| (v[k] - surface[k]).abs()).sum::<f32>();
+        values.clear();
+        values.extend(ring.iter().map(|(_, v)| distance(*v)));
+        let spread = (*values.select_nth_unstable_by(mid, f32::total_cmp).1).max(0.005);
+        let directions = if self.patch { 48 } else { 16 };
+        for pass in 0..passes {
+            for i in 0..directions {
+                let dir = Vec2::angled(std::f32::consts::TAU * i as f32 / directions as f32);
+                let separation = ((bounds.width() + 2. * r) / dir.x.abs().max(0.001))
+                    .min((bounds.height() + 2. * r) / dir.y.abs().max(0.001));
+                let shift = dir
+                    * (separation + 1. + r * (pass as f32 * 0.65 + (pass * pass) as f32 * 0.16));
+                if refresh && previous.is_some_and(|prev| (prev - shift).length() < r) {
+                    continue;
+                }
+                let b = bounds.expand(r).translate(shift);
+                if b.left() < 0. || b.top() < 0. || b.right() > size.x || b.bottom() > size.y {
+                    continue;
+                }
+                let mut score = 0.0001 * shift.length() / r;
+                // Avoid transplanting another dark dot from the middle of an
+                // otherwise well-matched sample. Allow variation on textured edges.
+                for anchor in &path {
+                    let donor = read(src, *anchor + shift);
+                    let difference = distance(donor);
+                    score += (difference - 2. * spread).max(0.) * 4.;
+                }
+                for &(q, target) in &ring {
+                    let donor = read(src, q + shift);
+                    for k in 0..3 {
+                        score += (target[k] - donor[k]).abs();
+                    }
+                    if score >= best.0 {
+                        break;
+                    }
+                }
+                if score < best.0 {
+                    best = (score, shift);
+                }
+            }
+        }
+        if best.0.is_finite() {
+            self.source = None;
+            self.from = Some(pack((origin + best.1) / size));
+        }
+    }
+
     pub fn source_at(&self, i: usize) -> Option<Vec2> {
         let from = point(self.from?);
         if i == 0 {
@@ -225,9 +403,24 @@ fn read(src: &Linear, p: Vec2) -> [f32; 3] {
         (row(k, j) * (1. - y.fract()) + row(k, (j + 1).min(src.height() - 1)) * y.fract()) / 65535.
     })
 }
-pub fn prepare_spots(src: &Linear, a: &Advanced) -> Vec<Patch> {
+pub struct Patches {
+    items: Vec<Patch>,
+    tiles: Vec<Vec<usize>>,
+    scale: Vec2,
+}
+impl Patches {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    fn tile(&self, p: Vec2) -> usize {
+        let t = p * self.scale;
+        (t.y as usize).min(15) * 16 + (t.x as usize).min(15)
+    }
+}
+pub fn prepare_spots(src: &Linear, a: &Advanced) -> Patches {
     let size = vec2(src.width() as f32, src.height() as f32);
-    a.spots
+    let items: Vec<Patch> = a
+        .spots
         .iter()
         .filter_map(|s| {
             let from = point(s.from?) * size;
@@ -235,7 +428,22 @@ pub fn prepare_spots(src: &Linear, a: &Advanced) -> Vec<Patch> {
             let radius = (s.radius as f32 * 0.001 * size.min_elem()).max(1.);
             let tone = |center: Vec2, from: Vec2| {
                 let mut delta = [0.; 3];
-                if s.heal {
+                if s.patch {
+                    // Median channel offset resists a roof edge or a scratch crossing the ring.
+                    let mut diff = [[0f32; 24]; 3];
+                    for i in 0..24 {
+                        let d = Vec2::angled(std::f32::consts::TAU * i as f32 / 24.) * radius;
+                        let a = read(src, center + d);
+                        let b = read(src, from + d);
+                        for k in 0..3 {
+                            diff[k][i] = a[k] - b[k];
+                        }
+                    }
+                    for k in 0..3 {
+                        diff[k].sort_unstable_by(f32::total_cmp);
+                        delta[k] = (diff[k][11] + diff[k][12]) * 0.5;
+                    }
+                } else if s.heal {
                     for i in 0..24 {
                         let d = Vec2::angled(std::f32::consts::TAU * i as f32 / 24.) * radius;
                         let src_color = read(src, from + d);
@@ -266,7 +474,11 @@ pub fn prepare_spots(src: &Linear, a: &Advanced) -> Vec<Patch> {
                         Anchor {
                             at,
                             offset: from - center,
-                            delta,
+                            delta: if s.heal || s.patch {
+                                tone(at, at + from - center)
+                            } else {
+                                delta
+                            },
                         }
                     }
                 })
@@ -286,10 +498,28 @@ pub fn prepare_spots(src: &Linear, a: &Advanced) -> Vec<Patch> {
                 delta,
             })
         })
-        .collect()
+        .collect();
+    let mut index = Patches {
+        items,
+        tiles: Vec::new(),
+        scale: Vec2::splat(16.) / size,
+    };
+    if index.items.len() > 8 {
+        index.tiles.resize_with(256, Vec::new);
+        for (i, p) in index.items.iter().enumerate() {
+            let lo = index.tile(p.bounds.min.to_vec2());
+            let hi = index.tile(p.bounds.max.to_vec2());
+            for y in lo / 16..=hi / 16 {
+                for x in lo % 16..=hi % 16 {
+                    index.tiles[y * 16 + x].push(i);
+                }
+            }
+        }
+    }
+    index
 }
 pub fn retouch(
-    spots: &[Patch],
+    spots: &Patches,
     src: &Linear,
     p: [f32; 2],
     c: &mut [f32; 3],
@@ -297,7 +527,13 @@ pub fn retouch(
     gain: f32,
 ) {
     let p = vec2(p[0], p[1]);
-    for spot in spots {
+    let tile = if spots.tiles.is_empty() {
+        None
+    } else {
+        Some(&spots.tiles[spots.tile(p)])
+    };
+    for i in 0..tile.map_or(spots.items.len(), Vec::len) {
+        let spot = &spots.items[tile.map_or(i, |t| t[i])];
         if !spot.bounds.contains(p.to_pos2()) {
             continue;
         }

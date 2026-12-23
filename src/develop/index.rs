@@ -79,7 +79,10 @@ mod tests {
             copy.advanced.as_ref().unwrap(),
             second.advanced.as_ref().unwrap()
         ));
-        assert!(size_of::<Indexed>() * 10 < size_of::<Recipe>());
+        // Moving the repair array out of Recipe made a relative ratio misleading.
+        // Bound both allocations independently so shrinking either is safe.
+        assert!(size_of::<Indexed>() <= 160);
+        assert!(size_of::<Recipe>() <= 1600);
         println!(
             "EDIT_BYTES {} {}",
             size_of::<Recipe>(),

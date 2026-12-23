@@ -20,11 +20,7 @@ impl Inputs {
             .all(|c| c.windows(2).all(|pair| pair[0] < pair[1]))
     }
 }
-pub(super) fn limits(x: &[u8; 9], i: usize) -> std::ops::RangeInclusive<u8> {
-    let lo = if i == 0 { 0 } else { x[i - 1] + 1 };
-    let hi = if i == 8 { 255 } else { x[i + 1] - 1 };
-    lo..=hi
-}
+#[cfg(test)]
 pub(super) fn nearest(x: &[u8; 9], v: f32) -> usize {
     let t = (v.clamp(0., 1.) * 255.).round() as u8;
     (0..9).min_by_key(|&i| x[i].abs_diff(t)).unwrap()
@@ -43,21 +39,140 @@ pub(super) fn output(ys: &[i16; 9], i: usize) -> f32 {
 }
 // Precompute a monotone Hermite segment for each pair of knots. Flat tails
 // make moving black/white endpoints independent of resizing the graph.
+const MAX: usize = 32;
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Point {
+    pub x: u16,
+    pub y: u16,
+    origin: u16,
+}
+pub(super) type Channels = [Vec<Point>; 4];
+pub(super) fn valid_points(p: &[Point]) -> bool {
+    p.is_empty()
+        || ((2..=MAX).contains(&p.len())
+            && p.iter()
+                .all(|v| v.x <= 256 && v.y <= 256 && v.origin <= 256)
+            && p.windows(2).all(|w| w[0].x < w[1].x))
+}
+fn q(v: f32) -> u16 {
+    (v * 256.).round().clamp(0., 256.) as u16
+}
+fn f(v: u16) -> f32 {
+    v as f32 / 256.
+}
+impl Advanced {
+    fn custom(&self, i: usize) -> Option<&Vec<Point>> {
+        self.free_curves
+            .as_ref()
+            .map(|b| &b[i])
+            .filter(|p| !p.is_empty())
+    }
+    pub(super) fn curve_changed(&self, i: usize) -> bool {
+        self.custom(i).is_some() || self.curves[i] != [0; 9] || self.curve_inputs.0[i] != LINEAR
+    }
+    pub(super) fn points(&self, i: usize) -> Vec<Point> {
+        if let Some(p) = self.custom(i) {
+            return p.clone();
+        }
+        (0..9)
+            .filter(|&k| k == 0 || k == 8 || self.curve_changed(i))
+            .map(|k| Point {
+                x: q(input(&self.curve_inputs.0[i], k)),
+                y: q(output(&self.curves[i], k)),
+                origin: k as u16 * 32,
+            })
+            .collect()
+    }
+    pub(super) fn clear_points(&mut self, i: usize) {
+        if let Some(b) = &mut self.free_curves {
+            b[i].clear();
+            if b.iter().all(Vec::is_empty) {
+                self.free_curves = None;
+            }
+        }
+    }
+    pub(super) fn save_points(&mut self, i: usize, points: Vec<Point>) {
+        if !valid_points(&points) || points.is_empty() {
+            return;
+        }
+        let l = points[0];
+        let h = points[points.len() - 1];
+        self.curves[i] = [0; 9];
+        self.curve_inputs.0[i] = LINEAR;
+        if points.len() == 2 && (l.x, l.y, h.x, h.y) == (0, 0, 256, 256) {
+            self.clear_points(i);
+            return;
+        }
+        self.curves[i][0] = l.y as i16;
+        self.curves[i][8] = h.y as i16 - 256;
+        self.curve_inputs.0[i][0] = (f(l.x) * 255.).round().min(31.) as u8;
+        self.curve_inputs.0[i][8] = (f(h.x) * 255.).round().max(224.) as u8;
+        self.free_curves.get_or_insert_with(Default::default)[i] = points;
+    }
+    pub(super) fn spline(&self, i: usize) -> Spline {
+        if let Some(p) = self.custom(i).filter(|p| valid_points(p)) {
+            let mut xs = [0.; MAX];
+            let mut ys = [0.; MAX];
+            for (j, pt) in p.iter().enumerate() {
+                xs[j] = f(pt.x);
+                ys[j] = f(pt.y);
+            }
+            Spline::build(xs, ys, p.len() - 1, None)
+        } else {
+            Spline::new(&self.curve_inputs.0[i], &self.curves[i])
+        }
+    }
+}
+pub(super) fn insert(p: &mut Vec<Point>, x: f32, y: f32) -> usize {
+    let x = q(x);
+    let i = p.partition_point(|v| v.x < x);
+    if i == 0 {
+        return 0;
+    }
+    if i == p.len() {
+        return i - 1;
+    }
+    if p[i].x == x || p.len() == MAX {
+        return if x - p[i - 1].x < p[i].x - x {
+            i - 1
+        } else {
+            i
+        };
+    }
+    p.insert(
+        i,
+        Point {
+            x,
+            y: q(y),
+            origin: x,
+        },
+    );
+    i
+}
 pub(super) struct Spline {
-    xs: [f32; 9],
-    ys: [f32; 9],
-    tangents: [f32; 9],
+    xs: [f32; MAX],
+    ys: [f32; MAX],
+    tangents: [f32; MAX],
+    last: usize,
     legacy: Option<[i16; 9]>,
 }
 impl Spline {
     pub fn new(x: &[u8; 9], y: &[i16; 9]) -> Self {
-        let xs = std::array::from_fn(|i| input(x, i));
-        let ys = std::array::from_fn(|i| output(y, i));
+        let mut xs = [0.; MAX];
+        let mut ys = [0.; MAX];
+        for i in 0..9 {
+            xs[i] = input(x, i);
+            ys[i] = output(y, i);
+        }
+        Self::build(xs, ys, 8, (*x == LINEAR).then_some(*y))
+    }
+    fn build(xs: [f32; MAX], ys: [f32; MAX], last: usize, legacy: Option<[i16; 9]>) -> Self {
         let width = |i: usize| xs[i + 1] - xs[i];
         let slope = |i: usize| (ys[i + 1] - ys[i]) / width(i);
         let tangents = std::array::from_fn(|i| match i {
             0 => slope(0),
-            8 => slope(7),
+            i if i == last => slope(last - 1),
+            i if i > last => 0.,
             i => {
                 let (l, r) = (slope(i - 1), slope(i));
                 if l * r <= 0. {
@@ -73,7 +188,8 @@ impl Spline {
             xs,
             ys,
             tangents,
-            legacy: (*x == LINEAR).then_some(*y),
+            legacy,
+            last,
         }
     }
     pub fn sample(&self, v: f32) -> f32 {
@@ -83,14 +199,13 @@ impl Spline {
         if v <= self.xs[0] {
             return self.ys[0];
         }
-        if v >= self.xs[8] {
-            return self.ys[8];
+        if v >= self.xs[self.last] {
+            return self.ys[self.last];
         }
-        let i = self
-            .xs
+        let i = self.xs[..=self.last]
             .partition_point(|&x| x <= v)
             .saturating_sub(1)
-            .min(7);
+            .min(self.last - 1);
         let w = self.xs[i + 1] - self.xs[i];
         let t = (v - self.xs[i]) / w;
         let (a, b) = (self.ys[i], self.ys[i + 1]);
@@ -99,9 +214,336 @@ impl Spline {
             .clamp(0., 1.)
     }
 }
+fn bounds(points: &[Point], i: usize) -> std::ops::RangeInclusive<u16> {
+    let lo = if i == 0 { 0 } else { points[i - 1].x + 1 };
+    let hi = points.get(i + 1).map_or(256, |pt| pt.x - 1);
+    lo..=hi
+}
+fn reset_point(points: &mut [Point], i: usize) {
+    let lim = bounds(points, i);
+    let x = points[i].origin.clamp(*lim.start(), *lim.end());
+    points[i].x = x;
+    points[i].y = x;
+}
+pub(super) fn edit(
+    ui: &mut Ui,
+    a: &mut Advanced,
+    s: &mut Controls,
+    r: egui::Rect,
+    response: egui::Response,
+    accent: C,
+) {
+    let ch = s.channel;
+    let mut points = a.points(ch);
+    let pos = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.bottom() - y * r.height());
+    let at = |pt: &Point| pos(f(pt.x), f(pt.y));
+    let mut changed = false;
+    let radius = if ui.spacing().interact_size.y >= 30. {
+        18.
+    } else {
+        10.
+    };
+    let mut guides = Vec::new();
+    if s.curve_guides {
+        let line = a.spline(ch);
+        for i in 1..8 {
+            let x = i as f32 / 8.;
+            let p = pos(x, line.sample(x));
+            if x > f(points[0].x)
+                && x < f(points.last().unwrap().x)
+                && points.iter().all(|v| at(v).distance(p) > radius)
+            {
+                guides.push(p);
+            }
+        }
+    }
+    if let Some(p) = response.interact_pointer_pos() {
+        let start = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
+        let closest = points
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| at(a).distance(start).total_cmp(&at(b).distance(start)))
+            .filter(|(_, pt)| at(pt).distance(start) <= radius)
+            .map(|(i, _)| i);
+        if response.double_clicked() {
+            if let Some(i) = closest {
+                reset_point(&mut points, i);
+                s.sampled = Some(i);
+                changed = true;
+            }
+        } else if response.is_pointer_button_down_on()
+            || response.clicked()
+            || response.drag_stopped()
+        {
+            if s.knot.is_none() {
+                s.knot = closest.or_else(|| {
+                    let start = guides
+                        .iter()
+                        .find(|pt| pt.distance(start) <= radius)
+                        .copied()
+                        .unwrap_or(start);
+                    if !r.contains(start) || points.len() >= MAX {
+                        return None;
+                    }
+                    let x = (start.x - r.left()) / r.width();
+                    let mut y = (r.bottom() - start.y) / r.height();
+                    let on_line = a.spline(ch).sample(f(q(x)));
+                    if (on_line - y).abs() * r.height() <= 5. {
+                        y = on_line;
+                    }
+                    let old = points.len();
+                    let i = insert(&mut points, x, y);
+                    changed = old != points.len();
+                    Some(i)
+                });
+            }
+            if let Some(i) = s.knot.filter(|i| *i < points.len()) {
+                s.sampled = Some(i);
+                let edge = i == 0 || i + 1 == points.len();
+                if !edge && !r.contains(p) && response.drag_stopped() {
+                    points.remove(i);
+                    s.sampled = None;
+                    changed = true;
+                } else if (response.dragged() || response.drag_stopped()) && (edge || r.contains(p))
+                {
+                    let lim = bounds(&points, i);
+                    points[i].x = q((p.x - r.left()) / r.width()).clamp(*lim.start(), *lim.end());
+                    points[i].y = q((r.bottom() - p.y) / r.height());
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !response.is_pointer_button_down_on() {
+        s.knot = None;
+    }
+    if changed {
+        a.save_points(ch, points.clone());
+    }
+    let spline = a.spline(ch);
+    let path = (0..=256)
+        .map(|k| {
+            let v = k as f32 / 256.;
+            pos(v, spline.sample(v))
+        })
+        .collect();
+    let painter = ui.painter();
+    painter.add(egui::Shape::line(path, (1.6, accent)));
+    for &p in &guides {
+        painter.circle_stroke(p, 3.5, (1.3, accent));
+    }
+    let hover = response.hover_pos().filter(|p| r.contains(*p));
+    let over = hover.and_then(|p| points.iter().position(|v| at(v).distance(p) <= radius));
+    let removing = s.knot.is_some_and(|k| k > 0 && k + 1 < points.len())
+        && response.dragged()
+        && response
+            .interact_pointer_pos()
+            .is_some_and(|p| !r.contains(p));
+    if let Some(p) = hover
+        && over.is_none()
+        && s.knot.is_none()
+        && points.len() < MAX
+    {
+        let x = f(q((p.x - r.left()) / r.width()));
+        let y = spline.sample(x);
+        let mark = guides
+            .iter()
+            .find(|pt| pt.distance(p) <= radius)
+            .copied()
+            .unwrap_or_else(|| {
+                if (pos(x, y).y - p.y).abs() <= 5. {
+                    pos(x, y)
+                } else {
+                    p
+                }
+            });
+        if x > f(points[0].x) && x < f(points.last().unwrap().x) {
+            painter.circle(mark, 4., crate::bg(), (1.4, accent));
+        }
+    }
+    for (i, pt) in points.iter().enumerate() {
+        painter.circle_filled(
+            at(pt),
+            if i == 0 || i + 1 == points.len() {
+                4.5
+            } else {
+                3.5
+            },
+            accent,
+        );
+        if s.sampled == Some(i) || over == Some(i) {
+            let color = if removing && s.knot == Some(i) {
+                C::from_rgb(240, 85, 70)
+            } else {
+                crate::fg()
+            };
+            painter.circle_stroke(at(pt), 6., (1.5, color));
+        }
+    }
+    if response.dragged() {
+        ui.ctx().set_cursor_icon(if removing {
+            egui::CursorIcon::NotAllowed
+        } else {
+            egui::CursorIcon::Grabbing
+        });
+    } else {
+        response.on_hover_cursor(if over.is_some() {
+            egui::CursorIcon::Grab
+        } else {
+            egui::CursorIcon::Crosshair
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        let choices = [
+            ("Linear", [0; 9]),
+            ("Medium Contrast", [0, -5, -9, -6, 0, 6, 9, 5, 0]),
+            ("Strong Contrast", [0, -10, -20, -14, 0, 14, 20, 10, 0]),
+        ];
+        let current = choices
+            .iter()
+            .find(|(_, values)| {
+                a.custom(ch).is_none() && *values == a.curves[ch] && a.curve_inputs.0[ch] == LINEAR
+            })
+            .map_or("Custom", |(name, _)| *name);
+        egui::ComboBox::from_id_salt("point-curve-preset")
+            .selected_text(current)
+            .width(119.)
+            .show_ui(ui, |ui| {
+                for (name, values) in choices {
+                    if ui.selectable_label(current == name, name).clicked() {
+                        a.clear_points(ch);
+                        a.curves[ch] = values;
+                        a.curve_inputs.0[ch] = LINEAR;
+                        s.sampled = None;
+                        ui.close_menu();
+                    }
+                }
+            });
+        ui.checkbox(&mut s.curve_guides, "Fixed points")
+            .on_hover_text(
+                "Show predefined handles. A handle becomes a control point when you use it.",
+            );
+    });
+    if let Some(i) = s.sampled.filter(|&i| i < points.len()) {
+        ui.horizontal_wrapped(|ui| {
+            let lim = bounds(&points, i);
+            let mut x = (f(points[i].x) * 255.).round() as u16;
+            let mut y = (f(points[i].y) * 255.).round() as u16;
+            ui.label("Input");
+            let dx = ui
+                .add(egui::DragValue::new(&mut x).range(0..=255))
+                .changed();
+            ui.label("Output");
+            let dy = ui
+                .add(egui::DragValue::new(&mut y).range(0..=255))
+                .changed();
+            if dx {
+                points[i].x = q(x as f32 / 255.).clamp(*lim.start(), *lim.end());
+            }
+            if dy {
+                points[i].y = q(y as f32 / 255.);
+            }
+            if dx || dy {
+                a.save_points(ch, points);
+            }
+        });
+    }
+    // Linear resets the current channel. The panel reset clears all channels.
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn free_curve_saves_pastes_and_renders_each_channel() {
+        for ch in 0..4 {
+            let mut a = Advanced::default();
+            let mut pts = a.points(ch);
+            assert_eq!(pts.len(), 2);
+            insert(&mut pts, 0.5, 0.5);
+            insert(&mut pts, 0.25, 0.125);
+            insert(&mut pts, 0.75, 0.875);
+            a.save_points(ch, pts.clone());
+            assert!(valid(&a));
+            let json = serde_json::to_string(&a).unwrap();
+            let stored: Advanced = serde_json::from_str(&json).unwrap();
+            let mut b = Advanced::default();
+            let mut flags = [false; 13];
+            flags[4] = true;
+            b.transfer(&Compact::from(stored).expand(), flags);
+            assert_eq!(a, b);
+            assert_eq!(b.points(ch), pts);
+            let spline = b.spline(ch);
+            for pt in pts {
+                assert!((spline.sample(f(pt.x)) - f(pt.y)).abs() < 1e-5);
+            }
+            let mut image = Linear::from_fn(1, 1, |_, _| image::Rgb([16384; 3]));
+            let mut r = Recipe::default();
+            r.advanced = b;
+            apply(&mut image, r, 1., [0, 0, 1, 1], [1, 1], [1, 1]);
+            for (k, v) in image[(0, 0)].0.into_iter().enumerate() {
+                assert!(v.abs_diff(if ch == 0 || k + 1 == ch { 8192 } else { 16384 }) < 5);
+            }
+            reset(&mut a, 0);
+            assert!(neutral(&a));
+        }
+    }
+    #[test]
+    fn click_drag_reset_and_pull_off_the_graph() {
+        use egui::{Event, PointerButton};
+        let ctx = egui::Context::default();
+        let mut a = Advanced::default();
+        let mut s = Controls::default();
+        let mut time = 0.;
+        let mut frame = |events: Vec<Event>, elapsed: f64| {
+            time += elapsed;
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    time: Some(time),
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(512., 512.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r = egui::Rect::from_min_size(pos2(40., 40.), vec2(256., 256.));
+                        let response = ui.allocate_rect(r, egui::Sense::click_and_drag());
+                        edit(ui, &mut a, &mut s, r, response, C::WHITE);
+                    });
+                },
+            );
+            a.points(0)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Default::default(),
+        };
+        frame(vec![], 0.1);
+        for x in [128., 64., 192.] {
+            let p = pos2(40. + x, 296. - x);
+            frame(vec![Event::PointerMoved(p), button(p, true)], 0.6);
+            frame(vec![button(p, false)], 0.04);
+        }
+        let p = pos2(104., 232.);
+        let moved = pos2(112., 256.);
+        assert_eq!(
+            frame(vec![Event::PointerMoved(p), button(p, true)], 0.6).len(),
+            5
+        );
+        frame(vec![Event::PointerMoved(moved)], 0.05);
+        let pts = frame(vec![button(moved, false)], 0.05);
+        assert_eq!((pts[1].x, pts[1].y), (72, 40));
+        for delay in [0.6, 0.08] {
+            frame(vec![Event::PointerMoved(moved), button(moved, true)], delay);
+            frame(vec![button(moved, false)], 0.04);
+        }
+        let pts = frame(vec![Event::PointerMoved(p), button(p, true)], 0.6);
+        assert_eq!((pts[1].x, pts[1].y), (64, 64));
+        let outside = pos2(104., 330.);
+        frame(vec![Event::PointerMoved(outside)], 0.05);
+        assert_eq!(frame(vec![button(outside, false)], 0.05).len(), 4);
+    }
     #[test]
     fn legacy_curves_and_flat_endpoints() {
         let mut y = [0; 9];

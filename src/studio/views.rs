@@ -180,9 +180,21 @@ struct Library {
     custom: Vec<View>,
     default: usize,
     unpinned: Vec<usize>,
+    #[serde(default)]
+    pinned_extra: Vec<usize>,
     hidden: bool,
 }
 impl Library {
+    fn off_bar(&self, p: Page, i: usize) -> bool {
+        self.unpinned.contains(&i)
+            || (!self.pinned_extra.contains(&i)
+                && i < p.names().len()
+                && match p {
+                    Page::Browse => !matches!(i, 0 | 1 | 3 | 8 | 9),
+                    Page::Develop => !matches!(i,0|2),
+                    _ => false,
+                })
+    }
     fn count(&self, p: Page) -> usize {
         p.names().len() + self.custom.len()
     }
@@ -326,7 +338,7 @@ fn choices(ui: &mut egui::Ui, p: Page, b: &Library, i: usize, action: &mut Optio
         item("Update from current layout…", Action::Update(i));
     }
     item(
-        if b.unpinned.contains(&i) {
+        if b.off_bar(p, i) {
             "Pin to view bar"
         } else {
             "Unpin from view bar"
@@ -431,28 +443,26 @@ impl Browser {
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.;
-                        if ui
-                            .button("+")
-                            .on_hover_text("Create a named view from the current layout")
-                            .clicked()
-                        {
-                            action = Some(Action::Edit(i, true))
-                        }
                         ui.menu_button("Views…", |ui| {
-                            choices(ui, p, b, i, &mut action);
-                            ui.separator();
-                            ui.menu_button("All views", |ui| {
-                                egui::ScrollArea::vertical()
-                                    .max_height(280.)
-                                    .show(ui, |ui| {
-                                        for j in 0..b.count(p) {
-                                            if ui.selectable_label(i == j, b.name(p, j)).clicked() {
-                                                action = Some(Action::Use(j));
-                                                ui.close_menu();
-                                            }
-                                        }
-                                    });
+                            ui.menu_button("Manage current view", |ui| {
+                                choices(ui, p, b, i, &mut action);
                             });
+                            if ui.button("Save view as…").clicked() {
+                                action = Some(Action::Edit(i, true));
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .max_height((ctx.screen_rect().height() - 246.).clamp(96., 365.))
+                                .show(ui, |ui| {
+                                    for j in 0..b.count(p) {
+                                        if ui.selectable_label(i == j, b.name(p, j)).clicked() {
+                                            action = Some(Action::Use(j));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            ui.separator();
                             if ui.button("Import view…").clicked() {
                                 action = Some(Action::Import);
                                 ui.close_menu();
@@ -471,7 +481,7 @@ impl Browser {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     for j in 0..b.count(p) {
-                                        if j != i && b.unpinned.contains(&j) {
+                                        if j != i && b.off_bar(p, j) {
                                             continue;
                                         }
                                         let r = ui.selectable_label(i == j, b.name(p, j));
@@ -640,9 +650,12 @@ impl Browser {
             }
             Action::Default(i) => b.default = i,
             Action::Pin(i) => {
-                if b.unpinned.contains(&i) {
-                    b.unpinned.retain(|x| *x != i)
-                } else {
+                let pin = b.off_bar(p, i);
+                b.unpinned.retain(|x| *x != i);
+                b.pinned_extra.retain(|x| *x != i);
+                if pin && i < p.names().len() {
+                    b.pinned_extra.push(i)
+                } else if !pin {
                     b.unpinned.push(i)
                 }
             }
@@ -1091,6 +1104,18 @@ impl Edit {
 
         (save, cancel || response.should_close())
     }
+}
+
+#[test]
+fn pin_secondary_view_without_losing_simple_defaults() {
+    let mut b = Library::default();
+    assert!(!b.off_bar(Page::Browse, 0));
+    assert!(b.off_bar(Page::Browse, 2));
+    b.pinned_extra.push(2);
+    let stored = serde_json::to_string(&b).unwrap();
+    let restored: Library = serde_json::from_str(&stored).unwrap();
+    assert!(!restored.off_bar(Page::Browse, 2));
+    assert!(restored.off_bar(Page::Browse, 4));
 }
 
 #[test]

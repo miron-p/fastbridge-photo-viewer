@@ -246,7 +246,7 @@ impl Dialog {
                                     if let Some(d) = settings.date_for(file) {
                                         let text = date(d);
                                         if ui
-                                            .small_button(&text)
+                                            .add(egui::Button::new(egui::RichText::new(&text).size(13.)).small().truncate())
                                             .on_hover_text("Use this shoot date for the range")
                                             .clicked()
                                         {

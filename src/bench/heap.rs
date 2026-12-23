@@ -90,18 +90,24 @@ pub(super) mod native {
         }
     }
 
-    pub(in crate::bench) struct Probe(Vec<IDXGIAdapter3>);
+    pub(in crate::bench) struct Probe {
+        adapters: Vec<IDXGIAdapter3>,
+        regions: Option<super::regions::Trace>,
+    }
     impl Probe {
         pub(in crate::bench) fn enabled() -> Option<Self> {
-            std::env::var_os("FASTBRIDGE_NATIVE_MEMORY").map(|_| Self(adapters()))
+            std::env::var_os("FASTBRIDGE_NATIVE_MEMORY").map(|_| Self {
+                adapters: adapters(),
+                regions: std::env::var_os("FASTBRIDGE_TRACE_REGIONS").map(|_| Default::default()),
+            })
         }
-        pub(in crate::bench) fn report(&self, index: usize) {
+        pub(in crate::bench) fn report(&mut self, index: usize) {
             let [local, shared] = [
                 DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
                 DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
             ]
             .map(|group| {
-                self.0
+                self.adapters
                     .iter()
                     .map(|adapter| {
                         let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -122,6 +128,14 @@ pub(super) mod native {
                 "FRAME_NATIVE,{index},{},{},{local},{shared}",
                 summary.cbAllocated, summary.cbCommitted
             );
+            if let Some(regions) = &mut self.regions
+                && (index == 1 || index % 16 == 0)
+            {
+                regions.report(index);
+            }
         }
     }
 }
+
+#[cfg(windows)]
+mod regions;

@@ -82,9 +82,10 @@ pub(crate) fn apply(a: &mut Advanced, key: &str, v: f32) -> bool {
     true
 }
 pub(crate) fn curves(a: &mut Advanced, values: &[Option<[i16; 9]>; 4]) {
-    for (i, (dest, src)) in a.curves.iter_mut().zip(values).enumerate() {
+    for (i, src) in values.iter().enumerate() {
         if let Some(v) = src {
-            *dest = *v;
+            a.clear_points(i);
+            a.curves[i] = *v;
             a.curve_inputs.0[i] = super::point_curve::LINEAR;
         }
     }

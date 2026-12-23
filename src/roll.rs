@@ -196,6 +196,46 @@ impl Editor {
 }
 impl Browser {
     pub fn edit_film(&mut self, ctx: &egui::Context) {
+        self.edit_film_controls(ctx);
+        // Resolve after any filmstrip switch. Never paint the previous frame
+        // or a Browser exposure simulation as the new document.
+        let Some(e) = self.editor.as_mut() else { return };
+        e.opening = None;
+        if e.texture.is_some() || e.named.branch.is_some() || e.recipe != e.initial {
+            return;
+        }
+        let full = egui::pos2(1., 1.);
+        if self.paths.get(self.selected) == Some(&e.file)
+            && self.ev == 0.
+            && let Some(photo) = &self.photo
+        {
+            let size = egui::vec2(photo.img.width() as f32, photo.img.height() as f32);
+            if let Some(frame) = &self.frame {
+                e.opening = Some(develop::OpeningPreview {
+                    id: frame.id,
+                    size,
+                    uv: frame.uv(),
+                });
+            } else if let Some(t) = &self.texture {
+                e.opening = Some(develop::OpeningPreview {
+                    id: t.id(),
+                    size,
+                    uv: full,
+                });
+            }
+        }
+        if e.opening.is_none()
+            && let Some(Ok(tile)) = self.nav.tiles.get(&e.file)
+        {
+            e.opening = Some(develop::OpeningPreview {
+                id: tile.id(),
+                size: tile.size_vec2(),
+                uv: full,
+            });
+        }
+    }
+
+    fn edit_film_controls(&mut self, ctx: &egui::Context) {
         let Some(e) = self.editor.as_mut() else {
             return;
         };
@@ -247,6 +287,14 @@ impl Browser {
             _ => {}
         }
         self.nav.tiles.poll(ctx);
+        // The current image is more useful than the leftmost unseen tile.
+        if e.texture.is_none()
+            && !self.nav.tiles.busy()
+            && self.nav.tiles.get(&e.file).is_none()
+            && (self.photo.is_none() || self.paths.get(self.selected) != Some(&e.file))
+        {
+            self.nav.tiles.request(ctx, e.file.clone(), self.store.disk.clone());
+        }
         egui::TopBottomPanel::bottom("develop-film")
             .frame(
                 egui::Frame::NONE
@@ -633,34 +681,111 @@ impl Browser {
 impl Editor {
     pub fn snapshot_controls(&mut self, ui: &mut egui::Ui) {
         self.named_controls(ui);
-        ui.collapsing("Edit history", |ui| {
-            for (i, r) in self.state.undo.iter().enumerate().rev() {
-                if ui
-                    .small_button(format!("Set step {} as Before", i + 1))
-                    .clicked()
-                {
-                    self.named.set_before(format!("Step {}", i + 1), r.clone());
-                }
-                if ui
-                    .button(format!(
-                        "Step {}  ·  EV {:+.2}   Angle {:+.2}°",
-                        i + 1,
-                        r.exposure,
-                        r.angle
-                    ))
-                    .clicked()
-                {
-                    self.recipe = r.clone();
-                    self.before = false;
-                }
+        ui.separator();
+        let original = Recipe::default();
+        let mut choice = None;
+        let mut row = |ui: &mut egui::Ui, title: String, r: &Recipe| {
+            let response = ui
+                .selectable_label(self.recipe == *r, &title)
+                .on_hover_text("Click to restore. Right-click to compare.");
+            if response.clicked() {
+                choice = Some((title.clone(), r.clone(), false));
             }
-        });
+            response.context_menu(|ui| {
+                if ui.button("Use as Before").clicked() {
+                    choice = Some((title, r.clone(), true));
+                    ui.close_menu();
+                }
+            });
+        };
+        egui::CollapsingHeader::new("History")
+            .default_open(true)
+            .show(ui, |ui| {
+                let previous = self.state.undo.last().unwrap_or(&original);
+                if self.recipe != *previous && self.recipe != original {
+                    row(
+                        ui,
+                        format!("Current  ·  {}", history_title(previous, &self.recipe)),
+                        &self.recipe,
+                    );
+                }
+                for (i, r) in self.state.undo.iter().enumerate().rev() {
+                    let prev = i
+                        .checked_sub(1)
+                        .map(|j| &self.state.undo[j])
+                        .unwrap_or(&original);
+                    if r != prev {
+                        row(ui, format!("{}  ·  {}", i + 1, history_title(prev, r)), r);
+                    }
+                }
+                row(ui, "Original".into(), &original);
+            });
+        if !self.versions.is_empty() {
+            ui.collapsing("Saved edits", |ui| {
+                for (i, r) in self.versions.iter().enumerate().rev() {
+                    row(
+                        ui,
+                        format!("Version {}  ·  {:+.2} EV", i + 1, r.exposure),
+                        r,
+                    );
+                }
+            });
+        }
+        if let Some((name, r, compare)) = choice {
+            if compare {
+                self.named.set_before(name, r);
+            } else {
+                self.recipe = r;
+                self.before = false;
+            }
+        }
     }
+}
+
+fn history_title(a: &Recipe, b: &Recipe) -> String {
+    if a.exposure != b.exposure {
+        return format!("Exposure {:+.2} EV", b.exposure);
+    }
+    for (name, x, y) in [
+        ("Contrast", a.contrast, b.contrast),
+        ("Highlights", a.highlights, b.highlights),
+        ("Shadows", a.shadows, b.shadows),
+        ("Whites", a.whites, b.whites),
+        ("Blacks", a.blacks, b.blacks),
+        ("Temperature", a.temperature, b.temperature),
+        ("Tint", a.tint, b.tint),
+        ("Vibrance", a.vibrance, b.vibrance),
+        ("Saturation", a.saturation, b.saturation),
+        ("Sharpening", a.sharpening, b.sharpening),
+        ("Noise reduction", a.luminance, b.luminance),
+    ] {
+        if x != y {
+            return format!("{name} {y:+.0}");
+        }
+    }
+    if a.crop != b.crop || a.turns != b.turns || a.angle != b.angle {
+        return "Crop and rotate".into();
+    }
+    if a.advanced != b.advanced {
+        return b.advanced.history_change(&a.advanced).into();
+    }
+    "Adjustments".into()
 }
 
 #[cfg(test)]
 mod history_tests {
     use super::*;
+    #[test]
+    fn history_describes_the_last_change() {
+        let mut a = Recipe::default();
+        a.contrast = 14.;
+        let mut b = a.clone();
+        b.exposure = 0.75;
+        assert_eq!(history_title(&a, &b), "Exposure +0.75 EV");
+        a = b.clone();
+        b.angle = 3.;
+        assert_eq!(history_title(&a, &b), "Crop and rotate");
+    }
     #[test]
     fn pinned_strip_survives_folder_changes_without_overwriting_other_metadata() {
         let paths = ["first/a", "first/b", "first/c"].map(PathBuf::from);

@@ -4,8 +4,8 @@ use super::{
     panels::{GROUPS, Layout, Layouts},
 };
 pub(crate) const NAMES: &[&str] = &[
-    "Essentials",
-    "Full Editing",
+    "Standard",
+    "Wide · Multiple panels",
     "Minimal",
     "Colour",
     "Retouching",
@@ -110,7 +110,10 @@ impl Default for View {
 }
 fn factory(base: usize) -> View {
     let mut v = View {
-        layout: Layout::default(),
+        layout: Layout {
+            rail: matches!(base, 0 | 1),
+            ..Layout::default()
+        },
         width: 318,
         compact: false,
         filmstrip: true,
@@ -244,7 +247,7 @@ pub(crate) fn sketch(ui: &mut egui::Ui, base: usize, options: &str, rect: egui::
     };
     let bottom = frame.bottom() - film;
     let top = frame.top();
-    let rail = frame.right() - 9.;
+    let rail = frame.right() - if v.layout.rail { 9. } else { 0. };
     let right = (frame.width() * v.width as f32 / 1050.).max(60.);
     let left = rail - right;
     let controls = Rect::from_min_max(pos2(left, top), pos2(rail, bottom));
@@ -308,7 +311,7 @@ pub(crate) fn sketch(ui: &mut egui::Ui, base: usize, options: &str, rect: egui::
         .layout
         .tools
         .into_iter()
-        .filter(|&id| !v.layout.removed[id])
+        .filter(|&id| v.layout.rail && !v.layout.removed[id])
         .enumerate()
     {
         let y = top + 3. + i as f32 * (controls.height() / 12.).min(8.);
@@ -518,6 +521,7 @@ pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
             });
         }
     });
+    ui.checkbox(&mut v.layout.rail, "Show vertical tool strip");
     ui.collapsing("Tool strip", |ui| {
         for (pos, id) in v.layout.tools.into_iter().enumerate() {
             ui.horizontal(|ui| {
@@ -597,6 +601,8 @@ pub(super) fn consume(editor: &mut super::develop::Editor, ctx: &egui::Context) 
     let state = &mut editor.state;
     let width = view.width as f32;
     editor.roll.hidden = !view.filmstrip;
+    state.filmstrip_before_resize = None;
+    state.fit_filmstrip(ctx.screen_rect().height() < 520., &mut editor.roll.hidden);
     editor.roll.filenames = view.filenames;
     install_layout(state, view);
     Some(width)
@@ -715,6 +721,15 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn essentials_defaults_to_vertical_and_preserves_saved_horizontal_layouts() {
+        let mut v = decode(0, "").unwrap();
+        assert!(v.layout.rail);
+        assert!(!factory(2).layout.rail);
+        v.layout.rail = false;
+        let saved = serde_json::to_string(&v).unwrap();
+        assert!(!decode(0, &saved).unwrap().layout.rail);
+    }
     #[test]
     fn sketch_matches_initial_panel_selection() {
         assert_eq!(sketch_rows(&factory(6)).collect::<Vec<_>>(), [(10, true)]);

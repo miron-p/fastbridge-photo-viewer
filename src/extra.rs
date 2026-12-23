@@ -278,6 +278,10 @@ impl Browser {
             uv,
             C::WHITE,
         );
+        let mut pan = (Vec2::splat(0.5) - center) * size;
+        if crate::panning::bars(ui, response.id, area, size, &mut pan, (size - display) * 0.5) {
+            center = Vec2::splat(0.5) - pan / size;
+        }
         response
             .on_hover_cursor(egui::CursorIcon::Grab)
             .on_hover_text("Drag to pan · double-click to centre. Use Review for native pixels.");

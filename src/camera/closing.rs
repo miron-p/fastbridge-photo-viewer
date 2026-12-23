@@ -1,4 +1,4 @@
-//! Only intercept the root window while editing. Never pass dialog keys to the canvas.
+//! Window close leaves Develop. Only an explicit application quit can exit the app.
 use super::*;
 #[derive(Default, Clone, Copy, PartialEq, Debug)]
 pub(super) enum Prompt {
@@ -73,15 +73,14 @@ impl develop::Editor {
         } else {
             None
         };
-        let dirty = self
-            .roll
-            .drafts
-            .values()
-            .filter(|d| d.recipe != d.initial)
-            .count()
-            + usize::from(self.recipe != self.initial);
-        let mut choice = None;
-        // Pause the filmstrip and all edit shortcuts, including Enter and Escape.
+        let dirty = self.edited_photos();
+        if blocked.is_none() && dirty == 0 && !self.sync.active() && !self.state.interrupted_mask {
+            self.finish_close_prompt(false, quitting);
+            ctx.request_repaint();
+            return true;
+        }
+
+        // Pause all edit shortcuts and the filmstrip while the decision is open.
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(bg()))
             .show(ctx, |ui| {
@@ -97,119 +96,196 @@ impl develop::Editor {
                     });
                 }
             });
+        let mut choice = None;
+        let mut cancel = false;
         let response = egui::Modal::new("camera_close_confirm".into()).show(ctx, |ui| {
-            ui.set_width(410.);
-            ui.heading(if self.named.separate {
-                "Close version window?"
-            } else if quitting {
-                "Quit FastBridge?"
-            } else {
-                "Leave Develop?"
-            });
-            ui.add_space(5.);
-            if self.state.interrupted_mask {
-                ui.label(
-                    "The unfinished mask stroke was cancelled. Earlier edits are still available.",
-                );
-            }
+            ui.set_width((ctx.screen_rect().width() - 48.).clamp(160., 390.));
+            ui.spacing_mut().item_spacing.y = 10.;
             if let Some(message) = blocked {
                 ui.label(message);
-            } else if self.named.separate {
-                ui.label(self.named.editing_name().unwrap_or_default());
-                ui.small("This only closes the selected version.");
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(self.texture.is_some(), egui::Button::new("Save version"))
-                        .clicked()
-                    {
-                        choice = Some(true);
-                    }
-                    if ui.button("Discard version changes").clicked() {
-                        choice = Some(false);
-                    }
-                });
-            } else {
-                ui.label(if quitting {
-                    "This closes the entire application."
-                } else {
-                    "Return to the browser or keep editing."
-                });
-                if dirty > 0 {
-                    ui.strong(format!("Photos with unsaved edits: {dirty}"));
-                }
-                if self.sync.active() {
-                    ui.label(format!(
-                        "Done also applies reviewed settings to {} photos.",
-                        self.sync.approved()
-                    ));
-                }
-                ui.add_space(8.);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.texture.is_some(),
-                            egui::Button::new(if quitting {
-                                "Save and quit"
-                            } else {
-                                "Done and return"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        choice = Some(true);
-                    }
-                    if ui
-                        .button(match (quitting, dirty > 0 || self.sync.active()) {
-                            (true, true) => "Discard and quit",
-                            (true, false) => "Quit FastBridge",
-                            (false, true) => "Discard and return",
-                            (false, false) => "Return without saving",
-                        })
-                        .clicked()
-                    {
-                        choice = Some(false);
-                    }
-                });
+                cancel = ui.button("OK").clicked();
+                return;
             }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui.button("Keep editing").clicked() {
-                    self.state.close_prompt = Prompt::Closed;
-                }
-                if ctx.viewport_id() == egui::ViewportId::ROOT
-                    && blocked.is_none()
-                    && ui
-                        .button(if quitting {
-                            "Back"
-                        } else {
-                            "Quit FastBridge…"
-                        })
-                        .clicked()
-                {
-                    self.state.close_prompt = if quitting { Prompt::Ask } else { Prompt::Quit };
-                }
-            });
+
+            ui.heading(self.close_title(dirty, quitting));
+            if self.state.interrupted_mask {
+                ui.label("The unfinished stroke was cancelled.");
+            }
+            let sync_ready = !self.sync.active() || self.sync.approved() > 0;
+            if !sync_ready {
+                ui.label("Review Sync before saving.");
+            } else if self.sync.active() {
+                ui.label(format!(
+                    "Also sync {} reviewed photos.",
+                    self.sync.approved()
+                ));
+            } else if self.texture.is_none() {
+                ui.label("A preview is needed to save. Cancel to return to Develop.");
+            }
+
+            let [save, discard, stay] =
+                close_buttons(ui, quitting, sync_ready && self.texture.is_some());
+            if save.clicked() {
+                choice = Some(true);
+            }
+            // Space or a pointer can choose Discard, but never a stray Enter.
+            if discard.clicked() && !ctx.input(|i| i.key_pressed(Key::Enter)) {
+                choice = Some(false);
+            }
+            cancel = stay.clicked();
         });
-        if response.should_close() || ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if cancel || response.should_close() || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.state.close_prompt = Prompt::Closed;
+            self.state.interrupted_mask = false;
         } else if let Some(save) = choice {
-            self.roll.done = save;
-            self.roll.close = !save;
-            self.state.close_prompt = if quitting {
-                Prompt::QuitAfterExit
-            } else {
-                Prompt::Closed
-            };
+            self.finish_close_prompt(save, quitting);
         }
         if self.state.close_prompt != previous {
-            if !matches!(self.state.close_prompt, Prompt::Ask | Prompt::Quit) {
-                self.state.interrupted_mask = false;
-            }
             ctx.request_repaint();
         }
         true
     }
+
+    fn finish_close_prompt(&mut self, save: bool, quitting: bool) {
+        self.roll.done = save;
+        self.roll.close = !save;
+        self.state.interrupted_mask = false;
+        self.state.close_prompt = if quitting {
+            Prompt::QuitAfterExit
+        } else {
+            Prompt::Closed
+        };
+    }
+
+    fn edited_photos(&self) -> usize {
+        if self.named.separate {
+            return usize::from(!self.copy_unchanged());
+        }
+        self.roll
+            .drafts
+            .values()
+            .filter(|d| d.recipe != d.initial)
+            .count()
+            + usize::from(self.recipe != self.initial)
+    }
+
+    pub(crate) fn has_pending_edits(&self) -> bool {
+        self.sync.active()
+            || self.edited_photos() != 0
+            || self.state.framing.is_some()
+            || self.single_paste.is_some()
+            || self.named.branch.is_some() && !self.named.separate
+    }
+
+    // The Jobs prompt has already collected consent. Commit before arming
+    // scheduled quit so a save conflict cannot be mistaken for success.
+    pub(crate) fn schedule_save_and_return(&mut self) -> Result<(), String> {
+        if self.saved {
+            return Ok(());
+        }
+        if self.state.framing.is_some()
+            || self.state.advanced_ui.mask_drag_active()
+            || self.single_paste.is_some()
+            || self.named.branch.is_some()
+            || self.state.dragging
+            || self.state.touch_start.is_some()
+        {
+            return Err("Finish the current edit before quitting.".into());
+        }
+        if self.output.visible() || self.exporting || self.finishing {
+            return Err("Finish the current dialog before quitting.".into());
+        }
+        self.roll.pending_page = None;
+        if self.has_pending_edits() {
+            self.save()?;
+            self.finishing = true;
+        } else {
+            self.roll.close = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn request_quit(&mut self) {
+        if self.state.close_prompt == Prompt::Closed && !self.finishing && !self.exporting {
+            self.state.close_prompt = Prompt::Quit;
+        }
+    }
+
+    pub(super) fn request_leave(&mut self) {
+        if self.state.close_prompt == Prompt::Closed {
+            self.state.close_prompt = Prompt::Ask;
+        }
+    }
+
+    fn close_title(&self, dirty: usize, quitting: bool) -> String {
+        if quitting {
+            return "Save changes before quitting?".into();
+        }
+        if let Some(label) = self.named.editing_name() {
+            return format!("Save changes to “{label}”?");
+        }
+        if dirty > 1 {
+            return format!("Save changes to {dirty} photos?");
+        }
+        if self.sync.active() {
+            return "Save and sync changes?".into();
+        }
+        let photo = self
+            .roll
+            .drafts
+            .iter()
+            .find(|(_, d)| d.recipe != d.initial)
+            .map_or(&self.file, |(path, _)| path);
+        format!("Save changes to {}?", name(photo))
+    }
 }
+
+fn close_buttons(ui: &mut Ui, quitting: bool, can_save: bool) -> [egui::Response; 3] {
+    let (save, discard) = if quitting {
+        ("Save and quit", "Discard and quit")
+    } else {
+        ("Save", "Discard")
+    };
+    ui.horizontal_wrapped(|ui| {
+        let button = |label| egui::Button::new(Text::new(label).size(15.)).min_size(vec2(90., 36.));
+        [
+            ui.add_enabled(can_save, button(save)),
+            ui.add(button(discard)),
+            ui.add(button("Cancel")),
+        ]
+    })
+    .inner
+}
+
+#[test]
+fn close_buttons_fit_small_laptop_and_keep_cancel_available() {
+    let ctx = egui::Context::default();
+    for quitting in [false, true] {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 420.));
+        for can_save in [true, false] {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(390.);
+                    let [save, discard, cancel] = close_buttons(ui, quitting, can_save);
+                    assert_eq!(save.enabled(), can_save);
+                    assert!(cancel.enabled() && discard.enabled());
+                    assert!(!save.rect.intersects(discard.rect));
+                    assert!(!discard.rect.intersects(cancel.rect));
+                    for action in [save, discard, cancel] {
+                        assert!(screen.contains_rect(action.rect));
+                        assert!(action.rect.height() >= 36.);
+                        assert!(action.rect.right() <= ui.max_rect().left() + 390.);
+                    }
+                });
+            });
+        }
+    }
+}
+
 #[test]
 fn editor_close_is_vetoed_even_during_export() {
     let ctx = egui::Context::default();
@@ -260,7 +336,7 @@ fn close_actions_preserve_drafts_until_confirmed() {
     editor.recipe.exposure = 0.25;
     let frame = |e: &mut develop::Editor, x: bool, events: Vec<Event>| {
         let mut input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 600.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., 420.))),
             events,
             ..Default::default()
         };
@@ -321,25 +397,47 @@ fn close_actions_preserve_drafts_until_confirmed() {
                 modifiers: Default::default(),
             }],
         );
-        click(&mut editor, "Done and return");
+        click(&mut editor, "Save");
         assert!(editor.roll.done && !editor.state.interrupted_mask);
         assert_eq!(editor.recipe, start);
         editor.roll.done = false;
     }
     editor.state = State::default();
     editor.recipe = editor.initial.clone();
-    editor.recipe.exposure = 0.25;
+    assert!(!editor.has_pending_edits());
     frame(&mut editor, true, vec![]);
-    click(&mut editor, "Keep editing");
+    assert_eq!(editor.state.close_prompt, Prompt::Closed);
+    assert!(editor.roll.close && !editor.roll.done && !editor.quit_after_close());
+    editor.roll.close = false;
+    editor.request_quit();
+    frame(&mut editor, false, vec![]);
+    assert!(editor.roll.close && !editor.roll.done && editor.quit_after_close());
+    editor.roll.close = false;
+    frame(&mut editor, false, vec![]);
+    editor.recipe.exposure = 0.25;
+    assert!(editor.has_pending_edits());
+    frame(&mut editor, true, vec![]);
+    let confirmation = frame(&mut editor, false, vec![]);
+    let controls = confirmation
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(controls.contains(&"Save changes to Nikon D40X.NEF?"));
+    assert!(!controls.iter().any(|label| label.contains("Quit")));
+    click(&mut editor, "Cancel");
     assert_eq!(editor.state.close_prompt, Prompt::Closed);
     assert!(!editor.roll.close && !editor.roll.done);
     assert_eq!(editor.recipe.exposure, 0.25);
     frame(&mut editor, true, vec![]);
-    click(&mut editor, "Done and return");
+    click(&mut editor, "Save");
     assert!(editor.roll.done && !editor.quit_after_close());
     editor.roll.done = false;
-    frame(&mut editor, true, vec![]);
-    click(&mut editor, "Quit FastBridge…");
+    editor.request_quit();
+    frame(&mut editor, false, vec![]);
     assert_eq!(editor.state.close_prompt, Prompt::Quit);
     click(&mut editor, "Save and quit");
     assert!(editor.roll.done && editor.quit_after_close());
@@ -347,7 +445,7 @@ fn close_actions_preserve_drafts_until_confirmed() {
     frame(&mut editor, false, vec![]);
     assert!(!editor.quit_after_close());
     frame(&mut editor, true, vec![]);
-    click(&mut editor, "Discard and return");
+    click(&mut editor, "Discard");
     assert!(editor.roll.close && !editor.quit_after_close() && !editor.saved);
     editor.roll.close = false;
     editor.start_test_copy("Proof", develop::Recipe::default());
@@ -357,15 +455,21 @@ fn close_actions_preserve_drafts_until_confirmed() {
         egui::ColorImage::new([2, 2], C::BLACK),
         Default::default(),
     ));
+    assert!(!editor.has_pending_edits());
     frame(&mut editor, true, vec![]);
-    click(&mut editor, "Keep editing");
+    assert!(editor.roll.close && !editor.roll.done && !editor.quit_after_close());
+    editor.roll.close = false;
+    editor.recipe.exposure = -0.75;
+    assert!(editor.has_pending_edits());
+    frame(&mut editor, true, vec![]);
+    click(&mut editor, "Cancel");
     assert!(!editor.roll.close && !editor.roll.done);
     assert_eq!(editor.named.editing_name(), Some("Proof"));
     frame(&mut editor, true, vec![]);
-    click(&mut editor, "Save version");
+    click(&mut editor, "Save");
     assert!(editor.roll.done && !editor.quit_after_close());
     editor.roll.done = false;
     frame(&mut editor, true, vec![]);
-    click(&mut editor, "Discard version changes");
+    click(&mut editor, "Discard");
     assert!(editor.roll.close && !editor.quit_after_close() && !editor.saved);
 }

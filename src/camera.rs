@@ -12,6 +12,8 @@ pub(crate) mod eyes;
 #[cfg(test)]
 mod gradient_history;
 mod histogram;
+#[cfg(test)]
+mod pan_tests;
 mod panels;
 pub(crate) mod scope;
 mod shared;
@@ -53,6 +55,8 @@ pub struct State {
     pub(crate) second_drag: bool,
     second_alt: Option<Diagnostic>,
     touch_start: Option<Box<Recipe>>,
+    hand_drag: bool,
+    native_pinch_delta: f32,
     zoom: f32,
     pan: Vec2,
     // Preserve the requested image-relative centre even if this particular
@@ -64,6 +68,7 @@ pub struct State {
     basic: Option<usize>,
     previous_global: Option<panels::Group>,
     pub(crate) compact: bool,
+    filmstrip_before_resize: Option<bool>,
     pub(crate) jump: bool,
     color_restore: Option<f32>,
     ruler: crate::ruler::Ruler,
@@ -97,6 +102,10 @@ pub struct State {
 
 mod quick;
 impl State {
+    pub(crate) fn preview_vertical_tools(&mut self) {
+        self.layout.load();
+        self.layout.current.rail = true;
+    }
     pub(crate) fn link_view(&mut self, source: &Self) -> bool {
         let Some(offset) = source.focus_offset else {
             // A newly opened editor hasn't drawn its first image yet.
@@ -133,6 +142,7 @@ impl State {
         self.loupe = self.view.compare && old.loupe;
         self.initialized = old.initialized;
         self.compact = old.compact;
+        self.filmstrip_before_resize = old.filmstrip_before_resize;
         self.split_loupe = old.split_loupe;
         self.preview = old.preview;
         self.focus_strength = old.focus_strength;
@@ -308,6 +318,19 @@ impl State {
             return None;
         }
         let touch = crate::touch::gesture(ui, r, "editor");
+        // The hand owns the whole gesture, including release if Space comes up first.
+        let space =
+            !ui.ctx().wants_keyboard_input() && ui.input(|i| i.focused && i.key_down(Key::Space));
+        let pressed = ui.input(|i| i.pointer.any_pressed());
+        if pressed || !ui.input(|i| i.focused) {
+            self.hand_drag = response.is_pointer_button_down_on()
+                && (space || ui.input(|i| i.pointer.middle_down()));
+        }
+        let hand = self.hand_drag || (space && !response.dragged());
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.hand_drag = false;
+        }
+        let blocked = hand || touch.multi;
         // A second finger can land one frame after a brush stroke began.
         if touch.multi {
             if let Some(start) = self.touch_start.take() {
@@ -318,7 +341,7 @@ impl State {
                 self.ruler.clear();
                 self.ruler.toggle();
             }
-        } else if drawing && touch.single && ui.input(|i| i.pointer.primary_pressed()) {
+        } else if !hand && drawing && touch.single && ui.input(|i| i.pointer.primary_pressed()) {
             self.touch_start = Some(Box::new(recipe.clone()));
         } else if !touch.single || !drawing {
             self.touch_start = None;
@@ -345,23 +368,34 @@ impl State {
             self.pan = (offset * extent).clamp(-range, range);
         }
         let mut moved = false;
-        if !touch.multi && !pointer_tool && response.double_clicked() {
+        if !blocked && !pointer_tool && response.double_clicked() {
             self.toggle_native();
         }
         if self.native {
             let next = 1. / (fit * ppp);
-            if !touch.multi && !pointer_tool && response.double_clicked() {
+            if !blocked && !pointer_tool && response.double_clicked() {
                 self.pan = anchor + (self.pan - anchor) * (next / self.zoom.max(1.));
                 moved = true;
             }
             self.zoom = next;
         }
+        if !touch.multi || !self.native {
+            self.native_pinch_delta = 0.;
+        }
         if let Some(p) = touch.pinch {
             moved = true;
-            let old = self.zoom.max(1.);
-            self.zoom = (old * p.factor).clamp(1., 16.);
-            self.pan = p.pan(r.center(), self.pan, self.zoom / old);
-            self.native = false;
+            let factor = (1. + self.native_pinch_delta) * p.factor;
+            // Small changes in finger separation are normal while translating.
+            // Keep the native detail tile until a deliberate pinch changes scale.
+            if self.native && (factor - 1.).abs() < 0.015 {
+                self.native_pinch_delta = factor - 1.;
+                self.pan += p.delta;
+            } else {
+                let old = self.zoom.max(1.);
+                self.zoom = (old * factor).clamp(1., 16.);
+                self.pan = p.pan(r.center(), self.pan, self.zoom / old);
+                self.native = false;
+            }
         } else if !touch.multi && response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll != 0. {
@@ -371,17 +405,23 @@ impl State {
         }
         let adjusting =
             self.quick
-                .gesture(ui, &response, recipe, touch.multi || pointer_tool || before);
-        if !touch.multi && !pointer_tool && !adjusting && response.dragged() {
+                .gesture(ui, &response, recipe, blocked || pointer_tool || before);
+        if !touch.multi && (hand || !pointer_tool) && !adjusting && response.dragged() {
             self.pan += response.drag_delta();
             moved |= response.drag_delta() != Vec2::ZERO;
         }
-        if pointer_tool {
+        if hand || (self.zoom > 1. && !pointer_tool) {
+            response
+                .clone()
+                .on_hover_and_drag_cursor(if response.dragged() {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+        } else if pointer_tool {
             response
                 .clone()
                 .on_hover_cursor(egui::CursorIcon::Crosshair);
-        } else if self.zoom > 1. {
-            response.clone().on_hover_cursor(egui::CursorIcon::Grab);
         }
         let size = if self.native {
             full / ppp
@@ -409,7 +449,7 @@ impl State {
         let image_rect = Rect::from_min_size(origin, size);
         self.sample_rect = Some(image_rect);
         self.canvas_bounds = Some(r);
-        if !touch.multi
+        if !blocked
             && let Some(pos) = response
                 .interact_pointer_pos()
                 .or_else(|| response.hover_pos())
@@ -425,7 +465,7 @@ impl State {
             }
         }
         let tools = |s: &mut Self, recipe: &mut Recipe, ui: &Ui| {
-            if touch.multi || (!s.picker && !s.ruler.active) {
+            if blocked || (!s.picker && !s.ruler.active) {
                 return;
             }
             let Some(src) = original else { return };
@@ -455,6 +495,12 @@ impl State {
                 );
             }
         };
+        let scroll = |s: &mut Self, ui: &Ui| {
+            if crate::panning::bars(ui, response.id, r, size, &mut s.pan, range) {
+                s.focus_offset = Some(s.pan / size);
+            }
+        };
+        let guide = guide_style(ui.ctx());
         // A two-tone alignment grid stays visible over shadows and highlights in either theme.
         let overlay = || {
             if !grid {
@@ -464,21 +510,16 @@ impl State {
             if !area.is_positive() {
                 return;
             }
-            for stroke in [
-                egui::Stroke::new(2_f32, C::from_black_alpha(95)),
-                egui::Stroke::new(1_f32, C::from_white_alpha(150)),
-            ] {
-                for k in 1..12 {
-                    let f = k as f32 / 12.;
-                    painter.vline(area.left() + area.width() * f, area.y_range(), stroke);
-                    painter.hline(area.x_range(), area.top() + area.height() * f, stroke);
-                }
-            }
+            crate::crop::draw_guides(
+                &painter.with_clip_rect(area),
+                Rect::from_min_size(origin, size),
+                guide,
+            );
         };
         if !self.native || dims.contains(&0) || self.loupe {
             overlay();
             tools(self, recipe, ui);
-            if drawing && !touch.multi {
+            if drawing && !blocked {
                 crate::advanced::canvas(
                     ui,
                     &response,
@@ -489,7 +530,8 @@ impl State {
                     original,
                 );
             }
-            if !self.loupe || dims.contains(&0) {
+            scroll(self, ui);
+            if !self.loupe || dims.contains(&0) || hand {
                 return None;
             }
             let [u, v] = self.center.unwrap_or([0.5; 2]);
@@ -583,7 +625,7 @@ impl State {
             crate::panel(),
         );
         painter.galley(at, label, crate::fg());
-        if drawing && !touch.multi {
+        if drawing && !blocked {
             crate::advanced::canvas(
                 ui,
                 &response,
@@ -595,7 +637,29 @@ impl State {
             );
         }
         tools(self, recipe, ui);
+        scroll(self, ui);
         Some(region)
+    }
+}
+
+// A quick chord can release Shift before the next frame. The key-down
+// event still carries the modifiers that were active at the press.
+fn plain_tool_key(events: &[egui::Event], target: egui::Key) -> bool {
+    events.iter().any(|e|matches!(e,egui::Event::Key{key,modifiers,pressed:true,repeat:false,..} if *key==target && modifiers.is_none()))
+}
+
+#[test]
+fn range_shortcuts_do_not_also_toggle_clipping_or_corrections() {
+    for key in [egui::Key::J, egui::Key::Q] {
+        let press = |modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        assert!(!plain_tool_key(&[press(egui::Modifiers::SHIFT)], key));
+        assert!(plain_tool_key(&[press(egui::Modifiers::NONE)], key));
     }
 }
 
@@ -762,9 +826,7 @@ fn reset_group(r: Recipe, index: usize) -> Recipe {
 }
 
 fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
-    let name = PANELS[index];
     let show_all = !state.search.is_empty() || state.changed_only;
-    let reset = reset_group(r.clone(), index);
     ui.spacing_mut().item_spacing = vec2(5., 2.);
     let compact = state.compact || ui.ctx().screen_rect().height() < 810.;
     let slider = |ui: &mut Ui, label: &str, v: &mut f32, min, max, step| {
@@ -876,57 +938,11 @@ fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
             }
         }
     }
-    if ui
-        .add_enabled(
-            *r != reset,
-            egui::Button::new(format!("Reset {name}")).small(),
-        )
-        .clicked()
-    {
-        *r = reset;
-    }
 }
 
 impl develop::Editor {
     fn history_panel(&mut self, ui: &mut Ui) {
         self.snapshot_controls(ui);
-        ui.add_space(6.);
-        ui.small(
-            "Recall a saved edit. Done saves the result. Undo restores the previous settings.",
-        );
-        ui.separator();
-        if ui
-            .selectable_label(self.recipe == Recipe::default(), "Original")
-            .clicked()
-        {
-            self.recipe = Recipe::default();
-            self.before = false;
-        }
-        if self.versions.is_empty() {
-            ui.small("No saved versions yet.");
-        }
-        for (i, version) in self.versions.iter().enumerate().rev() {
-            if ui
-                .small_button(format!("Set version {} as Before", i + 1))
-                .clicked()
-            {
-                self.named
-                    .set_before(format!("Version {}", i + 1), version.clone());
-            }
-            let title = format!(
-                "Version {}     {:+.2} EV     Contrast {:+.0}",
-                i + 1,
-                version.exposure,
-                version.contrast
-            );
-            if ui
-                .selectable_label(&self.recipe == version, title)
-                .clicked()
-            {
-                self.recipe = version.clone();
-                self.before = false;
-            }
-        }
     }
 
     fn sync_panel(&mut self, ui: &mut Ui) {
@@ -958,31 +974,48 @@ impl develop::Editor {
         );
     }
     fn recipe_menu(&mut self, ui: &mut Ui) {
-        ui.menu_button("Presets", |ui| {
-            self.preset_ui(ui);
-            ui.separator();
-            if ui.button("Load settings…").clicked() {
-                ui.close_menu();
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("FastBridge settings", &["json"])
-                    .pick_file()
-                {
-                    self.import_recipe(path);
-                    self.before = false;
+        let response = ui
+            .menu_button("    ", |ui| {
+                self.preset_ui(ui);
+                ui.separator();
+                if ui.button("Load settings…").clicked() {
+                    ui.close_menu();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("FastBridge settings", &["json"])
+                        .pick_file()
+                    {
+                        self.import_recipe(path);
+                        self.before = false;
+                    }
                 }
-            }
-            if ui.button("Save settings as…").clicked() {
-                ui.close_menu();
-                let stem = self.file.file_stem().unwrap_or_default().to_string_lossy();
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("FastBridge settings", &["json"])
-                    .set_file_name(format!("{stem}.grainstride.json"))
-                    .save_file()
-                {
-                    self.export_recipe(path);
+                if ui.button("Save settings as…").clicked() {
+                    ui.close_menu();
+                    let stem = self.file.file_stem().unwrap_or_default().to_string_lossy();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("FastBridge settings", &["json"])
+                        .set_file_name(format!("{stem}.grainstride.json"))
+                        .save_file()
+                    {
+                        self.export_recipe(path);
+                    }
                 }
-            }
+            })
+            .response
+            .on_hover_text("Presets · Load or save settings");
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), "Presets")
         });
+        let center = response.rect.center();
+        let color = ui.style().interact(&response).fg_stroke.color;
+        for x in [-5., 0., 5.] {
+            for y in [-5., 0., 5.] {
+                ui.painter().rect_filled(
+                    Rect::from_center_size(center + vec2(x, y), vec2(3.6, 3.6)),
+                    0.5,
+                    color,
+                );
+            }
+        }
     }
 
     fn clipping_buttons(&mut self, ui: &mut Ui) {
@@ -1014,12 +1047,8 @@ impl develop::Editor {
             let hit = ui
                 .interact(rect, ui.id().with(label), Sense::click())
                 .on_hover_text(format!(
-                    "{label}  ·  {}  ·  {} toggles both",
-                    if clipped[i] {
-                        "Clipped pixels detected"
-                    } else {
-                        "No clipping"
-                    },
+                    "{label}  ·  {:.2}%  ·  {} toggles both",
+                    self.hist.clip_percentages()[i],
                     crate::hotkeys::hint(ui.ctx(), true, "J")
                 ));
             hit.widget_info(|| {
@@ -1161,8 +1190,9 @@ impl develop::Editor {
                 self.state.advanced_ui.dismiss_mask_picker();
             }
         } else if !ctx.wants_keyboard_input() && !self.exporting && !modal {
+            let popup_open = ctx.memory(|m| m.any_popup_open());
             ctx.input(|i| {
-                if i.key_pressed(Key::Escape) {
+                if i.key_pressed(Key::Escape) && !popup_open {
                     if self.state.advanced_ui.eyes.target.is_some() {
                         self.state.advanced_ui.eyes.clear();
                     } else if self.state.cancel_mask_drag(&mut self.recipe) {
@@ -1179,7 +1209,12 @@ impl develop::Editor {
                         self.state.loupe = false;
                         self.state.advanced_ui.stop();
                     } else {
-                        close = true;
+                        if self.named.branch.is_some() && !self.named.separate {
+                            close = true;
+                        } else {
+                            self.request_leave();
+                            ctx.request_repaint();
+                        }
                     }
                 }
                 if i.modifiers.command {
@@ -1220,14 +1255,14 @@ impl develop::Editor {
                     self.state.toggle_native();
                 } else if i.key_pressed(Key::G) {
                     self.show_grid = !self.show_grid;
-                } else if i.key_pressed(Key::J) {
+                } else if plain_tool_key(&i.events, Key::J) {
                     self.toggle_clipping();
                 } else if i.key_pressed(Key::A) {
                     self.state.toggle_ruler();
                     self.before = false;
                 } else if ready && i.modifiers.shift && i.key_pressed(Key::W) {
                     self.roll.command = Some(10);
-                } else if ready && i.modifiers.is_none() && i.key_pressed(Key::Q) {
+                } else if ready && plain_tool_key(&i.events, Key::Q) {
                     self.roll.command = Some(11);
                 } else if i.key_pressed(Key::C) && ready {
                     self.state.framing = Some(crate::crop::Workspace::new(
@@ -1256,6 +1291,45 @@ impl develop::Editor {
         export |= std::mem::take(&mut self.roll.export);
         let previous = self.recipe.clone();
         let was_version = self.named.branch.is_some();
+        if ready
+            && !ctx.wants_keyboard_input()
+            && self.state.framing.is_none()
+            && !ctx.memory(|m| m.any_popup_open())
+            && let Some((key, mods)) = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Key {
+                        key: key @ (Key::K | Key::M | Key::R | Key::J | Key::Q),
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } if !modifiers.command
+                        && !modifiers.ctrl
+                        && !i.pointer.any_down()
+                        && (!matches!(key, Key::J | Key::Q)
+                            || (modifiers.shift && !modifiers.alt)) =>
+                    {
+                        Some((*key, *modifiers))
+                    }
+                    _ => None,
+                })
+            })
+            && (self.state.local_section() == Some(4)
+                || (!mods.alt && (!mods.shift || matches!(key, Key::M | Key::J | Key::Q))))
+        {
+            if self.state.local_section() != Some(4) {
+                self.state.activate_tool(10);
+                self.state.local_snapshot = Some(crate::advanced::LocalSnapshot::new(
+                    4,
+                    &self.recipe.advanced,
+                ));
+            }
+            self.before = false;
+            self.state.jump = true;
+            self.state
+                .advanced_ui
+                .mask_shortcut(&mut self.recipe.advanced, key, mods);
+        }
         if self.roll.command == Some(8) {
             self.roll.command = None;
             automatic = ready;
@@ -1305,8 +1379,18 @@ impl develop::Editor {
             d.remove::<Diagnostic>(id);
             mode
         });
-        self.diagnostic = if self.state.tab == 3 && self.state.advanced_ui.dust() && !self.before {
-            Diagnostic::Dust(self.state.advanced_ui.sensitivity)
+        let alt_range = self.alt_preview && ctx.input(|i| i.modifiers.alt);
+        let range = ctx.data_mut(|d| {
+            let temporary = d.remove_temp::<u8>(egui::Id::new("mixer-range"));
+            d.remove_temp::<u8>(egui::Id::new("point-range"))
+                .or(temporary.filter(|_| alt_range))
+        });
+        self.diagnostic = if !self.before
+            && let Some(i) = range
+        {
+            Diagnostic::PointRange(i)
+        } else if self.state.tab == 3 && self.state.advanced_ui.dust() && !self.before {
+            Diagnostic::Dust(self.state.advanced_ui.sensitivity.unwrap_or(50))
         } else if self.state.channels && !self.before {
             Diagnostic::Whites
         } else if self.before {
@@ -1378,6 +1462,23 @@ impl develop::Editor {
                             );
                         }
                     }
+                } else if let Some(opening) = self.opening.take() {
+                    let bounds = ui.available_rect_before_wrap();
+                    let scale = (bounds.width() / opening.size.x)
+                        .min(bounds.height() / opening.size.y);
+                    ui.painter().image(
+                        opening.id,
+                        egui::Rect::from_center_size(bounds.center(), opening.size * scale),
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, opening.uv),
+                        C::WHITE,
+                    );
+                    ui.painter().text(
+                        bounds.left_bottom() + vec2(8., -8.),
+                        egui::Align2::LEFT_BOTTOM,
+                        "Preview",
+                        egui::FontId::proportional(14.),
+                        C::WHITE,
+                    );
                 } else {
                     ui.centered_and_justified(|ui| {
                         ui.label(&self.status);
@@ -1793,4 +1894,18 @@ fn white_picker_hover_and_release_honour_auto_dismiss() {
     assert_eq!(state.picked.take().unwrap().balance, sample.balance);
     state.white_sample(sample, true, false);
     assert!(!state.picker);
+}
+
+fn guide_style(ctx: &egui::Context) -> usize {
+    ctx.data(|d| d.get_temp(egui::Id::new("develop-guide")))
+        .unwrap_or(1)
+}
+fn guide_menu(ui: &mut Ui) {
+    let mut guide = guide_style(ui.ctx());
+    if crate::crop::guides_menu(ui, &mut guide, false) {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::new("develop-guide"), guide);
+            d.insert_temp(egui::Id::new("guide-enable"), true);
+        });
+    }
 }

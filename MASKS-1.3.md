@@ -2,18 +2,19 @@
 
 ## Try a local adjustment
 
-1. Open a photo in **Develop**. Select **Masking**, then use the pinned **+** beside **Mask list**. Choose **New** and **Radial gradient**.
-2. Drag over the area. Lower Exposure on the main mask. Press **O** to toggle the overlay. Use **Mask list** to name the mask, for example, Window.
-3. Choose **+ → Subtract → Brush** and paint over a foreground object to protect it. Use **Only selected component** to inspect the stroke. Hold Alt or Option while brushing to erase.
-4. To restrict the adjustment to bright areas, choose **+ → Intersect → Luminance**, sample the window and adjust Range. **Add** expands the region. Operations run from top to bottom. Invert applies to the selected shape.
-5. Select the main mask to hide, move, duplicate or delete the entire group. Select a child to edit it independently within its group. The main mask owns the adjustment sliders.
-6. Undo a change, redo it, press **Done**, reopen the photo and inspect it at 100% before export.
+1. Open a photo in **Develop** and choose **Masking → Radial gradient** or press **R**.
+2. Drag from the centre to a corner of the oval. Shift constrains it to a circle. Move the diamond to soften the edge. Press **O** to toggle the overlay.
+3. Choose **Subtract → Brush** and paint over an object you want to protect. Hold Alt or Option to erase a stroke. **View → Only selected component** isolates the stroke.
+4. Choose **Intersect → Luminance range** and drag over a bright area. Move the upper handles to define the selected tones and the lower handles to soften the transitions. Double-click the strip to select all tones. **Show luminance map** shows the selection against grayscale.
+5. Adjust Exposure while any component is selected. The sliders apply to the combined mask. Add, Subtract and Intersect run from top to bottom. Invert affects the selected shape.
+6. Choose **+ Mask → Color range** for an independent adjustment. Click to sample or drag to average a patch. Shift-click to add up to five samples in total. Click a swatch to remove it when several are present. Refine controls the color tolerance.
+7. Use **Layer…** to rename, move, duplicate or delete a component or group. **View → Float mask list** frees space for sliders. Press **Done** to keep your edits.
 
 ## Choosing a shape
 
-The pinned **+** opens the tool picker even when you have scrolled down to the adjustment sliders. Choose **Back** or press **Escape** to leave the picker without changing the mask. Only **New** is available until the current mask has a tool and its parent is visible. The mask list still has direct buttons for starting a brush.
+Use **K** for Brush, **M** for Linear gradient and **R** or **Shift+M** for Radial gradient. Hold Shift while drawing a linear gradient for a horizontal or vertical transition. In Masking, Shift+K adds a brush and Alt+K subtracts one. **Tips** contains brush presets, pen pressure and the contact loupe.
 
-Use **Replace shape** to change the selected shape while keeping its name, operation and adjustments. Choosing a different tool clears its geometry and brush strokes. Choosing the current tool keeps the shape. To retain both shapes, use **+ → Add** instead.
+**Change…** replaces the selected shape while keeping its name, operation and adjustments. Choosing another tool clears that shape's geometry and brush strokes. **Add** retains both shapes.
 
 ## Brush gestures and undo
 

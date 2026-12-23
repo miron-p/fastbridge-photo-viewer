@@ -2,7 +2,14 @@
 use super::*;
 use crate::develop::Editor;
 
-fn icon(ui: &mut Ui, index: usize, title: &str, active: bool, enabled: bool, size: f32) -> bool {
+pub(super) fn icon(
+    ui: &mut Ui,
+    index: usize,
+    title: &str,
+    active: bool,
+    enabled: bool,
+    size: f32,
+) -> bool {
     let resp = ui.add_enabled(
         enabled,
         egui::Button::new("").min_size(vec2(32., size)).frame(false),
@@ -10,6 +17,9 @@ fn icon(ui: &mut Ui, index: usize, title: &str, active: bool, enabled: bool, siz
     resp.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, active, title)
     });
+    if index == 5 {
+        resp.context_menu(super::guide_menu);
+    }
     let r = resp.rect;
     let p = ui.painter();
     let c = if !enabled {
@@ -126,6 +136,11 @@ fn icon(ui: &mut Ui, index: usize, title: &str, active: bool, enabled: bool, siz
             circle(-3., 2., 5.5);
             circle(3., -2., 5.5);
         }
+        16 => {
+            circle(0., 0., 8.);
+            line(0., -5., 0., 0.);
+            line(0., 0., 4., 2.);
+        }
         _ => {}
     }
     resp.on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), title))
@@ -180,6 +195,8 @@ impl Editor {
         }
     }
     pub(crate) fn bars(&mut self, ctx: &egui::Context, i: usize, n: usize) {
+        let short = ctx.screen_rect().height() < 520.;
+        self.state.fit_filmstrip(short, &mut self.roll.hidden);
         let dragging_mask = self.state.advanced_ui.mask_drag_active();
         let ready = self.texture.is_some() && !self.exporting && !dragging_mask;
         let frame = egui::Frame::NONE
@@ -236,6 +253,10 @@ impl Editor {
                             ui.checkbox(&mut self.roll.hidden, "Hide filmstrip");
                             ui.checkbox(&mut self.roll.filenames, "Show filenames");
                             ui.checkbox(&mut self.show_grid, "Show grid");
+                            ui.menu_button(
+                                crate::crop::GUIDES[super::guide_style(ui.ctx())],
+                                super::guide_menu,
+                            );
                             ui.checkbox(&mut self.alt_preview, "Alt previews");
                             ui.add_enabled(
                                 self.gpu_available && ready,
@@ -263,6 +284,10 @@ impl Editor {
                     let width = ui.available_width();
                     let status = if dragging_mask {
                         "Release to finish mask drag. Esc to cancel."
+                    } else if short
+                        && (self.status.starts_with("GPU") || self.status.starts_with("CPU"))
+                    {
+                        ""
                     } else {
                         self.status.as_str()
                     };
@@ -306,10 +331,18 @@ impl Editor {
                                 "Save all drafts and close   Enter",
                             ))
                             .clicked();
-                        self.roll.close |= ui
+                        if ui
                             .add_enabled(!self.exporting, button("Cancel".into(), false))
-                            .on_hover_text("Discard unsaved adjustments   Esc")
-                            .clicked();
+                            .on_hover_text("Leave Develop   Esc")
+                            .clicked()
+                        {
+                            if self.named.branch.is_some() && !self.named.separate {
+                                self.roll.close = true;
+                            } else {
+                                self.request_leave();
+                                ui.ctx().request_repaint();
+                            }
+                        }
                     });
                 });
             });
@@ -317,64 +350,75 @@ impl Editor {
 
     pub(super) fn chrome(&mut self, ctx: &egui::Context) {
         let ready = self.texture.is_some() && !self.exporting && !self.output.visible();
-        egui::SidePanel::right("raw-tools")
-            .resizable(false)
-            .exact_width(
-                if ctx.available_rect().height() < 490.
-                    || ctx.style().spacing.interact_size.y >= 30.
-                {
-                    64.
-                } else {
-                    40.
-                },
-            )
-            .frame(egui::Frame::NONE.fill(panel()).inner_margin(4.))
-            .show(ctx, |ui| {
-                super::reserve_scrollbar(ui);
-                let h = ((ui.available_height() - 44.) / 12.).clamp(23., 34.);
-                ui.spacing_mut().item_spacing.y = 2.;
-                egui::ScrollArea::vertical()
-                    .id_salt("toolstrip")
-                    .show(ui, |ui| {
-                        let tab = self.state.tab;
-                        let group = self.state.advanced_ui.section();
-                        let tools = [
-                            (9, "Edit", tab == 0 || (tab == 3 && !matches!(group, 4..=6))),
-                            (2, "Crop   C", false),
-                            (1, "Straighten   A", self.state.ruler.active),
-                            (
-                                11,
-                                "Corrections · Heal, Clone and Defringe   Q",
-                                tab == 3 && matches!(group, 5 | 6),
-                            ),
-                            (10, "Masking   Shift+W", tab == 3 && group == 4),
-                            (12, "Snapshots and history", tab == 1),
-                            (14, "Presets", self.roll.presets_open),
-                            (
-                                13,
-                                "Sync · Ctrl-click other filmstrip photos first",
-                                tab == 2,
-                            ),
-                            (3, "Loupe   L", self.state.loupe),
-                            (0, "White balance   W", self.state.picker),
-                            (5, "Grid   G", self.show_grid),
-                            (4, "Compare · Divider or linked pair", false),
-                        ];
-                        for index in self.state.layout.visible_tools() {
-                            let (id, label, active) = tools[index];
-                            if icon(
-                                ui,
-                                id,
-                                label,
-                                active,
-                                ready && (id != 13 || self.sync_count > 0),
-                                h,
-                            ) {
-                                self.roll.command = Some(id);
+        if self.state.layout.current.rail {
+            egui::SidePanel::right("raw-tools")
+                .resizable(false)
+                .exact_width(
+                    if ctx.available_rect().height() < 490.
+                        || ctx.style().spacing.interact_size.y >= 30.
+                    {
+                        64.
+                    } else {
+                        40.
+                    },
+                )
+                .frame(egui::Frame::NONE.fill(panel()).inner_margin(4.))
+                .show(ctx, |ui| {
+                    super::reserve_scrollbar(ui);
+                    let h = ((ui.available_height() - 44.) / 12.).clamp(23., 34.);
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    egui::ScrollArea::vertical()
+                        .id_salt("toolstrip")
+                        .show(ui, |ui| {
+                            let tab = self.state.tab;
+                            let group = self.state.advanced_ui.section();
+                            let tools = [
+                                (9, "Edit", tab == 0 || (tab == 3 && !matches!(group, 4..=6))),
+                                (2, "Crop   C", false),
+                                (1, "Straighten   A", self.state.ruler.active),
+                                (
+                                    11,
+                                    "Corrections · Patch, Heal and Clone   Q",
+                                    tab == 3 && matches!(group, 5 | 6),
+                                ),
+                                (10, "Masking   Shift+W", tab == 3 && group == 4),
+                                (12, "Snapshots and history", tab == 1),
+                                (14, "Presets", self.roll.presets_open),
+                                (
+                                    13,
+                                    "Sync · Ctrl-click other filmstrip photos first",
+                                    tab == 2,
+                                ),
+                                (3, "Loupe   L", self.state.loupe),
+                                (0, "White balance   W", self.state.picker),
+                                (5, "Grid   G · Right-click for guides", self.show_grid),
+                                (4, "Compare · Divider or linked pair", false),
+                            ];
+                            for index in self.state.layout.visible_tools() {
+                                let (id, label, active) = tools[index];
+                                if matches!(id, 12 | 3) {
+                                    ui.separator();
+                                }
+                                if icon(
+                                    ui,
+                                    id,
+                                    label,
+                                    active,
+                                    ready && (id != 13 || self.sync_count > 0),
+                                    h,
+                                ) {
+                                    self.roll.command = Some(id);
+                                }
                             }
-                        }
-                    });
-            });
+                        });
+                });
+        }
+        if ctx
+            .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("guide-enable")))
+            .unwrap_or_default()
+        {
+            self.show_grid = true;
+        }
         if let Some(action) = self.roll.command.take()
             && ready
         {

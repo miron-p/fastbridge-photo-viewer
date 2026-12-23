@@ -186,6 +186,7 @@ mod tests {
         let mut r = Recipe::default();
         r.advanced.masks[0].kind = Kind::Color;
         let view = MatteView {
+            map: false,
             image: Rect::NOTHING,
             area: Rect::NOTHING,
             source: 1,

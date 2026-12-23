@@ -5,6 +5,10 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
+## Version 1.9.3
+
+Browse loads visible thumbnails in parallel, prepares nearby rows in memory and builds distant thumbnails on disk while idle. Develop can keep a matching preview visible while the full image loads. See [large-folder measurements and limitations](benchmarks/pipeline/remote03/README.md).
+
 ## Identifying your build
 
 The title bar shows the version and short Git revision. In any module, choose **Help → About FastBridge → Copy build info** to include the platform and build type in a test report. “Local edits” means the source differs from the displayed commit.
@@ -73,7 +77,9 @@ After undocking, use **Window → Bring windows here** to restore minimized comp
 
 ## FastBridge 1.9.1
 
-Camera Raw reserves room for scrollbars and makes the ends of the tone curve easier to grab on small displays. Use the window close button to choose between returning to the browser and keeping your edit open. **Quit FastBridge…** asks for a second choice. Finish an active crop or virtual copy first. The browser still closes normally.
+In Develop, closing the window returns you to Browse. If you have unsaved edits, choose **Save**, **Discard** or **Cancel**. Use **File → Quit FastBridge** to leave the application. Finish a pending crop or virtual copy first.
+
+Open **Import…** beside **Open folder…** to select a camera, card or folder. Choose the photos and destination, then start the import. The **Jobs** bar shows progress while you browse and edit. Open it to pause or stop individual transfers and inspect results. Regular photo exports can run alongside imports. Choose **Quit when finished** to let active transfers finish before closing. Reviewed Workflow and special delivery projects keep their own queues.
 
 ## FastBridge 1.9.0
 

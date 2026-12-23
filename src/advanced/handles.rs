@@ -378,7 +378,21 @@ impl Drag {
                     return;
                 }
                 m.set_anchor(0, start);
-                m.set_anchor(1, end);
+                if m.kind == Kind::Radial {
+                    // Drag from the centre to a corner. Store the longer
+                    // radius in sensor coordinates so portrait ellipses
+                    // don't hit the 200% limit of the perpendicular axis.
+                    let delta = (end - start) * asp;
+                    let (arm, minor) = if delta.x.abs() >= delta.y.abs() {
+                        (vec2(delta.x, 0.), delta.y.abs())
+                    } else {
+                        (vec2(0., delta.y), delta.x.abs())
+                    };
+                    m.set_anchor(1, start + arm / asp);
+                    m.axis = (100. * minor / arm.length()).round().clamp(5., 100.) as u8;
+                } else {
+                    m.set_anchor(1, end);
+                }
                 m.count = 2;
             }
             Self::Start(offset) => m.set_anchor(0, end + offset),
@@ -461,7 +475,8 @@ mod tests {
         let a = vec2(0.1, 0.2);
         let b = vec2(0.3, 0.2);
         let asp = vec2(1.5, 1.);
-        Drag::New(a).update(&mut m, b, asp);
+        Drag::New(a).update(&mut m, b + vec2(0., 0.3), asp);
+        assert_eq!(m.axis, 100);
         Drag::Shift { origin: a, a, b }.update(&mut m, vec2(0.9, 0.4), asp);
         assert!(((m.anchor(1) - m.anchor(0)).length() - 0.2).abs() < 0.0001);
         assert!((m.anchor(1).x - 1.1).abs() < 0.0001);
@@ -845,6 +860,11 @@ mod tests {
                     (m.anchor(0) - Vec2::splat(0.2)).length() < 0.0001,
                     "{kind:?} quick={quick}"
                 );
+                if kind == Kind::Radial {
+                    assert_eq!(m.axis, 100);
+                    assert!(((m.anchor(1) - m.anchor(0)).length() - 0.6).abs() < 0.0001);
+                    continue;
+                }
                 let last = point(m.points[m.count as usize - 1]);
                 assert!(
                     (last - Vec2::splat(0.8)).length() < 0.0001,
@@ -856,6 +876,24 @@ mod tests {
         let last = point(m.points[m.count as usize - 1]);
         assert!((last - Vec2::splat(0.5)).length() < 0.0001);
     }
+    #[test]
+    fn radial_drag_fits_the_corner_in_image_pixels() {
+        let start = vec2(0.5, 0.5);
+        for (end, radius, axis) in [
+            (vec2(0.7, 0.6), vec2(0.2, 0.), 25),
+            (vec2(0.45, 0.1), vec2(0., -0.4), 25),
+            (vec2(0.3, 0.5), vec2(-0.2, 0.), 5),
+        ] {
+            let mut m = Mask {
+                kind: Kind::Radial,
+                ..Default::default()
+            };
+            Drag::New(start).update(&mut m, end, vec2(2., 1.));
+            assert_eq!(m.axis, axis);
+            assert!((m.anchor(1) - start - radius).length() < 0.0001);
+        }
+    }
+
     #[test]
     fn canvas_captures_margin_release_and_escape_restores() {
         let ctx = egui::Context::default();

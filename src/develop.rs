@@ -681,6 +681,16 @@ impl Histogram {
     }
     pub fn ui(&self, ui: &mut egui::Ui) {
         self.draw(ui, 92.);
+        if self.total > 0 {
+            let [low, high] = self.clip_percentages();
+            ui.small(format!(
+                "Clipped    Shadows {low:.2}%     Highlights {high:.2}%"
+            ));
+        }
+    }
+    pub(crate) fn clip_percentages(&self) -> [f32; 2] {
+        let k = 100. / self.total.max(1) as f32;
+        [self.low as f32 * k, self.high as f32 * k]
     }
     pub(crate) fn draw(&self, ui: &mut egui::Ui, height: f32) {
         let (r, _) = ui.allocate_exact_size(
@@ -746,14 +756,6 @@ impl Histogram {
                     }
                 }
             }
-        }
-        if self.total > 0 {
-            let k = 100. / self.total as f32;
-            ui.small(format!(
-                "Clipped    Shadows {:.2}%     Highlights {:.2}%",
-                self.low as f32 * k,
-                self.high as f32 * k
-            ));
         }
     }
 }
@@ -1275,7 +1277,15 @@ pub(crate) struct EyeFrame {
     pub dims: [u32; 2],
     pub detail: Option<([u32; 4], egui::TextureHandle)>,
 }
+// Borrow only for the current egui pass. Browser owns the texture, which
+// can be recycled on navigation. Never use these pixels as an editable source.
+pub(crate) struct OpeningPreview {
+    pub id: egui::TextureId,
+    pub size: egui::Vec2,
+    pub uv: egui::Pos2,
+}
 pub struct Editor {
+    pub(crate) opening: Option<OpeningPreview>,
     pub(crate) eye_frame: Option<Box<EyeFrame>>,
     pub file: PathBuf,
     pub recipe: Recipe,
@@ -1334,6 +1344,20 @@ pub struct Editor {
 impl Drop for Editor {
     fn drop(&mut self) {
         speed::stop(&self.cancel);
+        if let Some(pixels) = self.original.take() {
+            remember_source(SourceEntry {
+                path: self.file.clone(),
+                stamp: self.stamp,
+                id: self.photo_id,
+                settings: self.sensor_settings,
+                source: SharedSource {
+                    pixels,
+                    white: self.state.as_shot.clone(),
+                },
+                used: Instant::now(),
+                ttl: SOURCE_TTL,
+            });
+        }
     }
 }
 fn display(img: &Linear, q: &Request, mut hist: Option<&mut Histogram>) -> egui::ColorImage {
@@ -1350,6 +1374,7 @@ fn display(img: &Linear, q: &Request, mut hist: Option<&mut Histogram>) -> egui:
                 | auto::Diagnostic::Gray
                 | auto::Diagnostic::Edges
                 | auto::Diagnostic::Masking => auto::gray(img, x, y, &q.recipe, q.diagnostic),
+                auto::Diagnostic::PointRange(_) => egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
                 mode => auto::warning(rgb, q.clip, mode),
             }
         })
@@ -1362,6 +1387,204 @@ fn display(img: &Linear, q: &Request, mut hist: Option<&mut Histogram>) -> egui:
 struct SharedSource {
     pixels: Arc<Linear>,
     white: Option<decode::as_shot::Reading>,
+}
+#[test]
+#[ignore = "Set FASTBRIDGE_RAW_TRIAL to a local RAW"]
+fn raw_reopen_trial() {
+    let path = PathBuf::from(std::env::var_os("FASTBRIDGE_RAW_TRIAL").unwrap());
+    let id = file_id(&path).unwrap();
+    let st = stamp(&path).unwrap();
+    let settings = decode::RawSettings::from(&Recipe::default());
+    let mut white = None;
+    let start = Instant::now();
+    let pixels = Arc::new(
+        decode::editor_source(&path, &speed::Cancel::default(), settings, Some(&mut white))
+            .unwrap(),
+    );
+    let decode = start.elapsed();
+    let first = render(&pixels, Recipe::default(), 1600);
+    let cold = start.elapsed();
+    let entry = || SourceEntry {
+        path: path.clone(),
+        id,
+        stamp: st,
+        settings,
+        source: SharedSource {
+            pixels: pixels.clone(),
+            white: white.clone(),
+        },
+        used: Instant::now(),
+        ttl: SOURCE_TTL,
+    };
+    remember_source(entry());
+    let start = Instant::now();
+    let hit = take_source(
+        &path,
+        stamp(&path).unwrap(),
+        file_id(&path).unwrap(),
+        settings,
+    )
+    .unwrap();
+    let lookup = start.elapsed();
+    let second = render(&hit.pixels, Recipe::default(), 1600);
+    println!(
+        "Decode {decode:?}, cold with preview {cold:?}, lookup {lookup:?}, warm with preview {:?}, source {} bytes",
+        start.elapsed(),
+        entry().bytes()
+    );
+    assert!(first == second);
+    remember_source(entry());
+    assert!(take_source(&path, (st.0 + 1, st.1), id, settings).is_none());
+    remember_source(entry());
+    trim_sources(500.);
+    assert!(take_source(&path, st, id, settings).is_none());
+}
+struct SourceEntry {
+    path: PathBuf,
+    stamp: Stamp,
+    id: crate::metadata::PhotoId,
+    settings: decode::RawSettings,
+    source: SharedSource,
+    used: Instant,
+    ttl: std::time::Duration,
+}
+impl SourceEntry {
+    fn bytes(&self) -> usize {
+        self.source.pixels.as_raw().len() * 2
+    }
+}
+static SOURCES: std::sync::Mutex<Vec<SourceEntry>> = std::sync::Mutex::new(Vec::new());
+static WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+const SOURCE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) fn warm_sources(enabled: bool) {
+    WARM.store(enabled, std::sync::atomic::Ordering::Relaxed);
+    if !enabled {
+        clear_sources();
+    }
+}
+pub(crate) fn clear_sources() {
+    SOURCES.lock().unwrap().clear();
+}
+const REOPEN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) fn trim_sources(mb: f64) {
+    if mb > 385. {
+        trim_recent(&mut SOURCES.lock().unwrap(), mb);
+    }
+}
+fn trim_recent(entries: &mut Vec<SourceEntry>, mb: f64) {
+    let mut estimate = mb;
+    while estimate > 385. && !entries.is_empty() {
+        // Allow a quick return to the last photo after closing Develop.
+        // Shorten the timer too, so idle browsers release it without repainting.
+        if entries.len() == 1 && mb < 450. {
+            entries[0].ttl = REOPEN_GRACE;
+            if entries[0].used.elapsed() < REOPEN_GRACE {
+                break;
+            }
+        }
+        estimate -= entries.remove(0).bytes() as f64 / 1048576.;
+    }
+}
+const SOURCE_LIMIT: usize = 288 << 20;
+fn remember_source(entry: SourceEntry) {
+    let mut entries = SOURCES.lock().unwrap();
+    if !WARM.load(std::sync::atomic::Ordering::Relaxed)
+        || entry.id.1 == 0
+        || entry.bytes() > SOURCE_LIMIT
+    {
+        return;
+    }
+    entries.retain(|e| e.path != entry.path && e.used.elapsed() < e.ttl);
+    while entries.len() >= 2
+        || entries.iter().map(SourceEntry::bytes).sum::<usize>() + entry.bytes() > SOURCE_LIMIT
+    {
+        entries.remove(0);
+    }
+    entries.push(entry);
+    static TIMER: std::sync::Once = std::sync::Once::new();
+    TIMER.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                SOURCES
+                    .lock()
+                    .unwrap()
+                    .retain(|e| e.used.elapsed() < e.ttl);
+            }
+        });
+    });
+}
+fn take_source(
+    path: &Path,
+    stamp: Stamp,
+    id: crate::metadata::PhotoId,
+    settings: decode::RawSettings,
+) -> Option<SharedSource> {
+    let mut entries = SOURCES.lock().unwrap();
+    let index = entries.iter().position(|e| e.path == path)?;
+    let entry = entries.remove(index);
+    entry.reuse(stamp, id, settings)
+}
+impl SourceEntry {
+    fn reuse(
+        self,
+        stamp: Stamp,
+        id: crate::metadata::PhotoId,
+        settings: decode::RawSettings,
+    ) -> Option<SharedSource> {
+        (self.stamp == stamp
+            && self.id == id
+            && (!decode::raw(&self.path) || self.settings == settings)
+            && self.used.elapsed() < self.ttl)
+            .then_some(self.source)
+    }
+}
+
+#[test]
+fn reuse_decoded_source_checks_identity_and_sensor_settings() {
+    let pixels = Arc::new(Linear::new(3, 2));
+    let stamp = (12, 31);
+    let id = (1, 2, 12, 31);
+    let settings = decode::RawSettings::from(&Recipe::default());
+    let changed = decode::RawSettings::from(&Recipe {
+        recover: true,
+        ..Default::default()
+    });
+    let entry = |path: &str| SourceEntry {
+        path: PathBuf::from(path),
+        stamp,
+        id,
+        settings,
+        source: SharedSource {
+            pixels: pixels.clone(),
+            white: None,
+        },
+        used: Instant::now(),
+        ttl: SOURCE_TTL,
+    };
+    for file in ["photo.jpg", "photo.heic", "photo.tif", "photo.avif"] {
+        let hit = entry(file).reuse(stamp, id, changed).unwrap();
+        assert!(Arc::ptr_eq(&pixels, &hit.pixels));
+        assert!(entry(file).reuse((12, 32), id, settings).is_none());
+        assert!(entry(file).reuse(stamp, (1, 3, 12, 31), settings).is_none());
+    }
+    assert!(entry("photo.NEF").reuse(stamp, id, changed).is_none());
+    assert!(entry("photo.NEF").reuse(stamp, id, settings).is_some());
+    let mut recent = vec![entry("old.jpg"), entry("recent.NEF")];
+    trim_recent(&mut recent, 417.);
+    assert_eq!(recent.len(), 1);
+    assert_eq!(recent[0].path, PathBuf::from("recent.NEF"));
+    assert_eq!(recent[0].ttl, REOPEN_GRACE);
+    recent[0].used -= REOPEN_GRACE;
+    trim_recent(&mut recent, 417.);
+    assert!(recent.is_empty());
+    recent.push(entry("recent.NEF"));
+    trim_recent(&mut recent, 450.);
+    assert!(recent.is_empty());
+
+    let mut expired = entry("photo.png");
+    expired.used -= SOURCE_TTL;
+    assert!(expired.reuse(stamp, id, settings).is_none());
 }
 fn worker(
     p: PathBuf,
@@ -1454,7 +1677,17 @@ fn worker(
                     return;
                 }
                 let mut hist = Box::<Histogram>::default();
-                let image = display(&img, &q, Some(&mut hist));
+                let image = if let auto::Diagnostic::PointRange(i) = q.diagnostic {
+                    for p in img.pixels() {
+                        hist.add(p.0.map(|v| (v >> 8) as u8));
+                    }
+                    let mut view = q.recipe.clone();
+                    view.advanced.visualize = Some(i);
+                    let range = render_checked(&src, view, q.edge, Some(&token));
+                    display(&range, &q, None)
+                } else {
+                    display(&img, &q, Some(&mut hist))
+                };
                 // Diagnostic overlays are never part of a saved preview.
                 let clean = (q.clip.contains(&true) || q.diagnostic != auto::Diagnostic::Normal)
                     .then(|| {
@@ -1477,7 +1710,11 @@ fn worker(
                 ));
             }
             Job::Detail(q, area) => {
-                let mut img = native_tile(&src, q.recipe.clone(), area);
+                let mut view = q.recipe.clone();
+                if let auto::Diagnostic::PointRange(i) = q.diagnostic {
+                    view.advanced.visualize = Some(i);
+                }
+                let mut img = native_tile(&src, view, area);
                 if q.split {
                     let base = q
                         .baseline
@@ -1560,15 +1797,17 @@ impl Editor {
         let token = cancel.clone();
         let p = file.clone();
         let sensor_settings = decode::RawSettings::from(version.map_or(&defaulted, |(_, r)| r));
-        let shared = version.and_then(|(owner, _)| {
-            if owner.sensor_settings != sensor_settings && decode::raw(&file) {
-                return None;
-            }
-            Some(SharedSource {
-                pixels: owner.original.clone()?,
-                white: owner.state.as_shot.clone(),
+        let shared = version
+            .and_then(|(owner, _)| {
+                if owner.sensor_settings != sensor_settings && decode::raw(&file) {
+                    return None;
+                }
+                Some(SharedSource {
+                    pixels: owner.original.clone()?,
+                    white: owner.state.as_shot.clone(),
+                })
             })
-        });
+            .or_else(|| take_source(&file, s, photo_id, sensor_settings));
         std::thread::spawn(move || {
             worker(p, shared, sensor_settings, rs, token, jobs, move |r| {
                 let _ = send.send(r);
@@ -1596,6 +1835,7 @@ impl Editor {
             show_optics: prefs.show_optics,
             show_grid: prefs.show_grid,
             texture: None,
+            opening: None,
             clean: None,
             displayed: None,
             eye_frame: None,
@@ -2021,6 +2261,9 @@ impl Editor {
                 }
                 Err(_) => break,
             }
+        }
+        if self.failed || self.texture.is_some() {
+            self.opening = None;
         }
         if !self.finishing && self.ui(ctx) && !self.saved {
             return true;

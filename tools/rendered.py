@@ -29,7 +29,31 @@ def memory_rows(lines, visits, name="GPU"):
         yield [round(value / 1e6, 2) for value in (allocated, reserved, *segments)]
 
 
-def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False, heap=False, native=False):
+def region_rows(lines, visits):
+    rows = {}
+    for line in lines:
+        if not line.startswith("FRAME_REGIONS,"):
+            continue
+        _, index, total, *sizes = line.split(",")
+        index, total = int(index), int(total)
+        remaining = total
+        previous = 0
+        for item in sizes:
+            size, count, age = map(int, item.split(":"))
+            if size < 2**20 or size <= previous or count < 1 or not 0 <= age < index:
+                raise ValueError(f"Invalid allocation group {item}")
+            previous = size
+            remaining -= size * count
+        if index in rows or total <= 0 or remaining < 0:
+            raise ValueError(f"Invalid private memory snapshot at {index}")
+        rows[index] = [round(total / 1e6, 2), " ".join(sizes)]
+    if list(rows) != [1, *range(16, visits + 1, 16)]:
+        raise RuntimeError("Unexpected private memory snapshot sequence")
+    return rows
+
+
+def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False, heap=False,
+        native=False, regions=False):
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(("GRAINSTRIDE_", "FASTBRIDGE_"))}
     env.update(GRAINSTRIDE_BENCH="1", FASTBRIDGE_FRAME_CHECK="1",
@@ -38,6 +62,8 @@ def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False, he
         env["FASTBRIDGE_FRAME_MEMORY"] = "1"
     if native:
         env["FASTBRIDGE_NATIVE_MEMORY"] = "1"
+    if regions:
+        env["FASTBRIDGE_TRACE_REGIONS"] = "1"
     if arrows:
         env["FASTBRIDGE_ARROWS_ONLY"] = "1"
     if small:
@@ -55,6 +81,7 @@ def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False, he
     gpu = list(memory_rows(lines, visits)) if memory else []
     rust = list(memory_rows(lines, visits, "HEAP")) if heap else []
     windows = list(memory_rows(lines, visits, "NATIVE")) if native else []
+    snapshots = region_rows(lines, visits) if regions else {}
     for index, (frame, metric) in enumerate(zip(frames, metrics), 1):
         i, requested, elapsed, *pixels = frame
         if (int(i) != index or not 0 <= float(requested) <= float(elapsed) == float(metric[0])
@@ -70,6 +97,8 @@ def run(binary, folder, home, small, visits, cpu, memory=False, arrows=False, he
             row.extend(rust[index - 1])
         if native:
             row.extend(windows[index - 1])
+        if regions:
+            row.extend(snapshots.get(index, ["", ""]))
         yield row
 
 
@@ -88,6 +117,7 @@ def main(args):
                     + (["rust_live_MB", "rust_peak_MB"] if args.heap else [])
                     + (["default_heap_allocated_MB", "default_heap_committed_MB",
                         "dxgi_local_MB", "dxgi_nonlocal_MB"] if args.native else [])
+                    + (["private_regions_MB", "bytes_count_oldest_visits"] if args.regions else [])
                     + (["build"] if args.compare else [])
                     + (["sample"] if args.compare_capture else []))
     with tempfile.TemporaryDirectory(dir=ROOT / "target", prefix="rendered-") as temp:
@@ -112,7 +142,8 @@ def main(args):
                 home.mkdir()
                 for cache in ("fresh", "reopened"):
                     for row in run(binary, folder, home, args.small, args.visits, args.cpu,
-                                   args.memory, arrows=label == "arrow", heap=args.heap, native=args.native):
+                                   args.memory, arrows=label == "arrow", heap=args.heap,
+                                   native=args.native, regions=args.regions):
                         writer.writerow([n, cache, *row] + ([label] if args.compare or args.compare_capture else []))
         if any(hashlib.sha256(p.read_bytes()).digest() != digest for p, digest in originals.items()):
             raise RuntimeError("Source fixture changed")
@@ -138,7 +169,11 @@ if __name__ == "__main__":
                         help="Require a bench-heap build and report live and peak Rust heap requests")
     parser.add_argument("--native", action="store_true",
                         help="Include Windows default heap and DXGI segments. Implies --heap --memory")
+    parser.add_argument("--regions", action="store_true",
+                        help="Sample Windows private regions at visit 1 and every 16 visits. Implies --native")
     args = parser.parse_args()
+    if args.regions:
+        args.native = True
     if args.native:
         if sys.platform != "win32":
             parser.error("--native requires Windows")

@@ -153,7 +153,7 @@ impl develop::Editor {
             ui.set_width(290.);
             ui.set_max_height(385.);
             ui.spacing_mut().item_spacing.y = 3.;
-            self.charts(ui);
+            self.chart_controls(ui, true);
         });
         if menu.inner.is_none() {
             self.state.scope = None;
@@ -163,6 +163,10 @@ impl develop::Editor {
     }
 
     pub(super) fn charts(&mut self, ui: &mut Ui) {
+        self.chart_controls(ui, false);
+    }
+
+    fn chart_controls(&mut self, ui: &mut Ui, popup: bool) {
         let view = &mut self.state.view;
         if !view.histogram || ui.available_height() < 225. {
             self.state.scope = None;
@@ -171,12 +175,27 @@ impl develop::Editor {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.;
             ui.spacing_mut().button_padding.x = 3.;
-            for (mode, label) in [
+            let labels = [
                 (Mode::Histogram, "Histogram"),
                 (Mode::Scope, "Vectorscope"),
                 (Mode::Both, "Both"),
-            ] {
-                ui.selectable_value(&mut view.scope, mode, label);
+            ];
+            if popup {
+                for (mode, label) in labels {
+                    ui.selectable_value(&mut view.scope, mode, label);
+                }
+            } else {
+                let title = labels.iter().find(|(m, _)| *m == view.scope).unwrap().1;
+                egui::ComboBox::from_id_salt("scope mode")
+                    .selected_text(title)
+                    .width(138.)
+                    .show_ui(ui, |ui| {
+                        for (mode, label) in labels {
+                            ui.selectable_value(&mut view.scope, mode, label);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Histogram, vectorscope or both");
             }
             if view.scope != Mode::Histogram {
                 ui.toggle_value(&mut view.skin, "Skin")

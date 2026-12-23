@@ -1,5 +1,7 @@
 //! Mounted-media import. Copy and cleanup are separate actions. No delete
 //! preference survives closing the dialog or starting another transfer.
+#[cfg(windows)]
+mod arrival;
 mod camera;
 mod drive;
 pub(crate) use drive::directory_id;
@@ -68,6 +70,7 @@ struct Settings {
 }
 #[derive(Default, Clone)]
 struct Work {
+    paused: Arc<std::sync::atomic::AtomicBool>,
     live: Arc<std::sync::Mutex<tether::Live>>,
     stop: speed::Cancel,
     count: Arc<AtomicUsize>,
@@ -76,6 +79,9 @@ struct Work {
 }
 impl Work {
     fn active(&self) -> Result<()> {
+        while self.paused.load(Ordering::Acquire) && !speed::cancelled(&self.stop) {
+            thread::sleep(Duration::from_millis(80));
+        }
         if speed::cancelled(&self.stop) {
             Err("Stopped".into())
         } else {
@@ -111,6 +117,10 @@ fn modified_day(item: &fs::DirEntry, _: Id) -> Option<u64> {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Defaults {
+    #[cfg(windows)]
+    prompt: bool,
+    #[cfg(windows)]
+    open_on_arrival: bool,
     discover: bool,
     auto_scan: bool,
     by_date: bool,
@@ -122,6 +132,10 @@ impl Default for Defaults {
     fn default() -> Self {
         Self {
             discover: true,
+            #[cfg(windows)]
+            prompt: true,
+            #[cfg(windows)]
+            open_on_arrival: false,
             auto_scan: true,
             by_date: false,
             destination: PathBuf::new(),
@@ -133,14 +147,43 @@ impl Default for Defaults {
 impl Defaults {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Camera and card import");
+        #[cfg(windows)]
+        ui.horizontal_wrapped(|ui| {
+            ui.label("When connected");
+            let mut mode = if !self.prompt {
+                0
+            } else if self.open_on_arrival {
+                2
+            } else {
+                1
+            };
+            for (i, t) in [(1, "Ask"), (2, "Open Import"), (0, "Off")] {
+                ui.selectable_value(&mut mode, i, t);
+            }
+            self.prompt = mode != 0;
+            self.open_on_arrival = mode == 2;
+        });
+        #[cfg(windows)]
+        {
+            if ui.button("Windows AutoPlay settings...").clicked() {
+                arrival::open_settings();
+            }
+            if arrival::registered_install() {
+                ui.small("Choose FastBridge for a memory card or connected camera to open Import even when the app is closed.");
+            } else {
+                ui.small(
+                    "Opening FastBridge from Windows AutoPlay requires the AutoPlay installer.",
+                );
+            }
+        }
         ui.checkbox(
             &mut self.discover,
             "Look for mounted cards when opening Import",
         );
         ui.checkbox(&mut self.auto_scan, "Scan after choosing a source");
         ui.checkbox(&mut self.by_date, "Group by file modification date (UTC)");
-        folder(ui, "Destination…", &mut self.destination);
-        folder(ui, "Second copy…", &mut self.backup);
+        folder(ui, "Copy to…", &mut self.destination);
+        folder(ui, "Back up to…", &mut self.backup);
         ui.horizontal_wrapped(|ui| {
             ui.label("Filename prefix");
             ui.text_edit_singleline(&mut self.prefix);
@@ -540,6 +583,22 @@ fn select_new(s: &Settings, mut files: Vec<Entry>, work: &Work) -> Result<Vec<En
     }
     Ok(files)
 }
+#[cfg(test)]
+pub(crate) fn trial_import(root: PathBuf, destination: PathBuf) -> Vec<PathBuf> {
+    let s = Settings {
+        root,
+        destination,
+        ..Default::default()
+    };
+    let work = Work::default();
+    let files = select_new(&s, scan(&s, &work).unwrap(), &work).unwrap();
+    let n = files.len();
+    let report = transfer(&s, files, &work).unwrap();
+    assert_eq!(report.checked, n, "{:?}", report.lines);
+    let mut paths = report.workflow_photos().cloned().collect::<Vec<_>>();
+    paths.sort();
+    paths
+}
 fn transfer(settings: &Settings, files: Vec<Entry>, work: &Work) -> Result<Report> {
     let dirs = targets(settings)?;
     let roots = drive::capture(&dirs)?;
@@ -807,8 +866,6 @@ fn review(files: Vec<Entry>, work: &Work) -> Result<Report> {
 }
 enum Outcome {
     #[cfg(windows)]
-    Devices(Vec<wpd::Device>),
-    #[cfg(windows)]
     DeviceFiles(wpd::Device, Vec<wpd::Object>, usize),
     Dates(Vec<Entry>),
     Preview(egui::ColorImage),
@@ -819,6 +876,8 @@ enum Outcome {
 type Job = thread::JoinHandle<Result<Outcome>>;
 #[derive(Default)]
 pub struct Dialog {
+    #[cfg(windows)]
+    arrival: arrival::Arrival,
     folders: Option<folders::Preview>,
     workflow_requested: bool,
     setup_page: bool,
@@ -948,7 +1007,7 @@ impl Dialog {
             self.folders = Some(Default::default());
         }
     }
-    pub(crate) fn sheet_capture_ready(&mut self) -> bool {
+    pub(crate) fn sheet_capture_ready(&mut self, ctx: &egui::Context) -> bool {
         if self.job.is_some() || self.thumbs.busy() {
             return false;
         }
@@ -956,7 +1015,11 @@ impl Dialog {
         for entry in &self.files {
             if decode::supported(&entry.src) {
                 match self.thumbs.get(&entry.src) {
-                    None => return false,
+                    None => {
+                        // Compact smoke fixtures have off-screen tiles. Load them only in this test.
+                        self.thumbs.request(ctx, entry.src.clone(), None);
+                        return false;
+                    }
                     Some(Err(e)) => {
                         panic!("Import preview failed for {}: {e}", crate::name(&entry.src))
                     }
@@ -981,6 +1044,8 @@ impl Dialog {
                 self.settings.by_date = self.defaults.by_date;
                 if self.defaults.discover {
                     self.discovery = Some(thread::spawn(discover));
+                    #[cfg(windows)]
+                    self.native.refresh();
                 }
             }
             self.visible = true;
@@ -988,10 +1053,18 @@ impl Dialog {
         }
     }
     fn reset(&mut self) {
+        #[cfg(windows)]
+        let arrival = std::mem::take(&mut self.arrival);
         let defaults = std::mem::take(&mut self.defaults);
         *self = Self::default();
         self.defaults = defaults;
+        #[cfg(windows)]
+        {
+            self.arrival = arrival;
+        }
     }
+    #[cfg(not(windows))]
+    pub(crate) fn arrivals(&mut self, _: &egui::Context, _: bool) {}
     fn run(&mut self, title: &str, job: impl FnOnce(Work) -> Result<Outcome> + Send + 'static) {
         self.folders = None;
         self.tethering = false;
@@ -1004,10 +1077,84 @@ impl Dialog {
         let work = self.work.clone();
         self.job = Some(thread::spawn(move || job(work)));
     }
-    pub fn ui(&mut self, ctx: &egui::Context) {
+    pub(crate) fn wants_review(&self) -> bool {
+        self.workflow_requested
+    }
+    pub(crate) fn running(&self) -> bool {
+        self.job.is_some()
+    }
+    pub(crate) fn detach_ready(&self) -> bool {
+        self.running() && self.status == "Copying and verifying"
+    }
+    pub(crate) fn transfer_watcher(&mut self, other: &mut Self) {
+        #[cfg(windows)]
+        std::mem::swap(&mut self.arrival, &mut other.arrival);
+        #[cfg(not(windows))]
+        let _ = other;
+    }
+    pub(crate) fn detach(&mut self) {
+        #[cfg(windows)]
+        {
+            self.arrival = Default::default();
+        }
+        self.thumbs.clear();
+        self.sheet = Default::default();
+        #[cfg(windows)]
+        {
+            self.native = Default::default();
+        }
+    }
+    pub(crate) fn row(&self) -> crate::activity::Row {
+        let total = self.work.total.load(Ordering::Relaxed);
+        let done = self.work.count.load(Ordering::Relaxed);
+        let paused = self.work.paused.load(Ordering::Acquire);
+        let finished = !self.running();
+        let failed = finished
+            && self
+                .report
+                .as_ref()
+                .is_none_or(|r| r.stopped || !r.lines.is_empty());
+        let detail = if finished {
+            self.status.clone()
+        } else {
+            let step = if paused {
+                "Paused"
+            } else if speed::cancelled(&self.work.stop) {
+                "Stopping"
+            } else {
+                "Copying and verifying"
+            };
+            format!(
+                "{step} · {done} / {total}  {}",
+                self.work.current.lock().unwrap()
+            )
+        };
+        crate::activity::Row {
+            label: format!("Import · {}", crate::name(&self.settings.destination)),
+            detail,
+            progress: (total > 0).then(|| (done as f32 / total as f32).min(1.)),
+            paused,
+            failed,
+            finished,
+            queued: false,
+            can_pause: !finished && !speed::cancelled(&self.work.stop),
+        }
+    }
+    pub(crate) fn control(&mut self, action: crate::activity::Action) {
+        use crate::activity::Action;
+        match action {
+            Action::Stop => speed::stop(&self.work.stop),
+            Action::Pause => self.work.paused.store(true, Ordering::Release),
+            Action::Resume => self.work.paused.store(false, Ordering::Release),
+            _ => {}
+        }
+    }
+    pub(crate) fn poll_background(&mut self, ctx: &egui::Context) {
         if !self.visible {
             return;
         }
+        #[cfg(windows)]
+        self.native.poll(ctx);
         if self.display.changed() {
             self.thumbs.clear();
         }
@@ -1040,23 +1187,17 @@ impl Dialog {
                     self.status.clear();
                 }
                 #[cfg(windows)]
-                Ok(Outcome::Devices(list)) => {
-                    self.status = format!(
-                        "{} portable devices • unlock and allow photo access if missing",
-                        list.len()
-                    );
-                    self.native = wpd::Native {
-                        devices: list,
-                        ..Default::default()
-                    };
-                }
-                #[cfg(windows)]
                 Ok(Outcome::DeviceFiles(device, items, omitted)) => {
                     self.status = format!(
                         "{} supported items • {omitted} other or unavailable objects",
                         items.len()
                     );
                     self.native.selected = Some(device);
+                    self.native.thumbnails = Default::default();
+                    self.files.clear();
+                    self.thumbs.clear();
+                    self.settings.root.clear();
+                    self.setup_page = false;
                     self.native.items = items;
                     self.native.omitted = omitted;
                 }
@@ -1089,7 +1230,10 @@ impl Dialog {
                 Ok(Outcome::Report(report)) => {
                     // The configuration is frozen while a transfer is running.
                     // Never defer an automatic switch until a later frame or job.
-                    if self.auto_review && self.work.active().is_ok() && report.ready_for_review() {
+                    if self.auto_review
+                        && !speed::cancelled(&self.work.stop)
+                        && report.ready_for_review()
+                    {
                         self.workflow_requested = true;
                     }
                     self.status = if self.review {
@@ -1122,6 +1266,12 @@ impl Dialog {
                 }
             }
         }
+    }
+    pub fn ui(&mut self, ctx: &egui::Context) {
+        if !self.visible {
+            return;
+        }
+        self.poll_background(ctx);
         if self.job.is_some() {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose)
@@ -1130,6 +1280,10 @@ impl Dialog {
         }
         let modal = egui::Modal::new("grainstride_ingest".into()).show(ctx, |ui| {
             let screen = ctx.screen_rect().size();
+            for (kind, min) in [(egui::TextStyle::Small, 13.),(egui::TextStyle::Body,15.),(egui::TextStyle::Button,15.),(egui::TextStyle::Heading,19.)] {
+                if let Some(font) = ui.style_mut().text_styles.get_mut(&kind) { font.size = font.size.max(min); }
+            }
+            ui.spacing_mut().interact_size.y = 25.;
             let columns = !self.review && self.report.is_none() && self.job.is_none()
                 && columns::fits(screen);
             let short = columns && screen.y < 500.;
@@ -1138,7 +1292,7 @@ impl Dialog {
             if !short { ui.heading(if self.review {
                 "Check duplicates and previews"
             } else {
-                "Get photos from camera or card"
+                "Import photos"
             }); }
             if self.job.is_some() {
                 ui.horizontal(|ui| {
@@ -1188,7 +1342,7 @@ impl Dialog {
             if columns {
                 self.import_columns(ui, &mut ready);
             } else {
-                let actions = !self.review && self.report.is_none() && !self.files.is_empty();
+                let actions = !self.review && self.report.is_none() && (!self.files.is_empty() || self.camera_selected());
                 let compact = actions && ctx.screen_rect().height() < 850.;
                 if compact {
                     ui.horizontal_wrapped(|ui| {
@@ -1198,7 +1352,9 @@ impl Dialog {
                         ui.add(egui::Label::new(&root).truncate()).on_hover_text(root);
                     });
                 }
-                let reserve = if !actions || (compact && self.setup_page) {
+                let reserve = if self.report.is_some() {
+                    132.
+                } else if !actions || (compact && self.setup_page) {
                     170.
                 } else if ui.available_width() < 520. {
                     if self.auto_review { 274. } else { 228. }
@@ -1213,6 +1369,11 @@ impl Dialog {
                             if !compact || self.setup_page {
                                 self.source_options(ui, false);
                             }
+                            #[cfg(windows)]
+                            if self.job.is_none() && self.camera_selected() && (!compact || !self.setup_page) {
+                                if compact {folder(ui,"Copy to…",&mut self.settings.destination);}
+                                self.native.grid(ui);
+                            }
                             if self.job.is_none() && !self.files.is_empty() && (!compact || !self.setup_page) {
                                 self.choose_files(ui, &mut ready, compact, false, None);
                             }
@@ -1222,14 +1383,23 @@ impl Dialog {
             if self.job.is_some() {
                 return;
             }
+            #[cfg(windows)]
+            if self.camera_selected() && self.report.is_none() {
+                self.camera_actions(ui);
+                if self.job.is_some() {return;}
+            }
             if let Some(needs_dates) = ready {
                 let n = self.selection_summary(ui);
-                ui.horizontal_wrapped(|ui| self.transfer_actions(ui, n, needs_dates, columns));
+                if columns {
+                    import_actions(ui, |ui| self.transfer_actions(ui, n, needs_dates, columns));
+                } else {
+                    ui.horizontal_wrapped(|ui| self.transfer_actions(ui, n, needs_dates, columns));
+                }
                 if self.job.is_some() {
                     return;
                 }
             }
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 if ui.button("Close").clicked() {
                     self.visible = false
                 }
@@ -1242,11 +1412,21 @@ impl Dialog {
                     self.thumbs.clear();
                     self.status.clear()
                 }
-                ui.label(&self.status);
+                ui.add(egui::Label::new(&self.status).truncate()).on_hover_text(&self.status);
             });
         });
         if self.job.is_none() && (modal.should_close() || !self.visible) {
             self.reset()
+        }
+    }
+    fn camera_selected(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.native.selected.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
     fn source_options(&mut self, ui: &mut egui::Ui, columns: bool) {
@@ -1274,7 +1454,9 @@ impl Dialog {
                 if self.discovery.is_some() {
                     ui.spinner();
                     ui.small("Looking for cards…");
-                } else if ui.button("Find cards").clicked() {
+                } else if ui.button("Refresh devices").clicked() {
+                    #[cfg(windows)]
+                    self.native.refresh();
                     self.discovery = Some(thread::spawn(discover));
                 }
             });
@@ -1286,13 +1468,23 @@ impl Dialog {
         if !self.review && self.camera_ui(ui) {
             return;
         }
-        reset |= folder(ui, "Browse…", &mut self.settings.root);
-        if !self.review {
+        reset |= folder(
+            ui,
+            if self.review {
+                "Browse…"
+            } else {
+                "Choose folder…"
+            },
+            &mut self.settings.root,
+        );
+        if !self.review
+            && (!columns || !self.settings.root.as_os_str().is_empty() || self.settings.all)
+        {
             reset |= ui
                 .checkbox(&mut self.settings.all, "Include all file types")
                 .on_hover_text("Also include videos and other files in the source folder")
                 .changed();
-            ui.small("Photos and XMP sidecars are included by default. Keep matching files selected together.");
+            ui.small("Select matching XMP files to keep edits.");
             if !columns {
                 ui.separator();
                 ui.strong("2   Save to");
@@ -1300,10 +1492,15 @@ impl Dialog {
             }
         }
         if reset {
+            #[cfg(windows)]
+            self.native.clear_selection();
             self.presets.loaded = false;
             self.files.clear();
             self.thumbs.clear();
             self.status.clear()
+        }
+        if self.camera_selected() || (columns && self.settings.root.as_os_str().is_empty()) {
+            return;
         }
         if ui
             .add_enabled(
@@ -1348,13 +1545,16 @@ impl Dialog {
 
     fn destinations(&mut self, ui: &mut egui::Ui) {
         let mut replan = false;
-        replan |= folder(ui, "Destination…", &mut self.settings.destination);
-        replan |= folder(ui, "Second copy…", &mut self.settings.backup);
+        replan |= folder(ui, "Copy to…", &mut self.settings.destination);
+        replan |= folder(ui, "Back up to…", &mut self.settings.backup);
         if !self.settings.backup.as_os_str().is_empty()
             && ui.button("Remove second destination").clicked()
         {
             self.settings.backup.clear();
             replan = true;
+        }
+        if self.settings.destination.as_os_str().is_empty() && !self.review {
+            return;
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Filename prefix");
@@ -1363,7 +1563,9 @@ impl Dialog {
             .on_hover_text("Matching XMP sidecars use the photo’s date. RAW takes priority over a same-name JPEG.").changed();
         });
         replan |= self.presets.ui(ui, &mut self.settings, &mut self.status);
-        ui.small("Subfolders preserved. Date folders use file dates until shoot data is read.");
+        if self.settings.by_date {
+            ui.small("Dates come from files until capture dates are loaded.");
+        }
         if replan {
             self.sheet.sort(&self.files, &self.settings);
             for file in &mut self.files {
@@ -1467,7 +1669,7 @@ impl Dialog {
             if ui.button("Invert").clicked() {
                 for e in &mut self.files {e.selected = !e.selected}
             }
-            preflight=ui.add_enabled(!self.settings.destination.as_os_str().is_empty(),egui::Button::new(if columns && ui.max_rect().width() < 330. { "New only" } else { "Select only new files" }))
+            preflight=ui.add_enabled(!self.settings.destination.as_os_str().is_empty(),egui::Button::new(if columns && ui.max_rect().width() < 430. { "New only" } else { "Select only new files" }))
                 .on_hover_text("Check all destination paths and compare matching files. Replaces your selection.").clicked();
         });
         if preflight && !needs_dates {
@@ -1539,7 +1741,7 @@ impl Dialog {
         };
         ui.separator();
         ui.strong(format!(
-            "{n} of {} selected  •  {} per destination  •  {copies}",
+            "{n} of {} selected  •  {} per destination  •  {copies}  •  Originals kept",
             self.files.len(),
             size(bytes)
         ));
@@ -1565,10 +1767,12 @@ impl Dialog {
             .add_enabled(
                 !needs_dates && n > 0 && !destination_missing,
                 egui::Button::new(if n == 1 {
-                    "Copy and verify 1 file".to_owned()
+                    "Import 1 file".to_owned()
                 } else {
-                    format!("Copy and verify {n} files")
-                }),
+                    format!("Import {n} files")
+                })
+                .min_size(egui::vec2(125., 29.))
+                .fill(ui.visuals().selection.bg_fill),
             )
             .on_disabled_hover_text(if destination_missing {
                 "Choose a destination first"
@@ -1587,11 +1791,13 @@ impl Dialog {
             });
             return;
         }
+        if destination_missing {
+            ui.strong("Choose a destination first");
+        } else if n == 0 {
+            ui.strong("Select files to import");
+        }
         if ui
-            .checkbox(
-                &mut self.auto_review,
-                "Open a Workflow dry run after successful import",
-            )
+            .checkbox(&mut self.auto_review, "Review in Workflow")
             .on_hover_text(
                 "Only new verified photos. Review before running. Originals stay on the card.",
             )
@@ -1647,14 +1853,13 @@ impl Dialog {
     }
     fn results(&mut self, ui: &mut egui::Ui) {
         let r = self.report.as_ref().unwrap();
-        ui.label(format!("Source • {}", self.settings.root.display()));
+        if !self.settings.root.as_os_str().is_empty() {
+            path_preview(ui, "Source · ", &self.settings.root, false);
+        }
         if !self.review {
-            ui.label(format!(
-                "Destination • {}",
-                self.settings.destination.display()
-            ));
+            path_preview(ui, "Destination · ", &self.settings.destination, false);
             if !self.settings.backup.as_os_str().is_empty() {
-                ui.label(format!("Second copy • {}", self.settings.backup.display()));
+                path_preview(ui, "Second copy · ", &self.settings.backup, false);
             }
         }
         if !r.lines.is_empty() {
@@ -1870,6 +2075,15 @@ fn path_preview(ui: &mut egui::Ui, prefix: &str, path: &Path, small: bool) {
     );
 }
 
+fn import_actions(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
+    let size = egui::vec2(ui.available_width(), 30.);
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+        draw,
+    );
+}
+
 fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
     let mut changed = false;
     let row = |ui: &mut egui::Ui| {
@@ -1880,8 +2094,11 @@ fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
             changed = true
         }
         let narrow = ui.max_rect().width() < 320.;
+        if path.as_os_str().is_empty() && label == "Choose folder…" {
+            return;
+        }
         if path.as_os_str().is_empty() {
-            let hint = if label.starts_with("Second") {
+            let hint = if label.starts_with("Second") || label.starts_with("Back up") {
                 "Optional"
             } else {
                 "Choose a folder"

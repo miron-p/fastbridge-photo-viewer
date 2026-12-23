@@ -1,6 +1,8 @@
 use super::*;
 use egui::{Ui, vec2};
 use std::collections::{HashMap, HashSet};
+mod favorites;
+use favorites::FolderDrag;
 
 #[cfg(windows)]
 fn drives() -> Vec<PathBuf> {
@@ -23,10 +25,9 @@ fn list(path: &Path) -> Listing {
         .map_err(|e| e.to_string())?
         .flatten()
     {
-        if entry.file_type().is_ok_and(|t| t.is_dir())
-            && library::visible_folder(&entry)
-            && !library::is_link(&entry.path())
-        {
+        // Match the root listing from library::scan, including OneDrive directories.
+        // Only recursive scans need to skip reparse points to avoid loops.
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && library::visible_folder(&entry) {
             dirs.push(entry.path());
         }
     }
@@ -38,8 +39,64 @@ struct Row {
     depth: usize,
     label: String,
 }
+
+impl Row {
+    fn button(&self, ui: &mut Ui, current: bool, height: f32, width: f32) -> egui::Response {
+        let text = ui.painter().layout_no_wrap(
+            self.label.clone(),
+            egui::TextStyle::Button.resolve(ui.style()),
+            fg(),
+        );
+        let (r, response) = ui.allocate_exact_size(
+            vec2(width.max(text.size().x + 29.), height),
+            egui::Sense::click_and_drag(),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                ui.is_enabled(),
+                current,
+                &self.label,
+            )
+        });
+        let paint = ui.painter();
+        if current || response.hovered() || response.has_focus() {
+            let fill = if current {
+                ui.visuals().selection.bg_fill
+            } else {
+                raised()
+            };
+            paint.rect_filled(r, 3., fill);
+            if response.has_focus() {
+                paint.rect_stroke(r, 3., (1., accent()), egui::StrokeKind::Inside);
+            }
+        }
+        let origin = r.left_center() + vec2(3., -6.);
+        if self.depth == 0 {
+            let drive = egui::Rect::from_min_size(origin, vec2(16., 12.));
+            paint.rect_stroke(drive, 2., (1.5, muted()), egui::StrokeKind::Inside);
+            paint.hline(drive.x_range(), origin.y + 5., (1., muted()));
+            paint.circle_filled(origin + vec2(12., 8.), 1.2, accent());
+        } else {
+            let color = if ui.visuals().dark_mode {
+                egui::Color32::from_rgb(235, 190, 105)
+            } else {
+                egui::Color32::from_rgb(161, 100, 19)
+            };
+            paint.rect_filled(egui::Rect::from_min_size(origin, vec2(7., 4.)), 1., color);
+            paint.rect_filled(
+                egui::Rect::from_min_size(origin + vec2(0., 2.), vec2(16., 10.)),
+                1.5,
+                color,
+            );
+        }
+        paint.galley(r.left_center() + vec2(24., -text.size().y / 2.), text, fg());
+        response.on_hover_text(self.path.display().to_string())
+    }
+}
 #[derive(Default)]
 pub struct Tree {
+    pub(crate) favorites: favorites::Favorites,
     roots: Vec<PathBuf>,
     active: PathBuf,
     opened: HashSet<PathBuf>,
@@ -60,6 +117,7 @@ impl Tree {
             .unwrap_or_default()
     }
     pub fn refresh(&mut self) {
+        self.favorites.reload();
         self.roots = drives();
         self.opened.clear();
         self.manual.clear();
@@ -129,7 +187,11 @@ impl Tree {
         self.rows.clear();
         let mut roots = self.roots.clone();
         let mut chain = HashMap::new();
-        for p in self.active.ancestors() {
+        for p in self
+            .active
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             if let Some(parent) = p.parent() {
                 chain.insert(parent.to_owned(), p.to_owned());
             } else if !roots.iter().any(|r| r == p) {
@@ -147,9 +209,13 @@ impl Tree {
                     self.request(&path, ctx);
                     &[]
                 };
-                // Reveal the current branch immediately while siblings arrive.
-                if let Some(next) = chain.get(&path)
-                    && !items.contains(next)
+                // Only synthesize a row for an unreadable ancestor. Never restore
+                // a hidden entry omitted by a successful directory listing.
+                if matches!(self.cache.get(&path), Some(Err(_)))
+                    && let Some(next) = chain.get(&path)
+                    && !next
+                        .file_name()
+                        .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
                 {
                     stack.push((next.clone(), depth + 1));
                 }
@@ -166,7 +232,7 @@ impl Tree {
         self.dirty = false;
     }
     pub fn ui(&mut self, ui: &mut Ui, folder: &Path, children: &[PathBuf]) -> Option<PathBuf> {
-        if self.active != folder {
+        if self.roots.is_empty() || self.active != folder {
             self.change_folder(folder);
         }
         self.poll();
@@ -201,15 +267,19 @@ impl Tree {
             .auto_shrink([false, false]);
         ui.spacing_mut().item_spacing = vec2(2., 1.);
         let width = ui.available_width();
+        let height = (ui.text_style_height(&egui::TextStyle::Button) + 8.)
+            .max(26.)
+            .max(ui.spacing().interact_size.y);
+        let indent = 16.;
         if self.reveal {
             self.reveal = false;
             if let Some(i) = self.rows.iter().position(|r| r.path == folder) {
-                let y = (i as f32 * 23. - ui.available_height() * 0.43).max(0.);
-                let x = (self.rows[i].depth as f32 * 15. + 140. - width).max(0.);
+                let y = (i as f32 * (height + 1.) - ui.available_height() * 0.43).max(0.);
+                let x = (self.rows[i].depth as f32 * indent + 150. - width).max(0.);
                 area = area.scroll_offset(vec2(x, y));
             }
         }
-        area.show_rows(ui, 22., self.rows.len(), |ui, range| {
+        area.show_rows(ui, height, self.rows.len(), |ui, range| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             for idx in range {
                 let row = &self.rows[idx];
@@ -226,9 +296,18 @@ impl Tree {
                 };
                 ui.push_id(p, |ui| {
                     ui.horizontal(|ui| {
-                        ui.set_height(22.);
-                        ui.add_space(row.depth as f32 * 15.);
-                        let icon = ui.add_sized([18., 20.], egui::Button::new(arrow).frame(false));
+                        ui.set_height(height);
+                        let start = ui.cursor().min;
+                        if row.depth > 0 {
+                            let x = start.x + (row.depth - 1) as f32 * indent + 10.;
+                            let guide = (1., muted().gamma_multiply(0.35));
+                            ui.painter()
+                                .vline(x, start.y - 1. ..=start.y + height, guide);
+                            ui.painter().hline(x..=x + 6., start.y + height / 2., guide);
+                        }
+                        ui.add_space(row.depth as f32 * indent);
+                        let icon =
+                            ui.add_sized([20., height], egui::Button::new(arrow).frame(false));
                         if arrow.is_empty() {
                             let c = icon.rect.center();
                             let (a, b) = if open {
@@ -253,24 +332,12 @@ impl Tree {
                         {
                             toggle = Some(p.clone());
                         }
-                        let (r, _) = ui.allocate_exact_size(vec2(15., 14.), egui::Sense::hover());
-                        let color = if p == folder { accent() } else { muted() };
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(r.min, vec2(7., 4.)),
-                            1.,
-                            color,
-                        );
-                        ui.painter().rect_filled(
-                            egui::Rect::from_min_size(r.min + vec2(0., 2.), vec2(14., 10.)),
-                            1.,
-                            color,
-                        );
-                        let response = ui
-                            .selectable_label(
-                                p == folder,
-                                egui::RichText::new(&row.label).size(13.),
-                            )
-                            .on_hover_text(p.display().to_string());
+                        let remaining = width - (ui.cursor().min.x - start.x) - 8.;
+                        let response = row.button(ui, p == folder, height, remaining);
+                        if response.drag_started() {
+                            response.dnd_set_drag_payload(FolderDrag(p.clone()));
+                        }
+                        response.context_menu(|ui| self.favorites.context(ui, p));
                         if response.clicked() {
                             go = Some(p.clone());
                         }
@@ -289,6 +356,22 @@ impl Tree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blank_browser_starts_with_drives_and_no_empty_folder() {
+        let ctx = egui::Context::default();
+        let mut tree = Tree::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                tree.ui(ui, Path::new(""), &[]);
+            });
+        });
+        assert!(!tree.rows.is_empty());
+        assert!(
+            tree.rows
+                .iter()
+                .all(|row| row.depth == 0 && !row.path.as_os_str().is_empty())
+        );
+    }
     #[test]
     fn deep_branch_and_collapse() {
         let root = std::env::current_dir().unwrap();
@@ -321,19 +404,27 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let photos = root.join("Photos");
         std::fs::create_dir(&photos).unwrap();
-        for name in [".hidden", ".system"] {
+        for name in [
+            ".dotfolder",
+            #[cfg(windows)]
+            "hidden",
+            #[cfg(windows)]
+            "system",
+        ] {
             let dir = root.join(name);
             std::fs::create_dir(&dir).unwrap();
             std::fs::write(dir.join("private.jpg"), []).unwrap();
             #[cfg(windows)]
-            assert!(
-                std::process::Command::new("attrib.exe")
-                    .arg(if name == ".hidden" { "+H" } else { "+S" })
-                    .arg(&dir)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
+            if name != ".dotfolder" {
+                assert!(
+                    std::process::Command::new("attrib.exe")
+                        .arg(if name == "hidden" { "+H" } else { "+S" })
+                        .arg(&dir)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
         }
         let listing = list(&root).unwrap();
         let pages: Vec<_> = library::scan(root.clone(), Default::default(), true)
@@ -343,6 +434,24 @@ mod tests {
         assert_eq!(listing, [photos]);
         assert!(pages.iter().all(|p| p.files.is_empty()));
         assert!(pages.into_iter().flat_map(|p| p.folders).eq(listing));
+    }
+
+    #[test]
+    fn active_path_does_not_restore_hidden_branches() {
+        let parent = std::env::current_dir().unwrap();
+        for (name, listing) in [(".private", Err("Denied".into())), ("Hidden", Ok(vec![]))] {
+            let hidden = parent.join(name);
+            let active = hidden.join("Photos");
+            let mut tree = Tree::default();
+            tree.change_folder(&active);
+            for p in active.ancestors() {
+                tree.cache.insert(p.to_owned(), Err("Denied".into()));
+            }
+            tree.cache.insert(parent.clone(), listing);
+            tree.rebuild(&egui::Context::default(), &[]);
+            assert!(tree.rows.iter().any(|r| r.path == parent));
+            assert!(!tree.rows.iter().any(|r| r.path.starts_with(&hidden)));
+        }
     }
 
     #[test]

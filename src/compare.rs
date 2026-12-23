@@ -225,6 +225,13 @@ impl Browser {
                 pick = Some((cell.path.clone(), at));
             }
         }
+        if q.zoom > 1. {
+            let mut pan = q.offset * (area.size() * q.zoom);
+            let limit = area.size() * ((q.zoom - 1.) * 0.5);
+            if crate::panning::bars(ui, hit.id, area, area.size() * q.zoom, &mut pan, limit) {
+                q.offset = pan / (area.size() * q.zoom);
+            }
+        }
         if two {
             if self.paths.get(self.selected) == q.cells.first().map(|c| &c.path)
                 && let Some(i) = q
@@ -287,6 +294,9 @@ impl Comparison {
     }
     pub fn active(&self) -> bool {
         self.path.is_some()
+    }
+    pub fn zoomed(&self) -> bool {
+        self.native() || self.quad.as_ref().is_some_and(|q| q.zoom > 1.)
     }
     pub fn native(&self) -> bool {
         self.active() && self.scale > 0.
@@ -576,6 +586,10 @@ impl Browser {
                     r,
                     ev,
                 );
+                let mut pan = *offset * size;
+                if crate::panning::bars(ui, response.id.with(side), r, size, &mut pan, size * 0.5) {
+                    *offset = pan / size;
+                }
             } else {
                 if let Some((id, size, uv)) = preview {
                     let fit = (r.width() / size.x).min(r.height() / size.y);

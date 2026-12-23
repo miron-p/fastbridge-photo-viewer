@@ -1,6 +1,6 @@
 //! A root and its following operators form a single adjustment. Reordering
 //! or duplicating the root must never strand its subtract/intersect strokes.
-use super::{Advanced, Controls, Kind, MAX_LAYERS, Mask, Ui, egui};
+use super::{Advanced, C, Controls, Kind, MAX_LAYERS, Mask, Ui, egui, vec2};
 use std::ops::Range;
 
 type Row = (u64, Mask);
@@ -186,21 +186,201 @@ fn kind(m: &Mask) -> &'static str {
     }
 }
 
-pub(super) const TOOLS: [(Kind, &str); 11] = [
-    (Kind::Brush, "Brush"),
-    (Kind::Wand, "Wand"),
-    (Kind::Eye, "Eye Assist"),
-    (Kind::Portrait, "Portrait"),
-    (Kind::Foreground, "Foreground"),
-    (Kind::Sky, "Sky"),
-    (Kind::Lasso, "Magnetic lasso"),
-    (Kind::Linear, "Linear"),
-    (Kind::Radial, "Radial"),
-    (Kind::Luminance, "Luminance"),
-    (Kind::Color, "Color"),
-];
+// Use painted symbols so the picker does not depend on installed icon fonts.
+fn tool_row(ui: &mut Ui, tool: Kind, label: &str, selected: bool) -> bool {
+    let (rect, res) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), ui.spacing().interact_size.y.max(30.)),
+        egui::Sense::click(),
+    );
+    res.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    let p = ui.painter();
+    let ink = if selected {
+        crate::accent()
+    } else {
+        ui.visuals().text_color()
+    };
+    if selected || res.hovered() || res.has_focus() {
+        p.rect_filled(
+            rect,
+            4.,
+            crate::accent().gamma_multiply(if selected { 0.22 } else { 0.11 }),
+        );
+    }
+    let at = |x, y| rect.left_center() + vec2(17. + x, y);
+    let line = |x, y, u, v| {
+        p.line_segment([at(x, y), at(u, v)], (1.6, ink));
+    };
+    let circle = |x, y, r| {
+        p.circle_stroke(at(x, y), r, (1.5, ink));
+    };
+    let hint = match tool {
+        Kind::Brush => {
+            p.line_segment([at(0., 0.), at(7., -8.)], (3.5, ink));
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    at(-2., 0.),
+                    at(1., 3.),
+                    at(-2., 7.),
+                    at(-9., 8.),
+                    at(-6., 3.),
+                ],
+                ink,
+                egui::Stroke::NONE,
+            ));
+            "Paint a mask. Hold Alt or Option to erase."
+        }
+        Kind::Linear => {
+            for i in 0..8 {
+                let y = i as f32 * 2. - 7.;
+                p.line_segment(
+                    [at(-9., y), at(9., y)],
+                    (2., ink.gamma_multiply(1. - i as f32 / 8.)),
+                );
+            }
+            "Drag across the photo or start outside its edge."
+        }
+        Kind::Radial => {
+            for i in (1..=8).rev() {
+                p.circle_filled(at(0., 0.), i as f32, ink.gamma_multiply(0.17));
+            }
+            circle(0., 0., 8.);
+            "Drag out an ellipse. Use the diamond to adjust feather."
+        }
+        Kind::Color => {
+            for (x, y, c) in [
+                (0., -4., [234, 95, 85]),
+                (-4., 3., [92, 188, 115]),
+                (4., 3., [92, 154, 239]),
+            ] {
+                p.circle_filled(at(x, y), 5., C::from_rgb(c[0], c[1], c[2]));
+            }
+            "Click for a color or drag to average a patch. Shift-click to add samples."
+        }
+        Kind::Luminance => {
+            for i in 0..8 {
+                let x = i as f32 * 2. - 7.;
+                p.line_segment([at(x, -7.), at(x, 7.)], (2., C::from_gray(32 + i * 30)));
+            }
+            "Click for a tone or drag across a range of brightness."
+        }
+        Kind::Wand => {
+            line(-8., 8., 3., -3.);
+            line(4., -10., 4., -6.);
+            line(7., -4., 10., -4.);
+            line(-3., -7., 0., -5.);
+            line(5., 0., 7., 3.);
+            "Select similar colors from a sample."
+        }
+        Kind::Depth => {
+            for y in [-5., 0., 5.] {
+                line(-8., y, 0., y + 3.);
+                line(0., y + 3., 8., y);
+            }
+            "Sample an embedded depth map."
+        }
+        _ => unreachable!(),
+    };
+    p.text(
+        at(20., 0.),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::TextStyle::Button.resolve(ui.style()),
+        ink,
+    );
+    let key = match tool {
+        Kind::Brush => "K",
+        Kind::Linear => "M",
+        Kind::Radial => "R",
+        _ => "",
+    };
+    if !key.is_empty() && rect.width() >= 230. && !ui.ctx().memory(|m| m.any_popup_open()) {
+        p.text(
+            rect.right_center() - vec2(12., 0.),
+            egui::Align2::RIGHT_CENTER,
+            key,
+            egui::TextStyle::Small.resolve(ui.style()),
+            ui.visuals().weak_text_color(),
+        );
+    }
+    res.on_hover_text(hint).clicked()
+}
+
+fn shape_choices(ui: &mut Ui, a: &Advanced, current: Option<Kind>) -> Option<Kind> {
+    let mut choice = None;
+    for (k, name) in [
+        (Kind::Brush, "Brush"),
+        (Kind::Linear, "Linear gradient"),
+        (Kind::Radial, "Radial gradient"),
+        (Kind::Color, "Color range"),
+        (Kind::Luminance, "Luminance range"),
+        (Kind::Wand, "Magic wand"),
+        (Kind::Depth, "Depth range"),
+    ] {
+        if k == Kind::Depth && a.depth.empty() {
+            continue;
+        }
+        if tool_row(ui, k, name, current == Some(k)) {
+            choice = Some(k);
+        }
+    }
+    ui.collapsing("More tools", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (k, name) in [
+                (Kind::Foreground, "Foreground"),
+                (Kind::Sky, "Sky"),
+                (Kind::Lasso, "Magnetic lasso"),
+                (Kind::Eye, "Eye Assist"),
+                (Kind::Portrait, "Portrait"),
+            ] {
+                if ui.selectable_label(current == Some(k), name).clicked() {
+                    choice = Some(k);
+                }
+            }
+        });
+    });
+    choice
+}
 
 impl Controls {
+    pub(crate) fn mask_shortcut(
+        &mut self,
+        a: &mut Advanced,
+        key: egui::Key,
+        modifiers: egui::Modifiers,
+    ) {
+        let tool = match key {
+            egui::Key::K => Kind::Brush,
+            egui::Key::J => Kind::Color,
+            egui::Key::Q => Kind::Luminance,
+            egui::Key::M if !modifiers.shift => Kind::Linear,
+            egui::Key::M | egui::Key::R => Kind::Radial,
+            _ => return,
+        };
+        let rows = a.layers();
+        let slots = visible(&rows);
+        let shown: Vec<_> = slots.iter().map(|&i| rows[i]).collect();
+        let i = locate(
+            &shown,
+            self.mask_id,
+            slots.iter().position(|&n| n == self.mask).unwrap_or(0),
+        );
+        let op = if modifiers.alt {
+            Action::Subtract
+        } else if modifiers.shift && matches!(key, egui::Key::K | egui::Key::R) {
+            Action::Add
+        } else {
+            self.mask_picker.unwrap_or(Action::New)
+        };
+        create_shape(a, self, shown, i, op, tool);
+    }
+
     pub(crate) fn creating_mask(&self) -> bool {
         self.mask_picker.is_some()
     }
@@ -215,13 +395,28 @@ impl Controls {
 }
 
 pub(super) fn shape_header(ui: &mut Ui, s: &mut Controls, m: &Mask) {
-    if ui.selectable_label(s.drawing(), kind(m)).clicked() {
-        s.drawing = true;
+    let hint = match m.kind {
+        Kind::Brush => "Paint on the photo. Hold Alt or Option to erase.",
+        Kind::Linear => {
+            "Drag across the photo or its margin. Move the square to shift and the diamond to rotate."
+        }
+        Kind::Radial => {
+            "Drag from the center to size the oval. Hold Shift for a circle. Drag the diamond to feather."
+        }
+        Kind::Wand => "Click a region to sample its color.",
+        Kind::Depth => "Click to sample relative depth. Light values indicate higher map values.",
+        _ => "Toggle editing on the photo",
+    };
+    if ui
+        .toggle_value(&mut s.drawing, kind(m))
+        .on_hover_text(hint)
+        .clicked()
+    {
         s.overlay_hidden = false;
     }
     if ui
-        .button("Replace shape…")
-        .on_hover_text("Change this shape and keep its adjustment. Use + for a separate shape.")
+        .small_button("Change…")
+        .on_hover_text("Replace the shape and retain adjustments")
         .clicked()
     {
         s.mask_picker = Some(Action::Replace);
@@ -309,67 +504,28 @@ pub(super) fn create_panel(
     let components = root.kind != Kind::Off && !root.hidden;
     let mut op = s.mask_picker.unwrap_or(Action::New);
     if replacing {
-        ui.strong(format!("Replace {}", kind(&shown[i].1)));
-        ui.small("Choosing another tool clears this shape and keeps the adjustments.");
-    } else {
-        if !components {
-            op = Action::New;
-        }
-        ui.spacing_mut().item_spacing.x = 3.;
-        ui.spacing_mut().interact_size.y = 25.;
+        ui.strong(format!("Replace {}", kind(&shown[i].1)))
+            .on_hover_text("Keeps adjustments and replaces the current shape");
+    } else if components {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut op, Action::New, "New");
-            ui.add_enabled_ui(components, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut op, Action::Add, "Add");
-                    ui.selectable_value(&mut op, Action::Subtract, "Subtract");
-                    ui.selectable_value(&mut op, Action::Intersect, "Intersect");
-                });
-            });
-        });
-        s.mask_picker = Some(op);
-        ui.small(match op {
-            Action::Add => "Include another area in this mask.",
-            Action::Subtract => "Remove an area from this mask.",
-            Action::Intersect => "Keep only the overlapping area.",
-            _ if root.hidden => "Show the mask to edit its coverage.",
-            _ => "Create a mask with its own adjustments.",
-        });
-    }
-    ui.separator();
-    let mut tool = None;
-    let width = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.).floor();
-    for pair in [
-        [(Kind::Brush, "Brush"), (Kind::Wand, "Wand")],
-        [
-            (Kind::Linear, "Linear gradient"),
-            (Kind::Radial, "Radial gradient"),
-        ],
-        [(Kind::Luminance, "Luminance"), (Kind::Color, "Color range")],
-        [(Kind::Foreground, "Foreground"), (Kind::Sky, "Sky")],
-        [(Kind::Eye, "Eye Assist"), (Kind::Portrait, "Portrait")],
-        [
-            (Kind::Lasso, "Magnetic lasso"),
-            (Kind::Depth, "Depth range"),
-        ],
-    ] {
-        ui.horizontal(|ui| {
-            for (kind, label) in pair {
-                if kind == Kind::Depth && a.depth.empty() {
-                    continue;
-                }
-                if ui
-                    .add_sized(
-                        [width, 28.],
-                        egui::Button::new(label).selected(replacing && shown[i].1.kind == kind),
-                    )
-                    .clicked()
-                {
-                    tool = Some(kind);
-                }
+            ui.spacing_mut().item_spacing.x = 3.;
+            for (action, title, hint) in [
+                (Action::New, "New", "Independent mask"),
+                (Action::Add, "Add", "Include another area"),
+                (Action::Subtract, "Subtract", "Exclude another area"),
+                (Action::Intersect, "Intersect", "Keep only the overlap"),
+            ] {
+                ui.selectable_value(&mut op, action, title)
+                    .on_hover_text(hint);
             }
         });
+        s.mask_picker = Some(op);
+    } else {
+        op = Action::New;
+        ui.strong("Create a mask");
     }
+    ui.separator();
+    let mut tool = shape_choices(ui, a, replacing.then_some(shown[i].1.kind));
     if a.depth.empty()
         && file
             .extension()
@@ -447,22 +603,6 @@ pub(super) fn continue_brush(a: &mut Advanced, s: &mut Controls, subtract: bool)
 // Host the same tree in exactly one place. The controls and the visible
 // thumbnail requests stay with the editor even when the hierarchy floats.
 fn tree_host(ui: &mut Ui, mut floating: bool, draw: impl FnOnce(&mut Ui, bool)) -> bool {
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .small_button(if floating {
-                "Dock masks"
-            } else {
-                "Float masks"
-            })
-            .on_hover_text("Move the layer list over the photo or back into the adjustment panel")
-            .clicked()
-        {
-            floating = !floating;
-        }
-        ui.small("Shift + Up/Down selects a layer").on_hover_text(
-            "Shift + Left goes to the parent or collapses a mask. Shift + Right expands it or selects its first component.",
-        );
-    });
     if floating {
         let ctx = ui.ctx();
         let screen = ctx.screen_rect();
@@ -544,6 +684,7 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
     s.thumbs.requested.clear();
     let mut changed = false;
     let mut action = None;
+    let mut chosen = None;
     let mut reveal = false;
     ui.scope(|ui| {
         let h = ui.spacing().interact_size.y.max(25.);
@@ -572,21 +713,22 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                         "Keep only the overlap with a new shape or range",
                     ),
                 ] {
-                    if ui
-                        .add_enabled(allowed(&shown, i, op), egui::Button::new(label))
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        action = Some(op);
+                    let enabled=allowed(&shown,i,op) && (op==Action::New || !shown[group(&shown,i).start].1.hidden);
+                    let button = ui.add_enabled(enabled, egui::Button::new(label)).on_hover_text(hint);
+                    let popup = button.id.with(("shape", label));
+                    if button.clicked() {
+                        ui.memory_mut(|mem|mem.toggle_popup(popup));
                     }
+                    egui::popup_above_or_below_widget(ui, popup, &button, egui::AboveOrBelow::Below,
+                        egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                        ui.set_width(245.);
+                        if let Some(tool) = shape_choices(ui,a,None) {
+                            chosen = Some((op,tool));
+                            ui.memory_mut(|mem|mem.close_popup());
+                        }
+                    });
                 }
             });
-            if let Some(op) = action.take() {
-                i = apply(&mut shown, i, op, || a.new_id());
-                select(s, &shown[i]);
-                changed = true;
-                reveal = true;
-            }
             let h = ui.spacing().interact_size.y.max(25.);
             ui.spacing_mut().interact_size.y = h;
             let pitch = h + ui.spacing().item_spacing.y;
@@ -615,6 +757,11 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
             }
             let height = if detached {
                 (ui.ctx().screen_rect().height() - 165.).clamp(pitch, 5. * pitch)
+            } else if ui.ctx().screen_rect().height() < 750.
+                && s.folded.is_empty()
+                && visible.len() > 4
+            {
+                3. * pitch
             } else {
                 5. * pitch
             };
@@ -730,96 +877,118 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
         });
         s.floating_masks = floating;
         let g = group(&shown, i);
-        let scope = mask_name(&shown[g.start].1);
-        let scope = if scope.is_empty() {
-            format!(
-                "Mask {}",
-                shown[..=g.start]
-                    .iter()
-                    .filter(|(_, r)| r.operation == 0)
-                    .count()
-            )
-        } else {
-            scope.to_owned()
-        };
-        let current = &shown[i].1;
-        if current.operation != 0 {
-            ui.strong(format!(
-                "{}  ›  {}  ›  {}",
-                scope,
-                OPS[current.operation as usize],
-                kind(current)
-            ));
-            if ui.small_button("Edit shared adjustments").clicked() {
-                i = g.start;
-                select(s, &shown[i]);
-            }
-        } else {
-            ui.strong(format!("{}  ·  {}", scope, kind(current)));
-        }
-        let (id, m) = &mut shown[i];
-        let root = m.operation == 0;
-        ui.push_id(*id, |ui| {
-            let mut name = mask_name(m).to_string();
-            ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut name)
-                            .desired_width((ui.available_width() - 75.).max(60.))
-                            .hint_text(if root { "Mask name" } else { "Component name" }),
-                    )
-                    .changed()
-                {
-                    while name.len() > 16 {
-                        name.pop();
-                    }
-                    if name != mask_name(m) {
-                        set_name(m, &name);
-                        changed = true;
-                    }
-                }
-                if ui.checkbox(&mut m.hidden, "Hide").changed() {
-                    changed = true;
-                    if m.hidden {
-                        s.stop();
-                    }
-                }
-            });
-            if !root {
-                ui.horizontal_wrapped(|ui| {
-                    for (n, title) in OPS.iter().enumerate().skip(1) {
-                        changed |= ui
-                            .selectable_value(&mut m.operation, n as u8, *title)
-                            .changed();
-                    }
-                });
-            }
-        });
-        let count = group(&shown, i).len();
-        ui.horizontal_wrapped(|ui| {
-            for (op, title) in [
-                (Action::Up, "Up"),
-                (Action::Down, "Down"),
-                (Action::Duplicate, "Duplicate"),
-                (Action::Delete, "Delete"),
-            ] {
-                let title = if matches!(op, Action::Delete) && root && count > 1 {
+        let root = i == g.start;
+        let count = g.len();
+        let commands = [
+            (Action::Up, "Move up"),
+            (Action::Down, "Move down"),
+            (Action::Duplicate, "Duplicate"),
+            (
+                Action::Delete,
+                if root && count > 1 {
                     "Delete group"
                 } else {
-                    title
-                };
+                    "Delete"
+                },
+            ),
+        ]
+        .map(|(op, name)| (op, name, allowed(&shown, i, op)));
+        ui.horizontal_wrapped(|ui| {
+            let (id, m) = &mut shown[i];
+            ui.push_id(*id, |ui| {
+                ui.menu_button("Layer…", |ui| {
+                    ui.set_min_width(170.);
+                    let mut name = mask_name(m).to_string();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut name)
+                                .desired_width(168.)
+                                .hint_text(if root { "Mask name" } else { "Component name" }),
+                        )
+                        .changed()
+                    {
+                        while name.len() > 16 {
+                            name.pop();
+                        }
+                        if name != mask_name(m) {
+                            set_name(m, &name);
+                            changed = true;
+                        }
+                    }
+                    if ui.checkbox(&mut m.hidden, "Hide").changed() {
+                        changed = true;
+                        if m.hidden {
+                            s.stop();
+                        }
+                    }
+                    if !root {
+                        ui.separator();
+                        for (n, title) in OPS.iter().enumerate().skip(1) {
+                            changed |= ui
+                                .selectable_value(&mut m.operation, n as u8, *title)
+                                .changed();
+                        }
+                    }
+                    ui.separator();
+                    for (op, title, enabled) in commands {
+                        if ui.add_enabled(enabled, egui::Button::new(title)).clicked() {
+                            action = Some(op);
+                            ui.close_menu();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Rename, hide, reorder, duplicate or delete this layer");
+            });
+            let mut overlay = s.overlay_mode() != 2;
+            if ui
+                .checkbox(&mut overlay, "Overlay")
+                .on_hover_text("Toggle mask overlay (O)")
+                .changed()
+            {
+                s.toggle_overlay();
+            }
+            ui.menu_button("View", |ui| {
+                ui.checkbox(&mut s.floating_masks,"Float mask list")
+                    .on_hover_text("Shift + Up/Down selects a layer. Shift + Left/Right moves between masks and components.");
+                ui.separator();
+                for (n, name) in [(0, "Red"), (1, "Blue"), (3, "Edges")] {
+                    if ui.selectable_label(s.overlay_mode() == n, name).clicked() {
+                        s.choose_overlay(n);
+                        ui.close_menu();
+                    }
+                }
                 if ui
-                    .add_enabled(allowed(&shown, i, op), egui::Button::new(title))
+                    .selectable_label(!s.manual_overlay, "Auto")
+                    .on_hover_text("Show coverage when drawing")
                     .clicked()
                 {
-                    action = Some(op);
+                    s.manual_overlay = false;
+                    s.overlay_hidden = false;
+                    if s.overlay == 2 {
+                        s.overlay = s.last_overlay;
+                    }
+                    s.drawing = true;
+                    ui.close_menu();
                 }
-            }
+                if ui
+                    .checkbox(&mut s.component_only, "Only selected component")
+                    .changed()
+                {
+                    s.overlay_hidden = false;
+                }
+                ui.checkbox(&mut s.mask_hist, "Source histogram");
+            });
         });
         if shown.len() >= MAX_LAYERS {
             ui.small("Mask limit reached. Delete a mask or component to add another.");
         }
     });
+    if let Some((op, tool)) = chosen {
+        create_shape(a, s, shown, i, op, tool);
+        ui.ctx().request_repaint();
+        return;
+    }
     if let Some(op) = action {
         i = apply(&mut shown, i, op, || a.new_id());
         select(s, &shown[i]);
@@ -837,35 +1006,7 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
             a.replace_layers(rows);
         }
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.label(format!(
-            "Overlay ({})",
-            crate::hotkeys::hint(ui.ctx(), true, "O")
-        ));
-        for (i, name) in ["Red", "Blue", "None", "Edges"].iter().enumerate() {
-            if ui.selectable_label(s.overlay_mode() == i, *name).clicked() {
-                s.choose_overlay(i);
-            }
-        }
-        if ui
-            .selectable_label(!s.manual_overlay, "Auto")
-            .on_hover_text("Follow overlay preferences and show coverage when drawing")
-            .clicked()
-        {
-            s.manual_overlay = false;
-            s.overlay_hidden = false;
-            if s.overlay == 2 {
-                s.overlay = s.last_overlay;
-            }
-            s.drawing = true;
-        }
-        if ui
-            .checkbox(&mut s.component_only, "Only selected component")
-            .changed()
-        {
-            s.overlay_hidden = false;
-        }
-    });
+    // Overlay controls share the layer toolbar above.
 }
 
 #[cfg(test)]
@@ -1016,6 +1157,111 @@ mod tests {
         rows[4].1 = Mask::default();
         assert_eq!(visible(&rows), [4, 5]);
     }
+    #[test]
+    fn laptop_mask_picker_keeps_existing_edits_until_a_shape_is_chosen() {
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect};
+        for touch in [false, true] {
+            let ctx = egui::Context::default();
+            let mut recipe = crate::develop::Recipe::default();
+            let mut state = Controls::default();
+            state.open(4);
+            let frame = |recipe: &mut crate::develop::Recipe, state: &mut Controls, events| {
+                ctx.run(
+                    RawInput {
+                        events,
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 680.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::SidePanel::right("edit-test")
+                            .exact_width(290.)
+                            .show(ctx, |ui| {
+                                ui.style_mut().text_styles.insert(
+                                    egui::TextStyle::Button,
+                                    egui::FontId::proportional(if touch { 18. } else { 16. }),
+                                );
+                                if touch {
+                                    ui.spacing_mut().interact_size.y = 34.;
+                                }
+                                ui.spacing_mut().item_spacing = vec2(5., 3.);
+                                egui::ScrollArea::vertical()
+                                    .max_height(420.)
+                                    .show(ui, |ui| {
+                                        super::super::ui(
+                                            ui,
+                                            recipe,
+                                            state,
+                                            &Default::default(),
+                                            std::path::Path::new("test.nef"),
+                                        );
+                                    });
+                            });
+                    },
+                )
+            };
+            let click = |label: &str, recipe: &mut crate::develop::Recipe, state: &mut Controls| {
+                frame(recipe, state, vec![]);
+                let out = frame(recipe, state, vec![]);
+                let point = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => {
+                            let r = Rect::from_min_size(t.pos, t.galley.size());
+                            assert!(s.clip_rect.contains_rect(r), "{label} is clipped");
+                            Some(r.center())
+                        }
+                        _ => None,
+                    })
+                    .expect(label);
+                // Move before pressing so the scroll area doesn't treat
+                // the trip from the previous control as a drag.
+                frame(recipe, state, vec![Event::PointerMoved(point)]);
+                for pressed in [true, false] {
+                    frame(
+                        recipe,
+                        state,
+                        vec![
+                            Event::PointerMoved(point),
+                            Event::PointerButton {
+                                pos: point,
+                                button: PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                    );
+                }
+            };
+            click("Brush", &mut recipe, &mut state);
+            assert!(recipe.advanced.mask_at(state.mask).kind == Kind::Brush);
+            let before = recipe.clone();
+            click("Subtract", &mut recipe, &mut state);
+            assert!(state.drawing());
+            assert_eq!(before, recipe);
+            frame(
+                &mut recipe,
+                &mut state,
+                vec![Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+            );
+            assert_eq!(before, recipe);
+            click("Add", &mut recipe, &mut state);
+            click("Linear gradient", &mut recipe, &mut state);
+            let added = recipe.advanced.mask_at(state.mask);
+            assert!(added.kind == Kind::Linear && added.operation == 1);
+            click("Subtract", &mut recipe, &mut state);
+            click("Radial gradient", &mut recipe, &mut state);
+            let cut = recipe.advanced.mask_at(state.mask);
+            assert!(cut.kind == Kind::Radial && cut.operation == 2);
+        }
+    }
+
     #[test]
     fn picker_commits_only_on_tool_click_and_preserves_sibling_geometry() {
         for (operation, title, tool, expected) in [
@@ -1314,10 +1560,15 @@ impl Controls {
             return if self.section == 6 {
                 "Defringe · Photo".into()
             } else {
+                if a.spots[self.spot].to.is_none() {
+                    return "New repair".into();
+                }
                 format!(
                     "Spot {} · {}",
                     self.spot + 1,
-                    if a.spots[self.spot].heal {
+                    if a.spots[self.spot].patch {
+                        "Patch"
+                    } else if a.spots[self.spot].heal {
                         "Heal"
                     } else {
                         "Clone"

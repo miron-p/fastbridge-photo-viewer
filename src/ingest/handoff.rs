@@ -65,6 +65,64 @@ fn click(label: &str, mut draw: impl FnMut(Vec<Event>) -> FullOutput) {
 }
 
 #[test]
+fn two_imports_and_two_exports_share_one_session() {
+    let root = workspace();
+    let ctx = Context::default();
+    let mut output = crate::output::Dialog::default();
+    output.poll_background(&ctx);
+    let mut imports = Vec::new();
+    for branch in ["a", "b"] {
+        let mut job = Dialog::default();
+        job.visible = true;
+        let s = Settings {
+            root: root.join(format!("card-{branch}")),
+            destination: root.join(format!("copy-{branch}")),
+            ..Default::default()
+        };
+        let export = root.join(format!("web-{branch}"));
+        for dir in [&s.root, &s.destination, &export] {
+            fs::create_dir(dir).unwrap();
+        }
+        let source = s.root.join("image.jpg");
+        image::RgbImage::new(72, 48).save(&source).unwrap();
+        let files = scan(&s, &Work::default()).unwrap();
+        job.settings = s.clone();
+        job.run("Copying and verifying", move |work| {
+            transfer(&s, files, &work).map(Outcome::Report)
+        });
+        assert!(job.detach_ready());
+        job.detach();
+        imports.push(job);
+        crate::output::enqueue_sample_export(&ctx, source, export);
+    }
+    output.poll_background(&ctx);
+    assert_eq!(output.rows().len(), 2);
+    assert!(!output.visible() && !output.busy());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while imports.iter().any(Dialog::running) || output.rows().iter().any(|(_, r)| !r.finished) {
+        for job in &mut imports {
+            job.poll_background(&ctx);
+        }
+        output.poll_background(&ctx);
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    for job in imports {
+        assert!(!job.row().failed, "{}", job.row().detail);
+        assert_eq!(
+            fs::read(job.settings.destination.join("image.jpg")).unwrap(),
+            fs::read(job.settings.root.join("image.jpg")).unwrap()
+        );
+    }
+    for (_, row) in output.rows() {
+        assert!(!row.failed, "{}", row.detail);
+    }
+    for branch in ["a", "b"] {
+        assert!(root.join(format!("web-{branch}/image-proof.jpg")).is_file());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn long_import_target_keeps_filename_and_opens_full_path_on_click() {
     let ctx = Context::default();
     let path = PathBuf::from("a-long-directory-name/another-long-directory-name")
@@ -130,6 +188,73 @@ fn workspace() -> PathBuf {
     ));
     fs::create_dir(&dir).unwrap();
     dir
+}
+
+#[cfg(windows)]
+#[test]
+fn camera_inventory_can_be_selected_before_copying_on_a_laptop() {
+    let ctx = Context::default();
+    let mut import = Dialog::default();
+    import.defaults.discover = false;
+    import.open(false);
+    import.native.sample_inventory();
+    let mut draw = |events| frame(&ctx, 1.5, events, |ctx| import.ui(ctx));
+    click("Select none", &mut draw);
+    assert!(draw(vec![]).shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.text().starts_with("0 selected") && s.clip_rect.contains(t.pos))));
+    click("Select all", &mut draw);
+    let output = draw(vec![]);
+    for label in [
+        "Import 2 files",
+        "Choose a destination first",
+        "DSC_1234.NEF",
+    ] {
+        assert!(
+            output.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text()==label && s.clip_rect.contains(t.pos))),
+            "Missing {label}"
+        );
+    }
+    assert!(
+        !import.running() && import.files.is_empty() && import.settings.root.as_os_str().is_empty()
+    );
+}
+
+#[test]
+fn background_import_controls_are_independent() {
+    use crate::activity::Action;
+    let mut import = Dialog::default();
+    import.visible = true;
+    let mut other = Dialog::default();
+    other.visible = true;
+    for dialog in [&mut import, &mut other] {
+        dialog.run("Copying and verifying", |work| {
+            work.total.store(10, Ordering::Relaxed);
+            while work.active().is_ok() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err("Stopped".into())
+        });
+        assert!(dialog.detach_ready());
+        dialog.detach();
+    }
+    import.control(Action::Pause);
+    assert!(import.row().paused && !other.row().paused);
+    import.control(Action::Resume);
+    assert!(!import.row().paused);
+    import.control(Action::Pause);
+    import.control(Action::Stop);
+    let ctx = Context::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while import.running() {
+        import.poll_background(&ctx);
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(import.row().failed && import.row().finished);
+    assert!(other.running() && other.work.active().is_ok());
+    other.control(Action::Stop);
+    let _ = other.job.take().unwrap().join();
 }
 
 fn run_handoff(scale: f32) {
@@ -229,7 +354,7 @@ fn run_handoff(scale: f32) {
         frame(&ctx, scale, events, |ctx| import.ui(ctx))
     });
     assert!(import.files.iter().all(|f| f.selected));
-    click("Open a Workflow dry run", |events| {
+    click("Review in Workflow", |events| {
         frame(&ctx, scale, events, |ctx| import.ui(ctx))
     });
     assert!(import.auto_review);
@@ -243,7 +368,7 @@ fn run_handoff(scale: f32) {
             .unwrap()
     );
     import.workflow_preset = Some(missing.clone());
-    click("Copy and verify 2 files", |events| {
+    click("Import 2 files", |events| {
         frame(&ctx, scale, events, |ctx| import.ui(ctx))
     });
     assert!(

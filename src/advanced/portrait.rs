@@ -47,7 +47,6 @@ pub(super) fn coverage(m: &Mask, d: Vec2, r: Vec2, c: [f32; 3], soft: f32) -> f3
     w
 }
 pub(super) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
-    ui.toggle_value(&mut s.drawing, "Edit on photo");
     if m.kind == Kind::Eye {
         if !s.drawing || m.count < 2 {
             s.refit_eye = None;
@@ -64,13 +63,7 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
             }
         }
         if m.count < 2 || s.refit_eye == Some(s.mask_id) {
-            ui.small(
-                "Click inside the iris to fit it, or drag from its centre for a manual ellipse.",
-            );
-        } else {
-            ui.small(
-                "Drag a pin to refine this iris. Choose Add then Eye Assist for the other eye.",
-            );
+            ui.small("Click the iris or drag from its center.");
         }
         ui.checkbox(&mut m.portrait.include_glints, "Include catchlights");
         slider(ui, "Upper lid", &mut m.portrait.upper, 0..=100, 0);
@@ -91,9 +84,9 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
         });
         ui.small(match s.face_mode {
             0 => "Drag from left eye to right eye.",
-            1 => "Drag from face centre to the side. Adjust the pins.",
-            2 => "Click a representative patch. Use Subtract for glasses or hair.",
-            _ => "Drag a tight box around both eyes. Confirm the suggested oval before adjusting.",
+            1 => "Drag from the center of the face.",
+            2 => "Click to sample skin.",
+            _ => "Draw a box around both eyes.",
         });
         if ui.button("Clear sample").clicked() {
             m.edge[0] = 0;

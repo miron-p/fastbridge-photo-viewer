@@ -1,4 +1,5 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+mod activity;
 mod adjust;
 mod advanced;
 mod auto;
@@ -30,6 +31,7 @@ mod order;
 mod organize;
 mod output;
 mod packed;
+mod panning;
 mod places;
 mod portable;
 mod precision;
@@ -59,6 +61,8 @@ mod browser_ui;
 mod decode;
 #[cfg(test)]
 mod format_tests;
+#[cfg(test)]
+mod jump_trial;
 mod gpu;
 mod library;
 mod lossy_dng;
@@ -121,7 +125,7 @@ fn render_at(
     } else {
         match decode::browse(path, edge, token, &mut size) {
             Ok(i) => (i, "EMBEDDED"),
-            Err(_) => (decode::controlled(path, false, token)?, "RAW FALLBACK"),
+            Err(_) => (decode::browser_fallback(path, edge, token)?, "RAW FALLBACK"),
         }
     };
     if speed::cancelled(token) {
@@ -163,6 +167,7 @@ struct Browser {
     gallery: Option<Box<gallery::Dialog>>,
     merge: merge::Dialog,
     ingest: ingest::Dialog,
+    activity: activity::Jobs,
     editor: Option<develop::Editor>,
     copied: Option<develop::Recipe>,
     paste_plan: Option<Box<develop::batch::Paste>>,
@@ -204,6 +209,14 @@ struct Browser {
 }
 impl Browser {
     fn new(cc: &eframe::CreationContext<'_>, dir: PathBuf, smoke: bool, cpu: bool) -> Self {
+        if smoke {
+            match std::env::var("GRAINSTRIDE_SMALL_TEST").as_deref() {
+                Ok("125") => cc.egui_ctx.set_pixels_per_point(1.25),
+                Ok("150") => cc.egui_ctx.set_pixels_per_point(1.5),
+                Ok("200") => cc.egui_ctx.set_pixels_per_point(2.),
+                _ => {}
+            }
+        }
         theme::apply(&cc.egui_ctx, Default::default());
         let rs = cc.wgpu_render_state.clone().unwrap();
         let a = rs.adapter.get_info();
@@ -235,6 +248,7 @@ impl Browser {
             gallery: None,
             merge: Default::default(),
             ingest: Default::default(),
+            activity: Default::default(),
             editor: None,
             copied: None,
             paste_plan: None,
@@ -286,9 +300,15 @@ impl Browser {
             }),
         };
         app.init_desk();
+        if smoke && std::env::var("GRAINSTRIDE_CAPTURE").as_deref() == Ok("favorites") {
+            app.dock.show(dock::Panel::Favorites);
+        }
         // An explicit folder can enumerate while the edit index loads.
         // Pages are first consumed after the index is installed.
-        let restore = std::env::args_os().len() == 1;
+        let autoplay = std::env::args_os()
+            .nth(1)
+            .is_some_and(|v| v == "--autoplay");
+        let restore = autoplay || std::env::args_os().len() == 1;
         if !restore && !dir.as_os_str().is_empty() {
             app.open(dir.clone());
         }
@@ -296,9 +316,13 @@ impl Browser {
         if restore && !app.try_restore_tabs() && !dir.as_os_str().is_empty() {
             app.open(dir);
         }
+        if autoplay {
+            app.ingest.open(false);
+        }
         app
     }
     fn select(&mut self, idx: usize) {
+        self.nav.tiles.cancel_idle();
         if idx != self.selected {
             self.org.selection_changed();
         }
@@ -311,7 +335,13 @@ impl Browser {
             self.ahead.poll(false);
         }
         self.ahead
-            .selected(self.selected, idx, &self.paths, self.develop);
+            .selected(
+                self.selected,
+                idx,
+                &self.paths,
+                self.develop,
+                self.nav.columns,
+            );
         self.nav.last_selection = Instant::now();
         self.selected = idx;
         self.nav.reveal = true;
@@ -342,20 +372,27 @@ impl Browser {
         .into();
     }
     fn view_size(&mut self, ctx: &egui::Context) {
-        let edge = if self.nav.focus || self.develop || ctx.pixels_per_point() > 2.0 {
+        let edge = if self.nav.focus
+            || self.develop
+            || self.desk.captions.preview_quality == 2
+            || (self.desk.captions.preview_quality != 1 && ctx.pixels_per_point() > 2.0)
+        {
             2560
         } else {
             1024
         };
-        if edge == self.store.edge {
+        let hq = self.desk.captions.preview_quality == 2;
+        let quality_changed = self.store.raw_hq != hq;
+        if edge == self.store.edge && !quality_changed {
             return;
         }
+        self.store.raw_hq = hq;
         self.store.edge = edge;
         if self.pressure {
             self.store.resize(self.preview_budget());
         }
         self.ahead.cancel();
-        if edge == 2560 && !self.develop && !self.paths.is_empty() {
+        if (edge == 2560 || quality_changed) && !self.develop && !self.paths.is_empty() {
             // Keep showing the same photo and preserve EV during the upgrade.
             self.generation += 1;
             speed::stop(&self.cancel);
@@ -697,7 +734,9 @@ impl eframe::App for Browser {
             guidance::begin(ctx);
         }
         self.observe_main_review();
+        self.activity_begin(ctx);
         self.root_frame(ctx, frame);
+        self.activity_end(ctx);
         if guide {
             guidance::show(ctx);
         }
@@ -747,7 +786,7 @@ impl Browser {
             // alone is unreliable while the asynchronous thumbnail reader runs.
             let awaiting_sheet = self.ingest.visible()
                 && std::env::var("GRAINSTRIDE_DIALOG_TEST").as_deref() == Ok("shoot")
-                && !self.ingest.sheet_capture_ready();
+                && !self.ingest.sheet_capture_ready(ctx);
             assert!(
                 !awaiting_sheet || self.review_frames < 3000,
                 "Import sheet timeout"
@@ -794,13 +833,13 @@ impl Browser {
                     return;
                 }
             } else {
-                if ctx.input(|i| i.viewport().close_requested()) {
+                if ctx.input(|i| i.viewport().close_requested()) && !self.activity.intercepted {
                     if self.guard_studio_close(ctx) {
                         return;
                     }
                     self.remember_tabs();
                 }
-                if self.delivery.guard_close(ctx) {
+                if !self.activity.intercepted && self.delivery.guard_close(ctx) {
                     return;
                 }
             }
@@ -832,6 +871,7 @@ impl Browser {
             && !self.develop
             && let Some(mb) = bench::working_set()
         {
+            crate::develop::trim_sources(mb);
             let pressure = preview_pressure(self.pressure, mb);
             // Evict old previews first. Keep one directional reader until
             // there is too little headroom for another foreground decode.
@@ -1087,6 +1127,12 @@ impl Browser {
                                 editor.state.advanced_ui.open(4);
                             }
                             "advanced" => editor.state.tab = 3,
+                            "history" => editor.state.tab = 1,
+                            "vertical" => editor.state.preview_vertical_tools(),
+                            "corrections" => {
+                                editor.state.tab = 3;
+                                editor.state.advanced_ui.open(5);
+                            }
                             "mixer" => {
                                 editor.state.tab = 3;
                                 editor.state.advanced_ui.open(1);
@@ -1246,6 +1292,7 @@ impl Browser {
             self.controls(ctx);
             self.panels(ctx);
             self.import_frame(ctx);
+            self.detach_import(ctx);
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
@@ -1338,6 +1385,7 @@ impl Browser {
             && !self.develop
             && !self.desk.compare.native()
             && !self.review.needs_full()
+            && !self.store.raw_hq
             && !self.pending
             && self.nav.scan.is_none()
         {
@@ -1348,6 +1396,7 @@ impl Browser {
                 self.selected,
                 self.pressure,
                 self.throttle && !self.nav.focus,
+                self.busy.is_some() || self.nav.tiles.heavy(),
             );
         }
         self.panels(ctx);
@@ -1407,7 +1456,7 @@ impl Browser {
             if self.shown >= 7
                 && self.nav.tiles.len() < n.min(5)
                 && !self.nav.tiles.busy()
-                && std::env::var("GRAINSTRIDE_SMALL_TEST").as_deref() == Ok("compact")
+                && std::env::var_os("GRAINSTRIDE_SMALL_TEST").is_some()
                 && let Some(path) = self
                     .paths
                     .iter()
@@ -1427,6 +1476,7 @@ impl Browser {
                     let paths = self.paths.iter().take(5).cloned().collect::<Vec<_>>();
                     match mode.as_str() {
                         "performance" => self.performance_settings(),
+                        "appearance" => self.appearance_settings(),
                         "merge" => self.merge.open(paths, ctx),
                         "places" => self.places.open(paths, ctx),
                         "migration" => self.migration.open(paths, ctx),
@@ -1601,7 +1651,11 @@ fn main() -> eframe::Result {
     let (mut smoke, mut cpu, mut probe) = (false, false, false);
     let mut dir = portable::samples().map(PathBuf::from).unwrap_or_default();
     for arg in args {
-        if arg == "--empty" {
+        if arg == "--autoplay" {
+            // AutoPlay may append a volume path or a device identifier.
+            // Import enumerates sources itself. Never treat these as switches.
+            break;
+        } else if arg == "--empty" {
             dir.clear();
         } else if arg == "--smoke" {
             smoke = true
@@ -1653,11 +1707,12 @@ fn main() -> eframe::Result {
                 if (smoke || std::env::var_os("GRAINSTRIDE_DATA_HOME").is_some())
                     && std::env::var_os("GRAINSTRIDE_SMALL_TEST").is_some()
                 {
-                    if smoke && std::env::var("GRAINSTRIDE_SMALL_TEST").as_deref() == Ok("compact")
-                    {
-                        studio::MIN_WORKSPACE
-                    } else {
-                        [960., 600.]
+                    match std::env::var("GRAINSTRIDE_SMALL_TEST").as_deref() {
+                        Ok("compact") if smoke => studio::MIN_WORKSPACE,
+                        Ok("125" | "150") if smoke => [1536., 960.],
+                        Ok("200") if smoke => [2048., 1360.],
+                        Ok("laptop") => [1024., 680.],
+                        _ => [960., 600.],
                     }
                 } else {
                     [1440., 870.]

@@ -321,12 +321,11 @@ impl Workspace {
                         );
                         set_box(&mut self.draft, b, new)
                     }
-                    for (i, name) in ["No grid", "Thirds", "Grid", "Diagonals"]
-                        .iter()
-                        .enumerate()
-                    {
-                        ui.selectable_value(&mut self.grid, i, *name);
-                    }
+                    egui::ComboBox::from_id_salt("crop guides")
+                        .selected_text(GUIDES[self.grid])
+                        .show_ui(ui, |ui| {
+                            guides_menu(ui, &mut self.grid, true);
+                        });
                     ui.add(
                         egui::Slider::new(&mut self.draft.angle, -45.0..=45.0)
                             .suffix("°")
@@ -479,7 +478,13 @@ impl Workspace {
                         self.offset = anchor + (self.offset - anchor) * (next / self.zoom);
                         self.zoom = next;
                     }
-                    if hit.dragged() {
+                    let touch = crate::touch::gesture(ui, r, "split-preview");
+                    if let Some(pinch) = touch.pinch {
+                        let old = self.zoom;
+                        self.zoom = (old * pinch.factor).clamp(1., 16.);
+                        let view = panes[usize::from(panes[1].contains(pinch.center))];
+                        self.offset = pinch.pan(view.center(), self.offset, self.zoom / old);
+                    } else if !touch.multi && hit.dragged() {
                         self.offset += hit.drag_delta();
                     }
                     let size = base * self.zoom;
@@ -508,6 +513,7 @@ impl Workspace {
                             C::WHITE,
                         );
                     }
+                    crate::panning::bars(ui, hit.id, panes[1], size, &mut self.offset, extent);
                     hit.on_hover_cursor(egui::CursorIcon::Grab);
                     return;
                 }
@@ -626,18 +632,7 @@ impl Workspace {
         ] {
             p.rect_filled(rect, 0., C::from_black_alpha(170));
         }
-        let grid = (1_f32, C::from_white_alpha(160));
-        if self.grid == 3 {
-            p.line_segment([c.left_top(), c.right_bottom()], grid);
-            p.line_segment([c.right_top(), c.left_bottom()], grid);
-        } else {
-            let n = [1, 3, 8][self.grid];
-            for i in 1..n {
-                let f = i as f32 / n as f32;
-                p.vline(c.left() + f * c.width(), c.y_range(), grid);
-                p.hline(c.x_range(), c.top() + f * c.height(), grid);
-            }
-        }
+        draw_guides(&p, c, self.grid);
         p.rect_stroke(c, 0., (1., C::WHITE), egui::StrokeKind::Inside);
         for point in [
             c.left_top(),
@@ -704,5 +699,119 @@ mod tests {
         )
         .unwrap();
         assert!((recipe.angle + 8.53).abs() < 0.01 && recipe.vertical.abs() < 0.001);
+    }
+}
+
+pub(crate) const GUIDES: [&str; 10] = [
+    "No grid",
+    "Thirds",
+    "Grid",
+    "Diagonals",
+    "Golden ratio",
+    "Golden spiral",
+    "Spiral mirrored",
+    "Spiral inverted",
+    "Spiral rotated",
+    "Triangles",
+];
+pub(crate) fn guides_menu(ui: &mut Ui, guide: &mut usize, allow_none: bool) -> bool {
+    for (i, label) in GUIDES.iter().enumerate().skip(usize::from(!allow_none)) {
+        if ui.selectable_value(guide, i, *label).clicked() {
+            ui.close_menu();
+            return true;
+        }
+    }
+    false
+}
+pub(crate) fn draw_guides(p: &egui::Painter, b: Rect, id: usize) {
+    if id == 0 || !b.is_positive() {
+        return;
+    }
+    for stroke in [
+        egui::Stroke::new(2_f32, C::from_black_alpha(95)),
+        egui::Stroke::new(1_f32, C::from_white_alpha(160)),
+    ] {
+        let line = |a, b| {
+            p.line_segment([a, b], stroke);
+        };
+        let cross = |t: f32| {
+            p.vline(b.left() + b.width() * t, b.y_range(), stroke);
+            p.hline(b.x_range(), b.top() + b.height() * t, stroke);
+        };
+        match id {
+            1 => {
+                cross(1. / 3.);
+                cross(2. / 3.);
+            }
+            2 => {
+                for i in 1..12 {
+                    cross(i as f32 / 12.);
+                }
+            }
+            3 => {
+                line(b.left_top(), b.right_bottom());
+                line(b.right_top(), b.left_bottom());
+            }
+            4 => {
+                cross(0.381966);
+                cross(0.618034);
+            }
+            5..=8 => {
+                // Quarter ellipses inscribed in successive golden subdivisions.
+                let map = |x: f32, y: f32| {
+                    pos2(
+                        b.left() + b.width() * if matches!(id, 6 | 8) { 1. - x } else { x },
+                        b.top() + b.height() * if id >= 7 { 1. - y } else { y },
+                    )
+                };
+                let (mut x, mut y, mut w, mut h) = (0., 0., 1., 1.);
+                let mut last = map(0., 1.);
+                for n in 0..10 {
+                    let (cx, cy, rx, ry) = match n % 4 {
+                        0 => {
+                            let a = w * 0.618034;
+                            x += a;
+                            w -= a;
+                            (x, y + h, -a, -h)
+                        }
+                        1 => {
+                            let a = h * 0.618034;
+                            y += a;
+                            h -= a;
+                            (x, y, w, -a)
+                        }
+                        2 => {
+                            let a = w * 0.618034;
+                            w -= a;
+                            (x + w, y, a, h)
+                        }
+                        _ => {
+                            let a = h * 0.618034;
+                            h -= a;
+                            (x + w, y + h, -w, a)
+                        }
+                    };
+                    for j in 1..=24 {
+                        let (s, c) = (j as f32 * std::f32::consts::FRAC_PI_2 / 24.).sin_cos();
+                        let next = if n % 2 == 0 {
+                            map(cx + rx * c, cy + ry * s)
+                        } else {
+                            map(cx + rx * s, cy + ry * c)
+                        };
+                        line(last, next);
+                        last = next;
+                    }
+                }
+            }
+            9 => {
+                let a = b.left_bottom();
+                let v = b.right_top() - a;
+                line(a, a + v);
+                for q in [b.left_top(), b.right_bottom()] {
+                    line(q, a + v * ((q - a).dot(v) / v.length_sq()));
+                }
+            }
+            _ => {}
+        }
     }
 }

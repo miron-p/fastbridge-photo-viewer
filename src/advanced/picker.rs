@@ -17,7 +17,7 @@ impl Brushes {
     }
 }
 pub(super) fn modes(ui: &mut Ui, s: &mut Controls) {
-    for (i, name) in ["Brush A", "B", "Erase"].into_iter().enumerate() {
+    for (i, name) in ["A", "B", "Erase"].into_iter().enumerate() {
         if ui
             .selectable_label(
                 if s.erase {
@@ -27,6 +27,7 @@ pub(super) fn modes(ui: &mut Ui, s: &mut Controls) {
                 },
                 name,
             )
+            .on_hover_text(["Brush A", "Brush B", "Erase strokes (hold Alt or Option)"][i])
             .clicked()
         {
             s.erase = i == 2;
@@ -75,7 +76,7 @@ pub(super) fn presets(ui: &mut Ui, s: &mut Controls) {
                 rect.center_bottom() - vec2(0., 4.),
                 egui::Align2::CENTER_BOTTOM,
                 title,
-                egui::FontId::proportional(11.),
+                egui::TextStyle::Small.resolve(ui.style()),
                 ink,
             );
             if res
@@ -91,8 +92,15 @@ pub(super) fn presets(ui: &mut Ui, s: &mut Controls) {
     });
 }
 pub(super) fn tools(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
-    presets(ui, s);
     ui.horizontal_wrapped(|ui| {
+        ui.menu_button("Tips", |ui| {
+            ui.set_min_width(220.);
+            presets(ui, s);
+            ui.separator();
+            ui.checkbox(&mut s.pen_pressure, "Pen pressure")
+                .on_hover_text("Control brush size with pen pressure");
+            ui.checkbox(&mut s.loupe, "Contact loupe");
+        });
         if ui
             .selectable_label(!m.select.connected && !s.edge_aware, "Free")
             .clicked()
@@ -117,7 +125,6 @@ pub(super) fn tools(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
             s.edge_aware = false;
         }
     });
-    ui.checkbox(&mut s.loupe, "Contact loupe");
 }
 pub(super) fn magnify(
     painter: &egui::Painter,

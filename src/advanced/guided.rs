@@ -4,7 +4,6 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 pub(in crate::advanced) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
-    ui.toggle_value(&mut s.drawing, "Draw on photo");
     match m.kind {
         Kind::Foreground => {
             if m.count < 2 {
@@ -28,7 +27,9 @@ pub(in crate::advanced) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
                 ui.checkbox(&mut s.hide_guides, "Hide guides");
             });
             if s.guide == 0 {
-                ui.small("Drag a loose box. Drag a corner to resize. Redrawing keeps your marks.");
+                if m.count < 2 {
+                    ui.small("Drag a box around the subject.");
+                }
             } else {
                 ui.small("Green keeps pixels. Orange removes them. Hold Alt / Option to remove.");
             }
@@ -60,7 +61,9 @@ pub(in crate::advanced) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
             }
         }
         Kind::Sky => {
-            ui.small("Click open sky. If the selection crosses a reflection, lower tolerance or subtract a brush.");
+            if m.count == 0 {
+                ui.small("Click the sky to sample it.");
+            }
             if ui.button("Seed from top").clicked() {
                 m.count = 1;
                 m.points[0] = pack(vec2(0.5, 0.015));
@@ -68,7 +71,9 @@ pub(in crate::advanced) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
             }
         }
         _ => {
-            ui.small("Trace the outline. Nearby contrast attracts the path. Release to close.");
+            if m.count == 0 {
+                ui.small("Trace the outline and release to close.");
+            }
         }
     }
     slider(ui, "Tolerance", &mut m.range, 1..=100, 25);

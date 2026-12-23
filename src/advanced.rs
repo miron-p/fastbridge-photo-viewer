@@ -16,9 +16,13 @@ mod groups;
 mod groups_ui;
 mod local;
 mod picker;
+#[cfg(test)]
+mod picker_drag_tests;
 mod point_color;
 mod point_curve;
 mod portrait;
+mod ranges;
+mod regions;
 mod thumbnails;
 pub(crate) use local::{LinearMasks, bypass_local, linear};
 mod seed_stamp;
@@ -50,9 +54,17 @@ pub struct Advanced {
     curves: [[i16; 9]; 4],
     #[serde(skip_serializing_if = "point_curve::Inputs::untouched")]
     curve_inputs: point_curve::Inputs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    free_curves: Option<Box<point_curve::Channels>>,
+    #[serde(skip_serializing_if = "regions::Regions::neutral")]
+    regions: regions::Regions,
     mixer: [[i8; 3]; 8],
     #[serde(skip_serializing_if = "Option::is_none")]
     point_color: Option<point_color::PointColor>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    point_samples: Vec<point_color::PointColor>,
+    #[serde(skip)]
+    pub(crate) visualize: Option<u8>,
     grade: [[i16; 2]; 3],
     global: [i16; 2],
     lightness: [i8; 4],
@@ -65,7 +77,31 @@ pub struct Advanced {
     #[serde(deserialize_with = "more_masks")]
     more: Spare,
     finish: Finish,
-    spots: [Spot; 6],
+    spots: finish::Repairs,
+}
+impl Advanced {
+    pub(crate) fn history_change(&self, a: &Self) -> &'static str {
+        if self.regions != a.regions
+            || self.curves != a.curves
+            || self.curve_inputs != a.curve_inputs
+            || self.free_curves != a.free_curves
+        {
+            "Curve"
+        } else if self.mixer != a.mixer
+            || self.point_color != a.point_color
+            || self.point_samples != a.point_samples
+        {
+            "Color mixer"
+        } else if self.spots != a.spots {
+            "Corrections"
+        } else if self.groups != a.groups || self.masks != a.masks || self.more != a.more {
+            "Masking"
+        } else if self.effects != a.effects || self.finish != a.finish {
+            "Effects"
+        } else {
+            "Color grading"
+        }
+    }
 }
 // Only materialize the four extra legacy slots for old files using them.
 // Keep the original JSON representation for cache and recipe compatibility.
@@ -125,6 +161,10 @@ enum Kind {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Mask {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    band: Option<[u8; 4]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    colors: Option<ranges::Samples>,
     #[serde(skip_serializing_if = "portrait::Params::empty")]
     portrait: portrait::Params,
     #[serde(skip_serializing_if = "local::Local::empty")]
@@ -168,6 +208,8 @@ impl Default for Mask {
     fn default() -> Self {
         Self {
             portrait: Default::default(),
+            band: None,
+            colors: None,
             local: Default::default(),
             select: Default::default(),
             locked: false,
@@ -203,7 +245,7 @@ impl Advanced {
         self.groups = old.groups.clone();
         self.masks = old.masks;
         self.more = old.more.clone();
-        self.spots = old.spots;
+        self.spots = old.spots.clone();
     }
 }
 pub(crate) fn proof_test_mask(a: &mut Advanced) {
@@ -219,12 +261,42 @@ pub(crate) fn proof_test_mask(a: &mut Advanced) {
     a.masks[0] = m;
 }
 
+// Curves and color grading run per pixel without additional image buffers.
+pub(crate) fn color_only(a: &Advanced) -> bool {
+    let d = Advanced::default();
+    a.depth == d.depth
+        && a.effects == d.effects
+        && a.groups.is_none()
+        && a.masks == d.masks
+        && a.more == d.more
+        && a.finish == d.finish
+        && a.spots == d.spots
+        && a.visualize.is_none()
+}
+
+#[test]
+fn parallel_color_excludes_spatial_effects() {
+    let mut a = Advanced::default();
+    a.curves[0][2] = -8;
+    a.grade[0] = [220, 12];
+    assert!(color_only(&a));
+    a.effects[0] = 10;
+    assert!(!color_only(&a));
+}
+
 pub fn neutral(a: &Advanced) -> bool {
     *a == Advanced::default()
 }
 pub fn valid(a: &Advanced) -> bool {
     a.point_color.is_none_or(|p| p.valid())
+        && (a.point_samples.is_empty() || a.point_color.is_some())
+        && a.point_samples.len() < point_color::LIMIT
+        && a.point_samples.iter().all(|p| p.valid())
+        && a.regions.valid()
         && a.curve_inputs.valid()
+        && a.free_curves
+            .as_ref()
+            .is_none_or(|v| v.iter().all(|points| point_curve::valid_points(points)))
         && a.curves.iter().all(|c| {
             c.iter()
                 .enumerate()
@@ -286,6 +358,9 @@ pub fn valid(a: &Advanced) -> bool {
                 })
                 && m.light.iter().all(|v| v.unsigned_abs() <= 100)
                 && m.feather <= 100
+                && m.band
+                    .is_none_or(|b| m.kind.tonal() && b.is_sorted() && b[3] <= 100)
+                && m.colors.is_none_or(|v| m.kind == Kind::Color && v.valid())
                 && (5..=200).contains(&m.axis)
                 && (1..=50).contains(&m.radius)
                 && (1..=100).contains(&m.range)
@@ -490,14 +565,23 @@ impl Mask {
             Kind::Brush => self.brush_weight(p * aspect, aspect, soft, c),
             Kind::Luminance | Kind::Color => {
                 let diff = if self.kind == Kind::Color {
-                    let [h, s, _] = hsl(c);
-                    if s < 0.015 {
-                        return if self.invert { 1. } else { 0. };
+                    if let Some(colors) = self.colors {
+                        colors.distance(c)
+                    } else {
+                        let [h, s, _] = hsl(c);
+                        if s < 0.015 {
+                            return if self.invert { 1. } else { 0. };
+                        }
+                        let d = (h - self.center as f32).abs();
+                        d.min(360. - d) / 1.8
                     }
-                    let d = (h - self.center as f32).abs();
-                    d.min(360. - d) / 1.8
                 } else {
-                    (luma(c) * 100. - self.center as f32).abs()
+                    let v = luma(c) * 100.;
+                    if let Some(band) = self.band {
+                        let w = ranges::coverage(band, v);
+                        return if self.invert { 1. - w } else { w };
+                    }
+                    (v - self.center as f32).abs()
                 };
                 smooth((1. - diff / self.range as f32) / soft.max(0.001))
             }
@@ -640,16 +724,19 @@ pub fn apply_source(
         let y = luma(tint);
         tint.map(|v| (v - y) * 0.45)
     });
-    let curves = a.curves != [[0; 9]; 4] || !a.curve_inputs.untouched();
+    let curves = a.regions.active()
+        || a.curves != [[0; 9]; 4]
+        || !a.curve_inputs.untouched()
+        || a.free_curves.is_some();
     let tables: Vec<Vec<u16>> = if curves {
-        let splines: [_; 4] =
-            std::array::from_fn(|i| point_curve::Spline::new(&a.curve_inputs.0[i], &a.curves[i]));
+        let splines: [_; 4] = std::array::from_fn(|i| a.spline(i));
         (1..=3)
             .map(|i| {
                 (0..=65535)
                     .map(|k| {
-                        (splines[i].sample(splines[0].sample(k as f32 / 65535.)) * 65535.).round()
-                            as u16
+                        (splines[i].sample(splines[0].sample(a.regions.map(k as f32 / 65535.)))
+                            * 65535.)
+                            .round() as u16
                     })
                     .collect()
             })
@@ -658,10 +745,14 @@ pub fn apply_source(
         vec![]
     };
     let mixed = a.mixer != [[0; 3]; 8];
-    let point = a
+    let points: Vec<_> = a
         .point_color
-        .filter(|p| p.active())
-        .map(|p| (p, p.center()));
+        .iter()
+        .chain(&a.point_samples)
+        .enumerate()
+        .filter(|(i, p)| p.active() || a.visualize == Some(*i as u8))
+        .map(|(i, p)| (p, p.center(), a.visualize == Some(i as u8)))
+        .collect();
     let masks: Vec<_> = if a.layer_refs().any(|(_, m)| active(m)) {
         a.layer_refs()
             .map(|(_, m)| m)
@@ -683,7 +774,8 @@ pub fn apply_source(
     if !a.finish.active()
         && !curves
         && !mixed
-        && point.is_none()
+        && a.visualize.is_none()
+        && points.is_empty()
         && !grade
         && haze == 0.
         && masks.is_empty()
@@ -717,11 +809,49 @@ pub fn apply_source(
                     };
                     v as f32 / 65535.
                 });
+                // Diagnostic slots 0..8 are Point Color samples, 8..16 are HSL bands.
+                if let Some(slot @ 8..=15) = a.visualize {
+                    let [h, _, _] = hsl(c);
+                    let i = HUES[1..].iter().position(|&x| x >= h).unwrap_or(7);
+                    let t = smooth((h - HUES[i]) / (HUES[i + 1] - HUES[i]));
+                    let band = usize::from(slot - 8);
+                    let weight = if i == band {
+                        1. - t
+                    } else if (i + 1) % 8 == band {
+                        t
+                    } else {
+                        0.
+                    };
+                    let result = mixer(c, &a.mixer);
+                    let gray = luma(result);
+                    *pixel = result.map(|v| {
+                        ((gray + (v - gray) * weight).clamp(0., 1.) * 65535.).round() as u16
+                    });
+                    continue;
+                }
                 if mixed {
                     c = mixer(c, &a.mixer)
                 }
-                if let Some((point, center)) = point {
-                    c = point.apply(c, center);
+                if !points.is_empty() {
+                    let input = c;
+                    for &(point, center, show) in &points {
+                        if show {
+                            let weight = point.weight(hsl(input), center);
+                            let gray = luma(input);
+                            c = input.map(|v| gray + (v - gray) * weight);
+                            break;
+                        }
+                        // Measure every sample against the same pre-correction colour.
+                        let adjusted = point.apply(input, center);
+                        for k in 0..3 {
+                            c[k] += adjusted[k] - input[k];
+                        }
+                    }
+                    c = c.map(|v| v.clamp(0., 1.));
+                    if a.visualize.is_some() {
+                        *pixel = c.map(|v| (v * 65535.).round() as u16);
+                        continue;
+                    }
                 }
                 if grade {
                     let y = luma(c);
@@ -828,7 +958,9 @@ pub fn apply_source(
                         (x + area[0] as usize) as f32 + 0.5,
                         (start + row + area[1] as usize) as f32 + 0.5,
                     );
-                    c = a.finish.apply(c, xy, size, scale);
+                    c = a.finish.apply(c, xy, size, scale, || {
+                        source_pixels.map_or(0., |src| fringe_edge(src, projection.map(xy / size)))
+                    });
                 }
                 *pixel = c.map(|v| (v * 65535. + 0.5) as u16);
             }
@@ -864,7 +996,9 @@ fn grade_weights(y: f32, balance: i8, blend: i8) -> [f32; 3] {
     }
     let mix = blend.unsigned_abs() as f32 / 50.;
     let target = if blend > 0 {
-        [1. / 3.; 3]
+        // Widen overlap without losing the endpoints or cancelling Balance.
+        let mid = (4. / 3.) * y * (1. - y);
+        [(1. - y) * (1. - mid), mid, y * (1. - mid)]
     } else {
         let narrow = raw.map(|v| v * v * v);
         let sum = narrow.iter().sum::<f32>();
@@ -879,6 +1013,7 @@ struct MatteKey {
 }
 #[derive(PartialEq)]
 struct MatteView {
+    map: bool,
     image: Rect,
     area: Rect,
     source: usize,
@@ -898,20 +1033,27 @@ pub struct Controls {
     depth_reader: depth::Reader,
     matte: Option<(Box<MatteKey>, egui::TextureHandle)>,
     dust: bool,
-    pub(crate) sensitivity: u8,
+    pub(crate) sensitivity: Option<u8>,
     target_axis: usize,
     per_colour: bool,
     point_mode: bool,
+    sample: usize,
+    replace_sample: bool,
+    show_range: bool,
     all_axes: bool,
     single_wheel: bool,
     split: bool,
     target_start: Option<(f32, i16)>,
     spot_origin: Option<egui::Pos2>,
-    freehand: bool,
+    pending_spot: Option<Spot>,
+    manual_spot: bool,
+    hide_repairs: bool,
+    refresh_source: bool,
     move_source: bool,
     edit_source: bool,
     source_drag: Option<usize>,
     moving_drag: bool,
+    source_grab: Vec2,
     spot: usize,
     pub(crate) overlay: usize,
     pub(crate) keep_overlay_on_adjustment: bool,
@@ -926,6 +1068,7 @@ pub struct Controls {
     thumbs: thumbnails::Strip,
     component_only: bool,
     mask_hist: bool,
+    range_map: bool,
     mask_clip: bool,
     bins: [u32; 32],
     face_mode: usize,
@@ -941,6 +1084,8 @@ pub struct Controls {
     mask_base: Option<Box<(usize, Recipe, Linear)>>,
     sampled: Option<usize>,
     section: usize,
+    regional: bool,
+    region_drag: Option<(usize, i16, f32)>,
     channel: usize,
     color: usize,
     tone: usize,
@@ -951,6 +1096,7 @@ pub struct Controls {
     painting: bool,
     mask_press: Option<egui::Pos2>,
     knot: Option<usize>,
+    curve_guides: bool,
 }
 impl Controls {
     pub(crate) fn mask_drag_active(&self) -> bool {
@@ -1067,6 +1213,10 @@ impl Controls {
             self.thumbs = Default::default();
         }
         self.section = i;
+        if i == 5 {
+            self.drawing = true;
+            self.move_source = false;
+        }
         self.split = false;
         self.knot = None;
     }
@@ -1161,6 +1311,10 @@ fn mixer_slider(ui: &mut Ui, band: usize, axis: usize, name: &str, v: &mut i8) {
         );
         ui.spacing_mut().slider_width = (ui.available_width() - 54.).max(40.);
         let response = ui.add(egui::Slider::new(v, -100..=100).show_value(false));
+        if response.is_pointer_button_down_on() && ui.input(|i| i.modifiers.alt) {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("mixer-range"), 8 + band as u8));
+        }
         if label.double_clicked() || response.double_clicked() {
             *v = 0;
         }
@@ -1212,31 +1366,78 @@ fn line_color(channel: usize) -> C {
 fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histogram) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.;
-        ui.small("Adjust");
-        for (i, label) in ["RGB", "Red", "Green", "Blue"].iter().enumerate() {
-            let changed = a.curves[i] != [0; 9] || a.curve_inputs.0[i] != point_curve::LINEAR;
-            let name = if changed {
-                format!("{label} •")
-            } else {
-                label.to_string()
-            };
-            if ui
-                .selectable_value(
-                    &mut s.channel,
-                    i,
-                    egui::RichText::new(name).color(line_color(i)),
-                )
-                .changed()
-            {
+        if ui
+            .selectable_label(s.regional, "Regions")
+            .on_hover_text("Parametric curve - Drag a tonal range up or down")
+            .clicked()
+        {
+            s.regional = true;
+            s.channel = 0;
+            s.drawing = false;
+            s.knot = None;
+            s.sampled = None;
+            s.target_start = None;
+        }
+        for (i, label) in ["RGB", "Red", "Green", "Blue"].into_iter().enumerate() {
+            let active = !s.regional && s.channel == i;
+            let response = ui.add(egui::Button::new("").min_size(vec2(26., 26.)).frame(false));
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label)
+            });
+            let center = response.rect.center();
+            let color = line_color(i);
+            if active || response.hovered() {
+                ui.painter()
+                    .rect_filled(response.rect, 4., crate::accent().gamma_multiply(0.18));
+            }
+            ui.painter().circle_stroke(center, 7., (2., color));
+            if active {
+                ui.painter().circle_filled(center, 4., color);
+            }
+            if a.curve_changed(i) {
+                ui.painter()
+                    .circle_filled(center + vec2(9., -9.), 2., color);
+            }
+            if response.on_hover_text(label).clicked() {
+                s.regional = false;
+                s.channel = i;
                 s.knot = None;
                 s.sampled = None;
+                s.target_start = None;
             }
         }
+        let target = ui.add(
+            egui::Button::new("")
+                .min_size(vec2(26., 26.))
+                .selected(s.drawing),
+        );
+        target.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::SelectableLabel,
+                true,
+                s.drawing,
+                "Target on photo",
+            )
+        });
+        let center = target.rect.center();
+        let ink = if s.drawing {
+            crate::accent()
+        } else {
+            crate::fg()
+        };
+        ui.painter().circle_stroke(center, 6., (1.4, ink));
+        ui.painter().circle_filled(center, 1.8, ink);
+        for dir in [vec2(1., 0.), vec2(0., 1.), vec2(-1., 0.), vec2(0., -1.)] {
+            ui.painter()
+                .line_segment([center + dir * 4., center + dir * 9.], (1., ink));
+        }
+        if target
+            .on_hover_text("Target on photo Â· Click to sample a tone or drag to adjust it")
+            .clicked()
+        {
+            s.drawing = !s.drawing;
+        }
     });
-    let others = a.curves;
-    let inputs = a.curve_inputs.0;
-    let x = &mut a.curve_inputs.0[s.channel];
-    let c = &mut a.curves[s.channel];
     let width = ui.available_width().max(24.);
     let height = (ui.ctx().screen_rect().height() * 0.32).clamp(168., 245.);
     let (hit, response) = ui.allocate_exact_size(
@@ -1288,11 +1489,15 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
         );
     }
     painter.line_segment([pos(0., 0.), pos(1., 1.)], (1_f32, crate::muted()));
-    for (channel, values) in others.iter().enumerate() {
-        if channel == s.channel || (*values == [0; 9] && inputs[channel] == point_curve::LINEAR) {
+    if s.regional {
+        regions::edit(ui, a, s, r, response);
+        return;
+    }
+    for channel in 0..4 {
+        if channel == s.channel || !a.curve_changed(channel) {
             continue;
         }
-        let spline = point_curve::Spline::new(&inputs[channel], values);
+        let spline = a.spline(channel);
         let path = (0..=128)
             .map(|k| {
                 let x = k as f32 / 128.;
@@ -1304,125 +1509,7 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
             (1.2, line_color(channel).gamma_multiply(0.6)),
         ));
     }
-    if let Some(p) = response.interact_pointer_pos() {
-        let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
-        let nearest = (0..9)
-            .map(|k| {
-                (
-                    k,
-                    pos(point_curve::input(x, k), point_curve::output(c, k)).distance(press),
-                )
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .unwrap();
-        let k = if nearest.1
-            <= if ui.spacing().interact_size.y >= 30. {
-                22.
-            } else {
-                12.
-            } {
-            nearest.0
-        } else {
-            point_curve::nearest(x, (press.x - r.left()) / r.width())
-        };
-        if response.double_clicked() {
-            s.sampled = Some(k);
-            let limits = point_curve::limits(x, k);
-            x[k] = point_curve::LINEAR[k].clamp(*limits.start(), *limits.end());
-            c[k] = (point_curve::input(x, k) * 256.).round() as i16 - k as i16 * 32;
-        } else if response.is_pointer_button_down_on()
-            || response.clicked()
-            || response.drag_stopped()
-        {
-            let i = *s.knot.get_or_insert(k);
-            s.sampled = Some(i);
-            if response.dragged() || response.drag_stopped() {
-                let limits = point_curve::limits(x, i);
-                let value = ((p.x - r.left()) * 255. / r.width()).round() as u8;
-                x[i] = value.clamp(*limits.start(), *limits.end());
-                c[i] = ((r.bottom() - p.y) * 256. / r.height())
-                    .round()
-                    .clamp(0., 256.) as i16
-                    - i as i16 * 32;
-            }
-        }
-    }
-    if !response.is_pointer_button_down_on() {
-        s.knot = None;
-    }
-    let spline = point_curve::Spline::new(x, c);
-    let path = (0..=256)
-        .map(|k| {
-            let v = k as f32 / 256.;
-            pos(v, spline.sample(v))
-        })
-        .collect();
-    painter.add(egui::Shape::line(path, (1.6_f32, accent)));
-    for k in 0..=8 {
-        let at = pos(point_curve::input(x, k), point_curve::output(c, k));
-        painter.circle_filled(at, if k == 0 || k == 8 { 4.5 } else { 3.5 }, accent);
-        if s.sampled == Some(k) {
-            painter.circle_stroke(at, 6., (1.5, crate::fg()));
-        }
-    }
-    response.on_hover_cursor(egui::CursorIcon::Move);
-    ui.small("Drag a point in either axis · Double-click to reset");
-    ui.horizontal_wrapped(|ui| {
-        ui.small("Point Curve");
-        let choices = [
-            ("Linear", [0; 9]),
-            ("Medium Contrast", [0, -5, -9, -6, 0, 6, 9, 5, 0]),
-            ("Strong Contrast", [0, -10, -20, -14, 0, 14, 20, 10, 0]),
-        ];
-        let current = choices
-            .iter()
-            .find(|(_, values)| values == c && *x == point_curve::LINEAR)
-            .map_or("Custom", |(name, _)| *name);
-        egui::ComboBox::from_id_salt("point-curve-preset")
-            .selected_text(current)
-            .width(132.)
-            .show_ui(ui, |ui| {
-                for (name, values) in choices {
-                    if ui
-                        .selectable_label(*x == point_curve::LINEAR && *c == values, name)
-                        .clicked()
-                    {
-                        *x = point_curve::LINEAR;
-                        *c = values;
-                        ui.close_menu();
-                    }
-                }
-            });
-    });
-    let i = s.sampled.unwrap_or(4);
-    let base = i as i16 * 32;
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Input");
-        let bounds = point_curve::limits(x, i);
-        if ui
-            .add(egui::DragValue::new(&mut x[i]).range(bounds))
-            .changed()
-        {
-            s.sampled = Some(i);
-        }
-        ui.label("Output");
-        let mut out = ((base + c[i]) as f32 * 255. / 256.).round() as i16;
-        if ui
-            .add(egui::DragValue::new(&mut out).range(0..=255))
-            .changed()
-        {
-            c[i] = (out as f32 * 256. / 255.).round() as i16 - base;
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("Reset channel").clicked() {
-            a.curves[s.channel] = [0; 9];
-            a.curve_inputs.0[s.channel] = point_curve::LINEAR;
-        }
-        if ui.button("Reset all curves").clicked() {
-            reset(a, 0);
-        }
-    });
+    point_curve::edit(ui, a, s, r, response, accent);
 }
 
 pub(crate) fn reset_wheel(a: &mut Advanced, index: usize) {
@@ -1464,6 +1551,32 @@ fn comparing_one_wheel_retains_all_other_tones_and_blending() {
         assert_eq!(recipe, original);
     }
 }
+fn wheel_value(start: [i16; 2], origin: Vec2, pointer: Vec2, keys: egui::Modifiers) -> [i16; 2] {
+    let axis = Vec2::angled(-(start[0] as f32).to_radians());
+    let initial = axis * (start[1] as f32 / 100.);
+    let delta = if keys.alt {
+        initial + (pointer - origin) * 0.2
+    } else {
+        pointer
+    };
+    let hue = if keys.shift || delta.length_sq() < 0.000025 {
+        start[0]
+    } else {
+        (-delta.angle().to_degrees()).rem_euclid(360.).round() as i16 % 360
+    };
+    let saturation = if keys.command || keys.ctrl || origin.length() > 1. {
+        start[1]
+    } else {
+        let radius = if keys.shift {
+            delta.dot(axis)
+        } else {
+            delta.length()
+        };
+        (radius * 100.).round().clamp(0., 100.) as i16
+    };
+    [hue, saturation]
+}
+
 fn wheel(ui: &mut Ui, h: &mut i16, sat: &mut i16, size: f32) -> bool {
     let width = ui.available_width().min(size).max(1.);
     let (rect, res) = ui.allocate_exact_size(Vec2::splat(width), egui::Sense::click_and_drag());
@@ -1475,7 +1588,7 @@ fn wheel(ui: &mut Ui, h: &mut i16, sat: &mut i16, size: f32) -> bool {
         let hue = i as f32 * 4.;
         let [r, g, b] = rgb(hue, 1., 0.5).map(|v| (v * 255.) as u8);
         mesh.colored_vertex(
-            center + Vec2::angled(hue.to_radians()) * radius,
+            center + Vec2::angled(-hue.to_radians()) * radius,
             C::from_rgb(r, g, b),
         );
         if i > 0 {
@@ -1483,15 +1596,36 @@ fn wheel(ui: &mut Ui, h: &mut i16, sat: &mut i16, size: f32) -> bool {
         }
     }
     ui.painter().add(egui::Shape::mesh(mesh));
+    let id = res.id.with("wheel-drag");
+    let down = res.is_pointer_button_down_on();
     if res.double_clicked() {
         *h = 0;
         *sat = 0;
-    } else if let Some(at) = res.interact_pointer_pos() {
-        let delta = at - center;
-        *h = delta.angle().to_degrees().rem_euclid(360.).round() as i16;
-        *sat = (delta.length() / radius * 100.).round().min(100.) as i16;
+    } else if (down || res.clicked() || res.drag_stopped())
+        && let Some(at) = res.interact_pointer_pos()
+    {
+        let (origin, keys) = ui.input(|i| (i.pointer.press_origin().unwrap_or(at), i.modifiers));
+        let (start, from) = ui.data_mut(|d| {
+            *d.get_temp_mut_or_insert_with(id, || ([*h, *sat], (origin - center) / radius))
+        });
+        if from.length() <= 1. + 7. / radius {
+            [*h, *sat] = wheel_value(start, from, (at - center) / radius, keys);
+        }
     }
-    let direction = Vec2::angled((*h as f32).to_radians());
+    if !down {
+        ui.data_mut(|d| d.remove::<([i16; 2], Vec2)>(id));
+    }
+    if down {
+        ui.painter().text(
+            rect.center_top(),
+            egui::Align2::CENTER_TOP,
+            format!("H {h}  S {sat}"),
+            egui::FontId::proportional(13.),
+            crate::fg(),
+        );
+    }
+    res.clone().on_hover_text("Shift locks hue. Ctrl/Cmd or the rim locks saturation. Alt/Option for fine adjustment. Double-click to reset.");
+    let direction = Vec2::angled(-(*h as f32).to_radians());
     let at = center + direction * radius * (*sat as f32 / 100.);
     let edge = center + direction * radius;
     ui.painter()
@@ -1503,99 +1637,267 @@ fn wheel(ui: &mut Ui, h: &mut i16, sat: &mut i16, size: f32) -> bool {
     res.is_pointer_button_down_on() || res.clicked()
 }
 fn spots_ui(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
+    s.spot = s.spot.min(a.spots.len());
+    let current = s.spot;
+    let used = a.spots[current].to.is_some();
+    // A brush choice on an empty slot is tool state, not an edit.
+    let mut draft = if used {
+        a.spots[current]
+    } else {
+        s.pending_spot.unwrap_or(Spot {
+            radius: 5,
+            ..Default::default()
+        })
+    };
+    ui.horizontal_wrapped(|ui| {
+        for (patch, heal, title) in [
+            (true, true, "Patch"),
+            (false, true, "Heal"),
+            (false, false, "Clone"),
+        ] {
+            let active = patch == draft.patch && heal == draft.heal && s.drawing;
+            let response = ui.add(
+                egui::Button::new("")
+                    .frame(false)
+                    .min_size(vec2(34., 32.))
+                    .selected(active),
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, title)
+            });
+            let p = ui.painter();
+            let center = response.rect.center();
+            let color = if active { crate::accent() } else { crate::fg() };
+            if active || response.hovered() {
+                p.rect_filled(response.rect, 4., crate::accent().gamma_multiply(0.16));
+            }
+            let at = |x, y| center + vec2(x, y);
+            let line = |x, y, u, v| {
+                p.line_segment([at(x, y), at(u, v)], (1.6, color));
+            };
+            if patch {
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        at(-9., 3.),
+                        at(1., -8.),
+                        at(9., -1.),
+                        at(1., 7.),
+                        at(-5., 7.),
+                    ],
+                    color,
+                    egui::Stroke::NONE,
+                ));
+                p.line_segment([at(-4., -1.), at(3., 5.)], (2., crate::bg()));
+                line(-6., 9., 9., 9.);
+            } else if heal {
+                p.line_segment([at(-5., 5.), at(5., -5.)], (10., color));
+                p.line_segment([at(-5., 5.), at(5., -5.)], (7., crate::bg()));
+                line(-5., 0., 0., 5.);
+                line(0., -5., 5., 0.);
+                for i in [-5., 5.] {
+                    p.circle_filled(at(i, -i), 1.2, color);
+                }
+            } else {
+                p.circle_stroke(at(0., -6.), 3.8, (1.6, color));
+                line(-2., -3., -3., 2.);
+                line(2., -3., 3., 2.);
+                p.rect_stroke(
+                    egui::Rect::from_center_size(at(0., 4.), vec2(17., 4.)),
+                    1.,
+                    (1.6, color),
+                    egui::StrokeKind::Middle,
+                );
+                line(-8., 9., 8., 9.);
+            }
+            if response
+                .on_hover_text(if patch {
+                    "Patch Â· Match surrounding edges and blend local color"
+                } else if heal {
+                    "Heal Â· Blend the sample with its surroundings"
+                } else {
+                    "Clone Â· Copy the source exactly"
+                })
+                .clicked()
+            {
+                draft.patch = patch;
+                draft.heal = heal;
+                s.drawing = true;
+                s.move_source = false;
+                s.edit_source = false;
+            }
+        }
+        ui.separator();
+        let mode = &draft;
+        ui.strong(if mode.patch {
+            "Patch"
+        } else if mode.heal {
+            "Heal"
+        } else {
+            "Clone"
+        });
+        ui.menu_button("â€¦", |ui| {
+            ui.checkbox(&mut s.manual_spot, "Drag to choose source")
+                .on_hover_text("Drag from the blemish to the sample instead of painting a stroke");
+            ui.checkbox(&mut s.hide_repairs, "Hide pins");
+        });
+    });
+    let spot = &mut draft;
+    slider(ui, "Size", &mut spot.radius, 1..=100, 5);
+    slider(ui, "Feather", &mut spot.feather, 0..=100, 40);
+    slider(ui, "Opacity", &mut spot.opacity, 0..=100, 100);
+    if used {
+        if a.spots[current] != draft {
+            a.spots[current] = draft;
+        }
+    } else {
+        s.pending_spot = Some(draft);
+    }
     ui.checkbox(&mut s.dust, "Visualize dust");
     if s.dust {
-        ui.add(egui::Slider::new(&mut s.sensitivity, 0..=100).text("Sensitivity"));
+        slider(
+            ui,
+            "Sensitivity",
+            s.sensitivity.get_or_insert(50),
+            0..=100,
+            50,
+        );
     }
-    ui.horizontal(|ui| {
-        for (dir, label) in [(a.spots.len() - 1, "Previous spot"), (1, "Next spot")] {
-            if ui.button(label).clicked() {
-                let n = a.spots.len();
-                if let Some(i) = (1..=n)
-                    .map(|k| (s.spot + dir * k) % n)
-                    .find(|&i| a.spots[i].to.is_some())
-                {
-                    s.stop();
-                    s.spot = i;
-                    s.drawing = true;
-                }
-            }
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        for (i, spot) in a.spots.iter().enumerate() {
-            let label = format!("{}{}", i + 1, if spot.to.is_some() { " •" } else { "" });
-            if ui.selectable_value(&mut s.spot, i, label).changed() {
-                s.stop()
-            }
-        }
-    });
-    let spot = &mut a.spots[s.spot];
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut spot.heal, true, "Heal");
-        ui.selectable_value(&mut spot.heal, false, "Clone");
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.toggle_value(&mut s.drawing, "Paint");
-        ui.checkbox(&mut s.freehand, "Freehand");
-        if ui.checkbox(&mut s.move_source, "Move source").changed() {
-            s.edit_source = false;
-            s.source_drag = None;
-        }
-        if spot.used > 0
-            && ui
-                .toggle_value(&mut s.edit_source, "Edit source points")
-                .changed()
-        {
-            s.move_source = false;
-            s.source_drag = None;
-            s.drawing = true;
-        }
-        if spot.source.is_some() && ui.button("Reset source shape").clicked() {
-            spot.source = None;
-            s.source_drag = None;
-        }
-    });
-    if let Some(from) = spot.from {
+    if a.spots.len() > 0 {
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.small("Nudge source");
-            for (label, x, y) in [
-                ("Left", -1., 0.),
-                ("Right", 1., 0.),
-                ("Up", 0., -1.),
-                ("Down", 0., 1.),
-            ] {
-                if ui.button(label).clicked() {
-                    spot.move_to(pack(point(from) + egui::vec2(x, y) * 0.001));
-                }
+            let count = a.spots.len();
+            egui::ComboBox::from_id_salt("repair-list")
+                .width(110.)
+                .selected_text(if used {
+                    format!("{} / {}", current + 1, count)
+                } else {
+                    "New".into()
+                })
+                .show_ui(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(210.).show_rows(
+                        ui,
+                        ui.spacing().interact_size.y,
+                        count,
+                        |ui, range| {
+                            for i in range {
+                                let v = &a.spots[i];
+                                if v.to.is_none() {
+                                    continue;
+                                }
+                                let title = if v.patch {
+                                    "Patch"
+                                } else if v.heal {
+                                    "Heal"
+                                } else {
+                                    "Clone"
+                                };
+                                if ui
+                                    .selectable_label(i == current, format!("{}  {}", i + 1, title))
+                                    .clicked()
+                                {
+                                    s.stop();
+                                    s.spot = i;
+                                    s.drawing = true;
+                                    s.move_source = false;
+                                    ui.close_menu();
+                                }
+                            }
+                        },
+                    );
+                });
+            if ui.selectable_label(!used, "+ New").clicked() {
+                let i = count;
+                let previous = draft;
+                s.stop();
+                s.spot = i;
+                s.drawing = true;
+                s.move_source = false;
+                s.pending_spot = Some(Spot {
+                    heal: previous.heal,
+                    patch: previous.patch,
+                    radius: previous.radius,
+                    opacity: previous.opacity,
+                    feather: previous.feather,
+                    ..Default::default()
+                });
+            }
+            if used
+                && ui
+                    .button("Refresh")
+                    .on_hover_text("Find another source")
+                    .clicked()
+            {
+                s.drawing = true;
+                s.refresh_source = true;
+            }
+            if used
+                && ui
+                    .small_button("Delete")
+                    .on_hover_text("Delete this correction")
+                    .clicked()
+            {
+                a.spots.remove(current);
+                s.spot = a.spots.len();
+                s.stop();
+                s.move_source = false;
+                s.drawing = true;
             }
         });
     }
-    if s.edit_source && spot.used > 0 {
-        ui.small("Drag a blue point to change the sampled path. Alt-drag moves the whole path.");
-    } else {
-        ui.small("Drag a spot to its source or paint along a scratch with Freehand. Alt-drag to reposition the source path.");
+    let mut source_edit = a.spots[s.spot];
+    let spot = &mut source_edit;
+    if spot.to.is_some() {
+        ui.collapsing("Source", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui.checkbox(&mut s.move_source, "Move source").changed() {
+                    s.edit_source = false;
+                    s.source_drag = None;
+                }
+                if spot.used > 0
+                    && ui
+                        .toggle_value(&mut s.edit_source, "Edit source points")
+                        .changed()
+                {
+                    s.move_source = false;
+                    s.source_drag = None;
+                    s.drawing = true;
+                }
+                if spot.source.is_some() && ui.button("Reset source shape").clicked() {
+                    spot.source = None;
+                    s.source_drag = None;
+                }
+            });
+            if let Some(from) = spot.from {
+                ui.horizontal_wrapped(|ui| {
+                    ui.small("Nudge source");
+                    for (label, x, y) in [
+                        ("Left", -1., 0.),
+                        ("Right", 1., 0.),
+                        ("Up", 0., -1.),
+                        ("Down", 0., 1.),
+                    ] {
+                        if ui.button(label).clicked() {
+                            spot.move_to(pack(point(from) + egui::vec2(x, y) * 0.001));
+                        }
+                    }
+                });
+            }
+        });
     }
-    slider(ui, "Radius ‰", &mut spot.radius, 1..=100, 12);
-    slider(ui, "Feather", &mut spot.feather, 0..=100, 40);
-    slider(ui, "Opacity", &mut spot.opacity, 0..=100, 100);
-    if ui.button("Remove spot").clicked() {
-        *spot = Default::default();
-        s.edit_source = false;
-        s.source_drag = None;
-        s.stop();
+    if source_edit != a.spots[s.spot] {
+        a.spots[s.spot] = source_edit;
     }
     ui.separator();
-    ui.strong("Defringe");
-    if ui.button("Pick fringe colour").clicked() {
-        s.section = 6;
-        s.drawing = true;
-    }
-    let f = &mut a.finish;
-    slider(ui, "Hue", &mut f.hue, 0..=360, 0);
-    slider(ui, "Width", &mut f.width, 0..=100, 0);
-    slider(ui, "Amount", &mut f.amount, 0..=100, 0);
-    ui.small("Reduces matching colours across the photo. Check other areas at 100%.");
+    ui.collapsing("Defringe", |ui| {
+        if ui.button("Pick fringe colour").clicked() {
+            s.section = 6;
+            s.drawing = true;
+        }
+        let f = &mut a.finish;
+        slider(ui, "Hue", &mut f.hue, 0..=360, 0);
+        slider(ui, "Width", &mut f.width, 0..=100, 0);
+        slider(ui, "Amount", &mut f.amount, 0..=100, 0);
+    });
 }
 
 fn split_band(ui: &mut Ui, title: &str, pair: &mut [i16; 2]) {
@@ -1637,15 +1939,21 @@ fn split_band(ui: &mut Ui, title: &str, pair: &mut [i16; 2]) {
     slider(ui, "Hue", h, 0..=360, 0);
     slider(ui, "Saturation", sat, 0..=100, 0);
 }
+fn grade_mix(ui: &mut Ui, a: &mut Advanced) {
+    let mut blend = a.blend_offset + 50;
+    slider(ui, "Blending", &mut blend, 0..=100, 50);
+    a.blend_offset = blend - 50;
+    slider(ui, "Balance", &mut a.balance, -100..=100, 0);
+}
 fn split_tone(ui: &mut Ui, a: &mut Advanced) {
-    ui.strong("Split Toning");
-    ui.small("Shared with Color Grading. Midtones and Global stay unchanged.");
+    ui.strong("Split Toning")
+        .on_hover_text("Shared with Color Grading. Midtones and Global stay unchanged.");
     ui.separator();
     ui.push_id("split-high", |ui| {
         split_band(ui, "Highlights", &mut a.grade[2])
     });
     ui.separator();
-    slider(ui, "Balance", &mut a.balance, -100..=100, 0);
+    grade_mix(ui, a);
     ui.separator();
     ui.push_id("split-low", |ui| split_band(ui, "Shadows", &mut a.grade[0]));
     ui.horizontal_wrapped(|ui| {
@@ -1664,6 +1972,12 @@ pub(crate) struct LocalSnapshot {
     data: Box<Advanced>,
 }
 impl LocalSnapshot {
+    pub(crate) fn had_corrections(&self) -> bool {
+        self.section == 5 && *self.data != Advanced::default()
+    }
+    pub(crate) fn has_masks(&self) -> bool {
+        self.section == 4 && *self.data != Advanced::default()
+    }
     pub(crate) fn new(section: usize, source: &Advanced) -> Self {
         let mut data = Box::<Advanced>::default();
         Self::copy(&mut data, source, section);
@@ -1681,7 +1995,7 @@ impl LocalSnapshot {
                 target.depth = source.depth.clone();
             }
             5 => {
-                target.spots = source.spots;
+                target.spots = source.spots.clone();
                 target.finish.hue = source.finish.hue;
                 target.finish.amount = source.finish.amount;
                 target.finish.width = source.finish.width;
@@ -1719,10 +2033,13 @@ pub fn reset(a: &mut Advanced, i: usize) {
         0 => {
             a.curves = Default::default();
             a.curve_inputs = Default::default();
+            a.free_curves = None;
+            a.regions = Default::default();
         }
         1 => {
             a.mixer = Default::default();
             a.point_color = None;
+            a.point_samples.clear();
         }
         2 => {
             a.grade = Default::default();
@@ -1757,6 +2074,7 @@ pub fn reset(a: &mut Advanced, i: usize) {
             a.grade[0] = [0; 2];
             a.grade[2] = [0; 2];
             a.balance = 0;
+            a.blend_offset = 0;
         }
         _ => {}
     }
@@ -1773,14 +2091,6 @@ pub fn ui(
     match s.section {
         0 => {
             curves(ui, a, s, hist);
-            ui.toggle_value(&mut s.drawing, "Target on photo")
-                .on_hover_text("Click to sample a tone or drag vertically to adjust it.");
-            if let Some(index) = s.sampled {
-                ui.label(format!("Nearest point {} of 9", index + 1));
-                let c = &mut a.curves[s.channel];
-                let base = index as i16 * 32;
-                slider(ui, "Offset", &mut c[index], -base..=256 - base, 0);
-            }
         }
         7 => split_tone(ui, a),
         5 => spots_ui(ui, a, s),
@@ -1806,6 +2116,8 @@ pub fn ui(
                     };
                     if ui.selectable_label(active == i, *label).clicked() {
                         s.point_mode = i == 2;
+                        s.replace_sample = false;
+                        s.show_range = false;
                         s.per_colour = i == 1;
                         s.drawing = s.point_mode && a.point_color.is_none();
                         s.target_start = None;
@@ -1816,7 +2128,8 @@ pub fn ui(
                 point_color::ui(ui, s, a);
                 return;
             }
-            ui.toggle_value(&mut s.drawing, "Target on photo");
+            ui.toggle_value(&mut s.drawing, "Target on photo")
+                .on_hover_text("Drag on the photo to adjust the nearest colour.");
             if !s.per_colour || s.drawing {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
@@ -1837,9 +2150,6 @@ pub fn ui(
                     }
                 });
             }
-            if s.drawing {
-                ui.small("Drag on the photo to adjust the nearest colour.");
-            }
             let swatch = |i: usize| {
                 let [r, g, b] = rgb(HUES[i], 0.87, 0.55).map(|k| (k * 255.) as u8);
                 C::from_rgb(r, g, b)
@@ -1849,8 +2159,18 @@ pub fn ui(
                     for (i, t) in NAMES.iter().enumerate() {
                         let (rect, res) =
                             ui.allocate_exact_size(vec2(21., 23.), egui::Sense::click());
-                        if res.on_hover_text(*t).clicked() {
+                        if res.double_clicked() {
+                            a.mixer[i] = [0; 3];
+                        }
+                        if res
+                            .on_hover_text(format!("{t}  Double-click to reset this color"))
+                            .clicked()
+                        {
                             s.color = i;
+                        }
+                        if a.mixer[i] != [0; 3] {
+                            ui.painter()
+                                .circle_filled(rect.center_bottom(), 1.6, crate::fg());
                         }
                         ui.painter().circle_filled(rect.center(), 8., swatch(i));
                         if s.color == i {
@@ -1876,8 +2196,17 @@ pub fn ui(
                     }
                     for (i, t) in NAMES.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            let (dot, _) =
-                                ui.allocate_exact_size(vec2(12., 16.), egui::Sense::hover());
+                            let (dot, response) =
+                                ui.allocate_exact_size(vec2(16., 20.), egui::Sense::click());
+                            if response
+                                .on_hover_text(format!("Edit {t} in Color view"))
+                                .clicked()
+                            {
+                                s.color = i;
+                                s.per_colour = true;
+                                s.drawing = false;
+                                s.target_start = None;
+                            }
                             ui.painter().circle_filled(dot.center(), 5., swatch(i));
                             if i == s.color && s.drawing && axis == s.target_axis {
                                 ui.painter()
@@ -1893,36 +2222,66 @@ pub fn ui(
                     }
                 }
             }
-            if ui.button("Reset mixer").clicked() {
-                reset(a, 1);
-            }
         }
         2 => {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.;
-                if ui
-                    .selectable_label(!s.single_wheel && !s.split, "3-Way")
-                    .clicked()
+                for (i, title) in [
+                    "Three wheels",
+                    "Shadows",
+                    "Midtones",
+                    "Highlights",
+                    "Global",
+                    "Split Toning",
+                ]
+                .into_iter()
+                .enumerate()
                 {
-                    s.single_wheel = false;
-                    s.split = false;
-                    s.tone = s.tone.min(2);
-                }
-                for (i, name) in ["Shadows", "Midtones", "Highlights", "Global"]
-                    .iter()
-                    .enumerate()
-                {
-                    if ui
-                        .selectable_label(s.single_wheel && !s.split && s.tone == i, *name)
-                        .clicked()
-                    {
-                        s.single_wheel = true;
-                        s.split = false;
-                        s.tone = i;
+                    let active = if s.split {
+                        i == 5
+                    } else if s.single_wheel {
+                        i == s.tone + 1
+                    } else {
+                        i == 0
+                    };
+                    let resp = ui.add(egui::Button::new("").min_size(vec2(32., 30.)).frame(false));
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            ui.is_enabled(),
+                            active,
+                            title,
+                        )
+                    });
+                    let p = ui.painter();
+                    let ink = if active { crate::accent() } else { crate::fg() };
+                    if active || resp.hovered() || resp.has_focus() {
+                        p.rect_filled(resp.rect, 4., crate::accent().gamma_multiply(0.18));
                     }
-                }
-                if ui.selectable_label(s.split, "Split Toning").clicked() {
-                    s.split = true;
+                    let c = resp.rect.center();
+                    match i {
+                        0 => {
+                            for offset in [vec2(0., -5.), vec2(-5., 4.), vec2(5., 4.)] {
+                                p.circle_stroke(c + offset, 4., (1.4, ink));
+                            }
+                        }
+                        1..=3 => {
+                            p.circle(c, 7.5, C::from_gray([26, 128, 238][i - 1]), (1.4, ink));
+                        }
+                        4 => {
+                            p.circle_stroke(c, 8., (1.5, ink));
+                            p.circle_stroke(c, 4.5, (1.2, ink));
+                        }
+                        _ => {
+                            p.circle_filled(c - vec2(4., 0.), 6., C::from_rgb(89, 158, 228));
+                            p.circle_filled(c + vec2(4., 0.), 6., C::from_rgb(240, 175, 88));
+                        }
+                    }
+                    if resp.on_hover_text(title).clicked() {
+                        s.split = i == 5;
+                        s.single_wheel = (1..=4).contains(&i);
+                        s.tone = if s.single_wheel { i - 1 } else { s.tone.min(2) };
+                    }
                 }
             });
             if s.split {
@@ -1976,11 +2335,11 @@ pub fn ui(
                     band(&mut cols[1], 2, "Highlights");
                 });
                 ui.separator();
-                ui.strong(["Shadows", "Midtones", "Highlights"][s.tone]);
             }
             let tone = s.tone;
             if s.single_wheel {
                 ui.vertical_centered(|ui| {
+                    ui.strong(["Shadows", "Midtones", "Highlights", "Global"][tone]);
                     let [h, sat] = if tone == 3 {
                         &mut a.global
                     } else {
@@ -1989,74 +2348,70 @@ pub fn ui(
                     wheel(ui, h, sat, 215.);
                     wheel_eye(ui, a, s, tone);
                 });
-            }
-            let [h, sat] = if tone == 3 {
-                &mut a.global
-            } else {
-                &mut a.grade[tone]
-            };
-            let (rect, res) = ui.allocate_exact_size(
-                vec2(ui.available_width(), 18.),
-                egui::Sense::click_and_drag(),
-            );
-            let rect = rect.shrink2(vec2(5., 0.));
-            for i in 0..90 {
-                let [r, g, b] = rgb(i as f32 * 4., 1., 0.5).map(|k| (k * 255.) as u8);
-                let x = rect.left() + i as f32 * rect.width() / 90.;
-                ui.painter().rect_filled(
-                    Rect::from_min_size(
-                        pos2(x, rect.top()),
-                        vec2(rect.width() / 90. + 0.5, rect.height()),
-                    ),
-                    0.,
-                    C::from_rgb(r, g, b),
+                let [h, sat] = if tone == 3 {
+                    &mut a.global
+                } else {
+                    &mut a.grade[tone]
+                };
+                let (rect, res) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), 18.),
+                    egui::Sense::click_and_drag(),
                 );
-            }
-            if let Some(p) = res.interact_pointer_pos() {
-                *h = ((p.x - rect.left()) * 360. / rect.width())
-                    .round()
-                    .clamp(0., 360.) as i16;
-            }
-            let x = rect.left() + rect.width() * (*h as f32 / 360.);
-            ui.painter().vline(x, rect.y_range(), (4_f32, C::BLACK));
-            ui.painter().vline(x, rect.y_range(), (2_f32, C::WHITE));
-            slider(ui, "Hue", h, 0..=360, 0);
-            slider(ui, "Saturation", sat, 0..=100, 0);
-            slider(ui, "Luminance", &mut a.lightness[s.tone], -100..=100, 0);
-            ui.separator();
-            let mut blend = a.blend_offset + 50;
-            slider(ui, "Blending", &mut blend, 0..=100, 50);
-            a.blend_offset = blend - 50;
-            slider(ui, "Balance", &mut a.balance, -100..=100, 0);
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Reset tone").clicked() {
-                    reset_wheel(a, s.tone);
+                let rect = rect.shrink2(vec2(5., 0.));
+                for i in 0..90 {
+                    let [r, g, b] = rgb(i as f32 * 4., 1., 0.5).map(|k| (k * 255.) as u8);
+                    let x = rect.left() + i as f32 * rect.width() / 90.;
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(
+                            pos2(x, rect.top()),
+                            vec2(rect.width() / 90. + 0.5, rect.height()),
+                        ),
+                        0.,
+                        C::from_rgb(r, g, b),
+                    );
                 }
-                if ui.button("Reset grading").clicked() {
-                    reset(a, 2);
+                if let Some(p) = res.interact_pointer_pos() {
+                    *h = ((p.x - rect.left()) * 360. / rect.width())
+                        .round()
+                        .clamp(0., 360.) as i16;
                 }
-            });
+                let x = rect.left() + rect.width() * (*h as f32 / 360.);
+                ui.painter().vline(x, rect.y_range(), (4_f32, C::BLACK));
+                ui.painter().vline(x, rect.y_range(), (2_f32, C::WHITE));
+                slider(ui, "Hue", h, 0..=360, 0);
+                slider(ui, "Saturation", sat, 0..=100, 0);
+                slider(ui, "Luminance", &mut a.lightness[s.tone], -100..=100, 0);
+                ui.separator();
+            }
+            if !s.single_wheel || tone != 3 {
+                grade_mix(ui, a);
+            }
+            if s.single_wheel && ui.small_button("Reset tone").clicked() {
+                reset_wheel(a, s.tone);
+            }
         }
         3 => {
             for (v, t) in a.effects.iter_mut().zip(["Texture", "Clarity", "Dehaze"]) {
                 slider(ui, t, v, -100..=100, 0);
             }
-            ui.strong("Grain");
             let f = &mut a.finish;
-            slider(ui, "Amount", &mut f.grain, 0..=100, 0);
-            slider(ui, "Size", &mut f.size, 0..=10, 0);
-            slider(ui, "Roughness", &mut f.rough, 0..=100, 0);
-            ui.strong("Post-crop vignette");
-            slider(ui, "Amount", &mut f.vignette, -100..=100, 0);
-            slider(ui, "Midpoint", &mut f.midpoint, 0..=100, 0);
-            slider(ui, "Feather", &mut f.feather, 0..=100, 0);
-            slider(ui, "Highlights", &mut f.preserve, 0..=100, 0);
-            if ui.button("Reset effects").clicked() {
-                reset(a, 3);
-            }
+            slider(ui, "Vignette", &mut f.vignette, -100..=100, 0);
+            ui.collapsing("Vignette options", |ui| {
+                slider(ui, "Midpoint", &mut f.midpoint, 0..=100, 0);
+                slider(ui, "Feather", &mut f.feather, 0..=100, 0);
+                slider(ui, "Highlights", &mut f.preserve, 0..=100, 0);
+            });
+            slider(ui, "Grain", &mut f.grain, 0..=100, 0);
+            ui.collapsing("Grain options", |ui| {
+                slider(ui, "Size", &mut f.size, 0..=10, 0);
+                slider(ui, "Roughness", &mut f.rough, 0..=100, 0);
+            });
         }
         _ => {
-            if s.mask_picker.is_some() {
+            if s.mask_picker.is_some()
+                || a.layer_refs()
+                    .all(|(id, m)| id <= 6 && *m == Mask::default())
+            {
                 groups_ui::create_panel(ui, a, s, file);
                 return;
             }
@@ -2069,61 +2424,17 @@ pub fn ui(
             {
                 s.toggle_overlay();
             }
-            let protected =
-                m.count > 0 || matches!(m.kind, Kind::Color | Kind::Luminance | Kind::Depth);
             let chooser = ui.horizontal_wrapped(|ui| {
-                if protected {
-                    groups_ui::shape_header(ui, s, m);
-                    return;
-                }
-                for (kind, label) in groups_ui::TOOLS {
-                    if ui
-                        .selectable_label(m.kind == kind, label)
-                        .on_hover_text(if m.kind == Kind::Off || m.kind == kind {
-                            "Use this tool on the photo"
-                        } else {
-                            "Replace this shape. Use + above to keep it and add another."
-                        })
-                        .clicked()
-                    {
-                        if kind != m.kind {
-                            groups_ui::change_shape(m, s, kind);
-                        }
-                        s.drawing = m.kind != Kind::Off;
-                        s.reveal_tool = true;
-                        s.overlay_hidden = false;
-                    }
+                groups_ui::shape_header(ui, s, m);
+                if m.kind != Kind::Off {
+                    ui.checkbox(&mut m.invert, "Invert");
                 }
             });
-            if std::mem::take(&mut s.reveal_tool) {
-                chooser.response.scroll_to_me(Some(egui::Align::Min));
-            }
-            if !protected
-                && (file.extension().and_then(|v| v.to_str()).is_some_and(|v| {
-                    v.eq_ignore_ascii_case("heic") || v.eq_ignore_ascii_case("heif")
-                }) || !a.depth.empty())
-            {
-                let choose = if a.depth.empty() {
-                    if let Some(map) = s.depth_reader.button(ui, file) {
-                        a.depth = map;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    ui.selectable_label(m.kind == Kind::Depth, "Depth range")
-                        .clicked()
-                };
-                if choose {
-                    groups_ui::change_shape(m, s, Kind::Depth);
-                    s.drawing = true;
-                    s.matte = None;
-                }
+            if std::mem::take(&mut s.reveal_tool) && !ui.is_rect_visible(chooser.response.rect) {
+                chooser.response.scroll_to_me(Some(egui::Align::Center));
             }
             if m.kind == Kind::Depth {
                 a.depth.preview(ui);
-                ui.small("Relative embedded depth · click a point to sample. Light values are high, not necessarily near.");
-                ui.toggle_value(&mut s.drawing, "Sample on photo");
                 slider(ui, "Map value", &mut m.center, 0..=100, 50);
                 slider(ui, "Range", &mut m.range, 1..=100, 25);
             } else if matches!(m.kind, Kind::Eye | Kind::Portrait) {
@@ -2131,16 +2442,7 @@ pub fn ui(
             } else if matches!(m.kind, Kind::Foreground | Kind::Sky | Kind::Lasso) {
                 selection::guided::panel(ui, m, s);
             } else if m.spatial() {
-                ui.toggle_value(&mut s.drawing, "Draw on photo");
-                ui.small(if m.kind == Kind::Brush {
-                    "Hold Alt / Option to erase. Size, feather and flow apply to the next stroke."
-                } else if m.count < 2 || s.redraw_gradient == Some(s.mask_id) {
-                    "Drag from the photo or its margin to draw. Press Esc to cancel."
-                } else if m.kind == Kind::Radial {
-                    "Move the centre circle. Drag the outer circle to resize and rotate, the blue square for shape or the green diamond for feather."
-                } else {
-                    "Move the blue square to shift the gradient. Drag either circle to change the fade or the green diamond to rotate."
-                });
+                // The selected tool above toggles on-canvas editing.
                 if matches!(m.kind, Kind::Linear | Kind::Radial)
                     && m.count == 2
                     && ui
@@ -2167,13 +2469,11 @@ pub fn ui(
                     if n >= brush::CAPACITY {
                         next_brush = groups_ui::brush_capacity(ui, a, s.mask);
                     }
-                    ui.checkbox(&mut s.pen_pressure, "Pen pressure controls brush size");
+                    picker::sliders(ui, s);
                     picker::tools(ui, m, s);
-                    ui.small(format!("{n} / {} strokes", brush::CAPACITY));
                     if m.select.connected || s.edge_aware || m.edge.iter().any(|&v| v != 0) {
                         slider(ui, "Tolerance", &mut m.range, 1..=100, 25);
                     }
-                    picker::sliders(ui, s);
                     if m.flow != 100 {
                         slider(ui, "Layer flow", &mut m.flow, 0..=100, 100);
                     }
@@ -2181,19 +2481,12 @@ pub fn ui(
             } else {
                 if m.kind == Kind::Off {
                     s.stop();
-                } else {
-                    ui.toggle_value(&mut s.drawing, "Sample on photo");
                 }
-                if m.kind == Kind::Color {
-                    slider(ui, "Hue", &mut m.center, 0..=360, 0);
-                }
-                if m.kind == Kind::Luminance {
-                    slider(ui, "Brightness", &mut m.center, 0..=100, 50);
-                }
-                if m.kind == Kind::Wand {
+                if m.kind.tonal() || m.kind == Kind::Color {
+                    ranges::panel(ui, m, s);
+                } else if m.kind == Kind::Wand {
                     ui.checkbox(&mut m.select.global, "Include disconnected colors");
                     ui.checkbox(&mut s.loupe, "Contact loupe");
-                    ui.small("Click a region to sample it. Add a component for another region.");
                     slider(ui, "Tolerance", &mut m.range, 1..=100, 25);
                 } else if m.kind != Kind::Off {
                     slider(ui, "Range", &mut m.range, 1..=100, 25);
@@ -2218,27 +2511,39 @@ pub fn ui(
                         });
                         m.select.grow = (m.select.grow + step).clamp(-8, 8);
                     }
-                    slider(ui, "Expand / contract", &mut m.select.grow, -8..=8, 0);
-                    ui.small("Up expands, Down contracts");
+                    slider(ui, "Expand", &mut m.select.grow, -8..=8, 0);
                 }
-                if m.kind != Kind::Brush {
+                if m.kind != Kind::Brush && !m.kind.tonal() {
                     slider(ui, "Feather", &mut m.feather, 0..=100, 50);
                 }
-                ui.checkbox(&mut m.invert, "Invert mask");
                 ui.separator();
-                if m.operation == 0 {
+                // Components define coverage. The group's tonal controls
+                // always address its root, even while refining a cutout.
+                let owner = (0..=s.mask)
+                    .rev()
+                    .find(|&slot| a.mask_at(slot).operation == 0)
+                    .unwrap_or(s.mask);
+                let mut parent;
+                {
+                    let m = if owner == s.mask {
+                        &mut *m
+                    } else {
+                        parent = *a.mask_at(owner);
+                        &mut parent
+                    };
                     let before = (m.exposure, m.light, m.saturation, m.local);
-                    ui.strong("Local adjustment");
                     m.local.amount_slider(ui);
-                    let id = a.layer_refs().nth(s.mask).unwrap().0;
+                    let id = a.layer_refs().nth(owner).unwrap().0;
                     local::panel(ui, m, id, &mut s.eyes);
                     if before != (m.exposure, m.light, m.saturation, m.local) {
+                        if owner != s.mask {
+                            *a.mask_mut(owner) = *m;
+                        }
                         s.overlay_hidden = true;
                         if s.overlay_mode() == 2 {
                             s.matte = None;
                         }
                     }
-                    ui.checkbox(&mut s.mask_hist, "Selected source histogram");
                     if s.mask_hist {
                         ui.checkbox(&mut s.mask_clip, "Show source clipping");
                         let (rect, _) = ui.allocate_exact_size(
@@ -2256,7 +2561,7 @@ pub fn ui(
                                 (rect.width() / 34., C::LIGHT_BLUE),
                             );
                         }
-                        ui.small("Visible selection · source luminance. Enable drawing and overlay to update.");
+                        ui.interact(rect,ui.id().with("local-hist"),egui::Sense::hover()).on_hover_text("Source luminance for the visible selection. Enable drawing and overlay to update.");
                     }
                 }
             } else {
@@ -2277,11 +2582,12 @@ pub fn ui(
         }
     }
     if matches!(s.section, 4 | 5)
+        && modified(a, s.section)
         && ui
             .button(if s.section == 4 {
                 "Reset all masks"
             } else {
-                "Reset repair and defringe"
+                "Reset corrections"
             })
             .clicked()
     {
@@ -2369,6 +2675,52 @@ impl Mask {
                 || self.edge.iter().any(|&v| v != 0))
     }
 }
+// Read the unmodified sensor neighbourhood only for matching hues.
+// Source coordinates keep native tiles independent of tile boundaries.
+fn fringe_edge(src: &Linear, p: Vec2) -> f32 {
+    let step = vec2(2. / src.width() as f32, 2. / src.height() as f32);
+    let center = luma(source_color(src, p));
+    let mut contrast = 0f32;
+    for offset in [vec2(step.x, 0.), vec2(0., step.y)] {
+        let a = luma(source_color(src, p - offset));
+        let b = luma(source_color(src, p + offset));
+        contrast = contrast
+            .max((a - b).abs())
+            .max((center - a).abs())
+            .max((center - b).abs());
+    }
+    smooth((contrast - 0.055) / 0.18)
+}
+
+#[test]
+fn defringe_preserves_flat_colour_and_limits_the_change_to_edges() {
+    let src = Linear::from_fn(24, 16, |x, _| {
+        image::Rgb(if x < 12 {
+            [1500, 1000, 12000]
+        } else {
+            [50000; 3]
+        })
+    });
+    let color = [0.3, 0.2, 0.8];
+    let f = Finish {
+        hue: hsl(color)[0].round() as u16,
+        width: 20,
+        amount: 70,
+        ..Default::default()
+    };
+    let apply = |x| {
+        f.apply(color, Vec2::ZERO, Vec2::splat(1.), 1., || {
+            fringe_edge(&src, vec2(x, 0.5))
+        })
+    };
+    assert_eq!(apply(0.1), color);
+    assert!(apply(0.47)[2] < 0.6);
+    assert_eq!(
+        Finish::default().apply(color, Vec2::ZERO, Vec2::splat(1.), 1., || panic!()),
+        color
+    );
+}
+
 fn source_color(src: &Linear, p: Vec2) -> [f32; 3] {
     let x = (p.x * src.width() as f32) as u32;
     let y = (p.y * src.height() as f32) as u32;
@@ -2406,9 +2758,31 @@ pub fn canvas(
         let click = response.clicked();
         let pressed =
             response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
-        if (click || pressed)
-            && let Some(p) = response
-                .interact_pointer_pos()
+        // A fast press and move can arrive in one frame. Lock the original tone
+        // for the gesture and consume the release position even between frames.
+        let fast_press =
+            if response.contains_pointer() && ui.input(|i| i.pointer.primary_released()) {
+                ui.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: true,
+                            ..
+                        } if response.rect.contains(*pos) => Some(*pos),
+                        _ => None,
+                    })
+                })
+            } else {
+                None
+            };
+        let start = pressed
+            || (click || response.drag_started() || fast_press.is_some())
+                && s.target_start.is_none();
+        if start
+            && let Some(p) = fast_press
+                .or_else(|| ui.input(|i| i.pointer.press_origin()))
+                .or_else(|| response.interact_pointer_pos())
                 .filter(|p| image.contains(*p))
             && let Some(src) = original
         {
@@ -2419,25 +2793,35 @@ pub fn canvas(
                 .round()
                 .max(Vec2::splat(1.));
             let px = (at * dims).floor().min(dims - Vec2::splat(1.));
-            let sample = develop::render_part(
-                src,
-                recipe,
-                u32::MAX,
-                Some([px.x as u32, px.y as u32, 1, 1]),
-            );
-            let c = sample[(0, 0)].0.map(|v| v as f32 / 65535.);
+            let radius = if s.section == 6 { 0 } else { 1 };
+            let x = (px.x as u32).saturating_sub(radius);
+            let y = (px.y as u32).saturating_sub(radius);
+            let w = (px.x as u32 + radius + 1).min(dims.x as u32) - x;
+            let h = (px.y as u32 + radius + 1).min(dims.y as u32) - y;
+            let sample = develop::render_part(src, recipe, u32::MAX, Some([x, y, w, h]));
+            let mut c = [0.; 3];
+            for pixel in sample.pixels() {
+                for (sum, v) in c.iter_mut().zip(pixel.0) {
+                    *sum += v as f32;
+                }
+            }
+            let mut c =
+                c.map(|sum| sum / (65535. * sample.width() as f32 * sample.height() as f32));
+            if s.section == 1 {
+                let a = &r.advanced;
+                let master = a.spline(0);
+                c = std::array::from_fn(|i| {
+                    a.spline(i + 1).sample(master.sample(a.regions.map(c[i])))
+                });
+            }
             if s.section == 1 && s.point_mode {
                 let a = &mut r.advanced;
-                let master = point_curve::Spline::new(&a.curve_inputs.0[0], &a.curves[0]);
-                let mut color = std::array::from_fn(|i| {
-                    point_curve::Spline::new(&a.curve_inputs.0[i + 1], &a.curves[i + 1])
-                        .sample(master.sample(c[i]))
-                });
+                let mut color = c;
                 if a.mixer != [[0; 3]; 8] {
                     color = mixer(color, &a.mixer);
                 }
                 if hsl(color)[1] > 0.015 {
-                    a.point_color = Some(point_color::PointColor::from_rgb(color));
+                    point_color::pick(a, s, color);
                     s.stop();
                 }
             } else if s.section == 1 {
@@ -2458,34 +2842,69 @@ pub fn canvas(
                         f.amount = 70;
                     }
                 }
+            } else if s.regional {
+                let band = r.advanced.regions.band(luma(c));
+                s.sampled = Some(band);
+                s.target_start = Some((p.y, r.advanced.regions.amount[band] as i16));
             } else {
                 let v = if s.channel == 0 {
                     luma(c)
                 } else {
                     c[s.channel - 1]
                 };
-                let index = point_curve::nearest(&r.advanced.curve_inputs.0[s.channel], v);
+                let v = r.advanced.regions.map(v);
+                let v = if s.channel == 0 {
+                    v
+                } else {
+                    r.advanced.spline(0).sample(v)
+                };
+                let mut points = r.advanced.points(s.channel);
+                let index = points
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, p)| p.x.abs_diff((v * 256.).round() as u16))
+                    .filter(|(_, p)| (p.x as f32 - v * 256.).abs() <= 2.)
+                    .map(|(i, _)| i)
+                    .unwrap_or_else(|| {
+                        point_curve::insert(&mut points, v, r.advanced.spline(s.channel).sample(v))
+                    });
+                let base = points[index].y;
+                r.advanced.save_points(s.channel, points);
                 s.sampled = Some(index);
-                s.target_start = Some((p.y, r.advanced.curves[s.channel][index]));
+                s.target_start = Some((p.y, base as i16));
             }
             if s.section == 6 {
                 s.stop();
             }
         }
         if let Some((y, base)) = s.target_start
-            && let Some(p) = response.interact_pointer_pos()
-            && response.dragged()
+            && let Some(p) = response
+                .interact_pointer_pos()
+                .or_else(|| ui.input(|i| i.pointer.interact_pos()))
+            && (response.dragged()
+                || response.drag_stopped()
+                || ui.input(|i| i.pointer.primary_released() && (p.y - y).abs() > 3.))
         {
             let dy = y - p.y;
             if s.section == 1 {
+                if ui.input(|i| i.modifiers.alt) {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("mixer-range"), 8 + s.color as u8)
+                    });
+                }
                 r.advanced.mixer[s.color][s.target_axis] =
                     (base as f32 + dy * 0.65).round().clamp(-100., 100.) as i8;
+            } else if s.regional {
+                if let Some(i) = s.sampled.filter(|&i| i < 4) {
+                    r.advanced.regions.amount[i] =
+                        (base as f32 + dy).round().clamp(-100., 100.) as i8;
+                }
             } else if let Some(index) = s.sampled {
-                let low = -(index as i16) * 32;
-                r.advanced.curves[s.channel][index] = (base as f32 + dy)
-                    .round()
-                    .clamp(low as f32, (low + 256) as f32)
-                    as i16;
+                let mut points = r.advanced.points(s.channel);
+                if let Some(pt) = points.get_mut(index) {
+                    pt.y = (base as f32 + dy).round().clamp(0., 256.) as u16;
+                    r.advanced.save_points(s.channel, points);
+                }
             }
         }
         if !response.is_pointer_button_down_on() {
@@ -2502,20 +2921,88 @@ pub fn canvas(
             s.stop();
             return;
         }
-        let spot = &mut r.advanced.spots[s.spot];
+        let selected = &r.advanced.spots[s.spot];
+        let source_center = selected
+            .from
+            .and_then(|p| projection.unmap(point(p)))
+            .map(|uv| image.min + uv * image.size());
+        let grab_radius =
+            (selected.radius as f32 * 0.001 * projection.size.min_elem() * image.width()
+                / (projection.oriented.x * projection.extent.x))
+                .max(10.);
+        let grab = |at: egui::Pos2| {
+            source_center
+                .filter(|c| !s.hide_repairs && !s.edit_source && c.distance(at) <= grab_radius + 2.)
+                .map(|c| c - at)
+        };
+        let over = response.hover_pos().and_then(grab).is_some();
+        if response.drag_started() || response.clicked() {
+            let offset = ui
+                .input(|i| i.pointer.press_origin())
+                .or_else(|| response.interact_pointer_pos())
+                .and_then(grab);
+            let alt = ui.input(|i| i.modifiers.alt);
+            s.moving_drag = offset.is_some() || alt;
+            s.source_grab = if alt || s.move_source {
+                Vec2::ZERO
+            } else {
+                offset.unwrap_or_default()
+            };
+        }
+        if over || s.moving_drag {
+            response.clone().on_hover_and_drag_cursor(if s.moving_drag {
+                egui::CursorIcon::Grabbing
+            } else {
+                egui::CursorIcon::Grab
+            });
+        }
+        let start_new = !s.moving_drag
+            && (response.drag_started() || response.clicked())
+            && !s.move_source
+            && !s.edit_source
+            && !ui.input(|i| i.modifiers.alt);
+        if start_new && r.advanced.spots[s.spot].to.is_some() {
+            let old = r.advanced.spots[s.spot];
+            s.spot = r.advanced.spots.len();
+            s.pending_spot = Some(Spot {
+                heal: old.heal,
+                patch: old.patch,
+                radius: old.radius,
+                opacity: old.opacity,
+                feather: old.feather,
+                ..Default::default()
+            });
+        }
+        s.spot = s.spot.min(r.advanced.spots.len());
+        let stored = r.advanced.spots[s.spot];
+        let mut draft = if stored.to.is_some() {
+            stored
+        } else {
+            s.pending_spot.unwrap_or(Spot {
+                radius: 5,
+                ..Default::default()
+            })
+        };
+        let spot = &mut draft;
+        if std::mem::take(&mut s.refresh_source)
+            && let Some(src) = original
+        {
+            spot.match_source(src, true);
+        }
+
         let radius = spot.radius as f32 * 0.001 * projection.size.min_elem() * image.width()
             / (projection.oriented.x * projection.extent.x);
         let painter = ui.painter_at(response.rect.intersect(image));
-        if let Some(at) = response.hover_pos() {
+        if !over
+            && !s.moving_drag
+            && let Some(at) = response.hover_pos()
+        {
             painter.circle_stroke(at, radius, (1., C::WHITE));
         }
         let sensor = |p| pack(projection.map((image.clamp(p) - image.min) / image.size()));
         if spot.used == 0 {
             s.edit_source = false;
             s.source_drag = None;
-        }
-        if response.drag_started() {
-            s.moving_drag = ui.input(|i| i.modifiers.alt);
         }
         let moving =
             s.move_source || s.moving_drag || (response.clicked() && ui.input(|i| i.modifiers.alt));
@@ -2532,7 +3019,7 @@ pub fn canvas(
                     .map(|(i, _)| i)
             });
         }
-        if (moving || editing || s.freehand)
+        if (moving || editing || !s.manual_spot || response.clicked())
             && (response.dragged() || response.drag_stopped() || response.clicked())
             && let Some(end) = response.interact_pointer_pos()
         {
@@ -2543,7 +3030,11 @@ pub fn canvas(
                 }
             } else if moving {
                 if spot.to.is_some() {
-                    spot.move_to(p);
+                    spot.move_to(if s.moving_drag {
+                        sensor(end + s.source_grab)
+                    } else {
+                        p
+                    });
                 }
             } else {
                 if response.drag_started() || response.clicked() || spot.to.is_none() {
@@ -2558,13 +3049,29 @@ pub fn canvas(
                     spot.used = 0;
                 }
                 spot.append(p);
+                if (response.clicked() || response.drag_stopped())
+                    && let Some(src) = original
+                {
+                    spot.match_source(src, false);
+                }
             }
         }
         if !response.is_pointer_button_down_on() {
             s.source_drag = None;
             s.moving_drag = false;
         }
-        if let (Some(to), Some(_)) = (spot.to, spot.from) {
+        if !s.hide_repairs
+            && let (Some(to), Some(from)) = (spot.to, spot.from)
+        {
+            if let (Some(a), Some(b)) = (projection.unmap(point(from)), projection.unmap(point(to)))
+            {
+                let a = image.min + a * image.size();
+                let b = image.min + b * image.size();
+                if a.distance(b) > 2. * radius {
+                    let dir = (b - a).normalized();
+                    painter.arrow(a + dir * radius, b - a - dir * radius * 2., (1., C::WHITE));
+                }
+            }
             for (source, col) in [(false, C::YELLOW), (true, C::LIGHT_BLUE)] {
                 let mut last = None;
                 for (i, pos) in std::iter::once(to)
@@ -2582,6 +3089,19 @@ pub fn canvas(
                             painter.line_segment([prev, at], (2., col));
                         } else {
                             painter.circle_stroke(at, radius, (1., col));
+                            if source && !editing {
+                                let hot = over || s.moving_drag;
+                                painter.circle_filled(
+                                    at,
+                                    if hot { 5. } else { 3.5 },
+                                    if hot { C::WHITE } else { col },
+                                );
+                                painter.circle_stroke(
+                                    at,
+                                    if hot { 5. } else { 3.5 },
+                                    (1., C::BLACK),
+                                );
+                            }
                         }
                         if source && editing {
                             painter.circle_filled(
@@ -2600,7 +3120,12 @@ pub fn canvas(
                 }
             }
         }
-        if moving || editing || s.freehand {
+        if spot.to.is_some() {
+            if stored != *spot {
+                r.advanced.spots[s.spot] = *spot;
+            }
+        }
+        if moving || editing || !s.manual_spot {
             return;
         }
         if (response.dragged() || response.drag_stopped())
@@ -2618,6 +3143,9 @@ pub fn canvas(
                 spot.source = None;
                 spot.to = Some(pack(projection.map((start - image.min) / image.size())));
                 spot.from = Some(pack(projection.map((at - image.min) / image.size())));
+                if stored != *spot {
+                    r.advanced.spots[s.spot] = *spot;
+                }
                 s.spot_origin = None;
             }
         }
@@ -2682,7 +3210,7 @@ pub fn canvas(
             painter.text(
                 pos,
                 egui::Align2::CENTER_CENTER,
-                if erase { "−" } else { "+" },
+                if erase { "âˆ’" } else { "+" },
                 egui::FontId::proportional(17.),
                 C::WHITE,
             );
@@ -2895,11 +3423,37 @@ pub fn canvas(
                         s.refit_eye = None;
                         s.fit_note.clear();
                     }
-                    drag.update(
-                        m,
-                        if gradient { sensor(end) } else { point(p) },
-                        projection.aspect(),
-                    );
+                    let mut target = if gradient { sensor(end) } else { point(p) };
+                    let aspect = projection.aspect();
+                    if let handles::Drag::New(origin) = *drag
+                        && ui.input(|i| i.modifiers.shift)
+                    {
+                        let d = (target - origin) * aspect;
+                        if m.kind == Kind::Radial {
+                            let r = d.abs().max_elem();
+                            target = origin + vec2(r.copysign(d.x), r.copysign(d.y)) / aspect;
+                        } else if m.kind == Kind::Linear {
+                            if d.x.abs() > d.y.abs() {
+                                target.y = origin.y;
+                            } else {
+                                target.x = origin.x;
+                            }
+                        }
+                    }
+                    drag.update(m, target, aspect);
+                }
+            } else if (m.kind.tonal() || m.kind == Kind::Color)
+                && m.locked
+                && let Some(src) = original
+            {
+                let sample = Rect::from_two_pos(image.clamp(start), image.clamp(end));
+                if down {
+                    painter.rect_stroke(sample, 0., (1.5, C::WHITE), egui::StrokeKind::Inside);
+                }
+                if release.is_some() {
+                    ranges::sample(m, sample, ui.input(|i| i.modifiers.shift), |at| {
+                        source_color(src, sensor(at))
+                    });
                 }
             } else if m.kind == Kind::Depth && response.clicked() {
                 m.center = r.advanced.depth.sample(point(p));
@@ -2941,7 +3495,11 @@ pub fn canvas(
                         m.center = h.round() as u16;
                     }
                 } else {
-                    m.center = (luma(c) * 100.).round() as u16;
+                    if m.kind.tonal() {
+                        ranges::sample(m, Rect::from_min_max(end, end), false, |_| c);
+                    } else {
+                        m.center = (luma(c) * 100.).round() as u16;
+                    }
                 }
             }
         }
@@ -2991,6 +3549,7 @@ pub fn canvas(
             || s.matte.as_ref().is_some_and(|(key, _)| key.view.live));
     let blue = s.overlay == 1;
     let view = MatteView {
+        map: s.range_map && m.kind.tonal(),
         image,
         area,
         source: original.map_or(0, |v| v.as_ptr() as usize),
@@ -3079,13 +3638,23 @@ pub fn canvas(
                 };
             }
         }
+        if view.map {
+            let gray = luma(if m.locked { rgb } else { c }) * 255.;
+            let tint = if blue {
+                [40., 150., 255.]
+            } else {
+                [255., 45., 38.]
+            };
+            let [r, g, b] = tint.map(|v| (gray + (v - gray) * w * 0.55) as u8);
+            return C::from_rgb(r, g, b);
+        }
         if blue {
             C::from_rgba_unmultiplied(40, 150, 255, (w * 100.) as u8)
         } else {
             C::from_rgba_unmultiplied(255, 45, 38, (w * 100.) as u8)
         }
     });
-    if s.overlay == 3 && !(s.mask_hist && s.mask_clip) {
+    if s.overlay == 3 && !view.map && !(s.mask_hist && s.mask_clip) {
         let copy = matte.pixels.clone();
         for (i, pixel) in matte.pixels.iter_mut().enumerate() {
             let a = copy[i].a();
@@ -3193,6 +3762,43 @@ mod tests {
         }
     }
     #[test]
+    fn wheel_gestures_preserve_locks_and_use_counterclockwise_hue() {
+        let start = [90, 50];
+        let from = vec2(0., -0.5);
+        let to = vec2(0.6, -0.8);
+        use egui::Modifiers as M;
+        assert_eq!(wheel_value(start, from, to, M::NONE), [53, 100]);
+        assert_eq!(wheel_value(start, from, to, M::SHIFT), [90, 80]);
+        assert_eq!(wheel_value(start, from, to, M::CTRL), [53, 50]);
+        assert_eq!(wheel_value(start, from, to, M::COMMAND), [53, 50]);
+        assert_eq!(wheel_value(start, from, vec2(0., -1.), M::ALT), [90, 60]);
+        assert_eq!(wheel_value(start, from, Vec2::ZERO, M::NONE), [90, 0]);
+        assert_eq!(wheel_value(start, from * 2.1, Vec2::Y, M::NONE), [270, 50]);
+    }
+    #[test]
+    fn full_blending_keeps_tonal_order_and_balance() {
+        for balance in [-100, 0, 81, 100] {
+            let mut last = [1., 0., 0.];
+            for i in 0..=100 {
+                let w = grade_weights(i as f32 / 100., balance, 50);
+                assert!(w[0] <= last[0] + 1e-6 && w[2] >= last[2] - 1e-6);
+                assert!((w.iter().sum::<f32>() - 1.).abs() < 1e-6);
+                last = w;
+            }
+            assert_eq!(last, [0., 0., 1.]);
+        }
+        let render = |balance| {
+            let mut r = Recipe::default();
+            r.advanced.grade[0] = [227, 58];
+            r.advanced.blend_offset = 50;
+            r.advanced.balance = balance;
+            let mut img = Linear::from_pixel(1, 1, Rgb([32768; 3]));
+            apply(&mut img, r, 1., [0, 0, 1, 1], [1, 1], [1, 1]);
+            img[(0, 0)][2]
+        };
+        assert!(render(0) > render(81));
+    }
+    #[test]
     fn midtones_balance_blending_and_old_edits() {
         assert_eq!(grade_weights(0.5, 0, 0), [0.25, 0.5, 0.25]);
         assert!(grade_weights(0.5, 0, -50)[1] > 0.5);
@@ -3236,6 +3842,57 @@ mod tests {
         a.masks[0].count = 0;
         a.curves[2][8] = 1;
         assert!(!valid(&a));
+    }
+    #[test]
+    fn panning_source_drag_keeps_offset_and_destination() {
+        let mut s = Controls::default();
+        s.open(5);
+        let mut r = Recipe::default();
+        r.advanced.spots[0] = Spot {
+            to: Some(pack(vec2(0.7, 0.5))),
+            from: Some(pack(vec2(0.3, 0.5))),
+            radius: 50,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut frame = |x, button: Option<bool>| {
+            let pos = pos2(x, 300.);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = button {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000., 600.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let (area, hit) = ui.allocate_exact_size(
+                                ui.available_size(),
+                                egui::Sense::click_and_drag(),
+                            );
+                            canvas(ui, &hit, area, &mut r, &mut s, [1000, 600], None);
+                        });
+                },
+            );
+        };
+        frame(320., None);
+        frame(320., Some(true));
+        frame(400., None);
+        frame(400., Some(false));
+        assert_eq!(r.advanced.spots.len(), 1);
+        let spot = r.advanced.spots[0];
+        assert_eq!(spot.to, Some(pack(vec2(0.7, 0.5))));
+        assert!((point(spot.from.unwrap()).x - 0.38).abs() < 0.001);
     }
     #[test]
     fn extra_components_and_repair_paths() {
@@ -3319,6 +3976,198 @@ mod tests {
         a = before;
         assert!(a.spots[0].source.is_none());
         assert!((sample(&a, 50.) - 20.).abs() < 0.01);
+    }
+    // Repeatable full-resolution holdout. The decoder reads only. A dark
+    // blemish is injected in memory, then the original pixels are restored.
+    #[test]
+    #[ignore = "set FB_REPAIR_FILES to a path list of local test photographs"]
+    fn repair_quality_local() {
+        let files = std::env::var_os("FB_REPAIR_FILES").unwrap();
+        for path in std::env::split_paths(&files) {
+            let mut src = crate::decode::linear(&path, &Default::default()).unwrap();
+            let (w, h) = src.dimensions();
+            let size = vec2(w as f32, h as f32);
+            let mut sites = Vec::new();
+            for iy in 3..17 {
+                for ix in 3..17 {
+                    let (x, y) = (ix * w / 20, iy * h / 20);
+                    let mut sum = 0.;
+                    let mut sq = 0.;
+                    for j in y - 10..=y + 10 {
+                        for i in x - 10..=x + 10 {
+                            let l = src[(i, j)][1] as f64 / 65535.;
+                            sum += l;
+                            sq += l * l;
+                        }
+                    }
+                    if (0.02..0.85).contains(&(sum / 441.)) {
+                        sites.push((sq - sum * sum / 441., x, y));
+                    }
+                }
+            }
+            sites.sort_by(|a, b| a.0.total_cmp(&b.0));
+            assert!(sites.len() >= 24);
+            for (name, group) in [
+                ("smooth", &sites[..12]),
+                ("texture", &sites[sites.len() - 12..]),
+            ] {
+                let mut err = [0f64; 4];
+                let mut n = 0;
+                for &(_, x, y) in group {
+                    let mut original = Vec::new();
+                    for j in y - 5..=y + 5 {
+                        for i in x - 5..=x + 5 {
+                            if i.abs_diff(x).pow(2) + j.abs_diff(y).pow(2) <= 25 {
+                                original.push((i, j, src[(i, j)]));
+                                src[(i, j)] = image::Rgb([0; 3]);
+                            }
+                        }
+                    }
+                    for (mode, (patch, heal)) in [(false, false), (false, true), (true, true)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let mut a = Advanced::default();
+                        let mut spot = Spot {
+                            patch,
+                            heal,
+                            to: Some(pack((vec2(x as f32, y as f32) + Vec2::splat(0.5)) / size)),
+                            radius: 3,
+                            ..Default::default()
+                        };
+                        spot.match_source(&src, false);
+                        a.spots[0] = spot;
+                        let patches = prepare_spots(&src, &a);
+                        for &(i, j, pixel) in &original {
+                            let mut c = [0.; 3];
+                            retouch(
+                                &patches,
+                                &src,
+                                [i as f32 + 0.5, j as f32 + 0.5],
+                                &mut c,
+                                [1.; 3],
+                                1.,
+                            );
+                            for k in 0..3 {
+                                let v = pixel[k] as f64 / 65535.;
+                                err[mode] += (c[k] as f64 - v).abs();
+                                if mode == 0 {
+                                    err[3] += v;
+                                    n += 1;
+                                }
+                            }
+                        }
+                    }
+                    for (i, j, pixel) in original {
+                        src[(i, j)] = pixel;
+                    }
+                }
+                println!(
+                    "{:?} {name} MAE clone heal patch damaged {:.6?}",
+                    path.file_name().unwrap(),
+                    err.map(|v| v / n as f64)
+                );
+                assert!(err.iter().all(|e| e.is_finite()));
+            }
+        }
+    }
+    #[test]
+    fn repair_finds_clean_texture_beyond_repeating_marks() {
+        let src = Linear::from_fn(160, 160, |x, y| {
+            let dot = (x as i32 - 80).pow(2) + (y as i32 - 80).pow(2) < 16;
+            let nearby = (x as i32 - 80).abs().max((y as i32 - 80).abs());
+            image::Rgb(
+                [if dot || (10..=36).contains(&nearby) {
+                    500u16
+                } else {
+                    32000
+                }; 3],
+            )
+        });
+        for (patch, heal) in [(true, true), (false, true), (false, false)] {
+            let mut spot = Spot {
+                patch,
+                heal,
+                to: Some(pack(Vec2::splat(0.5))),
+                radius: 38,
+                ..Default::default()
+            };
+            spot.match_source(&src, false);
+            let at = point(spot.from.unwrap()) * 160.;
+            assert!((at - Vec2::splat(80.)).abs().max_elem() > 36.);
+        }
+    }
+    #[test]
+    fn many_repairs_roundtrip_and_render_in_order() {
+        let src = Linear::from_fn(160, 160, |x, _| image::Rgb([x as u16 * 300; 3]));
+        let mut a = Advanced::default();
+        for i in 0..120 {
+            a.spots[i] = Spot {
+                to: Some(pack(vec2(
+                    (i % 10) as f32 * 0.08 + 0.1,
+                    (i / 10) as f32 * 0.07 + 0.1,
+                ))),
+                from: Some(pack(vec2(0.75, 0.5))),
+                heal: false,
+                radius: 14,
+                ..Default::default()
+            };
+        }
+        let undo = a.clone();
+        a.spots.remove(6);
+        assert_eq!(undo.spots.len(), 120);
+        assert_eq!(a.spots.len(), 119);
+        assert_eq!(a.spots[6], undo.spots[7]);
+        let b: Advanced = serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
+        assert_eq!(a, b);
+        assert!(valid(&b));
+        assert_eq!(Compact::from(b.clone()).expand(), b);
+        let patches = prepare_spots(&src, &b);
+        for spot in b.spots.iter() {
+            let mut c = [0.; 3];
+            retouch(
+                &patches,
+                &src,
+                (point(spot.to.unwrap()) * 160.).into(),
+                &mut c,
+                [1.; 3],
+                1.,
+            );
+            assert!((c[0] - 0.547).abs() < 0.005);
+        }
+        let legacy: Advanced = serde_json::from_str(r#"{"spots":[{},{},{},{},{},{}]}"#).unwrap();
+        assert_eq!(legacy, Advanced::default());
+    }
+    #[test]
+    fn patch_matches_sky_and_keeps_source_after_serialization() {
+        let src = Linear::from_fn(160, 100, |x, y| {
+            image::Rgb(
+                [if y >= 60 || (x == 80 && (35..54).contains(&y)) {
+                    500u16
+                } else {
+                    32000
+                }; 3],
+            )
+        });
+        let mut a = Advanced::default();
+        let s = &mut a.spots[0];
+        s.patch = true;
+        s.radius = 60;
+        s.to = Some(pack(vec2(0.5, 0.35)));
+        s.append(pack(vec2(0.5, 0.53)));
+        s.match_source(&src, false);
+        let first = s.from.unwrap();
+        s.match_source(&src, true);
+        assert_ne!(s.from.unwrap(), first);
+        let b: Advanced = serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
+        assert_eq!(a, b);
+        let patches = prepare_spots(&src, &b);
+        let mut c = [0.; 3];
+        retouch(&patches, &src, [80.5, 45.5], &mut c, [1.; 3], 1.);
+        assert!((c[0] - 32000. / 65535.).abs() < 0.01);
+        let mut roof = [0.; 3];
+        retouch(&patches, &src, [80.5, 61.5], &mut roof, [1.; 3], 1.);
+        assert_eq!(roof, [0.; 3]);
     }
     #[test]
     fn clone_heal_and_mask_math() {
@@ -3507,10 +4356,13 @@ impl Advanced {
         if p[4] {
             self.curves = src.curves;
             self.curve_inputs = src.curve_inputs;
+            self.free_curves = src.free_curves.clone();
+            self.regions = src.regions;
         }
         if p[5] {
             self.mixer = src.mixer;
             self.point_color = src.point_color;
+            self.point_samples.clone_from(&src.point_samples);
         }
         if p[6] {
             self.grade = src.grade;
@@ -3536,7 +4388,7 @@ impl Advanced {
             self.depth = Default::default();
         }
         if p[11] {
-            self.spots = src.spots;
+            self.spots = src.spots.clone();
         }
         if p[12] {
             self.finish.hue = src.finish.hue;

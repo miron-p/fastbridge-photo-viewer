@@ -93,7 +93,7 @@ impl Zoom {
             } else {
                 egui::CursorIcon::Grab
             };
-            hit.on_hover_and_drag_cursor(cursor);
+            hit.clone().on_hover_and_drag_cursor(cursor);
         }
         ui.painter_at(area).image(
             texture.id(),
@@ -101,6 +101,11 @@ impl Zoom {
             Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
             egui::Color32::WHITE,
         );
+        let mut pan = rect.center() - area.center();
+        let limit = ((rect.size() - area.size()) * 0.5).max(Vec2::ZERO);
+        if crate::panning::bars(ui, hit.id, area, rect.size(), &mut pan, limit) {
+            self.offset = pan / rect.size();
+        }
     }
 }
 

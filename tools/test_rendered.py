@@ -3,10 +3,20 @@ import unittest
 from unittest.mock import patch
 from subprocess import CompletedProcess
 
-from rendered import memory_rows, run
+from rendered import memory_rows, region_rows, run
 
 
 class MemoryTests(unittest.TestCase):
+    def test_sparse_region_snapshots(self):
+        first = "FRAME_REGIONS,1,3000000,1048576:2:0"
+        last = "FRAME_REGIONS,16,5000000,1048576:1:15,2097152:1:0"
+        self.assertEqual(region_rows([first, "noise", last], 30),
+                         {1: [3, "1048576:2:0"], 16: [5, "1048576:1:15 2097152:1:0"]})
+        for rows in [[first], [last, first], [first, first, last], [first, last.replace(":15", ":16")],
+                     [first, last.replace("5000000", "2000000")]]:
+            with self.subTest(rows=rows), self.assertRaises((ValueError, RuntimeError)):
+                region_rows(rows, 16)
+
     def test_native_segments_are_independent_and_can_be_zero(self):
         rows = ["FRAME_NATIVE,1,10000000,12000000,51000000,0",
                 "FRAME_NATIVE,2,9000000,11000000,0,32000000"]

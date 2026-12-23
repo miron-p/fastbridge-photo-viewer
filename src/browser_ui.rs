@@ -44,8 +44,11 @@ pub struct Navigation {
     pub return_grid: bool,
     pub switched: usize,
     pub last_selection: Instant,
+    viewport: std::ops::Range<usize>,
+    scrolled: Instant,
+    backwards: bool,
     pub focus: bool,
-    columns: usize,
+    pub(super) columns: usize,
     pub edge: f32,
     pub edit_path: bool,
 }
@@ -76,6 +79,9 @@ impl Navigation {
             return_grid: false,
             switched: 0,
             last_selection: Instant::now(),
+            viewport: 0..0,
+            scrolled: Instant::now(),
+            backwards: false,
             columns: 1,
             edge: 155.,
             edit_path: false,
@@ -592,6 +598,12 @@ impl Browser {
             && !ctx.wants_keyboard_input()
             && !ctx.input(|i| i.modifiers.command || i.modifiers.alt)
         {
+            let space_toggle =
+                if self.nav.focus && (self.review.zoom.is_some() || self.desk.compare.zoomed()) {
+                    crate::panning::space_tap(ctx)
+                } else {
+                    ctx.input(|i| i.key_pressed(Key::Space))
+                };
             if ctx.input(|i| i.key_pressed(Key::F11)) {
                 if !self.fullscreen {
                     self.desk.return_focus = self.nav.focus;
@@ -610,8 +622,7 @@ impl Browser {
                 }
             } else if ctx.input(|i| i.key_pressed(Key::P)) {
                 self.settings = !self.settings;
-            } else if self.fullscreen
-                && ctx.input(|i| i.key_pressed(Key::Escape) || i.key_pressed(Key::Space))
+            } else if self.fullscreen && (ctx.input(|i| i.key_pressed(Key::Escape)) || space_toggle)
             {
                 self.fullscreen = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -621,7 +632,7 @@ impl Browser {
                 self.tree.refresh();
                 self.refresh_view();
                 self.nav.bypass_index = ctx.input(|i| i.modifiers.shift);
-            } else if ctx.input(|i| i.key_pressed(Key::Space)) {
+            } else if space_toggle {
                 self.desk.return_focus = self.nav.focus;
                 self.fullscreen = true;
                 self.nav.focus = true;
@@ -697,11 +708,13 @@ impl Browser {
                     {
                         self.edit_address();
                     }
-                    let reserve = match self.desk.multi.len() {
-                        0 => 168.,
-                        1 => 258.,
-                        _ => 412.,
-                    };
+                    let show_import = ui.available_width() > 610. || self.desk.multi.is_empty();
+                    let reserve = if show_import { 88. } else { 0. }
+                        + match self.desk.multi.len() {
+                            0 => 168.,
+                            1 => 258.,
+                            _ => 412.,
+                        };
                     ui.allocate_ui(vec2((ui.available_width() - reserve).max(76.), 24.), |ui| {
                         self.folder_bar(ui)
                     });
@@ -715,6 +728,14 @@ impl Browser {
                             && let Some(path) = rfd::FileDialog::new().pick_folder()
                         {
                             self.open(path)
+                        }
+                        if show_import
+                            && ui
+                                .button("Import…")
+                                .on_hover_text("Import photos from a camera, card or folder")
+                                .clicked()
+                        {
+                            self.ingest.open(false);
                         }
                         if ui
                             .button("Path")
@@ -731,6 +752,9 @@ impl Browser {
             ui.horizontal(|ui| {
                 ui.set_height(26.);
                 ui.small(self.org.count(self.paths.len()));
+                if !self.paths.is_empty() && ui.available_width() > 480. {
+                    ui.small(format!("{} selected", self.desk.multi.len().max(1)));
+                }
                 if let Some(p) = self.paths.get(self.selected)
                     && self.is_edited(p)
                 {
@@ -750,7 +774,25 @@ impl Browser {
                     ui.small(format!("{} unreadable", self.nav.skipped));
                 }
                 ui.separator();
-                ui.small(&self.info);
+                let info_width = (ui.available_width() - 325.).max(0.);
+                if info_width > 48. {
+                    ui.allocate_ui(vec2(info_width, 22.), |ui| {
+                        let mut text = self.info.clone();
+                        if let (Some(path), Some(photo)) =
+                            (self.paths.get(self.selected), self.photo.as_ref())
+                        {
+                            text = format!(
+                                "{}   {}   {}   {}",
+                                name(path),
+                                photo.dims,
+                                photo.metadata,
+                                self.info
+                            );
+                        }
+                        ui.add(egui::Label::new(egui::RichText::new(&text).small()).truncate())
+                            .on_hover_text(text);
+                    });
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("Preferences").clicked() {
                         self.settings = !self.settings;
@@ -763,7 +805,19 @@ impl Browser {
                     {
                         self.nav.reveal = true;
                     }
-                    ui.small("Thumbnails");
+                    if ui.available_width() > 99. {
+                        let quality = match self.desk.captions.preview_quality {
+                            1 => "Fast",
+                            2 => "HQ",
+                            _ => "Auto",
+                        };
+                        ui.menu_button(quality, |ui| {
+                            ui.label("Browse previews");
+                            self.desk.captions.preview_ui(ui);
+                        })
+                        .response
+                        .on_hover_text("Preview size and speed");
+                    }
                 });
             });
         });
@@ -977,14 +1031,24 @@ impl Browser {
             captions.filename = false;
             captions.badges = false;
             captions.extra = Caption::None;
+            captions.second = Caption::None;
         }
+        let caption_font = egui::TextStyle::Small.resolve(ui.style()).size;
+        let line_height = (caption_font * 1.35).ceil();
         let caption_height = 7.
-            + 18.
-                * (u8::from(captions.filename) + u8::from(captions.extra != Caption::None)) as f32;
+            + line_height
+                * (u8::from(captions.filename)
+                    + u8::from(captions.extra != Caption::None)
+                    + u8::from(captions.second != Caption::None)) as f32;
         let details = self.desk.details;
         let gap = if details { 2. } else { 7. };
         let available = (ui.available_width() - 12.).max(96.);
-        let columns = ((available + gap) / (self.nav.edge + gap)).floor().max(1.) as usize;
+        let edge = if ui.ctx().screen_rect().width() < 1050. {
+            112. + (self.nav.edge - 130.) * 0.9
+        } else {
+            self.nav.edge
+        };
+        let columns = ((available + gap) / (edge + gap)).floor().max(1.) as usize;
         let columns = columns
             .min(104 / ((ui.available_height() / 132.).ceil() as usize + 2))
             .max(1);
@@ -1037,7 +1101,7 @@ impl Browser {
         }
         let mut secondary = None;
         let mut clicked = None;
-        let mut request = None;
+        let mut request = Vec::new();
 
         ui.spacing_mut().item_spacing = vec2(gap, gap);
         let manual = !painting && captions.order.manual() && !touch.multi;
@@ -1046,6 +1110,18 @@ impl Browser {
         }
         let mut drop_at = None;
         let painted = scroll.show_rows(ui, h, self.paths.len().div_ceil(columns), |ui, range| {
+            let window = range.start * columns..(range.end * columns).min(self.paths.len());
+            if self.nav.viewport != window {
+                let old = &self.nav.viewport;
+                if !old.is_empty() && (old.end <= window.start || window.end <= old.start) {
+                    self.nav.tiles.jump();
+                } else {
+                    self.nav.tiles.cancel_idle();
+                }
+                self.nav.backwards = window.start < self.nav.viewport.start;
+                self.nav.viewport = window;
+                self.nav.scrolled = Instant::now();
+            }
             for row in range {
                 ui.horizontal(|ui| {
                     for i in row * columns..((row + 1) * columns).min(self.paths.len()) {
@@ -1192,8 +1268,8 @@ impl Browser {
                                     FontId::monospace(13.),
                                     muted(),
                                 );
-                                if request.is_none() {
-                                    request = Some(path.clone());
+                                if request.len() < 24 && !self.nav.tiles.busy() {
+                                    request.push(path.clone());
                                 }
                             }
                         }
@@ -1260,13 +1336,20 @@ impl Browser {
                                     label,
                                     color,
                                 );
-                                top += 18.;
+                                top += line_height;
                             };
                             if captions.filename {
-                                line(name(path), 13., if selected { accent() } else { fg() });
+                                line(
+                                    name(path),
+                                    caption_font,
+                                    if selected { accent() } else { fg() },
+                                );
                             }
-                            if captions.extra != Caption::None {
-                                let text = match captions.extra {
+                            for field in [captions.extra, captions.second] {
+                                if field == Caption::None {
+                                    continue;
+                                }
+                                let text = match field {
                                     Caption::Format => decode::extension(path).to_ascii_uppercase(),
                                     Caption::Folder => path.parent().map(name).unwrap_or_default(),
                                     Caption::Keywords => self
@@ -1282,10 +1365,26 @@ impl Browser {
                                     Caption::Camera => self.nav.facts.caption(path),
                                     Caption::None => String::new(),
                                 };
-                                line(text, 12., muted());
+                                line(text, caption_font, muted());
                             }
                         }
-                        response.on_hover_text(path.display().to_string());
+                        response.on_hover_ui(|ui| {
+                            ui.label(path.display().to_string());
+                            if captions.hover_info {
+                                let details = self.nav.facts.caption(path);
+                                if !details.is_empty() {
+                                    ui.label(details);
+                                }
+                                if let Some(mark) = self.org.mark(path) {
+                                    if !mark.label.is_empty() {
+                                        ui.label(&mark.label);
+                                    }
+                                    if !mark.keywords.is_empty() {
+                                        ui.label(mark.keywords.join(", "));
+                                    }
+                                }
+                            }
+                        });
                     }
                 });
             }
@@ -1319,32 +1418,104 @@ impl Browser {
                 self.raw_editor(ui.ctx());
             }
             ui.ctx().request_repaint();
-        } else if self.busy.is_none()
-            && !self.pending
-            && let Some(path) = request
-        {
-            // Give fast arrow-key navigation priority over speculative work.
-            let delay = std::time::Duration::from_millis(210)
-                .saturating_sub(self.nav.last_selection.elapsed());
-            if delay.is_zero() {
-                self.nav.tiles.request(
-                    ui.ctx(),
-                    path,
-                    if self.store.enabled
-                        && (self.desk.maintenance.excluded.is_empty()
-                            || (!self.nav.recursive
-                                && !self
-                                    .desk
-                                    .maintenance
-                                    .excluded
-                                    .iter()
-                                    .any(|p| self.nav.folder.starts_with(p))))
-                    {
-                        self.store.disk.clone()
-                    } else {
-                        None
-                    },
+        } else if !self.pending && !self.nav.tiles.busy() {
+            let disk = || {
+                if self.store.enabled
+                    && (self.desk.maintenance.excluded.is_empty()
+                        || (!self.nav.recursive
+                            && !self
+                                .desk
+                                .maintenance
+                                .excluded
+                                .iter()
+                                .any(|p| self.nav.folder.starts_with(p))))
+                {
+                    self.store.disk.clone()
+                } else {
+                    None
+                }
+            };
+            let idle = request.is_empty();
+            if idle {
+                if self.busy.is_some()
+                    || self.throttle
+                    || self.ahead.depth == 0
+                    || self.ahead.heavy(&self.store)
+                {
+                    return;
+                }
+                let wait = std::time::Duration::from_millis(150).saturating_sub(
+                    self.nav
+                        .scrolled
+                        .elapsed()
+                        .min(self.nav.last_selection.elapsed()),
                 );
+                if !wait.is_zero() {
+                    ui.ctx().request_repaint_after(wait);
+                    return;
+                }
+                request = self.nav.tiles.neighbors(
+                    &self.paths,
+                    self.nav.viewport.clone(),
+                    self.nav.backwards,
+                    columns,
+                );
+                if self.pressure {
+                    request.retain(|p| self.nav.tiles.lightweight(p));
+                    request.truncate(2);
+                }
+                if request.is_empty() {
+                    if self.nav.scan.is_none()
+                        && self.editor.is_none()
+                        && let Some(cache) = disk()
+                    {
+                        let wait = std::time::Duration::from_millis(750).saturating_sub(
+                            self.nav
+                                .scrolled
+                                .elapsed()
+                                .min(self.nav.last_selection.elapsed()),
+                        );
+                        if wait.is_zero() {
+                            self.nav.tiles.warm_session(
+                                ui.ctx(),
+                                &self.paths,
+                                cache,
+                                self.pressure,
+                            );
+                        } else {
+                            ui.ctx().request_repaint_after(wait);
+                        }
+                    }
+                    return;
+                }
+            }
+            // Give fast arrow-key navigation priority over speculative work.
+            // Cached grids can fill almost immediately. Avoid starting another
+            // large decode while a speculative one is still occupying memory.
+            let delay = std::time::Duration::from_millis(if self.pressure { 70 } else { 32 })
+                .saturating_sub(self.nav.last_selection.elapsed());
+            // While the selected preview is still decoding, allow a small
+            // batch of independent embedded thumbnails to make progress.
+            if self.busy.is_some() || self.ahead.heavy(&self.store) {
+                request.retain(|p| {
+                    self.nav.tiles.lightweight(p)
+                        && (self.busy.is_none() || self.paths.get(self.selected) != Some(p))
+                });
+                if self.busy.is_some() {
+                    request.truncate(6);
+                }
+                if request.is_empty() {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(16));
+                    return;
+                }
+            }
+            if delay.is_zero() {
+                if idle {
+                    self.nav.tiles.idle_batch(ui.ctx(), request, disk());
+                } else {
+                    self.nav.tiles.visible_batch(ui.ctx(), request, disk());
+                }
             } else {
                 ui.ctx().request_repaint_after(delay);
             }
@@ -1528,7 +1699,15 @@ impl StackFace {
             pair: paired && g.len() == 2,
         }
     }
-    fn layout(self, r: Rect, size: Option<egui::Vec2>) -> (Rect, usize, egui::Vec2) {
+    fn gutter(self, r: Rect) -> f32 {
+        if self.count < 2 {
+            0.
+        } else {
+            (r.height() * 0.2).clamp(12., 18.).min(r.height() * 0.4)
+        }
+    }
+    fn layout(self, mut r: Rect, size: Option<egui::Vec2>) -> (Rect, usize, egui::Vec2) {
+        r.max.y -= self.gutter(r);
         let layers = if self.position.is_some() {
             0
         } else {
@@ -1574,26 +1753,24 @@ impl StackFace {
         let expanded = self.position.is_some();
         let label = if let Some(i) = self.position {
             format!("{} / {}", i + 1, self.count)
-        } else if self.pair && r.width() >= 116. {
-            "2   RAW + JPEG".into()
+        } else if self.pair && r.width() >= 220. {
+            "RAW + JPEG".into()
+        } else if self.pair {
+            String::new()
         } else {
             self.count.to_string()
         };
-        let font = FontId::proportional(if r.height() < 65. { 11. } else { 13. });
+        let font = FontId::proportional(if self.gutter(r) < 16. { 10. } else { 12. });
         let text = p.layout_no_wrap(label, font, fg());
         let size = vec2(
-            (text.size().x + 27.).min(r.width()),
-            if r.height() < 65. { 19. } else { 24. },
+            (text.size().x + if self.pair { 36. } else { 25. }).min(r.width()),
+            self.gutter(r),
         );
         let badge = Rect::from_min_size(r.left_bottom() - vec2(0., size.y), size);
         let hover = response.hovered() && response.hover_pos().is_some_and(|pt| badge.contains(pt));
-        p.rect_filled(badge, 4., if hover { raised() } else { bg() });
-        p.rect_stroke(
-            badge,
-            4.,
-            (1., if hover || expanded { accent() } else { muted() }),
-            StrokeKind::Inside,
-        );
+        if hover {
+            p.rect_filled(badge, 3., raised());
+        }
         let c = badge.left_center() + vec2(10., 0.);
         let direction = if expanded {
             [vec2(-4., -2.), vec2(0., 2.), vec2(4., -2.)]
@@ -1602,7 +1779,15 @@ impl StackFace {
         };
         p.line_segment([c + direction[0], c + direction[1]], (1.5, accent()));
         p.line_segment([c + direction[1], c + direction[2]], (1.5, accent()));
-        let at = badge.left_center() + vec2(19., -text.size().y / 2.);
+        if self.pair {
+            let sheets = p.with_clip_rect(badge);
+            for offset in [vec2(13., -1.), vec2(10., 1.)] {
+                let sheet = Rect::from_center_size(c + offset, vec2(9., 7.));
+                sheets.rect_filled(sheet, 1., bg());
+                sheets.rect_stroke(sheet, 1., (1., fg()), StrokeKind::Inside);
+            }
+        }
+        let at = badge.left_center() + vec2(if self.pair { 32. } else { 19. }, -text.size().y / 2.);
         p.with_clip_rect(badge).galley(at, text, fg());
         if hover {
             response
@@ -1620,6 +1805,23 @@ impl StackFace {
             && response
                 .interact_pointer_pos()
                 .is_some_and(|pt| badge.contains(pt))
+    }
+}
+#[test]
+fn badge_never_covers_a_stacked_image() {
+    for w in [64., 90., 96., 128., 168., 220., 256.] {
+        let tile = Rect::from_min_size(egui::Pos2::ZERO, vec2(w, w * 0.62));
+        for position in [None, Some(0)] {
+            let face = StackFace {
+                count: 2,
+                position,
+                pair: true,
+            };
+            for dims in [vec2(3., 2.), vec2(2., 3.), vec2(1., 1.)] {
+                let (front, _, _) = face.layout(tile, Some(dims));
+                assert!(front.bottom() <= tile.bottom() - face.gutter(tile) + 0.01);
+            }
+        }
     }
 }
 #[test]

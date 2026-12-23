@@ -1,7 +1,10 @@
 //! Bounded background exports. Never modify originals or XMP.
 use super::*;
+mod background;
 #[path = "export_sources.rs"]
 mod export_sources;
+#[cfg(test)]
+mod pipeline_trial;
 #[path = "sheet.rs"]
 mod sheet;
 #[path = "watermark.rs"]
@@ -100,6 +103,7 @@ pub struct Defaults {
     fields: [bool; 3],
     format: Format,
     quality: u8,
+    auto_white: bool,
     resize: bool,
     edge: u32,
     prefix: String,
@@ -123,6 +127,7 @@ impl Default for Defaults {
             fields: [true; 3],
             format: Format::Jpeg,
             quality: 90,
+            auto_white: false,
             resize: false,
             edge: 2048,
             prefix: String::new(),
@@ -283,12 +288,17 @@ impl Defaults {
     }
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         self.format_controls(ui);
+        self.white_control(ui);
         self.resize_controls(ui);
         self.sequence_controls(ui);
         self.profile_controls(ui);
         self.sharpening(ui);
         self.metadata_controls(ui);
         ui.collapsing("Watermark", |ui| self.watermark.ui(ui));
+    }
+    fn white_control(&mut self, ui: &mut egui::Ui) {
+        ui.checkbox(&mut self.auto_white,"Auto white balance per photo")
+            .on_hover_text("Override temperature and tint for each exported image. Saved edits stay unchanged. If no usable color is found, keep the existing balance.");
     }
     fn format_controls(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
@@ -674,11 +684,19 @@ pub(crate) fn parallel_active() -> bool {
     ACTIVE_IMAGES.load(std::sync::atomic::Ordering::Relaxed) >= 2
 }
 
+static SERIAL_EXPORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn serial_exports(enabled: bool) {
+    SERIAL_EXPORTS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
 fn dispatch<T: Sync>(tasks: &[T], token: &speed::Cancel, work: impl Fn(&T) + Sync) {
-    let workers = lanes(
-        std::thread::available_parallelism().map_or(1, usize::from),
-        tasks.len(),
-    );
+    let workers = if SERIAL_EXPORTS.load(std::sync::atomic::Ordering::Relaxed) {
+        1
+    } else {
+        lanes(
+            std::thread::available_parallelism().map_or(1, usize::from),
+            tasks.len(),
+        )
+    };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let worker = || {
         while !speed::cancelled(token) {
@@ -768,9 +786,19 @@ fn schedule<T: Sync>(
 fn modest(path: &Path, recipe: &Recipe) -> bool {
     (decode::raw(path) || matches!(decode::extension(path).as_str(), "jpeg" | "jpg"))
         && fs::metadata(path).is_ok_and(|m| m.len() <= 30 * 1024 * 1024)
-        && advanced::neutral(&recipe.advanced)
+        && advanced::color_only(&recipe.advanced)
     // Detail filters operate in place with bounded row buffers.
 }
+#[cfg(test)]
+pub(crate) fn enqueue_sample_export(ctx: &egui::Context, source: PathBuf, folder: PathBuf) {
+    let mut batch = Batch::benchmark_fixture(folder, source, Recipe::default());
+    batch.prefs.suffix = "-proof".into();
+    background::pool(ctx)
+        .unwrap()
+        .submit(batch, Vec::new())
+        .unwrap();
+}
+
 impl Batch {
     fn task_count(&self) -> usize {
         if self.pdf.is_some() {
@@ -889,6 +917,7 @@ impl Batch {
         check()?;
         let path = &self.files[i];
         let dest = self.prefs.target(path, &self.folder, &self.custom, i)?;
+        let _claim = background::Claim::acquire(&dest)?;
         if dest.try_exists().map_err(err)? {
             return Err(format!("{} already exists", name(&dest)));
         }
@@ -899,17 +928,27 @@ impl Batch {
         let started = std::time::Instant::now();
         let mut decode_time = Duration::ZERO;
         // Release each batch source before allocating the encoder's RGB8 buffer.
+        let process = |source: &develop::Linear| {
+            let mut recipe = recipe.clone();
+            if self.prefs.auto_white
+                && let Some((temp, tint)) = crate::auto::photo_balance(source)
+            {
+                recipe.temperature = temp;
+                recipe.tint = tint;
+            }
+            develop::render(source, recipe, self.prefs.long_edge())
+        };
         let img = if i == 0
             && let Some(source) = self.source.as_deref()
         {
-            develop::render(source, recipe, self.prefs.long_edge())
+            process(source)
         } else {
             let decoded = decode::linear_settings(path, token, (&recipe).into())?;
             decode_time = started.elapsed();
             if speed::cancelled(token) {
                 return Err("Stopped".into());
             }
-            develop::render(&decoded, recipe, self.prefs.long_edge())
+            process(&decoded)
         };
         if speed::cancelled(token) {
             return Err("Stopped".into());
@@ -1600,6 +1639,7 @@ impl Review {
 type Presets = BTreeMap<String, Defaults>;
 #[derive(Default)]
 pub struct Dialog {
+    background_exports: background::Exports,
     view: views::View,
     studio: Option<Box<studio::Studio>>,
     resumed_sources: bool,
@@ -1935,6 +1975,7 @@ impl Dialog {
         });
         let p = &mut self.settings;
         section(ui, "Format", |ui| {
+            p.white_control(ui);
             ui.horizontal_wrapped(|ui| {
                 choice(
                     ui,
@@ -2575,6 +2616,16 @@ impl Dialog {
                 }
                 if let Some(prev) = self.retry.take() {
                     self.failures.push(prev);
+                }
+                if let Some(pool) = background::pool(ctx) {
+                    match pool.submit(batch, next) {
+                        Ok(()) => {
+                            self.visible = false;
+                            *status = "Export added to Jobs".into();
+                        }
+                        Err(message) => self.notice = message,
+                    }
+                    return;
                 }
                 match batch.start(ctx.clone()) {
                     Ok(running) => {

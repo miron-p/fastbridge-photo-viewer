@@ -49,6 +49,12 @@ impl Key {
         self.edge = edge;
         self
     }
+    pub(crate) fn raw_hq(mut self, hq: bool) -> Self {
+        if hq && self.revision.is_none() {
+            self.revision = Some("camera-raw-hq-v1".into());
+        }
+        self
+    }
     pub fn edited(mut self, r: Option<&crate::develop::Recipe>) -> Self {
         self.revision = r.map(|v| serde_json::to_string(v).expect("serializable recipe"));
         if r.is_some_and(|v| {
@@ -387,6 +393,40 @@ impl Cache {
         }
         limit.saturating_sub(size).min(128 << 20)
     }
+    pub(crate) fn inventory(&self, clear: bool) -> String {
+        let mut bytes = [0u64; 2];
+        let mut skipped = 0;
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return "Cache unavailable".into();
+        };
+        for entry in entries.flatten() {
+            if !owned(&entry.path()) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let mut h = [0; 29];
+            if fs::File::open(entry.path())
+                .and_then(|mut f| f.read_exact(&mut h))
+                .is_err()
+                || &h[..8] != MAGIC
+                || h[28] > 1
+            {
+                skipped += 1;
+                continue;
+            }
+            if clear && h[28] == 0 {
+                if fs::remove_file(entry.path()).is_ok() {
+                    continue;
+                }
+                skipped += 1;
+            }
+            bytes[h[28] as usize] += entry.metadata().map_or(0, |m| m.len());
+        }
+        format!(
+            "Previews {:.1} MiB   Thumbnails {:.1} MiB   Skipped {skipped}",
+            bytes[0] as f64 / 1048576.,
+            bytes[1] as f64 / 1048576.
+        )
+    }
     pub fn clear(&self) {
         if let Ok(entries) = fs::read_dir(&self.root) {
             for e in entries.flatten() {
@@ -413,6 +453,8 @@ mod tests {
         let path = root.join("sample.nef");
         fs::write(&path, b"photo").unwrap();
         let source = Cache::key(&path).unwrap();
+        assert!(source.clone().raw_hq(true) != source);
+        assert!(source.clone().raw_hq(false) == source);
         let mut recipe = crate::develop::Recipe::default();
         let id = (1, 23, 5, 6);
         let key = source.clone().delivery(&recipe, id);
@@ -427,6 +469,11 @@ mod tests {
         cache.set_policy(false, &Default::default());
         miss(key.clone());
         cache.set_policy(true, &Default::default());
+        cache.write(&key, true, &image, "", "");
+        cache.inventory(true);
+        assert!(cache.read(&key, false).is_none());
+        assert_eq!(cache.read(&key, true).unwrap().0, image);
+        assert_eq!(fs::read(&path).unwrap(), b"photo");
         fs::write(cache.file(&key, false), b"truncated").unwrap();
         miss(key);
         fs::remove_dir_all(&root).unwrap();

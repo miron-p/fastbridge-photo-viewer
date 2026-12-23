@@ -55,7 +55,24 @@ pub fn label_text(label: &str, color: C) -> egui::text::LayoutJob {
     job.append(label, 0., egui::TextFormat::simple(font, fg()));
     job
 }
-fn color(label: &str) -> C {
+pub(crate) fn default_names() -> [String; 5] {
+    LABELS.map(|(name, _)| name.to_string())
+}
+pub(crate) fn valid_names(names: &[String; 5]) -> bool {
+    names.iter().enumerate().all(|(i, name)| {
+        !name.trim().is_empty()
+            && name.trim() == name
+            && !name.eq_ignore_ascii_case("(none)")
+            && !names[..i].iter().any(|s| s.eq_ignore_ascii_case(name))
+    })
+}
+fn color(label: &str, names: &[String; 5]) -> C {
+    if let Some(i) = names
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(label))
+    {
+        return LABELS[i].1;
+    }
     LABELS
         .iter()
         .find(|(s, _)| label.eq_ignore_ascii_case(s))
@@ -182,6 +199,7 @@ impl Filter {
 }
 type Change = (PathBuf, Option<Mark>);
 pub struct Organizer {
+    pub(crate) names: [String; 5],
     pub read_xmp: bool,
     pub setting_error: String,
     db: catalog::Catalog,
@@ -216,6 +234,7 @@ impl Organizer {
     }
     fn at(ctx: egui::Context, db_path: Option<PathBuf>) -> Self {
         Self {
+            names: default_names(),
             db: catalog::Catalog::start(ctx, db_path.clone()),
             read_xmp: db_path
                 .as_ref()
@@ -502,7 +521,11 @@ impl Organizer {
             bg,
         );
         if !m.label.is_empty() {
-            painter.circle_filled(origin + egui::vec2(10., 10.), 5., color(&m.label));
+            painter.circle_filled(
+                origin + egui::vec2(10., 10.),
+                5.,
+                color(&m.label, &self.names),
+            );
         }
         painter.galley(origin + egui::vec2(pad, 2.), g, accent());
     }
@@ -765,7 +788,7 @@ impl Browser {
                     o.filter.rating = n as u8 + 1;
                     o.filter.exact = mods.shift;
                 }
-                Some(n @ 6..=9) => o.filter.label = LABELS[n - 6].0.into(),
+                Some(n @ 6..=9) => o.filter.label = o.names[n - 6].clone(),
                 _ if ctx.input(|i| i.key_pressed(Key::A)) => o.filter.clear_criteria(),
                 _ => return,
             }
@@ -807,7 +830,7 @@ impl Browser {
                     m.stars = action as u8;
                     m.mask |= 1;
                 }
-                6..=10 => toggle_label(&mut m, LABELS[action - 6].0),
+                6..=10 => toggle_label(&mut m, &o.names[action - 6]),
                 11 => m.reject = !m.reject,
                 _ => {
                     m.stars = match action {
@@ -895,15 +918,16 @@ impl Browser {
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut f.label, String::new(), "All labels");
                     ui.selectable_value(&mut f.label, "(none)".into(), "No label");
-                    for (name, c) in LABELS {
-                        ui.selectable_value(&mut f.label, name.into(), label_text(name, c));
+                    for (name, (_, c)) in o.names.iter().zip(LABELS) {
+                        ui.selectable_value(&mut f.label, name.clone(), label_text(name, c));
                     }
                     let custom = o
                         .external
                         .values()
+                        .chain(o.local.values())
                         .map(|m| &m.label)
                         .filter(|s| {
-                            !s.is_empty() && !LABELS.iter().any(|(l, _)| l.eq_ignore_ascii_case(s))
+                            !s.is_empty() && !o.names.iter().any(|l| l.eq_ignore_ascii_case(s))
                         })
                         .collect::<std::collections::BTreeSet<_>>();
                     for label in custom {
@@ -990,7 +1014,8 @@ impl Browser {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                for (i, (s, c)) in LABELS.iter().enumerate() {
+                for (i, (_, c)) in LABELS.iter().enumerate() {
+                    let s = &o.names[i];
                     let mut b = egui::Button::new("")
                         .fill(*c)
                         .min_size(egui::vec2(21., 17.));
@@ -1070,7 +1095,7 @@ impl Browser {
         {
             ui.colored_label(accent(), "★".repeat(m.stars as usize));
             if !m.label.is_empty() {
-                ui.label(label_text(&m.label, color(&m.label)));
+                ui.label(label_text(&m.label, color(&m.label, &self.org.names)));
             }
             if m.reject {
                 ui.colored_label(ui.visuals().error_fg_color, "REJECT");

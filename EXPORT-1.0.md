@@ -2,6 +2,8 @@
 
 Open Save Options with Ctrl+S from the browser or Camera Raw.
 
+Start a photo export and return to browsing or editing. Use **Jobs** at the top to see progress, pause, stop or retry unfinished outputs. Two regular photo export jobs can run at once while further work waits. Imports can run at the same time. Choose distinct output names. Existing files are protected. Workflow runs and special delivery projects keep separate controls.
+
 ## Reusable workflows and privacy
 
 Choose filename tokens, numbering, metadata, format, resizing, output sharpening and a watermark. Save those choices together as a single preset or open **Workflows** to build a reusable sequence. Workflows leave the destination and current selection to each job. Renaming and credit changes apply to exported copies. Originals and sidecars stay untouched.

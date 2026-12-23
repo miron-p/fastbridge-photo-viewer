@@ -22,6 +22,9 @@ impl PointColor {
             variance: 65,
         }
     }
+    pub(super) fn resample(&mut self, sample: [f32; 3]) {
+        self.rgb = Self::from_rgb(sample).rgb;
+    }
     pub fn valid(&self) -> bool {
         self.hue.unsigned_abs() <= 180
             && self.sat.unsigned_abs() <= 100
@@ -38,16 +41,22 @@ impl PointColor {
     pub fn center(&self) -> [f32; 3] {
         hsl(self.original())
     }
-    pub fn apply(&self, c: [f32; 3], center: [f32; 3]) -> [f32; 3] {
-        let [h, s, l] = hsl(c);
+    pub(super) fn weight(&self, [h, s, l]: [f32; 3], center: [f32; 3]) -> f32 {
         let delta = (h - center[0]).abs();
         let hue = delta.min(360. - delta) / self.range as f32;
         let width = self.variance as f32 * 0.01;
         let d = hue * hue + ((s - center[1]).powi(2) + (l - center[2]).powi(2)) / (width * width);
         if d >= 1. || s < 1e-5 {
+            return 0.;
+        }
+        smooth(1. - d) * smooth(s / 0.04)
+    }
+    pub fn apply(&self, c: [f32; 3], center: [f32; 3]) -> [f32; 3] {
+        let [h, s, l] = hsl(c);
+        let weight = self.weight([h, s, l], center);
+        if weight == 0. {
             return c;
         }
-        let weight = smooth(1. - d) * smooth(s / 0.04);
         let saturation = if self.sat >= 0 { 1. - s } else { s };
         let brightness = if self.light >= 0 { 1. - l } else { l };
         rgb(
@@ -132,19 +141,128 @@ impl PointColor {
         slider(ui, "Brightness", &mut self.light, -100..=100, 0);
         slider(ui, "Range °", &mut self.range, 1..=180, 32);
         slider(ui, "Variance", &mut self.variance, 1..=100, 65);
-        ui.small("Range limits hue. Variance limits differences in saturation and brightness.");
+    }
+}
+pub(super) const LIMIT: usize = 8;
+pub(super) fn pick(a: &mut Advanced, s: &mut Controls, color: [f32; 3]) {
+    if s.replace_sample
+        && let Some(p) = a
+            .point_color
+            .iter_mut()
+            .chain(&mut a.point_samples)
+            .nth(s.sample)
+    {
+        p.resample(color);
+    } else if a.point_color.is_none() {
+        a.point_color = Some(PointColor::from_rgb(color));
+        s.sample = 0;
+    } else if a.point_samples.len() + 1 < LIMIT {
+        a.point_samples.push(PointColor::from_rgb(color));
+        s.sample = a.point_samples.len();
+    }
+    s.replace_sample = false;
+}
+fn remove(a: &mut Advanced, s: &mut Controls) {
+    if s.sample == 0 {
+        a.point_color = if a.point_samples.is_empty() {
+            None
+        } else {
+            Some(a.point_samples.remove(0))
+        };
+    } else {
+        a.point_samples.remove(s.sample - 1);
+    }
+    s.sample = s.sample.min(a.point_samples.len());
+    s.drawing = a.point_color.is_none();
+    s.replace_sample = false;
+    s.target_start = None;
+    if s.drawing {
+        s.show_range = false;
     }
 }
 pub(super) fn ui(ui: &mut Ui, s: &mut Controls, a: &mut Advanced) {
-    ui.toggle_value(&mut s.drawing, "Sample on photo")
-        .on_hover_text("Click a colour to replace the current sample.");
-    if let Some(point) = &mut a.point_color {
+    s.sample = s.sample.min(a.point_samples.len());
+    let count = a.point_samples.len() + usize::from(a.point_color.is_some());
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                count < LIMIT,
+                egui::Button::new("+ Sample").selected(s.drawing && !s.replace_sample),
+            )
+            .on_hover_text("Pick up to eight colors on the photo")
+            .clicked()
+        {
+            s.drawing = !s.drawing || s.replace_sample;
+            s.replace_sample = false;
+        }
+        if count > 0
+            && ui
+                .selectable_label(s.drawing && s.replace_sample, "Resample")
+                .on_hover_text("Replace the selected color and keep its adjustments")
+                .clicked()
+        {
+            s.drawing = !s.drawing || !s.replace_sample;
+            s.replace_sample = s.drawing;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.;
+        for (i, p) in a.point_color.iter().chain(&a.point_samples).enumerate() {
+            let [r, g, b] = p.rgb;
+            let response = ui.add(
+                egui::Button::new("")
+                    .min_size(vec2(25., 25.))
+                    .fill(C::from_rgb(r, g, b)),
+            );
+            if i == s.sample {
+                ui.painter().line_segment(
+                    [response.rect.left_bottom(), response.rect.right_bottom()],
+                    (3., crate::fg()),
+                );
+            }
+            if response
+                .on_hover_text(format!("Sample {}   RGB {r} {g} {b}", i + 1))
+                .clicked()
+            {
+                s.sample = i;
+                s.drawing = false;
+                s.replace_sample = false;
+            }
+        }
+    });
+    if let Some(point) = a
+        .point_color
+        .iter_mut()
+        .chain(&mut a.point_samples)
+        .nth(s.sample)
+    {
         point.draw(ui);
-        if ui.button("Clear point color").clicked() {
-            a.point_color = None;
+        ui.checkbox(&mut s.show_range, "Visualize Range")
+            .on_hover_text(
+                "Outside colors turn gray. Hold Alt/Option over the panel for a temporary preview.",
+            );
+        let alt = ui.input(|i| i.modifiers.alt) && ui.ui_contains_pointer();
+        if alt {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("mixer-range"), s.sample as u8));
+        }
+        if s.show_range {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("point-range"), s.sample as u8));
+        }
+        let clear = ui
+            .horizontal_wrapped(|ui| {
+                if ui.button("Reset").clicked() {
+                    *point = PointColor::from_rgb(point.original());
+                }
+                ui.button("Remove sample").clicked()
+            })
+            .inner;
+        if clear {
+            remove(a, s);
         }
     } else {
-        ui.small("Sample a colour, then drag the marker to shift its hue and saturation.");
+        ui.small("Click a color in the photo.");
     }
 }
 #[cfg(test)]
@@ -163,6 +281,83 @@ mod tests {
         }
         p.set_xy(vec2(2., -3.));
         assert_eq!((p.hue, p.sat), (180, 100));
+    }
+    #[test]
+    fn resampling_keeps_the_adjustment_and_range() {
+        let mut p = PointColor::from_rgb([1., 0., 0.]);
+        p.set_xy(vec2(0.6, 0.25));
+        p.range = 17;
+        p.light = 23;
+        p.resample([0., 1., 0.]);
+        assert_eq!(p.rgb, [0, 255, 0]);
+        assert_eq!((p.hue, p.sat, p.range, p.light), (36, 50, 17, 23));
+    }
+    #[test]
+    fn capacity_and_hsl_preview() {
+        let mut a = Advanced::default();
+        let mut s = Controls::default();
+        for _ in 0..LIMIT + 1 {
+            pick(&mut a, &mut s, [1., 0., 0.]);
+        }
+        assert_eq!(a.point_samples.len() + 1, LIMIT);
+        assert!(super::super::valid(&a));
+        s.replace_sample = true;
+        pick(&mut a, &mut s, [0., 1., 0.]);
+        assert_eq!(a.point_samples.last().unwrap().rgb, [0, 255, 0]);
+        let mut preview = Recipe::default();
+        preview.advanced.visualize = Some(8);
+        let mut img = Linear::from_fn(2, 1, |x, _| {
+            image::Rgb(if x == 0 { [65535, 0, 0] } else { [0, 0, 65535] })
+        });
+        apply(&mut img, preview, 1., [0, 0, 2, 1], [2, 1], [2, 1]);
+        assert_eq!(img[(0, 0)][0], 65535);
+        assert_eq!(img[(1, 0)][0], img[(1, 0)][2]);
+    }
+    #[test]
+    fn multiple_samples_and_range_are_independent() {
+        let mut a = Advanced::default();
+        let mut s = Controls::default();
+        pick(&mut a, &mut s, [1., 0., 0.]);
+        pick(&mut a, &mut s, [0., 0., 1.]);
+        a.point_samples[0].hue = 120;
+        let saved = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<Advanced>(&saved).unwrap(), a);
+        assert_eq!(Compact::from(a.clone()).expand(), a);
+        let mut img = Linear::from_fn(2, 1, |x, _| {
+            image::Rgb(if x == 0 { [65535, 0, 0] } else { [0, 0, 65535] })
+        });
+        let mut clean = img.clone();
+        apply(
+            &mut clean,
+            Recipe {
+                advanced: a.clone(),
+                ..Default::default()
+            },
+            1.,
+            [0, 0, 2, 1],
+            [2, 1],
+            [2, 1],
+        );
+        assert_eq!(clean[(1, 0)][0], 65535);
+        a.visualize = Some(0);
+        assert_eq!(serde_json::to_string(&a).unwrap(), saved);
+        apply(
+            &mut img,
+            Recipe {
+                advanced: a.clone(),
+                ..Default::default()
+            },
+            1.,
+            [0, 0, 2, 1],
+            [2, 1],
+            [2, 1],
+        );
+        assert_eq!(img[(0, 0)][0], 65535);
+        assert_eq!(img[(1, 0)][0], img[(1, 0)][2]);
+        s.sample = 0;
+        remove(&mut a, &mut s);
+        assert_eq!(a.point_color.unwrap().hue, 120);
+        assert!(a.point_samples.is_empty());
     }
     #[test]
     fn sampled_adjustment_is_transferred_with_mixer() {

@@ -120,9 +120,10 @@ pub fn scan(path: PathBuf, ctx: egui::Context, recursive: bool) -> Receiver<Page
 pub fn visible_folder(entry: &std::fs::DirEntry) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM};
-    entry
-        .metadata()
-        .is_ok_and(|m| m.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == 0)
+    !entry.file_name().as_encoded_bytes().starts_with(b".")
+        && entry.metadata().is_ok_and(|m| {
+            m.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) == 0
+        })
 }
 #[cfg(not(windows))]
 pub fn visible_folder(entry: &std::fs::DirEntry) -> bool {
@@ -139,7 +140,7 @@ pub fn is_link(path: &Path) -> bool {
 pub fn is_link(path: &Path) -> bool {
     path.is_symlink()
 }
-const LIMIT: usize = 16 * 1024 * 1024;
+const LIMIT: usize = 24 * 1024 * 1024;
 type Tile = Result<egui::TextureHandle, String>;
 struct Entry {
     tile: Tile,
@@ -185,6 +186,55 @@ impl<'a> std::borrow::Borrow<dyn Identity + 'a> for TileKey {
         self
     }
 }
+const VIEW_BATCH: usize = 24;
+const IDLE_BATCH: usize = 8;
+
+// Visit contiguous blocks in different parts of a session. The last stripe
+// runs backwards by block so End and dragging to the bottom benefit early.
+// Each complete round takes one block from each stripe. Extra blocks in the
+// last round belong to the first remainder stripes.
+fn sweep_index(at: usize, len: usize) -> usize {
+    const ORDER: [usize; 8] = [0, 7, 4, 2, 6, 1, 5, 3];
+    let blocks = len / IDLE_BATCH;
+    let block = at / IDLE_BATCH;
+    if blocks < ORDER.len() {
+        return at;
+    }
+    let rounds = blocks / ORDER.len();
+    let extra = blocks % ORDER.len();
+    // Shift the final stripe by the partial block so the very last
+    // photograph is in its first batch, including non-multiple lengths.
+    if block == blocks {
+        return (blocks - rounds) * IDLE_BATCH + at % IDLE_BATCH;
+    }
+    let round = block / ORDER.len();
+    let stripe = if round == rounds {
+        block % ORDER.len()
+    } else {
+        ORDER[block % ORDER.len()]
+    };
+    let base = stripe * rounds + stripe.min(extra);
+    let pos = if stripe == ORDER.len() - 1 {
+        rounds - 1 - round
+    } else {
+        round
+    };
+    let shift = if stripe == ORDER.len() - 1 {
+        len % IDLE_BATCH
+    } else {
+        0
+    };
+    (base + pos) * IDLE_BATCH + shift + at % IDLE_BATCH
+}
+
+fn lanes(count: usize, heavy: usize, idle: bool, cores: usize, pressure: bool) -> usize {
+    if pressure || cores < 3 || count == heavy {
+        return 1;
+    }
+    let limit = if idle { 2 } else { (cores / 2).clamp(2, 4) };
+    limit.min(count - heavy + usize::from(heavy > 0))
+}
+
 type Delivery = (TileKey, Result<egui::ColorImage, String>);
 #[derive(Default)]
 pub struct Thumbs {
@@ -193,7 +243,12 @@ pub struct Thumbs {
     entries: HashMap<TileKey, Entry>,
     used: usize,
     tick: u64,
-    busy: Option<Receiver<Delivery>>,
+    busy: Option<Receiver<(Vec<Delivery>, bool)>>,
+    heavy_batch: bool,
+    idle: bool,
+    sweep: usize,
+    sweep_start: Option<usize>,
+    cancel: crate::speed::Cancel,
     discard: bool,
 }
 pub fn tile(img: &image::RgbaImage) -> egui::ColorImage {
@@ -203,13 +258,16 @@ impl Thumbs {
     // Keep ownership of any in-flight job across directory changes. No
     // obsolete result enters the new cache or creates a second worker.
     pub fn clear(&mut self) {
+        self.sweep = 0;
         self.entries.clear();
         self.used = 0;
+        crate::speed::stop(&self.cancel);
         self.discard = self.busy.is_some();
     }
     // A second-pane refresh may follow an external edit or file replacement.
     // Visit only the bounded tile cache, even for a very large folder.
     pub fn invalidate_folder(&mut self, folder: &Path) {
+        self.sweep = 0;
         self.entries.retain(|key, entry| {
             if key.0.parent() == Some(folder) {
                 self.used -= entry.cost;
@@ -218,9 +276,11 @@ impl Thumbs {
                 true
             }
         });
+        crate::speed::stop(&self.cancel);
         self.discard = self.busy.is_some();
     }
     pub fn invalidate(&mut self, paths: &[PathBuf]) {
+        self.sweep = 0;
         // The small cache bounds this scan, even on a large batch edit.
         let mut changed: std::collections::HashSet<&Path> =
             paths.iter().map(PathBuf::as_path).collect();
@@ -239,10 +299,72 @@ impl Thumbs {
                 true
             }
         });
+        crate::speed::stop(&self.cancel);
         self.discard = self.busy.is_some();
     }
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+    pub fn lightweight(&self, path: &Path) -> bool {
+        !self.edits.contains(path)
+            && crate::speed::lightweight(self.pairs.get(path).map_or(path, |p| p.as_path()))
+    }
+    pub fn cancel_idle(&mut self) {
+        if self.idle {
+            self.jump();
+        }
+    }
+    pub fn jump(&mut self) {
+        if self.busy() {
+            crate::speed::stop(&self.cancel);
+            // An interrupted sweep can safely recheck the small current group.
+            if let Some(start) = self.sweep_start.take() {
+                self.sweep = self.sweep.min(start);
+            }
+            self.discard = true;
+        }
+    }
+    pub fn neighbors(
+        &self,
+        files: &[PathBuf],
+        window: std::ops::Range<usize>,
+        reverse: bool,
+        columns: usize,
+    ) -> Vec<PathBuf> {
+        // Keep the entire working set resident even with maximum-size RGBA tiles.
+        let room = (LIMIT / (224 * 168 * 4)).saturating_sub(window.len());
+        let count = room.min(window.len() * 2 + columns);
+        let back = (0..window.start).rev();
+        let ahead = window.end..files.len();
+        let (primary, secondary) = if reverse {
+            (back.len(), ahead.len())
+        } else {
+            (ahead.len(), back.len())
+        };
+        let n = primary.min(count.saturating_sub(columns.min(secondary).min(count / 3)));
+        let index = 0..n + secondary.min(count - n);
+        index
+            .map(|i| {
+                let offset = if i < n { i } else { i - n };
+                if reverse == (i < n) {
+                    window.start - 1 - offset
+                } else {
+                    window.end + offset
+                }
+            })
+            .filter_map(|i| files.get(i))
+            .filter(|path| {
+                let pair = self.pairs.get(*path).map(PathBuf::as_path);
+                !self
+                    .entries
+                    .contains_key(&(path.as_path(), pair) as &dyn Identity)
+            })
+            .take(8)
+            .cloned()
+            .collect()
+    }
+    pub fn heavy(&self) -> bool {
+        self.busy() && self.heavy_batch
     }
     pub fn busy(&self) -> bool {
         self.busy.is_some()
@@ -319,17 +441,37 @@ impl Thumbs {
         );
     }
     pub fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.busy {
+        // Drain ready chunks together instead of waiting a frame per worker.
+        // Producers can only send VIEW_BATCH tiles, even if the UI is paused.
+        let mut uploaded = 0;
+        while let Some(rx) = &self.busy {
             match rx.try_recv() {
-                Ok((p, img)) => {
-                    self.busy = None;
-                    if !self.discard && !self.entries.contains_key(&p) {
-                        self.insert(ctx, p, img);
+                Ok((batch, finished)) => {
+                    for (p, img) in batch {
+                        if !self.discard && !self.entries.contains_key(&p) {
+                            self.insert(ctx, p, img);
+                            uploaded += 1;
+                        }
                     }
-                    self.discard = false;
+                    if finished {
+                        self.busy = None;
+                        self.discard = false;
+                        self.sweep_start = None;
+                        break;
+                    }
+                    if uploaded >= 12 {
+                        ctx.request_repaint();
+                        break;
+                    }
                 }
-                Err(mpsc::TryRecvError::Disconnected) => self.busy = None,
-                _ => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.busy = None;
+                    self.discard = false;
+                    if let Some(start) = self.sweep_start.take() {
+                        self.sweep = self.sweep.min(start);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
     }
@@ -352,17 +494,127 @@ impl Thumbs {
         cache: Option<crate::disk::Cache>,
         pair: Option<PathBuf>,
     ) {
-        let key = TileKey(path, pair);
-        if self.busy.is_some() || self.entries.contains_key(&key) {
+        self.begin(ctx, vec![TileKey(path, pair)], cache, false, false);
+    }
+    pub fn visible_batch(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        cache: Option<crate::disk::Cache>,
+    ) {
+        self.batch(ctx, paths, cache, false);
+    }
+    pub fn idle_batch(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        cache: Option<crate::disk::Cache>,
+    ) {
+        self.batch(ctx, paths, cache, true);
+    }
+    fn batch(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        cache: Option<crate::disk::Cache>,
+        idle: bool,
+    ) {
+        if self.busy.is_some() {
+            return;
+        }
+        let keys = paths
+            .into_iter()
+            .take(if idle { IDLE_BATCH } else { VIEW_BATCH })
+            .map(|p| {
+                let pair = self.pairs.get(&p).cloned();
+                TileKey(p, pair)
+            })
+            .collect();
+        self.begin(ctx, keys, cache, false, idle);
+    }
+    // A longer pause lets us prepare a session on disk. Do not upload
+    // distant tiles or let them evict the rows by the current selection.
+    #[cfg(test)]
+    pub fn sweep_done(&self, len: usize) -> bool {
+        self.sweep >= len && !self.busy()
+    }
+    pub fn warm_session(
+        &mut self,
+        ctx: &egui::Context,
+        files: &[PathBuf],
+        cache: crate::disk::Cache,
+        pressure: bool,
+    ) {
+        if self.busy() || self.sweep >= files.len() {
+            return;
+        }
+        let mut keys = Vec::new();
+        let start = self.sweep;
+        let end = files.len().min(self.sweep.saturating_add(64));
+        while self.sweep < end && keys.len() < IDLE_BATCH {
+            let path = &files[sweep_index(self.sweep, files.len())];
+            self.sweep += 1;
+            if self.edits.contains(path) || (pressure && !self.lightweight(path)) {
+                continue;
+            }
+            let pair = self.pairs.get(path).cloned();
+            if !self
+                .entries
+                .contains_key(&(path.as_path(), pair.as_deref()) as &dyn Identity)
+            {
+                keys.push(TileKey(path.clone(), pair));
+            }
+        }
+        if !keys.is_empty() {
+            self.begin(ctx, keys, Some(cache), true, true);
+            self.sweep_start = Some(start);
+        } else if self.sweep < files.len() {
+            ctx.request_repaint_after(Duration::from_millis(32));
+        }
+    }
+    fn begin(
+        &mut self,
+        ctx: &egui::Context,
+        mut keys: Vec<TileKey>,
+        cache: Option<crate::disk::Cache>,
+        disk_only: bool,
+        idle: bool,
+    ) {
+        keys.retain(|key| !self.entries.contains_key(key));
+        if self.busy.is_some() || keys.is_empty() {
             return;
         }
         let ctx = ctx.clone();
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::channel();
         self.discard = false;
+        self.idle = idle;
+        let (heavy, light): (Vec<_>, Vec<_>) =
+            keys.into_iter().partition(|k| !self.lightweight(&k.0));
+        self.heavy_batch = !heavy.is_empty();
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        #[cfg(any(windows, target_os = "linux"))]
+        let pressure = crate::bench::working_set().is_some_and(|mb| mb >= 380.);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let pressure = false;
+        let workers = lanes(
+            heavy.len() + light.len(),
+            heavy.len(),
+            idle,
+            cores,
+            pressure,
+        );
+        self.cancel = Default::default();
+        let cancel = self.cancel.clone();
         self.busy = Some(rx);
         let edits = self.edits.clone();
         std::thread::spawn(move || {
+            // An embedded preview may be missing even on a nominally light
+            // camera file. Serialize full RAW fallbacks across all lanes.
+            let fallback = std::sync::Mutex::new(());
             let load = |path: &Path| {
+                if crate::speed::cancelled(&cancel) {
+                    return Err("Cancelled".into());
+                }
                 let edit = edits.get(&path);
                 let key = cache
                     .as_ref()
@@ -374,33 +626,78 @@ impl Thumbs {
                     return Ok(tile(&img));
                 }
                 let img = if let Some(r) = edit {
-                    crate::develop::edited_pixels(&path, r, 224, &Default::default())
+                    crate::develop::edited_pixels(path, r, 224, &cancel)
                         .map(|i| crate::small_preview(&i))
                 } else {
-                    decode::browse(&path, 224, &Default::default(), &mut None)
+                    decode::browse(path, 224, &cancel, &mut None)
                         .map(|p| p.0)
                         .or_else(|e| {
-                            if decode::raw(&path) {
-                                decode::load(&path, false)
+                            if decode::raw(path) && !crate::speed::cancelled(&cancel) {
+                                let _permit = fallback.lock().unwrap();
+                                if crate::speed::cancelled(&cancel) {
+                                    return Err(e);
+                                }
+                                decode::browser_fallback(path, 224, &cancel).map(|p| p.0)
                             } else {
                                 Err(e)
                             }
                         })
                         .map(|i| i.thumbnail(224, 168).into_rgba8())
                 };
-                if let (Some(cache), Some(k), Ok(img)) = (&cache, &key, &img) {
+                if !crate::speed::cancelled(&cancel)
+                    && let (Some(cache), Some(k), Ok(img)) = (&cache, &key, &img)
+                {
                     cache.write(k, true, img, "", "");
                 }
                 img.as_ref().map(tile).map_err(Clone::clone)
             };
-            let img = if let Some(jpeg) = &key.1
-                && edits.get(&key.0).is_none()
-            {
-                load(jpeg).or_else(|_| load(&key.0))
-            } else {
-                load(&key.0)
+            // One lane owns the large decoders. Other lanes steal small
+            // images from a shared queue and deliver them independently.
+            let light = std::sync::Mutex::new(light.into_iter());
+            let work = |heavy: Vec<TileKey>| {
+                if disk_only {
+                    crate::speed::background_io();
+                }
+                let mut batch = Vec::new();
+                let mut last = Instant::now();
+                let remaining = std::iter::from_fn(|| light.lock().unwrap().next());
+                for key in heavy.into_iter().chain(remaining) {
+                    if crate::speed::cancelled(&cancel) {
+                        break;
+                    }
+                    let img = if let Some(jpeg) = &key.1
+                        && edits.get(&key.0).is_none()
+                    {
+                        load(jpeg).or_else(|_| load(&key.0))
+                    } else {
+                        load(&key.0)
+                    };
+                    if crate::speed::cancelled(&cancel) {
+                        break;
+                    }
+                    if disk_only {
+                        continue;
+                    }
+                    batch.push((key, img));
+                    if last.elapsed() >= Duration::from_millis(5) {
+                        if tx.send((std::mem::take(&mut batch), false)).is_err() {
+                            return;
+                        }
+                        ctx.request_repaint();
+                        last = Instant::now();
+                    }
+                }
+                if !batch.is_empty() && tx.send((batch, false)).is_ok() {
+                    ctx.request_repaint();
+                }
             };
-            let _ = tx.send((key, img));
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    scope.spawn(|| work(Vec::new()));
+                }
+                work(heavy);
+            });
+            let _ = tx.send((Vec::new(), true));
             ctx.request_repaint();
         });
     }
@@ -431,14 +728,255 @@ mod tests {
         assert_eq!(pages.iter().map(|p| p.files.len()).sum::<usize>(), 514);
     }
     #[test]
+    #[ignore = "Requires FASTBRIDGE_FORMATS and a fresh isolated cache"]
+    fn visible_grid_latency() {
+        let path = PathBuf::from(std::env::var_os("FASTBRIDGE_FORMATS").unwrap());
+        assert!(std::env::var_os("GRAINSTRIDE_CACHE_HOME").is_some());
+        let mut files = decode::files(&path).unwrap();
+        files.sort();
+        assert!(!files.is_empty() && files.len() <= 64);
+        let ctx = egui::Context::default();
+        for pass in 0..2 {
+            let cache = crate::disk::Cache::new().unwrap();
+            let mut t = Thumbs::default();
+            let mut first = None;
+            let start = Instant::now();
+            while t.len() < files.len() {
+                let pending = files
+                    .iter()
+                    .filter(|p| t.get(p).is_none())
+                    .take(VIEW_BATCH)
+                    .cloned()
+                    .collect();
+                t.visible_batch(&ctx, pending, Some(cache.clone()));
+                assert!(t.busy());
+                while t.busy() {
+                    assert!(start.elapsed() < Duration::from_secs(120));
+                    t.poll(&ctx);
+                    if t.len() > 0 {
+                        first.get_or_insert_with(|| start.elapsed());
+                    }
+                    if t.busy() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+            println!(
+                "grid pass={pass} count={} first={:?} all={:?}",
+                t.len(),
+                first.unwrap(),
+                start.elapsed()
+            );
+            assert!(files.iter().all(|p| matches!(t.get(p), Some(Ok(_)))));
+            let mut distant = Thumbs::default();
+            while distant.sweep < files.len() {
+                distant.warm_session(&ctx, &files, cache.clone(), false);
+                while distant.busy() {
+                    distant.poll(&ctx);
+                    assert!(start.elapsed() < Duration::from_secs(120));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            assert_eq!(distant.len(), 0);
+            distant.clear();
+            assert_eq!(distant.sweep, 0);
+        }
+    }
+
+    #[test]
+    fn sweep_reaches_both_ends_and_center_without_omissions() {
+        for len in (0..=520).chain([999, 1000, 10003]) {
+            let mut visited = vec![false; len];
+            for at in 0..len {
+                let index = sweep_index(at, len);
+                assert!(!visited[index], "duplicate {index} at {at} for {len}");
+                visited[index] = true;
+            }
+            assert!(visited.iter().all(|v| *v));
+        }
+        let first: Vec<_> = (0..24).map(|i| sweep_index(i, 500)).collect();
+        assert_eq!(&first[..8], &(0..8).collect::<Vec<_>>());
+        assert_eq!(&first[8..16], &(492..500).collect::<Vec<_>>());
+        assert!((240..265).contains(&first[16]));
+    }
+    #[test]
+    fn view_workers_respect_heavy_decoders_and_pressure() {
+        assert_eq!(lanes(24, 0, false, 12, false), 4);
+        assert_eq!(lanes(24, 0, false, 6, false), 3);
+        assert_eq!(lanes(24, 0, true, 12, false), 2);
+        assert_eq!(lanes(24, 24, false, 12, false), 1);
+        assert_eq!(lanes(24, 23, false, 12, false), 2);
+        assert_eq!(lanes(24, 0, false, 12, true), 1);
+        assert_eq!(lanes(1, 0, false, 12, false), 1);
+    }
+    #[test]
+    fn jumping_cancels_visible_work_and_interrupted_sweeps_resume() {
+        let ctx = egui::Context::default();
+        for idle in [false, true] {
+            let mut t = Thumbs::default();
+            let (tx, rx) = mpsc::channel();
+            t.busy = Some(rx);
+            t.idle = idle;
+            t.sweep = 16;
+            t.sweep_start = idle.then_some(8);
+            t.cancel_idle();
+            assert_eq!(crate::speed::cancelled(&t.cancel), idle);
+            t.jump();
+            assert!(crate::speed::cancelled(&t.cancel));
+            assert_eq!(t.sweep, if idle { 8 } else { 16 });
+            tx.send((
+                vec![(TileKey("old.NEF".into(), None), Err("cancelled".into()))],
+                false,
+            ))
+            .unwrap();
+            tx.send((vec![], true)).unwrap();
+            t.poll(&ctx);
+            assert!(!t.busy());
+            assert!(t.get(Path::new("old.NEF")).is_none());
+        }
+    }
+    #[test]
+    fn idle_scroll_targets_nearest_uncached_tiles_in_both_directions() {
+        let files: Vec<PathBuf> = (0..500).map(|i| format!("{i}.jpg").into()).collect();
+        let mut t = Thumbs::default();
+        t.put(
+            &egui::Context::default(),
+            files[120].clone(),
+            Err("bad".into()),
+        );
+        assert_eq!(t.neighbors(&files, 100..120, false, 5), files[121..129]);
+        assert_eq!(t.neighbors(&files, 100..120, true, 5)[0], files[99]);
+        assert_eq!(t.neighbors(&files, 480..500, false, 5)[0], files[479]);
+        assert!(t.neighbors(&files, 0..200, false, 5).is_empty());
+        assert!(t.neighbors(&files[..5], 0..5, false, 5).is_empty());
+    }
+    #[test]
+    #[ignore = "Requires FASTBRIDGE_SESSION with exactly 500 photos"]
+    fn scrolling_session() {
+        let path = PathBuf::from(std::env::var_os("FASTBRIDGE_SESSION").unwrap());
+        let mut files = decode::files(&path).unwrap();
+        files.sort();
+        assert_eq!(files.len(), 500);
+        let ctx = egui::Context::default();
+        for predict in [false, true] {
+            let mut t = Thumbs::default();
+            let mut previous = 0;
+            for start in [
+                0, 24, 48, 72, 96, 72, 48, 288, 312, 336, 360, 384, 408, 432, 456, 476, 452, 428, 0,
+            ] {
+                let window = start..start + 24;
+                let visible = &files[window.clone()];
+                let now = Instant::now();
+                let hits = visible
+                    .iter()
+                    .filter(|p| matches!(t.get(p), Some(Ok(_))))
+                    .count();
+                t.jump();
+                let mut first = None;
+                loop {
+                    assert!(now.elapsed() < Duration::from_secs(60));
+                    t.poll(&ctx);
+                    if first.is_none() && visible.iter().any(|p| matches!(t.get(p), Some(Ok(_)))) {
+                        first = Some(now.elapsed());
+                    }
+                    let missing: Vec<_> = visible
+                        .iter()
+                        .filter(|p| t.get(p).is_none())
+                        .take(VIEW_BATCH)
+                        .cloned()
+                        .collect();
+                    if missing.is_empty() {
+                        break;
+                    }
+                    t.visible_batch(&ctx, missing, None);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let elapsed = now.elapsed();
+                println!(
+                    "first,{predict},{start},{:.3}",
+                    first.unwrap().as_secs_f64() * 1000.
+                );
+                assert!(visible.iter().all(|p| matches!(t.get(p), Some(Ok(_)))));
+                println!(
+                    "scroll,{predict},{start},{hits},{:.3},{:.2}",
+                    elapsed.as_secs_f64() * 1000.,
+                    crate::bench::working_set().unwrap_or_default()
+                );
+                // Model a half second reading captions, with a 150ms idle threshold.
+                let pause = Instant::now();
+                while pause.elapsed() < Duration::from_millis(500) {
+                    t.poll(&ctx);
+                    if predict && !t.busy() && pause.elapsed() >= Duration::from_millis(150) {
+                        let queue = t.neighbors(&files, window.clone(), start < previous, 6);
+                        if !queue.is_empty() {
+                            t.idle_batch(&ctx, queue, None);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                previous = start;
+            }
+            t.cancel_idle();
+            while t.busy() {
+                t.poll(&ctx);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    #[test]
+    fn batch_poll_delivers_visible_tiles_together() {
+        let mut t = Thumbs::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        t.busy = Some(rx);
+        tx.send((
+            (0..8)
+                .map(|i| {
+                    (
+                        TileKey(format!("{i}.jpg").into(), None),
+                        Err("unreadable".into()),
+                    )
+                })
+                .collect(),
+            true,
+        ))
+        .unwrap();
+        t.poll(&egui::Context::default());
+        assert_eq!(t.len(), 8);
+        assert!(!t.busy());
+    }
+    #[test]
+    fn intermediate_delivery_keeps_worker_and_discards_stale_tail() {
+        let ctx = egui::Context::default();
+        let mut t = Thumbs::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        t.busy = Some(rx);
+        let chunk = |path: &str| vec![(TileKey(path.into(), None), Err("bad".into()))];
+        tx.send((chunk("first.jpg"), false)).unwrap();
+        t.poll(&ctx);
+        assert!(t.busy());
+        assert_eq!(t.len(), 1);
+        t.clear();
+        assert!(crate::speed::cancelled(&t.cancel));
+        tx.send((chunk("second.jpg"), false)).unwrap();
+        t.poll(&ctx);
+        assert!(t.busy());
+        tx.send((chunk("last.jpg"), true)).unwrap();
+        t.poll(&ctx);
+        assert!(!t.busy());
+        assert_eq!(t.len(), 0);
+    }
+    #[test]
     fn obsolete_thumbnail_never_repopulates_folder() {
         let mut t = Thumbs::default();
         let (tx, rx) = mpsc::sync_channel(1);
         t.busy = Some(rx);
         t.clear();
         assert!(t.busy());
-        tx.send((TileKey(PathBuf::from("stale.jpg"), None), Err("old".into())))
-            .unwrap();
+        tx.send((
+            vec![(TileKey(PathBuf::from("stale.jpg"), None), Err("old".into()))],
+            true,
+        ))
+        .unwrap();
         t.poll(&egui::Context::default());
         assert!(!t.busy());
         assert_eq!(t.len(), 0);
@@ -544,7 +1082,8 @@ mod tests {
     fn thumbnail_budget_evicts_old_entries() {
         let ctx = egui::Context::default();
         let mut t = Thumbs::default();
-        for i in 0..150 {
+        let capacity = LIMIT / (224 * 168 * 4);
+        for i in 0..=capacity {
             t.put(
                 &ctx,
                 i.to_string().into(),
@@ -553,6 +1092,6 @@ mod tests {
         }
         assert!(t.used <= LIMIT);
         assert!(t.get(Path::new("0")).is_none());
-        assert!(t.get(Path::new("149")).is_some());
+        assert!(t.get(Path::new(&capacity.to_string())).is_some());
     }
 }

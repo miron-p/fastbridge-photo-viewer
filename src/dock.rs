@@ -7,6 +7,17 @@ use serde::{Deserialize, Serialize};
 const SLOTS: [&str; 4] = ["Upper left", "Lower left", "Upper right", "Lower right"];
 const DIV: f32 = 6.;
 
+fn dock_limit(width: f32, side: usize, focus: bool) -> f32 {
+    let standard = (width * if focus { 0.52 } else { 0.38 }).clamp(170., 610.);
+    if focus {
+        return standard;
+    }
+    // Reserve room for two content columns without altering saved desktop widths.
+    let t = ((width - 760.) / 360.).clamp(0., 1.);
+    let compact = if side == 0 { 194. } else { 208. };
+    standard.min(compact + (standard - compact) * t)
+}
+
 // Keep both photo grids usable without changing the saved dock widths.
 // On a laptop retain folder navigation first. The inspector returns on resize
 // or as soon as the second grid is detached or closed.
@@ -147,8 +158,8 @@ impl Dock {
         focus: bool,
         width: f32,
     ) -> [(f32, f32, [Option<&'static str>; 2]); 2] {
-        let max = (width * if focus { 0.52 } else { 0.38 }).clamp(170., 610.);
         std::array::from_fn(|side| {
+            let max = dock_limit(width, side, focus);
             let names = std::array::from_fn(|row| {
                 let slot = side * 2 + row;
                 if side == 0 && focus || !self.visible_in(slot, focus) {
@@ -231,11 +242,12 @@ impl Dock {
             ui.close_menu();
         }
     }
-    fn header(&mut self, ui: &mut Ui, slot: usize) {
+    fn header(&mut self, ui: &mut Ui, slot: usize, tree: &mut tree::Tree) {
         let group = self.groups[slot].clone();
         let active = self.active(slot);
-        ui.spacing_mut().item_spacing = vec2(13., 1.);
+        ui.spacing_mut().item_spacing = vec2(5., 4.);
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding.x = if ui.available_width() < 200. { 4. } else { 6. };
             if active.is_none() {
                 ui.weak("Drop panel here");
             }
@@ -244,24 +256,36 @@ impl Dock {
                     continue;
                 }
                 let selected = active == Some(p);
-                let label =
-                    Text::new(p.name())
-                        .size(12.)
-                        .color(if selected { fg() } else { muted() });
+                let label = Text::new(p.name()).color(if selected { accent() } else { fg() });
+                let edge = if selected {
+                    accent()
+                } else {
+                    muted().gamma_multiply(0.35)
+                };
                 let tab = ui.add(
                     egui::Button::new(label)
-                        .frame(false)
+                        .selected(selected)
+                        .fill(if selected { bg() } else { panel() })
+                        .stroke((1., edge))
+                        .corner_radius(4.)
                         .min_size(vec2(0., 26.))
                         .sense(Sense::click_and_drag()),
                 );
-                if selected {
-                    ui.painter()
-                        .hline(tab.rect.x_range(), tab.rect.bottom() - 1., (2., accent()));
+                if tab.hovered() && !selected {
+                    ui.painter().rect_stroke(
+                        tab.rect,
+                        4.,
+                        (1., accent()),
+                        egui::StrokeKind::Inside,
+                    );
                 }
                 if tab.clicked() {
                     self.show(p);
                 }
                 tab.dnd_set_drag_payload(p);
+                if p == Panel::Favorites {
+                    tree.favorites.drop_target(ui, &tab, None);
+                }
                 if tab.dnd_hover_payload::<Panel>().is_some() {
                     ui.painter()
                         .vline(tab.rect.left(), tab.rect.y_range(), (2., accent()));
@@ -277,6 +301,15 @@ impl Dock {
     }
 }
 impl Browser {
+    fn favorite_panel(&mut self, ui: &mut Ui) {
+        if let Some(path) =
+            self.tree
+                .favorites
+                .panel(ui, &self.nav.folder, &self.desk.recent_paths())
+        {
+            self.open(path);
+        }
+    }
     pub fn window_menu(&mut self, ui: &mut Ui) {
         ui.menu_button("Detach or dock panel", |ui| {
             for p in Panel::ALL {
@@ -352,7 +385,7 @@ impl Browser {
             if !top && !bottom && !dragging {
                 continue;
             }
-            let mut max = (width * if self.nav.focus { 0.52 } else { 0.38 }).clamp(170., 610.);
+            let mut max = dock_limit(width, side, self.nav.focus);
             if self.extra.second && !self.extra.browse_detached {
                 let Some(limit) = paired_dock_limit(width, side, self.nav.focus) else {
                     continue;
@@ -436,10 +469,10 @@ impl Browser {
         ui.spacing_mut().item_spacing.y = 4.;
         egui::Frame::NONE
             .fill(raised())
-            .inner_margin(egui::Margin::symmetric(8, 2))
+            .inner_margin(egui::Margin::symmetric(5, 4))
             .show(&mut ui, |ui| {
                 ui.set_width(ui.available_width());
-                self.dock.header(ui, slot);
+                self.dock.header(ui, slot, &mut self.tree);
             });
         let body = ui.available_rect_before_wrap().shrink2(vec2(6., 3.));
         if body.is_positive()
@@ -450,8 +483,23 @@ impl Browser {
             body_ui.spacing_mut().item_spacing = vec2(5., 5.);
             match p {
                 Panel::Folders => {
+                    if self.dock.groups[slot].contains(&Panel::Favorites)
+                        && !self.dock.hidden.contains(&Panel::Favorites)
+                        && let Some(path) =
+                            self.tree.favorites.strip(&mut body_ui, &self.nav.folder)
+                    {
+                        self.open(path);
+                    }
                     if body_ui
-                        .checkbox(&mut self.nav.recursive, "Include subfolders")
+                        .checkbox(
+                            &mut self.nav.recursive,
+                            if body.width() < 185. {
+                                "Subfolders"
+                            } else {
+                                "Include subfolders"
+                            },
+                        )
+                        .on_hover_text("Include photos from subfolders")
                         .changed()
                     {
                         self.navigate(self.nav.folder.clone());
@@ -478,30 +526,7 @@ impl Browser {
                         .id_salt(p.name())
                         .auto_shrink([false, false])
                         .show(&mut body_ui, |ui| match p {
-                            Panel::Favorites => {
-                                if let Some(samples) = crate::portable::samples()
-                                    && ui.button("Sample photos").clicked()
-                                {
-                                    self.open(samples.to_owned());
-                                }
-                                if let Some(home) = std::env::var_os("USERPROFILE")
-                                    .or_else(|| std::env::var_os("HOME"))
-                                {
-                                    for (label, path) in [
-                                        ("Home", PathBuf::from(&home)),
-                                        ("Pictures", PathBuf::from(&home).join("Pictures")),
-                                        ("Desktop", PathBuf::from(&home).join("Desktop")),
-                                    ] {
-                                        if ui
-                                            .button(label)
-                                            .on_hover_text(path.display().to_string())
-                                            .clicked()
-                                        {
-                                            self.open(path);
-                                        }
-                                    }
-                                }
-                            }
+                            Panel::Favorites => self.favorite_panel(ui),
                             Panel::Filter => self.filters(ui),
                             Panel::Histogram => self.histogram(ui),
                             Panel::Metadata => {
@@ -518,7 +543,9 @@ impl Browser {
                                                 ui.colored_label(accent(), "Adjusted");
                                             }
                                         });
-                                        if !photo.metadata.is_empty() {
+                                        if self.desk.captions.metadata_view != 2
+                                            && !photo.metadata.is_empty()
+                                        {
                                             ui.separator();
                                             ui.horizontal_wrapped(|ui| {
                                                 for field in photo
@@ -541,7 +568,15 @@ impl Browser {
                                 } else {
                                     ui.weak("No photo selected");
                                 }
-                                self.organize_editor(ui);
+                                if self.desk.captions.metadata_view != 2
+                                    && !self.desk.captions.hide_empty
+                                    && self.photo.as_ref().is_some_and(|p| p.metadata.is_empty())
+                                {
+                                    ui.weak("No exposure details available");
+                                }
+                                if self.desk.captions.metadata_view != 1 {
+                                    self.organize_editor(ui);
+                                }
                             }
 
                             _ => unreachable!(),
@@ -614,13 +649,7 @@ impl Browser {
                                     }
                                     self.organize_editor(ui);
                                 }
-                                Panel::Favorites => {
-                                    for path in self.desk.recent_paths() {
-                                        if ui.button(path.display().to_string()).clicked() {
-                                            self.open(path);
-                                        }
-                                    }
-                                }
+                                Panel::Favorites => self.favorite_panel(ui),
                                 _ => {}
                             });
                         }
@@ -633,6 +662,15 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compact_docks_leave_two_photo_columns_and_preserve_layout() {
+        let dock = Dock::default();
+        let tiny = dock.sketch_sides(false, 760.);
+        assert!(760. - tiny[0].0 - tiny[1].0 >= 358.);
+        let desktop = dock.sketch_sides(false, 1440.);
+        assert_eq!([desktop[0].0, desktop[1].0], dock.widths);
+        assert!(dock_limit(760., 1, true) > tiny[1].0);
+    }
     #[test]
     fn old_workspaces_receive_new_tabs_once() {
         use Panel::*;

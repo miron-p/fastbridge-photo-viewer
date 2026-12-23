@@ -231,6 +231,13 @@ pub struct Captions {
     pub badges: bool,
     pub advance: bool,
     pub extra: Caption,
+    pub second: Caption,
+    pub hover_info: bool,
+    pub hide_empty: bool,
+    pub metadata_view: u8,
+    pub serial_export: bool,
+    pub warm_raw: bool,
+    pub preview_quality: u8,
 }
 impl Default for Captions {
     fn default() -> Self {
@@ -242,6 +249,13 @@ impl Default for Captions {
             badges: true,
             advance: false,
             extra: Caption::None,
+            second: Caption::None,
+            hover_info: true,
+            hide_empty: true,
+            metadata_view: 0,
+            serial_export: false,
+            warm_raw: true,
+            preview_quality: 0,
         }
     }
 }
@@ -255,6 +269,30 @@ pub enum Caption {
     Label,
 }
 impl Captions {
+    pub(crate) fn preview_ui(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (id, label, tip) in [
+                (
+                    0,
+                    "Auto",
+                    "Small in Browse, large in Review and on high DPI",
+                ),
+                (
+                    1,
+                    "Fast",
+                    "Prefer the embedded RAW preview at up to 1024 px in Browse",
+                ),
+                (
+                    2,
+                    "HQ",
+                    "Develop unpaired RAW files on demand. Up to 2560 px. Uses more CPU and memory.",
+                ),
+            ] {
+                ui.selectable_value(&mut self.preview_quality, id, label)
+                    .on_hover_text(tip);
+            }
+        });
+    }
     fn ui(&mut self, ui: &mut Ui, keys: &crate::hotkeys::Keys) {
         ui.checkbox(
             &mut self.only,
@@ -264,19 +302,24 @@ impl Captions {
         ui.checkbox(&mut self.advance, "Advance after keyboard rating or reject");
         ui.checkbox(&mut self.badges, "Show ratings, labels and edit badges");
         order::columns_ui(ui, &mut self.columns);
-        ui.label("Additional line below each thumbnail");
-        ui.horizontal_wrapped(|ui| {
-            for (v, s) in [
-                (Caption::None, "None"),
-                (Caption::Folder, "Folder"),
-                (Caption::Format, "File type"),
-                (Caption::Keywords, "Keywords"),
-                (Caption::Camera, "Camera / lens / time"),
-                (Caption::Label, "Label"),
-            ] {
-                ui.selectable_value(&mut self.extra, v, s);
-            }
-        });
+        ui.checkbox(&mut self.hover_info, "Show details on hover");
+        for (i, field) in [&mut self.extra, &mut self.second].into_iter().enumerate() {
+            ui.push_id(i, |ui| {
+                ui.label(["First caption", "Second caption"][i]);
+                ui.horizontal_wrapped(|ui| {
+                    for (v, s) in [
+                        (Caption::None, "None"),
+                        (Caption::Folder, "Folder"),
+                        (Caption::Format, "File type"),
+                        (Caption::Keywords, "Keywords"),
+                        (Caption::Camera, "Camera / lens / time"),
+                        (Caption::Label, "Label"),
+                    ] {
+                        ui.selectable_value(field, v, s);
+                    }
+                });
+            });
+        }
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -328,6 +371,7 @@ impl Default for CameraPrefs {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Prefs {
+    label_names: [String; 5],
     import: ingest::Defaults,
     slides: Slides,
     monitor: Option<PathBuf>,
@@ -350,6 +394,7 @@ struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
+            label_names: crate::organize::default_names(),
             import: Default::default(),
             monitor: None,
             keys: Default::default(),
@@ -662,7 +707,14 @@ impl Browser {
         self.desk.maximized = None;
         self.dock = l.dock;
         self.desk.preset = l.preset;
-        self.desk.captions = l.captions;
+        let current = &self.desk.captions;
+        self.desk.captions = Captions {
+            serial_export: current.serial_export,
+            warm_raw: current.warm_raw,
+            hide_empty: current.hide_empty,
+            metadata_view: current.metadata_view,
+            ..l.captions
+        };
         self.org.dirty = true;
         self.desk.details = l.details;
         self.nav.focus = l.focus;
@@ -673,6 +725,7 @@ impl Browser {
         self.desk.compare = Default::default();
     }
     fn apply_prefs(&mut self, p: Prefs) {
+        self.org.names = p.label_names;
         self.ingest.defaults = p.import;
         if self.desk.monitor != p.monitor {
             match colour::monitor(p.monitor.as_deref()) {
@@ -696,7 +749,13 @@ impl Browser {
             self.desk.camera.highlights = true;
             self.desk.camera.clipping = false;
         }
+        self.desk.captions.serial_export = p.layout.captions.serial_export;
+        self.desk.captions.warm_raw = p.layout.captions.warm_raw;
+        self.desk.captions.hide_empty = p.layout.captions.hide_empty;
+        self.desk.captions.metadata_view = p.layout.captions.metadata_view;
         self.load_layout(p.layout);
+        crate::output::serial_exports(self.desk.captions.serial_export);
+        crate::develop::warm_sources(self.desk.captions.warm_raw);
         self.budget = p.ram.min(256);
         self.store.resize(self.preview_budget());
         self.desk.disk_gib = p.disk_gib.clamp(1, 32);
@@ -1120,6 +1179,9 @@ impl Browser {
         }
     }
     pub(crate) fn close_window(&mut self, ctx: &egui::Context) {
+        if self.check_running_jobs(ctx) {
+            return;
+        }
         if self.guard_studio_close(ctx) {
             return;
         }
@@ -1177,6 +1239,9 @@ impl Browser {
                         if command(ui, "Open Folder…", "Ctrl+O") {
                             self.pick_folder();
                         }
+                        if command(ui, "Import from Camera or Card…", "") {
+                            self.ingest.open(false);
+                        }
                         ui.menu_button("Recent Folders", |ui| self.recent_menu(ui));
                         if command(ui, "Develop", "Ctrl+R") {
                             self.raw_editor(ctx);
@@ -1212,9 +1277,6 @@ impl Browser {
                         }
                         if command(ui, "File Info · IPTC and XMP…", "Ctrl+Alt+Shift+I") {
                             self.file_info();
-                        }
-                        if command(ui, "Import from Camera or Card…", "") {
-                            self.ingest.open(false);
                         }
                         if command(ui, "Check Duplicates and Previews…", "") {
                             self.ingest.open(true);
@@ -1759,7 +1821,163 @@ const KEYS: &[(&str, &str)] = &[
         "Quick ratings and labels / purple / full screen",
     ),
 ];
+const SECTIONS: &[(usize, &str)] = &[
+    (8, "General"),
+    (0, "Appearance"),
+    (7, "Import"),
+    (5, "Thumbnails"),
+    (2, "Metadata"),
+    (4, "Develop"),
+    (6, "Export"),
+    (9, "Playback"),
+    (1, "Performance"),
+    (3, "Shortcuts"),
+];
+
+fn preferences_window(ctx: &egui::Context) -> egui::Window<'static> {
+    let screen = ctx.screen_rect();
+    let max = (screen.size() - vec2(44., 92.)).max(vec2(300., 200.));
+    let initial = max.min(vec2(810., 560.));
+    egui::Window::new("Preferences")
+        .collapsible(false)
+        .resizable(true)
+        .default_pos(screen.center() - (initial + vec2(16., 48.)) * 0.5)
+        .min_size(initial.min(vec2(500., 295.)))
+        .max_size(max)
+        .default_size(initial)
+}
+
+fn compact_preferences(ui: &Ui) -> bool {
+    let height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    ui.available_height() < height * SECTIONS.len() as f32 + 40. || ui.available_width() < 685.
+}
+
+fn preference_navigation(ui: &mut Ui, section: &mut usize, search: &mut String, compact: bool) {
+    let current = SECTIONS
+        .iter()
+        .find(|(id, _)| *id == *section)
+        .map_or("General", |s| s.1);
+    let mut choose = |ui: &mut Ui| {
+        for &(id, label) in SECTIONS {
+            if ui.selectable_value(section, id, label).clicked() {
+                search.clear();
+                if compact {
+                    ui.close_menu();
+                }
+            }
+        }
+    };
+    if compact {
+        egui::ComboBox::from_id_salt("preferences-section")
+            .width(164.)
+            .selected_text(current)
+            .show_ui(ui, choose);
+    } else {
+        ui.vertical(|ui| {
+            ui.set_width(145.);
+            choose(ui);
+        });
+    }
+}
+
+fn preferences_header(ui: &mut Ui, section: &mut usize, search: &mut String, compact: bool) {
+    ui.horizontal(|ui| {
+        if compact {
+            preference_navigation(ui, section, search, true);
+        }
+        ui.add(
+            egui::TextEdit::singleline(search)
+                .hint_text(if compact {
+                    "Search preferences"
+                } else {
+                    "Search preferences or shortcuts"
+                })
+                .desired_width(ui.available_width() - 12.),
+        );
+    });
+}
+
+fn preferences_scroll(ui: &Ui, section: usize, searching: bool) -> egui::ScrollArea {
+    egui::ScrollArea::vertical()
+        .id_salt(("preferences-content", section, searching))
+        .auto_shrink([false, false])
+        .max_height((ui.available_height() - ui.spacing().interact_size.y - 36.).max(80.))
+}
+
+#[test]
+fn preferences_keep_text_choices_and_actions_visible_on_small_laptops() {
+    for (width, height, scale) in [(760., 420., 1.), (900., 480., 1.5), (960., 600., 1.25)] {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+        let mut section = 0;
+        let mut search = String::new();
+        let mut appearance = theme::Appearance {
+            text_size: theme::TextSize::Large,
+            larger_targets: true,
+            ..Default::default()
+        };
+        let mut buttons = vec![];
+        for pass in 0..5 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let output = ctx.run(raw, |ctx| {
+                theme::apply(ctx, appearance);
+                preferences_window(ctx).show(ctx, |ui| {
+                    let compact = compact_preferences(ui);
+                    let height = ui.available_height();
+                    ui.horizontal_top(|ui| {
+                        if !compact {
+                            preference_navigation(ui, &mut section, &mut search, false);
+                            ui.separator();
+                        }
+                        ui.vertical(|ui| {
+                            ui.set_height(height);
+                            ui.set_width(ui.available_width());
+                            preferences_header(ui, &mut section, &mut search, compact);
+                            preferences_scroll(ui, section, false).show(ui, |ui| {
+                                ui.heading("Appearance");
+                                appearance.ui(ui);
+                                ui.add_space(700.);
+                            });
+                            ui.separator();
+                            buttons.clear();
+                            ui.horizontal_wrapped(|ui| {
+                                for action in ["Reset section", "Apply", "OK", "Cancel"] {
+                                    buttons.push(ui.button(action).rect);
+                                }
+                            });
+                        });
+                    });
+                });
+            });
+            if pass == 4 {
+                for label in ["Compact", "Comfortable", "Large"] {
+                    assert!(output.shapes.iter().any(|shape| matches!(
+                        &shape.shape, egui::Shape::Text(t)
+                            if t.galley.text() == label && !t.galley.elided
+                            && shape.clip_rect.contains_rect(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                    )), "Missing or clipped {label} on {screen:?}");
+                }
+            }
+        }
+        assert_eq!(buttons.len(), 4);
+        for rect in buttons {
+            assert!(screen.contains_rect(rect), "{rect:?} outside {screen:?}");
+        }
+    }
+}
+
 impl Browser {
+    pub(crate) fn appearance_settings(&mut self) {
+        self.desk.section = 0;
+        self.settings = true;
+    }
     pub(crate) fn performance_settings(&mut self) {
         self.desk.section = 1;
         self.settings = true;
@@ -1777,6 +1995,7 @@ impl Browser {
             return;
         }
         let current = Prefs {
+            label_names: self.org.names.clone(),
             import: self.ingest.defaults.clone(),
             monitor: self.desk.monitor.clone(),
             keys: self.desk.keys.clone(),
@@ -1800,50 +2019,19 @@ impl Browser {
         let mut apply = false;
         let mut retry = false;
         let was_cpu = self.cpu;
-        let window = egui::Window::new("Preferences")
-            .open(&mut self.settings)
-            .collapsible(false)
-            .resizable(true)
-            .default_pos(egui::pos2(150., 95.))
-            .min_height(370.)
-            .default_size([695., 440.]);
+        let window = preferences_window(ctx).open(&mut self.settings);
         let draw = |ui: &mut Ui| {
-            let height = ui.available_height().max(370.);
+            let height = ui.available_height();
+            let compact = compact_preferences(ui);
             let row = |ui: &mut Ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(124.);
-                    if ui
-                        .selectable_value(&mut self.desk.section, 8, "General")
-                        .clicked()
-                    {
-                        self.desk.search.clear();
-                    }
-                    for (i, s) in [
-                        "Appearance",
-                        "Performance",
-                        "Metadata",
-                        "Shortcuts",
-                        "Develop",
-                        "Thumbnails",
-                        "Export",
-                        "Import",
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        if ui.selectable_value(&mut self.desk.section, i, *s).clicked() {
-                            self.desk.search.clear();
-                        }
-                    }
-                });
-                ui.separator();
+                if !compact {
+                    preference_navigation(ui, &mut self.desk.section, &mut self.desk.search, false);
+                    ui.separator();
+                }
                 let right = |ui: &mut Ui| {
                     ui.set_height(height);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.desk.search)
-                            .hint_text("Search preferences or shortcuts")
-                            .desired_width(f32::INFINITY),
-                    );
+                    ui.set_width(ui.available_width());
+                    preferences_header(ui, &mut self.desk.section, &mut self.desk.search, compact);
                     let q = self.desk.search.trim().to_lowercase();
                     let show = |i, s: &str| {
                         if q.is_empty() {
@@ -1852,10 +2040,11 @@ impl Browser {
                             s.to_lowercase().contains(&q)
                         }
                     };
-                    let scroll = egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .max_height((height - 115.).max(220.));
+                    let scroll = preferences_scroll(ui, self.desk.section, !q.is_empty());
                     let content = |ui: &mut Ui| {
+                        if !self.org.setting_error.is_empty() {
+                            ui.colored_label(C::LIGHT_RED, &self.org.setting_error);
+                        }
                         if show(
                             8,
                             "general stacks pair raw jpeg jpg preview external editor application guidance tour help tips upgrade",
@@ -1870,15 +2059,16 @@ impl Browser {
                         }
                         if show(
                             7,
-                            "import camera card dcim duplicate destination backup copy folders prefix",
+                            "import camera card autoplay windows dcim duplicate destination backup copy folders prefix",
                         ) {
                             p.import.ui(ui);
                         }
                         if show(
                             0,
-                            "touch pen gestures pinch swipe slideshow loop interval appearance theme light dark system brightness grid details thumbnails review filmstrip panels workspace pair raw jpeg",
+                            "touch pen gestures pinch swipe appearance theme light dark system brightness grid details thumbnails review filmstrip panels workspace font size compact large comfortable text display monitor icc startup",
                         ) {
                             ui.heading("Appearance");
+                            p.appearance.ui(ui);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Display ICC");
                                 if ui.button("Choose profile…").clicked()
@@ -1908,7 +2098,8 @@ impl Browser {
                                     }
                                 }));
                             });
-                            p.appearance.ui(ui);
+                        }
+                        if show(9, "playback slideshow loop interval repeat fade caption") {
                             ui.heading("Slideshow");
                             ui.add(
                                 egui::Slider::new(&mut p.slides.seconds, 1..=60)
@@ -1920,6 +2111,12 @@ impl Browser {
                             ui.label("Caption template   {name} {folder} {index} {count} {stars}");
                             ui.text_edit_singleline(&mut p.slides.caption);
                             ui.small("Ctrl+L plays from the active photo in visible order. Space pauses or resumes. Esc exits.");
+                        }
+                        if show(
+                            0,
+                            "startup appearance layout review grid filmstrip panels thumbnails details",
+                        ) {
+                            ui.heading("Browse layout");
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("On startup");
                                 for (i, label) in ["Samples", "Restore tabs", "Empty browser"]
@@ -1991,6 +2188,16 @@ impl Browser {
                                     .text("Preview RAM limit (MiB)"),
                             );
                             ui.add(egui::Slider::new(&mut p.ahead, 0..=6).text("Read ahead"));
+                            ui.label("Browse previews");
+                            p.layout.captions.preview_ui(ui);
+                            ui.checkbox(&mut p.layout.captions.warm_raw,"Reuse recently decoded photos").on_hover_text("Keep recent Develop sources for up to 60 seconds. Release under browsing memory pressure.");
+                            ui.checkbox(
+                                &mut p.layout.captions.serial_export,
+                                "Export one photo at a time",
+                            )
+                            .on_hover_text(
+                                "Leave off for automatic parallel export. Applies to new batches.",
+                            );
                             ui.checkbox(&mut p.disk, "Save and reuse previews on disk");
                             if let Some(cache) = &self.store.disk {
                                 if std::env::var_os("GRAINSTRIDE_CACHE_BYTES").is_none() {
@@ -2003,7 +2210,48 @@ impl Browser {
                                 }
                                 ui.small(cache.root().display().to_string());
                             }
+                            if let Some(cache) = self.store.disk.clone() {
+                                let id = egui::Id::new("cache-report");
+                                ui.horizontal_wrapped(|ui| {
+                                    let busy =
+                                        ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+                                    let check = ui
+                                        .add_enabled(!busy, egui::Button::new("Check usage"))
+                                        .clicked();
+                                    let clear = ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new("Clear large previews"),
+                                        )
+                                        .on_hover_text("Keep thumbnails and originals")
+                                        .clicked();
+                                    if check || clear {
+                                        if clear {
+                                            self.ahead.cancel();
+                                            self.store.clear(false);
+                                            crate::develop::clear_sources();
+                                        }
+                                        ctx.data_mut(|d| d.insert_temp(id, true));
+                                        let ctx = ctx.clone();
+                                        std::thread::spawn(move || {
+                                            let report = cache.inventory(clear);
+                                            ctx.data_mut(|d| {
+                                                d.insert_temp(id, false);
+                                                d.insert_temp(id, report);
+                                            });
+                                            ctx.request_repaint();
+                                        });
+                                    }
+                                    if busy {
+                                        ui.spinner();
+                                    }
+                                });
+                                if let Some(report) = ctx.data(|d| d.get_temp::<String>(id)) {
+                                    ui.small(report);
+                                }
+                            }
                             if ui.button("Clear preview caches now").clicked() {
+                                crate::develop::clear_sources();
                                 self.ahead.cancel();
                                 self.store.clear(true);
                                 self.nav.tiles.clear();
@@ -2025,9 +2273,26 @@ impl Browser {
                         if show(2, "metadata xmp sidecar embedded") {
                             ui.heading("Metadata");
                             ui.checkbox(&mut p.xmp, "Read XMP metadata");
-                            ui.small(
-                                "Read sidecars and embedded XMP. Local edits remain available.",
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Details");
+                                for (i, t) in [(0, "All"), (1, "Photo"), (2, "Ratings only")] {
+                                    ui.selectable_value(&mut p.layout.captions.metadata_view, i, t);
+                                }
+                            });
+                            ui.checkbox(
+                                &mut p.layout.captions.hide_empty,
+                                "Hide empty photo details",
                             );
+                            ui.collapsing("Color labels",|ui|{
+                                ui.small("Label text for new assignments. Existing labels stay unchanged.");
+                                for (i,(color,name)) in crate::organize::default_names().iter().zip(&mut p.label_names).enumerate(){
+                                    ui.horizontal(|ui|{
+                                        ui.add_sized([68.,22.],egui::Label::new(color));
+                                        ui.add(egui::TextEdit::singleline(name).char_limit(48).id_salt(("label",i)));
+                                    });
+                                }
+                                if ui.button("Restore color names").clicked(){p.label_names=crate::organize::default_names();}
+                            });
                         }
                         if show(
                             4,
@@ -2142,29 +2407,29 @@ impl Browser {
                         }
                     };
                     scroll.show(ui, content);
-                    if !self.org.setting_error.is_empty() {
-                        ui.colored_label(C::LIGHT_RED, &self.org.setting_error);
-                    }
                     ui.separator();
-                    ui.small("Apply saves the current layout and settings immediately.");
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled(
-                                self.desk.section != 3,
-                                egui::Button::new("Category defaults"),
+                                self.desk.section != 3 && q.is_empty(),
+                                egui::Button::new("Reset section"),
                             )
                             .clicked()
                         {
                             let defaults = Prefs::default();
                             match self.desk.section {
                                 0 => {
-                                    p.slides = defaults.slides;
                                     p.appearance = defaults.appearance;
+                                    p.monitor = defaults.monitor;
+                                    p.startup = defaults.startup;
                                     let captions = p.layout.captions.clone();
                                     p.layout = defaults.layout;
                                     p.layout.captions = captions;
                                 }
                                 1 => {
+                                    p.layout.captions.preview_quality = 0;
+                                    p.layout.captions.serial_export = false;
+                                    p.layout.captions.warm_raw = true;
                                     p.ram = defaults.ram;
                                     p.disk = true;
                                     p.disk_gib = defaults.disk_gib;
@@ -2176,9 +2441,26 @@ impl Browser {
                                     p.external = None;
                                 }
                                 4 => p.camera = defaults.camera,
-                                5 => p.layout.captions = defaults.layout.captions,
+                                5 => {
+                                    let c = &mut p.layout.captions;
+                                    *c = Captions {
+                                        preview_quality: c.preview_quality,
+                                        serial_export: c.serial_export,
+                                        warm_raw: c.warm_raw,
+                                        metadata_view: c.metadata_view,
+                                        hide_empty: c.hide_empty,
+                                        ..Default::default()
+                                    };
+                                }
                                 6 => p.output_defaults = defaults.output_defaults,
-                                _ => p.xmp = true,
+                                7 => p.import = defaults.import,
+                                9 => p.slides = defaults.slides,
+                                _ => {
+                                    p.label_names = defaults.label_names;
+                                    p.xmp = true;
+                                    p.layout.captions.metadata_view = 0;
+                                    p.layout.captions.hide_empty = true;
+                                }
                             }
                         }
                         apply = ui.button("Apply").clicked();
@@ -2193,9 +2475,14 @@ impl Browser {
                 };
                 ui.vertical(right);
             };
-            ui.horizontal(row);
+            ui.horizontal_top(row);
         };
         window.show(ctx, draw);
+        if apply && !crate::organize::valid_names(&p.label_names) {
+            self.desk.message = "Choose unique, non-empty color names in Metadata".into();
+            self.desk.section = 2;
+            return;
+        }
         if apply {
             let prefs = p.clone();
             match db().and_then(|c| put(&c, "prefs", &prefs)) {
@@ -2588,6 +2875,7 @@ mod tests {
             mode: theme::Mode::Light,
             brightness: -37,
             larger_targets: true,
+            text_size: theme::TextSize::Large,
         };
         p.layout.film = true;
         p.layout.details = true;

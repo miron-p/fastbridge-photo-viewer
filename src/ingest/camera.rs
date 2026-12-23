@@ -24,7 +24,7 @@ impl Mode {
 impl Dialog {
     pub(super) fn camera_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let mut mode = None;
-        ui.collapsing("USB camera • gphoto2", |ui|{
+        ui.collapsing(if cfg!(windows) { "Other cameras" } else { "USB camera" }, |ui|{
             ui.small("Optional open-source gphoto2 executable. Connect one supported camera and select a local staging folder with room for all photos. Staged files stay on disk.");
             ui.horizontal_wrapped(|ui|{
                 #[cfg(target_os="linux")]

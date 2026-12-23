@@ -262,10 +262,8 @@ pub(crate) fn bypass_local(a: &mut Advanced, id: u64, part: Part) {
     }
 }
 pub(super) fn panel(ui: &mut Ui, m: &mut Mask, id: u64, eyes: &mut Eyes) {
-    ui.checkbox(&mut m.local.linear, "Linear exposure and white balance")
-        .on_hover_text("Apply before tone mapping using source-based coverage. CPU preview.");
     for (part, label) in [
-        (Part::Tone, "Tone"),
+        (Part::Tone, "Light"),
         (Part::Color, "Color"),
         (Part::Effects, "Effects"),
         (Part::Detail, "Detail"),
@@ -282,7 +280,7 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Mask, id: u64, eyes: &mut Eyes) {
         let key = ui.make_persistent_id(("local-section", label));
         let mut open = ui
             .data(|d| d.get_temp::<bool>(key))
-            .unwrap_or(matches!(part, Part::Tone | Part::Color));
+            .unwrap_or(matches!(part, Part::Tone));
         ui.horizontal(|ui| {
             let width = (ui.available_width() - ui.spacing().item_spacing.x - 22.).max(40.);
             let (row, response) = ui.allocate_exact_size(vec2(width, 22.), egui::Sense::click());
@@ -332,6 +330,8 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Mask, id: u64, eyes: &mut Eyes) {
                 {
                     slider(ui, name, v, -100..=100, 0);
                 }
+                ui.checkbox(&mut m.local.linear,"Linear light")
+                    .on_hover_text("Apply exposure and white balance before tone mapping using source-based coverage. CPU preview.");
             }
             Part::Color => {
                 for (name, v) in ["Temperature", "Tint"].into_iter().zip(&mut m.light[3..]) {
@@ -413,7 +413,7 @@ fn narrow_local_tone_header_toggles_without_changing_the_mask() {
     for open in [true, false, true] {
         let out = draw(vec![]);
         assert_eq!(text(&out, "Exposure").is_some(), open);
-        let pos = text(&out, "Tone").unwrap().left_center() - vec2(12., 0.);
+        let pos = text(&out, "Light").unwrap().left_center() - vec2(12., 0.);
         draw(vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             draw(vec![egui::Event::PointerButton {

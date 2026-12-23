@@ -1,5 +1,11 @@
 # FastBridge editing guide
 
+## Moving around a zoomed photo
+
+In Develop, hold **Space** and drag to pan with any tool selected. Release to keep editing. Middle-drag also pans. On a touchscreen use two fingers to move the photo and pinch to zoom. A single finger still paints with the active tool. Drag the bottom or right scrollbar to move along one axis.
+
+After a Heal, Clone or Patch stroke, drag inside the blue source circle to choose another sample. The yellow target stays fixed. Alt-click on Windows or Linux, or Option-click on macOS, to put the selected source at a specific spot. Keep pins visible to grab the circle.
+
 Use a copy of the catalog when testing. Earlier builds cannot open all newer masks. Original photos stay unchanged.
 
 ## v14

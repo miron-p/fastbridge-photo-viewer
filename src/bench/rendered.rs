@@ -140,7 +140,7 @@ impl Check {
             #[cfg(feature = "bench-heap")]
             super::heap::report(selected);
             #[cfg(all(feature = "bench-heap", windows))]
-            if let Some(probe) = &self.native {
+            if let Some(probe) = &mut self.native {
                 probe.report(selected);
             }
             // Keep allocator introspection outside the timed interval. Unsupported

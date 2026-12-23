@@ -160,7 +160,17 @@ impl Review {
         {
             self.paint_tiles(ui.ctx(), &painter, native, image_rect.min, scale, rect, ev);
         }
+        if self.zoom.is_some() {
+            response
+                .clone()
+                .on_hover_and_drag_cursor(if response.dragged() {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+        }
         if self.loupe
+            && !ui.input(|i| i.key_down(egui::Key::Space))
             && let Some(pointer) = response.hover_pos().filter(|p| image_rect.contains(*p))
         {
             let source = (pointer - image_rect.min) / scale;
@@ -196,6 +206,7 @@ impl Review {
                 Stroke::new(1.0_f32, Color32::WHITE),
             );
         }
+        crate::panning::bars(ui, response.id, rect, pixels * scale, &mut self.pan, extent);
         swipe
     }
     #[allow(clippy::too_many_arguments)]

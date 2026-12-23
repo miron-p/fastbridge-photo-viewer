@@ -1,8 +1,8 @@
 # FastBridge camera and card import
 
-Open **File → Import from Camera or Card**. For a mounted card, select its shortcut or browse to a folder. **Preferences → Import** controls automatic discovery, scanning, date folders, default save folders and prefix. Discovery runs only while opening import or explicitly looking for cards. Selecting a source does not start a copy.
+Choose **Import…** beside **Open folder…** or use **File → Import from Camera or Card**. On Windows, **Preferences → Import** controls connection prompts. Connecting a camera never starts a transfer.
 
-The import window keeps **Source** on the left, **Preview** in the centre and **Destination** on the right. Choose a card, camera or folder, check the thumbnails and set a primary folder and optional second copy. The selection total and **Copy and verify** stay below the panels. The contact sheet opens by default. Change thumbnail size with **Size**, or switch to **List** without changing the selection. All three panels remain visible down to 760 x 420 logical pixels. Smaller windows use **Source & destinations** and **Choose files** tabs after scanning.
+Select a source on the left, check photos in the centre and choose **Copy to…** on the right. **Back up to…** adds a second destination. Check the selection total and choose **Import**. The **Jobs** bar shows progress while you continue to work. Pause or stop individual jobs there. **Details** opens a completed import report. For folders and mounted cards, use the contact sheet or switch to **List** without changing the selection.
 
 Click or tap a shortened folder path to see the full location. Once you select a destination and at least one file, check **First target** below the panels for a sample of the resulting folder and filename. Click a shortened example to see the complete path.
 
@@ -51,13 +51,12 @@ Card cleanup remains optional and separately confirmed on eligible Windows remov
 
 ## Native Windows portable devices
 
-For a PTP camera or MTP phone that appears under This PC without a drive letter, expand **Cameras and phones**. Unlock the device and allow photo access on it. No device action is triggered by connecting a cable or opening the panel.
+Connect the camera or phone, unlock it if needed and allow photo access on the device. Choose **Import photos…** when prompted, or open Import and select the device in **Cameras and phones**. Try **Refresh devices** if it is missing.
 
-1. Select **Find USB devices**. Windows may also list other registered portable devices.
-2. Click **Scan** beside the desired device. A background worker requests read-only WPD access. The list includes supported photographs and XMP sidecars. Other objects, inaccessible items, unsafe names and items without usable size or persistent identity information are excluded. The scan stops above 100,000 objects.
-3. Choose a **Local staging** folder on a fixed drive. Check the desired photos and related sidecars. All supported items start checked.
-4. Click **Stage and verify**. FastBridge checks free space, creates a new Device folder, and groups files in numbered folders to keep same-name items from different device folders apart. It writes each file under a temporary .part name, flushes it, then reopens the camera stream and compares every byte. The original filename is committed only after both reads agree and object identity checks pass.
-5. Review the staged photos using the contact sheet. Continue with the normal import to the destination and optional backup. Staging and final copies need separate disk space. Keep the staging folder until the final copies have been checked.
+1. Select the camera by name. Windows supplies an inventory of supported photos and sidecars. Other objects, unsafe names and items without usable size or persistent identity information are excluded.
+2. Check the selection. All supported files start checked. FastBridge requests small previews from the camera. Files without a usable thumbnail remain selectable by name. Include the XMP sidecar if needed.
+3. Choose your destination and optional backup, then choose **Import**. Keep the camera connected until verification finishes. Windows needs temporary space on a local disk. FastBridge stages small groups automatically, compares each transfer with a second read of the original, then checks the destination copies. Verified temporary files are removed after processing. An interruption may leave temporary files for inspection.
+4. Open **Jobs** to follow each transfer. Two imports from the same camera take turns. Other devices can work at the same time.
 
 This route does not send shutter, delete or format commands. It cannot grant card cleanup for camera originals. Camera firmware or drivers may deny read-only sessions, change identifiers between sessions, or refuse a second stream. In that case the transfer stops. Preserve the originals, inspect the staging folder, and use the mounted-card workflow if necessary. Stopping waits for pending device calls to return and can leave partial files. Never rename an incomplete .part file as a verified photograph.
 
@@ -69,7 +68,7 @@ Choose **Read shoot dates**. In the contact sheet, pick a shoot by day and captu
 
 ## Optional USB camera and tethered capture
 
-**USB camera • gphoto2** accepts a trusted local [gphoto2 executable](https://manpages.debian.org/bookworm/gphoto2/gphoto2.1.en.html) and an explicit staging folder. Connect a single supported device. On Ubuntu on this PC, click **Use local gphoto2** to select the private 2.5.32 installation. It lives under ~/grainstride-build/camera. The application also checks /usr/bin on native Linux. Selecting the helper never initiates a transfer. WSL did not expose a USB bus during testing. The Windows build continues to offer native WPD for camera browsing. Hardware support and permissions depend on the local backend. Each mode requests that camera files be kept. Check that the camera is configured to write to its card.
+**Other cameras** on Windows or **USB camera** on Linux accepts a trusted local [gphoto2 executable](https://manpages.debian.org/bookworm/gphoto2/gphoto2.1.en.html) and an explicit staging folder. Connect a single supported device. On Ubuntu on this PC, click **Use local gphoto2** to select the private 2.5.32 installation. It lives under ~/grainstride-build/camera. The application also checks /usr/bin on native Linux. Selecting the helper never initiates a transfer. WSL did not expose a USB bus during testing. The Windows build continues to offer native WPD for camera browsing. Hardware support and permissions depend on the local backend. Each mode requests that camera files be kept. Check that the camera is configured to write to its card.
 
 - **Download all to staging** requests existing files.
 - **Listen to shutter • 15 min** starts an optional event listener. Press the physical shutter yourself. No shutter command is sent by the listener. FastBridge shows the latest settled photo in the running dialog. It checks for a stable filename, size, timestamp and file identity before decoding a preview up to 1024 pixels. A burst may skip intermediate previews. This is a review of incoming files, without a live sensor feed.

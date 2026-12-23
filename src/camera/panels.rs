@@ -11,6 +11,8 @@ use Group::{Advanced, Basic};
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Layout {
+    #[serde(default)]
+    pub(super) rail: bool,
     pub(super) panels: [usize; 12],
     pub(super) tools: [usize; 12],
     pub(super) hidden: [bool; 12],
@@ -20,8 +22,9 @@ impl Default for Layout {
     fn default() -> Self {
         let all = std::array::from_fn(|i| i);
         Self {
+            rail: true,
             panels: all,
-            tools: all,
+            tools: [0, 1, 3, 4, 5, 6, 7, 8, 9, 2, 10, 11],
             hidden: [false; 12],
             removed: [false; 12],
         }
@@ -154,19 +157,58 @@ impl Layouts {
             }
         });
         if persist {
-            self.msg = desk::db()
-                .and_then(|db| desk::put(&db, Self::KEY, self))
-                .err()
-                .unwrap_or_default();
+            self.save();
         }
+    }
+    fn save(&mut self) {
+        self.msg = desk::db()
+            .and_then(|db| desk::put(&db, Self::KEY, self))
+            .err()
+            .unwrap_or_default();
     }
 }
 #[test]
+fn laptop_strip_can_reopen_and_restores_view_on_resize() {
+    let mut state = State::default();
+    let mut hidden = false;
+    state.fit_filmstrip(true, &mut hidden);
+    assert!(hidden);
+    hidden = false;
+    state.fit_filmstrip(true, &mut hidden);
+    assert!(!hidden);
+    state.fit_filmstrip(false, &mut hidden);
+    assert!(!hidden);
+    for saved in [true, false] {
+        hidden = saved;
+        state.fit_filmstrip(true, &mut hidden);
+        assert!(hidden);
+        state.fit_filmstrip(false, &mut hidden);
+        assert_eq!(hidden, saved);
+    }
+}
+
+#[test]
+fn existing_develop_layout_keeps_tool_order_without_duplicate_toolbar() {
+    let mut layout = Layout::default();
+    layout.tools.swap(1, 4);
+    let mut old = serde_json::to_value(&layout).unwrap();
+    old.as_object_mut().unwrap().remove("rail");
+    let restored: Layout = serde_json::from_value(old).unwrap();
+    assert!(!restored.rail);
+    assert_eq!(restored.tools, layout.tools);
+    layout.rail = true;
+    let custom: Layout = serde_json::from_value(serde_json::to_value(&layout).unwrap()).unwrap();
+    assert!(custom.rail);
+}
+
+#[test]
 fn bad_orders_rejected() {
     let mut l = Layouts::default();
-    l.current.tools.swap(0, 5);
+    assert_eq!(&l.visible_tools()[..6], &[0, 1, 3, 4, 5, 6]);
+    l.current.tools.swap(0, 4);
     l.current.removed[0] = true;
     assert_eq!(l.visible_tools()[0], 5);
+    assert!(!l.visible_tools().contains(&0));
     assert!(l.current.valid());
     l.current.panels[1] = 100;
     assert!(!l.current.valid());
@@ -215,6 +257,19 @@ fn find_panels_by_effect() {
     assert!(matches_tool(3, "tone curve"));
 }
 impl State {
+    // Hide only once when entering a short viewport. Users can still
+    // reopen the strip, and enlarging restores the view's preference.
+    pub(super) fn fit_filmstrip(&mut self, short: bool, hidden: &mut bool) {
+        if short {
+            if self.filmstrip_before_resize.is_none() {
+                self.filmstrip_before_resize = Some(*hidden);
+                *hidden = true;
+            }
+        } else if let Some(previous) = self.filmstrip_before_resize.take() {
+            *hidden = previous;
+        }
+    }
+
     pub(super) fn current_group(&self) -> Option<Group> {
         match self.tab {
             0 => self.basic.map(Basic),
@@ -232,13 +287,16 @@ impl State {
             _ => None,
         }
     }
-    pub(super) fn activate_tool(&mut self, action: usize) {
+    fn clear_active_tool(&mut self) {
         self.search.clear();
         self.changed_only = false;
         self.ruler.clear();
         self.picker = false;
         self.sampler = false;
         self.loupe = false;
+    }
+    pub(super) fn activate_tool(&mut self, action: usize) {
+        self.clear_active_tool();
         let local = self.local_section();
         match action {
             10 => self.show_group(Some(Advanced(4))),
@@ -364,6 +422,13 @@ impl develop::Editor {
                 .width(94.)
                 .selected_text(name)
                 .show_ui(ui, |ui| {
+                    if ui.selectable_label(false,"Auto").clicked()
+                        && let Some(src)=self.original.as_ref() {
+                        if let Some((temp,tint))=crate::auto::photo_balance(src){
+                            r.temperature=temp;
+                            r.tint=tint;
+                        } else {self.status="No usable colors for auto white balance".into();}
+                    }
                     for (label, value) in options {
                         let Some((t,g))=value else{
                             ui.add_enabled(false,egui::Button::new(label)).on_disabled_hover_text("Outside camera gain range. Use manual calibration for the relative scale.");
@@ -402,20 +467,24 @@ impl develop::Editor {
         }
     }
 
+    fn profile_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Profile");
+            egui::ComboBox::from_id_salt("camera_profile")
+                .width((ui.available_width() - 36.).max(115.))
+                .selected_text(if self.recipe.camera_colour { "Camera Color" } else { "Standard" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.recipe.camera_colour, false, "Standard");
+                    ui.selectable_value(&mut self.recipe.camera_colour, true, "Camera Color")
+                        .on_hover_text("Reload RAW with camera calibration and a photographic contrast curve. Use Camera defaults to remember this for your model.");
+                });
+            self.recipe_menu(ui);
+        });
+    }
+
     fn group_list(&mut self, ui: &mut Ui, raw: bool) {
         // Defer switching until after layout so opening a section above the
         // old one cannot move a second button beneath the pointer mid-frame.
-        if raw {
-            ui.horizontal(|ui|{
-                ui.label("Profile");
-                egui::ComboBox::from_id_salt("camera_profile")
-                    .selected_text(if self.recipe.camera_colour {"Camera Color"} else {"Standard"})
-                    .show_ui(ui, |ui|{
-                        ui.selectable_value(&mut self.recipe.camera_colour,false,"Standard");
-                        ui.selectable_value(&mut self.recipe.camera_colour,true,"Camera Color").on_hover_text("Reload RAW with camera calibration and a photographic contrast curve. Use Camera defaults to remember this for your model.");
-                    });
-            });
-        }
         if !self.state.changed_only
             && self.state.search.is_empty()
             && (self.state.view.changed_hidden(&self.recipe)
@@ -444,7 +513,8 @@ impl develop::Editor {
                     && self.state.view.expanded[index]
                     && matches!(group, Basic(_))
                     && !self.state.layout.current.hidden[index]);
-            if !matches_tool(index, &query)
+            if (matches!(group, Advanced(4 | 5)) && query.is_empty() && !self.state.changed_only)
+                || !matches_tool(index, &query)
                 || (self.state.layout.current.hidden[index]
                     && !open
                     && query.is_empty()
@@ -463,7 +533,13 @@ impl develop::Editor {
             ui.separator();
             let short = self.state.compact || ui.ctx().screen_rect().height() < 810.;
             let (row, _) = ui.allocate_exact_size(
-                vec2(ui.available_width(), if short { 20. } else { 23. }),
+                vec2(
+                    ui.available_width(),
+                    ui.spacing()
+                        .interact_size
+                        .y
+                        .max(if short { 25. } else { 29. }),
+                ),
                 Sense::hover(),
             );
             let (eye_rect, r) = row.split_left_right_at_x(row.left() + 24.);
@@ -511,7 +587,7 @@ impl develop::Editor {
                 r.left_center() + vec2(22., 0.),
                 egui::Align2::LEFT_CENTER,
                 label,
-                egui::FontId::proportional(14.),
+                egui::TextStyle::Button.resolve(ui.style()),
                 c,
             );
             if modified {
@@ -532,18 +608,32 @@ impl develop::Editor {
                     switch = Some((!open).then_some(group));
                 }
             }
-            header.context_menu(|ui| self.state.panel_menu(ui));
+            let header = header.on_hover_text("Right-click for reset and panel options");
+            header.context_menu(|ui| {
+                if ui
+                    .add_enabled(modified, egui::Button::new(format!("Reset {label}")))
+                    .clicked()
+                {
+                    match group {
+                        Basic(i) => self.recipe = reset_group(self.recipe.clone(), i),
+                        Advanced(i) => crate::advanced::reset(&mut self.recipe.advanced, i),
+                    }
+                    ui.close_menu();
+                }
+                ui.separator();
+                self.state.panel_menu(ui);
+            });
             if open {
                 if active && std::mem::take(&mut self.state.jump) {
                     header.scroll_to_me(Some(Align::Min));
                 }
                 ui.push_id(label, |ui| match group {
                     Basic(i) => {
-                        if i == 0 && raw {
+                        if i == 0 && raw && (self.recipe.recover || !self.state.search.is_empty()) {
                             ui.checkbox(&mut self.recipe.recover, "Recover RAW highlights")
                                 .on_hover_text("Reload the RAW file to blend partially clipped channels. Fully clipped detail cannot be restored.");
                         }
-                        if i == 0 {
+                        if i == 0 && (self.state.channels || !self.state.search.is_empty()) {
                             ui.checkbox(&mut self.state.channels, "Show clipped RGB channels")
                                 .on_hover_text("Output clipping in channel colours. White means all three channels clip. Black means none.");
                         }
@@ -605,66 +695,214 @@ impl develop::Editor {
         let popup = self.state.view.histogram && height < 375.;
         if !popup {
             self.charts(ui);
-        } else if height >= 225. && self.state.view.scope != super::scope::Mode::Scope {
+        } else if height >= 315. && self.state.view.scope != super::scope::Mode::Scope {
             self.clipping_buttons(ui);
         }
         let local = self.state.local_section();
         let mut activate = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.;
-            ui.spacing_mut().button_padding.x = 2.;
-            let scale = if ui.available_width() < 255. {
-                12.
-            } else {
-                13.
-            };
-            for (id, label, active, hint) in [
+            ui.spacing_mut().button_padding.x = 4.;
+            let rail = self.state.layout.current.rail;
+            let compact_tools = !rail && popup && ui.available_width() < 310.;
+            if self.state.layout.current.rail {
+                ui.strong(match (local, self.state.tab) {
+                    (Some(4), _) => "Masking",
+                    (Some(_), _) => "Corrections",
+                    (_, 1) => "History",
+                    (_, 2) => "Sync",
+                    _ => "Edit",
+                });
+            }
+            for (id, title, active) in [
                 (
                     9,
-                    "Edit",
-                    local.is_none() && matches!(self.state.tab, 0 | 3),
-                    "Return to photo adjustments",
+                    "Edit · Global adjustments",
+                    local.is_none() && !self.state.picker && matches!(self.state.tab, 0 | 3),
                 ),
-                (2, "Crop", false, "Crop and straighten   C"),
+                (2, "Crop and straighten   C", false),
                 (
                     11,
-                    "Corrections",
+                    "Corrections · Patch, Heal and Clone   Q",
                     local == Some(5),
-                    "Heal, clone, visualise dust or defringe   Q",
                 ),
                 (
                     10,
-                    "Masking",
+                    "Masking · Brush, gradients and ranges   Shift+W",
                     local == Some(4),
-                    "Add or edit a local adjustment   Shift+W",
                 ),
+                (0, "White balance picker   W", self.state.picker),
+                (16, "History and snapshots", self.state.tab == 1),
             ] {
-                if ui
-                    .add_enabled(
-                        ready,
-                        egui::Button::new(Text::new(label).size(scale))
-                            .selected(active)
-                            .min_size(vec2(0., 24.)),
-                    )
-                    .on_hover_text(hint)
-                    .clicked()
-                {
+                if rail || (compact_tools && id == 16) {
+                    continue;
+                }
+                if super::chrome::icon(ui, id, title, active, ready, 32.) {
                     activate = Some(id);
                 }
             }
-            if popup {
-                self.scope_menu(ui);
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.menu_button("…", |ui| {
+                    if compact_tools
+                        && ui
+                            .add_enabled(ready, egui::Button::new("History and snapshots"))
+                            .clicked()
+                    {
+                        activate = Some(16);
+                        ui.close_menu();
+                    }
+                    if self.sync_count > 0
+                        && ui
+                            .add_enabled(ready, egui::Button::new("Sync edits…"))
+                            .clicked()
+                    {
+                        activate = Some(13);
+                        ui.close_menu();
+                    }
+                    if !self.recipe.soft_tone
+                        && ui
+                            .add_enabled(ready, egui::Button::new("Update legacy tone response"))
+                            .on_hover_text(
+                                "Switch to the new tone response. Undo to restore this version.",
+                            )
+                            .clicked()
+                    {
+                        self.recipe.soft_tone = true;
+                        ui.close_menu();
+                    }
+                    ui.set_min_width(182.);
+                    if ui
+                        .checkbox(&mut self.state.layout.current.rail, "Vertical tool strip")
+                        .on_hover_text(
+                            "Move tools between the row below the histogram and the right edge",
+                        )
+                        .changed()
+                    {
+                        self.state.layout.save();
+                        ui.close_menu();
+                    }
+                    if ui.button("Find tool   Ctrl+F").clicked() {
+                        self.state.activate_tool(9);
+                        self.state.find_tool = true;
+                        ui.close_menu();
+                    }
+                    if raw && self.state.filmstrip_before_resize.is_some() {
+                        ui.menu_button("Profile", |ui| {
+                            ui.add_enabled_ui(ready, |ui| {
+                                ui.selectable_value(
+                                    &mut self.recipe.camera_colour,
+                                    false,
+                                    "Standard",
+                                );
+                                ui.selectable_value(
+                                    &mut self.recipe.camera_colour,
+                                    true,
+                                    "Camera Color",
+                                );
+                            });
+                        });
+                    }
+                    ui.menu_button("Panels", |ui| self.state.panel_menu(ui));
+                    ui.menu_button("Preview", |ui| {
+                        ui.set_min_width(230.);
+                        ui.label(format!(
+                            "{}    {} × {}",
+                            decode::extension(&self.file).to_uppercase(),
+                            self.dimensions[0],
+                            self.dimensions[1]
+                        ));
+                        ui.add_enabled(
+                            self.gpu_available && !self.exporting,
+                            egui::Checkbox::new(&mut self.gpu, "GPU preview"),
+                        );
+                        ui.checkbox(&mut self.state.channels, "Show clipped RGB channels");
+                        if raw {
+                            ui.add_enabled(
+                                ready,
+                                egui::Checkbox::new(
+                                    &mut self.recipe.recover,
+                                    "Recover RAW highlights",
+                                ),
+                            );
+                        }
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+            ui.small("Preview");
+            let mut mode = self.state.preview;
+            let normal = Diagnostic::Normal;
+            let focus = Diagnostic::Focus(self.state.focus_strength);
+            for (v, label, hint) in [
+                (normal, "RGB", "Normal preview"),
+                (Diagnostic::Red, "R", "Red channel"),
+                (Diagnostic::Green, "G", "Green channel"),
+                (Diagnostic::Blue, "B", "Blue channel"),
+                (Diagnostic::Gray, "Y", "Brightness"),
+                (
+                    focus,
+                    "Focus",
+                    "Shift+F • Green marks fine contrast. Check at 100%. Noise can also register.",
+                ),
+            ] {
+                if ui
+                    .selectable_label(mode == v && !self.state.channels, label)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    mode = v;
+                    self.state.channels = false;
+                }
             }
+            self.state.preview = mode;
+        });
+                    });
+                    self.state.quick.menu(ui);
+                    if !self.state.view.proof && self.state.proof.ui(ui) {
+                        self.invalidate_display();
+                    }
+                    ui.separator();
+                    for (id, label) in [
+                        (0, "White balance   W"),
+                        (1, "Straighten   A"),
+                        (3, "Loupe   L"),
+                        (5, "Grid   G"),
+                        (4, "Compare"),
+                        (14, "Floating presets"),
+                    ] {
+                        if ui.add_enabled(ready, egui::Button::new(label)).clicked() {
+                            self.roll.command = Some(id);
+                            ui.close_menu();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("More tools and panel settings");
+                if popup {
+                    self.scope_menu(ui);
+                }
+                if rail && local.is_none() && matches!(self.state.tab, 0 | 3) {
+                    let presets = !raw || self.state.filmstrip_before_resize.is_some();
+                    ui.add_enabled_ui(ready, |ui| self.quick_edits(ui, automatic, presets));
+                }
+            });
         });
         if let Some(id) = activate {
             self.before = false;
-            if id == 2 {
-                self.state.framing = Some(crate::crop::Workspace::new(
-                    crate::crop::Mode::Crop,
-                    self.recipe.clone(),
-                ));
-            } else {
-                self.state.activate_tool(id);
+            match id {
+                2 => {
+                    self.state.framing = Some(crate::crop::Workspace::new(
+                        crate::crop::Mode::Crop,
+                        self.recipe.clone(),
+                    ))
+                }
+                0 => self.roll.command = Some(0),
+                13 | 16 => {
+                    if local.is_some() {
+                        self.state.activate_tool(9);
+                    }
+                    self.state.clear_active_tool();
+                    self.state.tab = if id == 13 { 2 } else { 1 };
+                }
+                _ => self.state.activate_tool(id),
             }
         }
         if self.state.picker {
@@ -731,11 +969,39 @@ impl develop::Editor {
                 ));
             }
             let scope = self.state.advanced_ui.scope(&self.recipe.advanced);
+            let modified = crate::advanced::modified(&self.recipe.advanced, section);
             ui.horizontal(|ui| {
+                if section == 5
+                    && !modified
+                    && self
+                        .state
+                        .local_snapshot
+                        .as_ref()
+                        .is_none_or(|snap| !snap.had_corrections())
+                {
+                    return;
+                }
+                if section == 4 && !modified && !self.state.advanced_ui.creating_mask() {
+                    if self
+                        .state
+                        .local_snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.has_masks())
+                        && ui
+                            .add_enabled(ready, egui::Button::new("Undo mask changes"))
+                            .on_hover_text("Restore masks from when this tool opened")
+                            .clicked()
+                        && let Some(previous) = self.state.local_snapshot.take()
+                    {
+                        previous.restore(&mut self.recipe.advanced);
+                        self.state.activate_tool(9);
+                    }
+                    return;
+                }
                 if self.state.advanced_ui.eyes.button(
                     ui,
                     eyes::Target::Advanced(section),
-                    crate::advanced::modified(&self.recipe.advanced, section),
+                    modified,
                     true,
                 ) {
                     self.state.advanced_ui.stop();
@@ -754,27 +1020,17 @@ impl develop::Editor {
                             .on_hover_text(&scope);
                         return;
                     }
-                    if ui
-                        .add_enabled(ready, egui::Button::new("+").min_size(egui::vec2(24., 22.)))
-                        .on_hover_text("New mask, Add, Subtract or Intersect with a tool")
-                        .clicked()
-                    {
-                        self.state.advanced_ui.open_mask_picker();
-                    }
                 }
-                if ui
-                    .small_button(if section == 4 {
-                        "Mask list"
-                    } else {
-                        "Spot list"
-                    })
-                    .on_hover_text("Show the list and active tool")
-                    .clicked()
+                if section == 4
+                    && ui
+                        .small_button("Layers")
+                        .on_hover_text("Show the list and active tool")
+                        .clicked()
                 {
                     self.state.jump = true;
                 }
                 if ui
-                    .small_button("Done")
+                    .small_button("Keep")
                     .on_hover_text("Keep local adjustments and return to global editing")
                     .clicked()
                 {
@@ -782,7 +1038,7 @@ impl develop::Editor {
                     self.state.activate_tool(9);
                 }
                 if ui
-                    .add_enabled(ready, egui::Button::new("Cancel").small())
+                    .add_enabled(ready, egui::Button::new("Revert").small())
                     .on_hover_text("Revert this tool's edits since it opened")
                     .clicked()
                     && let Some(previous) = self.state.local_snapshot.take()
@@ -790,10 +1046,13 @@ impl develop::Editor {
                     previous.restore(&mut self.recipe.advanced);
                     self.state.activate_tool(9);
                 }
-                ui.add(
-                    egui::Label::new(Text::new(&scope).strong().color(crate::accent())).truncate(),
-                )
-                .on_hover_text(scope);
+                if section != 4 {
+                    ui.add(
+                        egui::Label::new(Text::new(&scope).strong().color(crate::accent()))
+                            .truncate(),
+                    )
+                    .on_hover_text(scope);
+                }
             });
             if self.state.local_section().is_none() {
                 return;
@@ -833,7 +1092,7 @@ impl develop::Editor {
             });
         }
         if !short {
-            self.edit_header(ui, ready, automatic);
+            self.edit_header(ui, ready, raw, automatic);
         }
         let tab = if self.state.tab == 3 {
             0
@@ -847,7 +1106,7 @@ impl develop::Editor {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if short {
-                    self.edit_header(ui, ready, automatic);
+                    self.edit_header(ui, ready, raw, automatic);
                 }
                 ui.add_enabled_ui(ready, |ui| match self.state.tab {
                     1 => self.history_panel(ui),
@@ -856,75 +1115,56 @@ impl develop::Editor {
                 });
             });
     }
-    fn edit_header(&mut self, ui: &mut Ui, ready: bool, automatic: &mut bool) {
-        ui.horizontal(|ui| {
-            ui.small(decode::extension(&self.file).to_uppercase());
-            if !self.dimensions.contains(&0) {
-                ui.small(format!("{} × {}", self.dimensions[0], self.dimensions[1]));
+    fn quick_edits(&mut self, ui: &mut Ui, automatic: &mut bool, presets: bool) {
+        ui.spacing_mut().button_padding.x = 5.;
+        ui.spacing_mut().item_spacing.x = 4.;
+        if presets {
+            self.recipe_menu(ui);
+        }
+        let size = vec2(53., ui.spacing().interact_size.y.max(25.));
+        if ui
+            .add(
+                egui::Button::new("B&W")
+                    .min_size(size)
+                    .selected(self.recipe.saturation == -100.),
+            )
+            .on_hover_text("Toggle full desaturation")
+            .clicked()
+        {
+            let sat = &mut self.recipe.saturation;
+            if *sat == -100. {
+                *sat = self.state.color_restore.take().unwrap_or_default();
+            } else {
+                self.state.color_restore = Some(*sat);
+                *sat = -100.;
             }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled(
-                    self.gpu_available && !self.exporting,
-                    egui::Checkbox::new(&mut self.gpu, "GPU"),
-                )
-                .on_hover_text(if self.gpu_available {
-                    "Use GPU preview"
-                } else {
-                    "GPU unavailable or disabled in Preferences"
+        }
+        if ui
+            .add(egui::Button::new("Auto").min_size(size))
+            .on_hover_text("Estimate tonal adjustments from image statistics")
+            .clicked()
+        {
+            *automatic = true;
+        }
+    }
+
+    fn edit_header(&mut self, ui: &mut Ui, ready: bool, raw: bool, automatic: &mut bool) {
+        if matches!(self.state.tab, 0 | 3) {
+            let profile = raw && self.state.filmstrip_before_resize.is_none();
+            if !self.state.layout.current.rail {
+                ui.horizontal(|ui| {
+                    ui.strong("Edit");
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(ready, |ui| self.quick_edits(ui, automatic, !profile));
+                    });
                 });
-            });
-        });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().button_padding.x = 4.;
-            ui.small("Photo");
-            ui.menu_button("Panels", |ui| self.state.panel_menu(ui));
-            if !self.recipe.soft_tone
-                && ui
-                    .small_button("Legacy")
-                    .on_hover_text("Switch to the new tone response. Undo to restore this version.")
-                    .clicked()
-            {
-                self.recipe.soft_tone = true;
             }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        ready,
-                        egui::Button::new("B&W").selected(self.recipe.saturation == -100.),
-                    )
-                    .on_hover_text("Toggle full desaturation")
-                    .clicked()
-                {
-                    let sat = &mut self.recipe.saturation;
-                    if *sat == -100. {
-                        *sat = self.state.color_restore.take().unwrap_or_default();
-                    } else {
-                        self.state.color_restore = Some(*sat);
-                        *sat = -100.;
-                    }
-                }
-                if ui
-                    .add_enabled(ready, egui::Button::new("Auto"))
-                    .on_hover_text("Estimate tonal adjustments from image statistics")
-                    .clicked()
-                {
-                    *automatic = true;
-                }
-            });
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().button_padding.x = 4.;
-            ui.add_enabled_ui(ready, |ui| self.recipe_menu(ui));
-            self.state.quick.menu(ui);
-            ui.selectable_value(&mut self.state.tab, 1, "Versions");
-            if !self.state.view.proof && self.state.proof.ui(ui) {
-                self.invalidate_display();
+            if profile {
+                ui.add_enabled_ui(ready, |ui| self.profile_row(ui));
             }
-            if self.sync_count > 0 {
-                ui.selectable_value(&mut self.state.tab, 2, "Sync");
-            }
-            if self.state.loupe {
+        }
+        if self.state.loupe {
+            ui.horizontal(|ui| {
                 ui.checkbox(&mut self.state.split_loupe, "100% Before | After");
                 if self.state.split_loupe {
                     return;
@@ -941,8 +1181,8 @@ impl develop::Editor {
                             );
                         }
                     });
-            }
-        });
+            });
+        }
         if self.state.ruler.active {
             let opts = self
                 .state
@@ -967,39 +1207,21 @@ impl develop::Editor {
                 ),
             );
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.small("Preview");
-            let mut mode = self.state.preview;
-            let normal = Diagnostic::Normal;
-            let focus = Diagnostic::Focus(self.state.focus_strength);
-            for (v, label, hint) in [
-                (normal, "RGB", "Normal preview"),
-                (Diagnostic::Red, "R", "Red channel"),
-                (Diagnostic::Green, "G", "Green channel"),
-                (Diagnostic::Blue, "B", "Blue channel"),
-                (Diagnostic::Gray, "Y", "Brightness"),
-                (
-                    focus,
-                    "Focus",
-                    "Shift+F • Green marks fine contrast. Check at 100%. Noise can also register.",
-                ),
-            ] {
-                if ui
-                    .selectable_label(mode == v && !self.state.channels, label)
-                    .on_hover_text(hint)
-                    .clicked()
-                {
-                    mode = v;
-                    self.state.channels = false;
-                }
-            }
-            self.state.preview = mode;
-        });
         if matches!(self.state.preview, Diagnostic::Focus(_)) {
             ui.add(egui::Slider::new(&mut self.state.focus_strength, 0..=100).text("Sensitivity"));
             self.state.preview = Diagnostic::Focus(self.state.focus_strength);
         }
-        if matches!(self.state.tab, 0 | 3) {
+        if matches!(self.state.tab, 0 | 3)
+            && (self.state.find_tool
+                || !self.state.search.is_empty()
+                || self.state.changed_only
+                || ui.data(|d| {
+                    d.get_temp::<bool>(ui.id().with("show-find"))
+                        .unwrap_or_default()
+                }))
+        {
+            let open = ui.id().with("show-find");
+            ui.data_mut(|d| d.insert_temp(open, true));
             ui.horizontal(|ui| {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.state.search)
@@ -1019,6 +1241,8 @@ impl develop::Editor {
                         && let Some(i) = (0..GROUPS.len()).find(|&i| matches_tool(i, &q))
                     {
                         self.state.changed_only = false;
+                        self.state.search.clear();
+                        ui.data_mut(|d| d.insert_temp(open, false));
                         self.state.show_group(Some(GROUPS[i].0));
                     }
                 }
@@ -1029,6 +1253,7 @@ impl develop::Editor {
                 {
                     self.state.search.clear();
                     self.state.changed_only = false;
+                    ui.data_mut(|d| d.insert_temp(open, false));
                 }
                 if ui
                     .toggle_value(&mut self.state.changed_only, "Changed")

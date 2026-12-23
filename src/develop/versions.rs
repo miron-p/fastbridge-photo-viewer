@@ -260,6 +260,7 @@ pub(crate) struct Named {
     save_as: Option<String>,
     book: Option<Book>,
     paste: Option<Box<(String, Recipe, batch::Plan)>>,
+    naming: Option<(String, bool)>,
     error: Option<String>,
     name: String,
     pub(crate) branch: Option<Branch>,
@@ -443,6 +444,21 @@ impl Editor {
             && self.state.framing.is_none()
             && !self.finishing
             && !self.saved
+    }
+
+    // A detached copy's initial recipe belongs to its master. Compare against
+    // the saved copy instead, including proof settings and recovery work.
+    pub(crate) fn copy_unchanged(&self) -> bool {
+        let (Some(branch), Some(book)) = (&self.named.branch, &self.named.book) else {
+            return false;
+        };
+        self.named.recovery.is_none()
+            && self.named.save_as.is_none()
+            && book.items.get(&branch.name) == Some(&self.recipe)
+            && book
+                .papers
+                .get(&branch.name)
+                .is_none_or(|paper| self.state.proof.paper().as_ref() == Some(paper))
     }
 
     pub(crate) fn pending_working_edits(&self) -> usize {
@@ -677,11 +693,12 @@ impl Editor {
         next.commit(prior, &self.file, self.stamp, self.photo_id)?;
         self.named.book = Some(next);
         self.named.name.clear();
+        self.named.naming = None;
         self.status = result;
         Ok(())
     }
     pub(crate) fn named_controls(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Named versions");
+        ui.collapsing("Compare with…", |ui| {
         if self.named.label.is_empty() {
             self.named.label = "Original".into()
         }
@@ -719,6 +736,8 @@ impl Editor {
                 edit:self.recipe.clone(),
             });
         }
+
+        });
         if self.named.branch.is_some() {
             ui.small("Finish editing this version before opening another.");
             return;
@@ -752,30 +771,73 @@ impl Editor {
             }
             return;
         }
-        ui.small("Saved immediately. Enter a new name to save, rename or duplicate.");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.named.name)
-                .hint_text("New name")
-                .char_limit(64),
-        );
-        let free =
-            valid_name(self.named.name.trim()) && !book.items.contains_key(self.named.name.trim());
+
         let mut action = None;
-        ui.horizontal_wrapped(|ui| {
-            if ui.add_enabled(free, egui::Button::new("Save now")).clicked() {
-                action = Some(Action::Save(false));
-            }
-            if ui.add_enabled(free && self.state.proof.paper().is_some(), egui::Button::new("Make proof version"))
-                .on_hover_text("Enable a printer profile in Proof. Proof versions export via Print TIFF without baking in the simulation.")
-                .clicked() {
-                action = Some(Action::Save(true));
+        let mut focus = false;
+        ui.horizontal(|ui| {
+            ui.strong("Snapshots");
+            if ui
+                .button("+ New")
+                .on_hover_text("Save these adjustments for this photo")
+                .clicked()
+            {
+                self.named.name = (1..)
+                    .map(|n| format!("Snapshot {n}"))
+                    .find(|label| !book.items.contains_key(label))
+                    .unwrap();
+                self.named.naming = Some((String::new(), false));
+                focus = true;
             }
         });
+        if let Some((source, rename)) = self.named.naming.clone() {
+            if !source.is_empty() {
+                ui.label(format!(
+                    "{} “{source}”",
+                    if rename { "Rename" } else { "Duplicate" }
+                ));
+            }
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.named.name)
+                    .hint_text("Snapshot name")
+                    .char_limit(64)
+                    .desired_width(f32::INFINITY),
+            );
+            if focus {
+                edit.request_focus();
+            }
+            let name = self.named.name.trim();
+            let free = valid_name(name) && !book.items.contains_key(name);
+            if !free && !name.is_empty() {
+                ui.small("Choose a different name.");
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(free, egui::Button::new("Save")).clicked()
+                    || (free && edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    action = Some(if source.is_empty() {
+                        Action::Save(false)
+                    } else {
+                        Action::Rename(source.clone(), rename)
+                    });
+                }
+                if source.is_empty()
+                    && self.state.proof.paper().is_some()
+                    && ui
+                        .add_enabled(free, egui::Button::new("Save proof"))
+                        .clicked()
+                {
+                    action = Some(Action::Save(true));
+                }
+                if ui.button("Cancel").clicked() {
+                    self.named.naming = None;
+                    self.named.name.clear();
+                }
+            });
+        }
         for (k, v) in &book.items {
             ui.push_id(k, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    let title = ui
-                        .selectable_label(self.recipe == *v, k)
+                    let title = ui.add_sized([(ui.available_width()-50.).max(60.),26.], egui::Button::new(k).selected(self.recipe == *v).truncate())
                         .on_hover_text("Recall into working edit. Right-click for copy and paste.");
                     let mut transfer = |ui: &mut egui::Ui| -> bool {
                         if ui.button("Copy Develop Settings").clicked() {
@@ -804,6 +866,7 @@ impl Editor {
                         self.recipe = v.clone();
                         self.before = false;
                     }
+                    ui.menu_button("•••", |ui| {
                     let open_elsewhere = self.named.peer.as_ref() == Some(k);
                     if ui.ctx().viewport_id() == egui::ViewportId::ROOT
                         && ui.small_button(if open_elsewhere {"Show window"} else {"New window"})
@@ -819,21 +882,22 @@ impl Editor {
                     {
                         action = Some(Action::Edit(k.clone()))
                     }
-                    if ui.small_button("Before").clicked() {
+                    if ui.button("Use as Before").clicked() {
                         self.named.label = k.clone();
                         self.named.baseline = Some(Arc::new(v.clone()));
                     }
-                    if ui.small_button("Export…").clicked() {
+                    if ui.button("Export…").clicked() {
                         action = Some(Action::Export(k.clone()))
                     }
-                    ui.menu_button("More", |ui| {
+
                         if transfer(ui) {
                             action = Some(Action::StartPaste(k.clone()));
                         }
                         ui.separator();
                         for (label, rename) in [("Rename", true), ("Duplicate", false)] {
-                            if ui.add_enabled(free, egui::Button::new(label)).clicked() {
-                                action = Some(Action::Rename(k.clone(), rename));
+                            if ui.button(label).clicked() {
+                                self.named.name = if rename {k.clone()} else {format!("{k} copy")};
+                                self.named.naming = Some((k.clone(),rename));
                                 ui.close_menu();
                             }
                         }
@@ -850,18 +914,23 @@ impl Editor {
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
+
+        ui.menu_button("Manage snapshots", |ui| {
             if ui
-                .add_enabled(!book.items.is_empty(), egui::Button::new("Save bundle…"))
+                .add_enabled(
+                    !book.items.is_empty(),
+                    egui::Button::new("Export snapshots…"),
+                )
                 .clicked()
             {
-                action = Some(Action::Write)
+                action = Some(Action::Write);
+                ui.close_menu();
             }
-            if ui.button("Import bundle…").clicked() {
-                action = Some(Action::Import)
+            if ui.button("Import snapshots…").clicked() {
+                action = Some(Action::Import);
+                ui.close_menu();
             }
         });
-        ui.small("Move the JSON bundle with the original. Import checks sampled file contents. Choose the correct companion.");
         if let Some(a) = action
             && let Err(e) = self.named_action(a)
         {

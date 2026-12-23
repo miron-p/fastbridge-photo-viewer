@@ -23,6 +23,7 @@ pub enum Diagnostic {
     Green,
     Blue,
     Masking,
+    PointRange(u8),
 }
 pub fn warning(rgb: [u8; 3], clip: [bool; 2], mode: Diagnostic) -> C {
     let [r, g, b] = match mode {
@@ -102,6 +103,16 @@ fn linear(v: f32) -> f32 {
     } else {
         ((v + 0.055) / 1.055).powf(2.4)
     }
+}
+// Measure each source independently, before the creative grade and exposure.
+// Sample a small render using the existing working-to-display transform.
+pub(crate) fn photo_balance(src: &Linear) -> Option<(f32, f32)> {
+    balance(&crate::develop::render_part(
+        src,
+        Recipe::default(),
+        400,
+        None,
+    ))
 }
 pub fn balance(img: &Linear) -> Option<(f32, f32)> {
     let mut sum = [0.; 3];

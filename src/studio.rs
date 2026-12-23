@@ -174,6 +174,17 @@ impl Session {
     }
 }
 impl Browser {
+    pub(crate) fn studio_allows_review(&self) -> bool {
+        self.editor.is_none()
+            && self.studio.browse_active()
+            && self.studio.after_editor.is_none()
+            && self.studio.copy_prompt.is_none()
+            && self.studio.copy_output.is_none()
+            && !self.studio.detach_requested
+            && self.studio.pending_layout.is_none()
+            && !self.studio.views.editing(false)
+    }
+
     pub(crate) fn focus_existing_develop(&self, ctx: &egui::Context) -> bool {
         if self
             .paths
@@ -289,6 +300,12 @@ impl Browser {
                         {
                             e.roll.export = true;
                             ui.close_menu()
+                        }
+                        ui.separator();
+                        if ui.button("Quit FastBridge").clicked() {
+                            ui.close_menu();
+                            self.request_app_quit(ctx);
+                            ctx.request_repaint();
                         }
                     });
                     ui.menu_button("View", |ui| self.view_menu(ui, current));
@@ -413,7 +430,7 @@ impl Browser {
         // Keep the full menu and module rows in laptop-size UI checks.
         if (self.smoke
             && !copy_test
-            && std::env::var("GRAINSTRIDE_SMALL_TEST").as_deref() != Ok("compact"))
+            && std::env::var_os("GRAINSTRIDE_SMALL_TEST").is_none())
             || self.fullscreen
             || editor.is_some_and(|e| e.single_paste.is_some())
         {
@@ -913,6 +930,12 @@ impl Browser {
                     editor.invalidate_display();
                 }
                 if editor.guard_window_close(ctx) {
+                    return;
+                }
+                // Follow Browse must not switch away from the copy or photo the
+                // user just chose to save/discard in this detached window.
+                if editor.roll.close || editor.roll.done {
+                    closed = editor.tick(ctx);
                     return;
                 }
                 if let Some(review) = editor.single_paste.as_mut() {

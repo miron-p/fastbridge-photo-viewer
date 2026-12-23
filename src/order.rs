@@ -113,7 +113,8 @@ impl Browser {
                         .columns
                         .iter()
                         .any(|&v| (2..=6).contains(&v))
-                || self.desk.captions.extra == desk::Caption::Camera)
+                || self.desk.captions.extra == desk::Caption::Camera
+                || self.desk.captions.second == desk::Caption::Camera)
         {
             let paths = self.org.all.as_ref().unwrap_or(&self.paths).clone();
             let (tx, rx) = mpsc::channel();

@@ -27,7 +27,9 @@ unsafe extern "C" {
     fn grainstride_metadata(ctx: Handle, model: *mut u8, values: *mut f32) -> c_int;
     fn grainstride_as_shot(ctx: Handle, values: *mut f32);
     fn grainstride_lens(ctx: Handle, text: *mut u8, crop: *mut f32, nikon_id: *mut u64);
+    fn grainstride_small_preview(ctx: Handle, edge: u32, out: *mut u32) -> c_int;
     fn grainstride_display(ctx: Handle);
+    fn grainstride_dng_preview(ctx: Handle, edge: u32);
     fn grainstride_linear(ctx: Handle, recover: c_int, camera_colour: c_int);
     fn grainstride_headroom(ctx: Handle) -> f32;
     fn grainstride_dng_baseline(ctx: Handle) -> f32;
@@ -232,7 +234,10 @@ fn standard_input(
     #[cfg(any(windows, target_os = "linux"))]
     if let Some((edge, size)) = limit {
         let (w, h) = decoder.dimensions();
-        if let Some(mut img) = crate::scaled::jpeg(data, w, h, edge) {
+        let scaled = crate::scaled::jpeg(data, w, h, edge);
+        #[cfg(windows)]
+        let scaled = scaled.or_else(|| crate::scaled::webp(data, w, h, edge));
+        if let Some(mut img) = scaled {
             let warning = apply(&mut img);
             img.apply_orientation(rotate);
             *size = Some(
@@ -339,6 +344,7 @@ fn exif_summary(data: &[u8]) -> String {
     use exif::Tag as T;
     [
         T::Model,
+        T::LensModel,
         T::PhotographicSensitivity,
         T::FNumber,
         T::ExposureTime,
@@ -433,6 +439,32 @@ fn load_with_policy(
 ) -> Result<(DynamicImage, String), String> {
     full_or_preview(path, preview, baseline, &Default::default())
 }
+/// Avoid expensive full-quality demosaicing for unedited Bayer DNGs
+/// without an embedded preview. Only small tiles can use half resolution.
+pub(crate) fn browser_fallback(
+    path: &Path,
+    edge: u32,
+    cancel: &crate::speed::Cancel,
+) -> Result<(DynamicImage, String), String> {
+    if extension(path) == "dng" && !crate::baseline() && !crate::speed::cancelled(cancel) {
+        if let Some(linear) = crate::lossy_dng::load(path, cancel) {
+            return linear_display(linear, cancel);
+        }
+        if let Ok(result) = decode_file(
+            path,
+            false,
+            false,
+            cancel,
+            Some((edge, &mut None)),
+            None,
+            None,
+        ) {
+            return Ok(result);
+        }
+    }
+    controlled(path, false, cancel)
+}
+
 pub fn browse(
     path: &Path,
     edge: u32,
@@ -674,12 +706,53 @@ mod jxl_dng;
 #[path = "broadcom.rs"]
 mod broadcom;
 
+// Alternate camera JPEGs often cover the grid or inspector at a fraction
+// of the primary JPEG's size. Keep the primary dimensions for captions.
+fn small_raw_preview(
+    file: &mut (impl Read + std::io::Seek),
+    len: u64,
+    [offset, bytes, w, h, full_w, full_h]: [u32; 6],
+    orientation: Orientation,
+    edge: u32,
+    cancel: &crate::speed::Cancel,
+) -> Option<(DynamicImage, (u32, u32))> {
+    if u64::from(offset) + u64::from(bytes) > len
+        || !(4..=4 << 20).contains(&bytes)
+        || crate::speed::cancelled(cancel)
+    {
+        return None;
+    }
+    file.seek(std::io::SeekFrom::Start(offset.into())).ok()?;
+    let mut jpeg = vec![0; bytes as usize];
+    file.read_exact(&mut jpeg).ok()?;
+    if !jpeg.starts_with(&[0xff, 0xd8])
+        || !jpeg.ends_with(&[0xff, 0xd9])
+        || crate::speed::cancelled(cancel)
+    {
+        return None;
+    }
+    let mut size = None;
+    let (img, warning) = standard(&jpeg, orientation, Some((edge, &mut size))).ok()?;
+    let rotated = matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    );
+    let oriented = |x, y| if rotated { (y, x) } else { (x, y) };
+    if warning.is_some() || size.unwrap_or((img.width(), img.height())) != oriented(w, h) {
+        return None;
+    }
+    Some((img, oriented(full_w, full_h)))
+}
+
 fn decode_file(
     path: &Path,
     preview: bool,
     baseline: bool,
     cancel: &crate::speed::Cancel,
-    limit: Option<(u32, &mut Option<(u32, u32)>)>,
+    mut limit: Option<(u32, &mut Option<(u32, u32)>)>,
     sensor: Option<RawSettings>,
     white: Option<&mut Option<as_shot::Reading>>,
 ) -> Result<(DynamicImage, String), String> {
@@ -730,7 +803,8 @@ fn decode_file(
         if !baseline {
             bytes.reserve_exact(len as usize + 1);
         }
-        file.take(MAX as u64 + 1)
+        (&mut file)
+            .take(MAX as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
         if bytes.is_empty() || bytes.len() > MAX {
@@ -742,8 +816,10 @@ fn decode_file(
         if matches!(extension(path).as_str(), "heic" | "heif" | "hif" | "avif") {
             let avif =
                 extension(path) == "avif" || matches!(bytes.get(8..12), Some(b"avif" | b"avis"));
-            let img = std::panic::catch_unwind(|| container_image(&bytes, avif, limit.is_none()))
-                .map_err(|_| "Damaged HEIF or AVIF image")??;
+            let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                container_at(&bytes, avif, limit.is_none(), limit)
+            }))
+            .map_err(|_| "Damaged HEIF or AVIF image")??;
             return Ok((img, exif_summary(&bytes)));
         }
         if !raw(path) {
@@ -795,6 +871,21 @@ fn decode_file(
                 .trim()
                 .to_owned(),
         ];
+        if preview {
+            // Reuse the open RAW handle. Never open the original again for a caption.
+            let mut lens = [0u8; 448];
+            let mut crop = 0.;
+            let mut nikon = 0;
+            grainstride_lens(c, lens.as_mut_ptr(), &mut crop, &mut nikon);
+            for slot in [&lens[..128], &lens[128..256]] {
+                let name =
+                    String::from_utf8_lossy(slot.split(|b| *b == 0).next().unwrap_or_default());
+                if !name.trim().is_empty() {
+                    parts.push(name.trim().to_owned());
+                    break;
+                }
+            }
+        }
         if iso > 0. {
             parts.push(format!("ISO {iso:.0}"))
         }
@@ -828,6 +919,27 @@ fn decode_file(
         if crate::speed::cancelled(cancel) {
             return Err("Superseded".into());
         }
+        if stream
+            && preview
+            && !linear
+            && let Some((edge, size)) = limit.as_mut()
+            && matches!(
+                extension(path).as_str(),
+                "nef" | "nrw" | "arw" | "cr2" | "orf" | "raf"
+            )
+        {
+            let mut item = [0; 6];
+            if grainstride_small_preview(c, *edge, item.as_mut_ptr()) != 0
+                && let Some((image, dimensions)) =
+                    small_raw_preview(&mut file, len, item, orientation, *edge, cancel)
+            {
+                **size = Some(dimensions);
+                return Ok((image, parts.join("   ·   ")));
+            }
+            if crate::speed::cancelled(cancel) {
+                return Err("Superseded".into());
+            }
+        }
         let mut baseline_ev = if linear && camera_colour {
             grainstride_dng_baseline(c)
         } else {
@@ -840,6 +952,9 @@ fn decode_file(
         } else {
             if linear {
                 grainstride_linear(c, recover.into(), camera_colour.into());
+            }
+            if !linear && let Some((edge, _)) = &limit {
+                grainstride_dng_preview(c, *edge);
             }
             let status = libraw_unpack(c);
             if status == LIBRAW_FILE_UNSUPPORTED
@@ -1100,6 +1215,40 @@ fn unchanged_pixels() {
 
 // A single still-image path for browsing, development and export on every OS.
 fn container_image(bytes: &[u8], avif: bool, full: bool) -> Result<DynamicImage, String> {
+    container_at(bytes, avif, full, None)
+}
+
+// Average 2x2 blocks directly in the decoded plane. Chroma can have an
+// odd final row or column even for an even-sized 4:2:0 primary image.
+fn shrink_plane(plane: &mut Vec<i32>, w: usize, h: usize) {
+    let mut dst = 0;
+    for y in (0..h).step_by(2) {
+        let row = y * w;
+        let next = (y + 1).min(h - 1) * w;
+        for x in (0..w).step_by(2) {
+            let right = (x + 1).min(w - 1);
+            plane[dst] =
+                (plane[row + x] + plane[row + right] + plane[next + x] + plane[next + right] + 2)
+                    / 4;
+            dst += 1;
+        }
+    }
+    plane.truncate(dst);
+}
+
+#[test]
+fn heic_plane_box_filter_keeps_odd_edges() {
+    let mut data = (1..=9).collect();
+    shrink_plane(&mut data, 3, 3);
+    assert_eq!(data, [3, 5, 8, 9]);
+}
+
+fn container_at(
+    bytes: &[u8],
+    avif: bool,
+    full: bool,
+    limit: Option<(u32, &mut Option<(u32, u32)>)>,
+) -> Result<DynamicImage, String> {
     use avif_decode::Image;
     let check = |w: usize, h: usize| {
         if w == 0 || h == 0 || w > 20000 || h > 20000 || w * h > 96_000_000 {
@@ -1109,7 +1258,29 @@ fn container_image(bytes: &[u8], avif: bool, full: bool) -> Result<DynamicImage,
         }
     };
     if !avif {
-        let frame = heic_decoder::decode(bytes).map_err(|e| format!("HEIF: {e}"))?;
+        let mut frame = heic_decoder::decode(bytes).map_err(|e| format!("HEIF: {e}"))?;
+        let original = check(frame.width, frame.height)?;
+        // The container has already applied crop and rotation. For opaque
+        // grid tiles avoid color-converting a full-resolution phone photo.
+        if let Some((edge, size)) = limit
+            && (1..=224).contains(&edge)
+            && frame.alpha.is_none()
+            && frame.chroma_format_idc == 1
+        {
+            while frame.width.max(frame.height) >= edge as usize * 4
+                && frame.width == frame.cb_width * 2
+                && frame.height == frame.cb_height * 2
+            {
+                shrink_plane(&mut frame.y, frame.width, frame.height);
+                shrink_plane(&mut frame.cb, frame.cb_width, frame.cb_height);
+                shrink_plane(&mut frame.cr, frame.cb_width, frame.cb_height);
+                frame.width /= 2;
+                frame.height /= 2;
+                frame.cb_width = frame.cb_width.div_ceil(2);
+                frame.cb_height = frame.cb_height.div_ceil(2);
+                *size = Some(original);
+            }
+        }
         let (w, h) = check(frame.width, frame.height)?;
         macro_rules! unpack {
             ($convert:ident,$variant:ident) => {{
@@ -1132,10 +1303,17 @@ fn container_image(bytes: &[u8], avif: bool, full: bool) -> Result<DynamicImage,
     macro_rules! convert {
         ($i:ident,$variant:ident,$pixel:ident,$p:ident,$values:expr) => {{
             let (w, h) = check($i.width(), $i.height())?;
-            DynamicImage::$variant(image::ImageBuffer::from_fn(w, h, |x, y| {
-                let $p = $i[(x as usize, y as usize)];
-                image::$pixel($values)
-            }))
+            // Consume packed pixels in order so Vec can reuse the decoder's
+            // allocation. Keep 16-bit samples and alpha for the editor.
+            let (pixels, _, _) = $i.into_contiguous_buf();
+            let samples = pixels
+                .into_iter()
+                .map(|$p| $values)
+                .collect::<Vec<_>>()
+                .into_flattened();
+            DynamicImage::$variant(
+                image::ImageBuffer::from_raw(w, h, samples).ok_or("Invalid AVIF pixels")?,
+            )
         }};
     }
     Ok(match frame {
@@ -1146,6 +1324,84 @@ fn container_image(bytes: &[u8], avif: bool, full: bool) -> Result<DynamicImage,
         Image::Gray8(i) => convert!(i, ImageLuma8, Luma, p, [p.value()]),
         Image::Gray16(i) => convert!(i, ImageLuma16, Luma, p, [p.value()]),
     })
+}
+
+#[test]
+fn secondary_preview_bounds_orientation_and_cancellation() {
+    use image::codecs::jpeg::JpegEncoder;
+    let mut bytes = vec![0; 20];
+    JpegEncoder::new(&mut bytes)
+        .encode_image(&RgbImage::new(24, 16))
+        .unwrap();
+    let len = bytes.len() as u64;
+    let item = [20, len as u32 - 20, 24, 16, 6000, 4000];
+    let cancel = crate::speed::Cancel::default();
+    let read = |item| {
+        small_raw_preview(
+            &mut std::io::Cursor::new(&bytes),
+            len,
+            item,
+            Orientation::Rotate270,
+            24,
+            &cancel,
+        )
+    };
+    let (img, size) = read(item).unwrap();
+    assert_eq!((img.width(), img.height()), (16, 24));
+    assert_eq!(size, (4000, 6000));
+    let mut invalid = item;
+    invalid[2] += 1;
+    assert!(read(invalid).is_none());
+    invalid[0] = u32::MAX;
+    assert!(read(invalid).is_none());
+    let mut truncated = item;
+    truncated[1] -= 1;
+    assert!(read(truncated).is_none());
+    crate::speed::stop(&cancel);
+    assert!(read(item).is_none());
+}
+
+#[test]
+#[ignore = "Requires FASTBRIDGE_RAW_SAMPLES containing Nikon NEFs"]
+fn secondary_preview_fixtures() {
+    let dir = std::env::var_os("FASTBRIDGE_RAW_SAMPLES").unwrap();
+    let mut count = 0;
+    for file in files(Path::new(&dir))
+        .unwrap()
+        .into_iter()
+        .filter(|p| extension(p) == "nef")
+        .take(12)
+    {
+        let context = header(&file).unwrap();
+        for edge in [224, 1024] {
+            let mut item = [0; 6];
+            // SAFETY: a live LibRaw context and space for six u32 fields.
+            if unsafe { grainstride_small_preview(context.0, edge, item.as_mut_ptr()) } == 0 {
+                continue;
+            }
+            let mut size = None;
+            let (img, _) = browse(&file, edge, &Default::default(), &mut size).unwrap();
+            let (reference, _) = controlled(&file, true, &Default::default()).unwrap();
+            let source = (reference.width(), reference.height());
+            assert_eq!(size, Some(source));
+            let small = img.thumbnail(48, 48).to_rgb8();
+            let expected = reference.thumbnail(48, 48).to_rgb8();
+            let err = small
+                .pixels()
+                .map(|p| p.0)
+                .zip(expected.pixels().map(|p| p.0))
+                .flat_map(|(a, b)| std::array::from_fn::<_, 3, _>(|i| a[i].abs_diff(b[i]) as u64))
+                .sum::<u64>() as f64
+                / small.len() as f64;
+            println!(
+                "edge {edge}, alternate {}x{}, source {source:?}, mean error {err:.2}",
+                item[2], item[3]
+            );
+            assert!(err < 20.);
+            count += 1;
+        }
+    }
+    assert!(count > 0, "No matching secondary JPEGs");
 }
 
 #[test]

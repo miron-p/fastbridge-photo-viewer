@@ -138,6 +138,7 @@ pub struct Store {
     pub disk: Option<Cache>,
     pub enabled: bool,
     pub edge: u32,
+    pub raw_hq: bool,
     memory: Arc<Mutex<Hot>>,
     writer: mpsc::SyncSender<Write>,
     queued: Arc<AtomicUsize>,
@@ -180,6 +181,7 @@ impl Store {
             pairs: Default::default(),
             edits: Default::default(),
             edge: 1024,
+            raw_hq: false,
             enabled: std::env::var_os("GRAINSTRIDE_NO_DISK").is_none(),
             writer,
             queued,
@@ -308,18 +310,27 @@ impl Store {
         token: &Cancel,
         cache_only: bool,
     ) -> Result<Photo, String> {
+        if cancelled(token) {
+            return Err("Superseded".into());
+        }
         let start = Instant::now();
         if develop && decode::raw(path) && self.edits.get(path).is_none() {
             return render(path, true, false, token);
         }
         let epoch = self.epoch.load(Ordering::Acquire);
         let edit = self.edits.get(path);
-        let Some(key) = Cache::key(path).map(|k| k.at(self.edge).edited(edit.as_ref())) else {
+        let hq = self.raw_hq && edit.is_none() && decode::raw(path);
+        let Some(key) = Cache::key(path).map(|k| k.at(self.edge).edited(edit.as_ref()).raw_hq(hq))
+        else {
             if cache_only {
                 return Err("Preview not cached".into());
             }
             return crate::render_at(path, false, tile, token, self.edge);
         };
+        // Metadata and edit lookups can outlive a rapid selection change.
+        if cancelled(token) {
+            return Err("Superseded".into());
+        }
         let cached = self.memory.lock().unwrap().get(&key);
         let (mut photo, source) = if let Some(p) = cached {
             (p, 0)
@@ -347,8 +358,22 @@ impl Store {
             if cache_only {
                 return Err("Preview not cached".into());
             }
+            if cancelled(token) {
+                return Err("Superseded".into());
+            }
             let photo = if let Some(r) = edit {
                 crate::develop::edited_photo(path, r, self.edge, false, token)?
+            } else if hq {
+                let mut photo = crate::develop::edited_photo(
+                    path,
+                    Default::default(),
+                    self.edge,
+                    false,
+                    token,
+                )?;
+                photo.detail = "RAW HQ".into();
+                photo.metadata.clear();
+                photo
             } else {
                 crate::render_at(path, false, false, token, self.edge)?
             };
@@ -405,22 +430,46 @@ impl Store {
         Ok(photo)
     }
 }
+// Most RAWs have an embedded preview. DNG and X3F can fall back to
+// expensive full-image decoding, as can the general raster decoders.
+pub(crate) fn lightweight(path: &Path) -> bool {
+    match decode::extension(path).as_str() {
+        "jpg" | "jpeg" => true,
+        "dng" | "x3f" => false,
+        _ => decode::raw(path),
+    }
+}
+
+// A compact Browse preview is at most 4 MiB. Keep the second lane
+// available after the RAM cache trims at 320 MB, but leave headroom
+// for decoder scratch and GPU uploads before throttling starts at 380 MB.
+#[cfg(any(windows, test))]
+fn compact_overlap(edge: u32, history: u64, working_mb: Option<f64>) -> bool {
+    edge <= 1024 && history >= 2 && working_mb.is_some_and(|mb| mb < 355.)
+}
+
 type PreviewJob = (PathBuf, Cancel, mpsc::Receiver<crate::Reply>);
 pub struct Ahead {
     pub depth: usize,
     pub reverse: bool,
+    stride: usize,
     attempted: Vec<PathBuf>,
     jobs: Vec<PreviewJob>,
     probe: Option<PreviewJob>,
+    // Try the cache once while a large decode is deferred. A miss can
+    // still start a real read when the foreground reader has finished.
+    probed: Option<PathBuf>,
 }
 impl Default for Ahead {
     fn default() -> Self {
         Self {
             depth: 2,
             reverse: false,
+            stride: 1,
             attempted: vec![],
             jobs: vec![],
             probe: None,
+            probed: None,
         }
     }
 }
@@ -445,7 +494,14 @@ impl Ahead {
         }
         Some(token)
     }
-    pub fn selected(&mut self, old: usize, index: usize, paths: &[PathBuf], develop: bool) {
+    pub fn selected(
+        &mut self,
+        old: usize,
+        index: usize,
+        paths: &[PathBuf],
+        develop: bool,
+        columns: usize,
+    ) {
         if self.probe.is_some() {
             self.poll(true);
             if let Some((path, token, _)) = &self.probe
@@ -455,7 +511,13 @@ impl Ahead {
             }
         }
         let previous_direction = self.reverse;
+        self.probed = None;
+        self.stride = 1;
         if old != index {
+            let distance = old.abs_diff(index);
+            if distance == columns && columns > 1 && distance < paths.len().saturating_sub(1) {
+                self.stride = columns;
+            }
             self.reverse = if old.abs_diff(index) > 1 && old.abs_diff(index) + 1 == paths.len() {
                 old == 0
             } else {
@@ -467,7 +529,7 @@ impl Ahead {
             if develop
                 || (paths.get(index) != Some(p)
                     && (self.reverse != previous_direction
-                        || !nearby(index, paths.len(), self.reverse, self.depth)
+                        || !predicted(index, paths.len(), self.reverse, self.depth, self.stride)
                             .any(|i| paths.get(i) == Some(p))))
             {
                 stop(c);
@@ -484,6 +546,9 @@ impl Ahead {
                 Ok(Ok(photo)) if keep_ready && !cancelled(&token) => {
                     let (tx, ready) = mpsc::channel();
                     let _ = tx.send(Ok(photo));
+                    if !self.attempted.contains(&path) {
+                        self.attempted.push(path.clone());
+                    }
                     self.jobs.push((path, token, ready));
                 }
                 Err(mpsc::TryRecvError::Empty) => self.probe = Some((path, token, rx)),
@@ -510,7 +575,15 @@ impl Ahead {
     pub fn waiting(&self, path: &Path) -> bool {
         self.jobs.iter().any(|(p, c, _)| p == path && !cancelled(c))
     }
+    pub(crate) fn heavy(&self, store: &Store) -> bool {
+        self.jobs
+            .iter()
+            .any(|(path, _, _)| !lightweight(path) || store.edits.contains(path))
+    }
     pub fn cancel(&mut self) {
+        self.probed = None;
+        // A quality change or cache flush invalidates previous attempts.
+        self.attempted.clear();
         for (_, c, _) in self.jobs.iter().chain(&self.probe) {
             stop(c);
         }
@@ -523,51 +596,68 @@ impl Ahead {
         index: usize,
         pressure: bool,
         cache_only: bool,
+        reader_busy: bool,
     ) {
         if self.probe.is_some() || self.jobs.len() >= 2 || paths.len() < 2 || self.depth == 0 {
             return;
         }
-        // Keep a single directional lookahead in Review even under pressure.
-        // Two 2560px landscape previews would evict each other from 20 MiB.
+        // Only consult the working set when there is a second candidate.
+        // On Linux the scaled decoder isn't available for every RAW family.
+        let second = !self.jobs.is_empty();
         let depth = if pressure {
-            self.depth.min(1)
+            self.depth.min(if second { 2 } else { 1 })
         } else {
             self.depth
         };
-        let Some(path) = nearby(index, paths.len(), self.reverse, depth)
+        let Some(path) = predicted(index, paths.len(), self.reverse, depth, self.stride)
             .map(|i| &paths[i])
             .find(|p| !self.attempted.contains(p))
             .cloned()
         else {
             return;
         };
-        // Only overlap a second lookahead on Windows' scaled JPEG/RAW path,
-        // with working-set headroom. Keep large and edited previews serial.
-        if !self.jobs.is_empty() {
+        // A second candidate may be a slow disk read or an uncached image.
+        // Never start another decode alongside a heavy or retiring worker.
+        let next_light = lightweight(&path) && !store.edits.contains(&path);
+        if second {
             #[cfg(not(windows))]
             return;
             #[cfg(windows)]
-            // Allow two small reads up to just below the 320 MB trim point.
-            // A 280 MB cutoff serialized most visits on some DX12 systems.
-            // Never add a third reader or override active memory pressure.
-            if store.overlap.load(Ordering::Relaxed) < 2
-                || pressure
-                || self.jobs.iter().any(|(_, c, _)| cancelled(c))
-                || store.edge > 1024
-                || !(decode::raw(&path)
-                    || matches!(decode::extension(&path).as_str(), "jpg" | "jpeg"))
-                || store.edits.contains(&path)
-                || crate::bench::working_set().is_none_or(|mb| mb >= 315.)
             {
-                return;
+                let history = store.overlap.load(Ordering::Relaxed);
+                if cache_only
+                    || history < 2
+                    || store.edge > 1024
+                    || !next_light
+                    || self.jobs.iter().any(|(_, c, _)| cancelled(c))
+                    || self.heavy(store)
+                    || !compact_overlap(store.edge, history, crate::bench::working_set())
+                {
+                    return;
+                }
             }
         }
-        self.attempted.push(path.clone());
+        // While a heavy foreground image is loading, a cache hit is safe.
+        // A miss must remain eligible to decode once that reader finishes.
+        let deferred = !cache_only
+            && reader_busy
+            && (!next_light
+                || paths
+                    .get(index)
+                    .is_some_and(|p| !lightweight(p) || store.edits.contains(p)));
+        if deferred {
+            if self.probed.as_ref() == Some(&path) {
+                return;
+            }
+            self.probed = Some(path.clone());
+        } else {
+            self.attempted.push(path.clone());
+        }
         let ctx = ctx.clone();
         let store = store.clone();
         let (tx, rx) = mpsc::channel();
         let token = Cancel::default();
-        if cache_only {
+        if cache_only || deferred {
             self.probe = Some((path.clone(), token.clone(), rx));
             std::thread::spawn(move || {
                 if !cancelled(&token)
@@ -589,6 +679,28 @@ impl Ahead {
             ctx.request_repaint();
         });
     }
+}
+// Up/down follows the same column, clamping the last row like the
+// keyboard handler. Keep an adjacent fallback within the original depth.
+fn predicted(
+    index: usize,
+    n: usize,
+    reverse: bool,
+    depth: usize,
+    stride: usize,
+) -> impl Iterator<Item = usize> {
+    let row = (stride > 1 && index < n)
+        .then(|| {
+            if reverse {
+                index.saturating_sub(stride)
+            } else {
+                index.saturating_add(stride).min(n - 1)
+            }
+        })
+        .filter(|&i| i != index);
+    row.into_iter()
+        .chain(nearby(index, n, reverse, depth).filter(move |&i| Some(i) != row))
+        .take(depth)
 }
 fn nearby(index: usize, n: usize, reverse: bool, depth: usize) -> impl Iterator<Item = usize> {
     (1..=depth.min(n.saturating_sub(1))).map(move |d| {
@@ -819,7 +931,7 @@ mod tests {
             probe: Some((paths[1].clone(), token.clone(), rx)),
             ..Default::default()
         };
-        ahead.selected(0, 1, &paths, false);
+        ahead.selected(0, 1, &paths, false, 1);
         assert!(cancelled(&token));
         assert!(ahead.take(&paths[1]).is_none());
         drop(tx);
@@ -835,9 +947,9 @@ mod tests {
             jobs: vec![(paths[1].clone(), token.clone(), rx)],
             ..Default::default()
         };
-        ahead.selected(0, 1, &paths, false);
+        ahead.selected(0, 1, &paths, false, 1);
         assert!(ahead.waiting(&paths[1]));
-        ahead.selected(1, 0, &paths, false);
+        ahead.selected(1, 0, &paths, false, 1);
         assert!(ahead.reverse && cancelled(&token) && !ahead.waiting(&paths[1]));
         assert!(matches!(decode::controlled(&paths[0],true,&token),Err(e) if e=="Superseded"));
         let (tx, rx) = mpsc::channel();
@@ -875,14 +987,57 @@ mod tests {
             senders.push(tx);
             ahead.jobs.push((path.clone(), Cancel::default(), rx));
         }
-        ahead.selected(0, 1, &paths, false);
+        ahead.selected(0, 1, &paths, false, 1);
         assert!(ahead.take(&paths[1]).is_some());
         assert!(ahead.waiting(&paths[2]));
-        ahead.selected(1, 0, &paths, false);
+        ahead.selected(1, 0, &paths, false, 1);
         assert!(!ahead.waiting(&paths[2]));
         drop(senders);
         ahead.poll(false);
         assert!(ahead.jobs.is_empty());
+    }
+    #[test]
+    fn grid_looks_down_the_column_without_increasing_depth() {
+        assert_eq!(predicted(2, 12, false, 2, 4).collect::<Vec<_>>(), [6, 3]);
+        assert_eq!(predicted(6, 12, true, 1, 4).collect::<Vec<_>>(), [2]);
+        assert_eq!(predicted(8, 10, false, 2, 4).collect::<Vec<_>>(), [9, 0]);
+        assert_eq!(predicted(2, 12, false, 0, 4).count(), 0);
+        assert_eq!(predicted(2, 12, false, 2, 1).collect::<Vec<_>>(), [3, 4]);
+    }
+    #[test]
+    fn switching_to_row_navigation_cancels_the_wrong_neighbor() {
+        let paths = (0..15)
+            .map(|i| PathBuf::from(format!("{i}.nef")))
+            .collect::<Vec<_>>();
+        let mut ahead = Ahead::default();
+        for i in [8, 6] {
+            ahead
+                .jobs
+                .push((paths[i].clone(), Cancel::default(), mpsc::channel().1));
+        }
+        ahead.selected(0, 4, &paths, false, 4);
+        assert!(ahead.waiting(&paths[8]));
+        assert!(!ahead.waiting(&paths[6]));
+        ahead.cancel();
+        assert!(ahead.attempted.is_empty());
+        assert!(!ahead.waiting(&paths[8]));
+    }
+    #[test]
+    fn mixed_format_prefetch_waits_for_expensive_readers() {
+        let store = Store::new();
+        let ctx = egui::Context::default();
+        for ext in ["heic", "webp", "tiff", "png", "avif", "dng", "x3f"] {
+            let paths = [PathBuf::from("a.jpg"), PathBuf::from(format!("b.{ext}"))];
+            for index in [0, 1] {
+                let mut ahead = Ahead::default();
+                ahead.warm(&ctx, &store, &paths, index, false, false, true);
+                assert!(ahead.attempted.is_empty() && ahead.jobs.is_empty());
+                assert_eq!(ahead.probed.as_ref(), Some(&paths[1 - index]));
+                ahead.cancel();
+            }
+        }
+        assert!(lightweight(Path::new("x.NEF")));
+        assert!(lightweight(Path::new("x.JPEG")));
     }
     #[test]
     fn direction_and_wrap() {
@@ -890,6 +1045,40 @@ mod tests {
         assert_eq!(nearby(0, 5, true, 3).collect::<Vec<_>>(), [4, 3, 2]);
         assert_eq!(nearby(0, 1, true, 2).count(), 0);
     }
+    #[test]
+    fn compact_browse_keeps_overlap_after_hot_cache_trim() {
+        assert!(compact_overlap(1024, 3, Some(325.)));
+        assert!(compact_overlap(1024, 2, Some(354.)));
+        assert!(!compact_overlap(1024, 3, Some(355.)));
+        assert!(!compact_overlap(1024, 1, Some(270.)));
+        assert!(!compact_overlap(2560, 3, Some(270.)));
+        assert!(!compact_overlap(1024, 3, None));
+    }
+
+    #[test]
+    fn second_read_never_overlaps_heavy_or_cancelled_job() {
+        let store = Store::new();
+        store.overlap.store(3, Ordering::Relaxed);
+        let ctx = egui::Context::default();
+        for (file, cancelled_job) in [("b.heic", false), ("b.nef", true)] {
+            let paths = ["a.nef", file, "c.nef"].map(PathBuf::from);
+            let (_tx, rx) = mpsc::channel();
+            let token = Cancel::default();
+            if cancelled_job {
+                stop(&token);
+            }
+            let mut ahead = Ahead {
+                attempted: vec![paths[1].clone()],
+                jobs: vec![(paths[1].clone(), token, rx)],
+                ..Default::default()
+            };
+            ahead.warm(&ctx, &store, &paths, 0, true, false, false);
+            assert_eq!(ahead.jobs.len(), 1);
+            assert!(ahead.probe.is_none());
+            assert!(!ahead.waiting(&paths[2]));
+        }
+    }
+
     #[test]
     fn slow_cached_reads_overlap_until_recovered() {
         let one = next_overlap(0, 1, 80);
