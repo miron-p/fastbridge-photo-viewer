@@ -931,6 +931,10 @@ On Windows x64 the ten-batch run completed in 4.62–4.72 seconds per batch. Wit
 
 An earlier session failed the overlap condition at 128 visits. With `--visits 32 --cycles 10` it showed severe delays (34–78 ms sweep medians and a worst sweep p95 of 1,146 ms), a 721.90 MB peak and 299.95 MB after fifteen seconds. A three-batch repeat at 32 visits recovered to 4.26–5.05 ms medians. The cause remains open. Record system load and the new delivery, frame gap and wait diagnostics on recurrence. Avoid assuming that memory recovery alone guarantees interactive performance.
 
+A subsequent single-cycle run used a freshly built Windows x64 release binary (SHA-256 `e43f826932a29cc2af0894a9a24ee5307103a7d98a94d2fca0a108e02bb6ee2b`) and the same 128-visit harness. The scheduled batch completed in 4.939 seconds; navigation median and p95 were 8.855 and 11.803 ms. The process working set peaked at 700.948 MB, then measured 314.52 MB after seven seconds and 316.78 MB after fifteen seconds. Resumed navigation median and p95 were 6.335 and 9.914 ms. The harness confirmed five output JPEGs and unchanged input hashes; a single batch does not compare JPEGs across batches. This mixed workload favors throughput and temporarily exceeds the 400 MB browsing target. This is one run under uncontrolled system load, excludes separate GPU memory, and does not resolve the intermittent long pauses.
+
+A four-worker export candidate was compared with the existing three-worker scheduler in four fresh processes ordered candidate, baseline, baseline, candidate, each using `--cycles 3` and the same executable name. The six candidate batches completed in 3.695–3.893 seconds versus 4.661–4.855 seconds for baseline. Candidate navigation medians ranged from 11.056–14.726 ms and p95s from 16.388–18.636 ms, versus 8.707–9.210 ms and 12.166–14.249 ms for baseline. Peak process working set was 870.584–873.046 MB for candidate and 712.331–712.507 MB for baseline. Both returned to approximately 315–319 MB after fifteen seconds. Each process checked repeated output digests and unchanged input hashes; this did not compare outputs across builds. System load was uncontrolled and separate GPU allocations were excluded. The candidate was removed because it slowed browsing while raising peak memory. A scheduler that adapts to actual navigation might make the extra lane useful, but was not tested here.
+
 ### Workflow camera conditions
 
 Workflow now tests rating, label and file type before opening a file for a camera condition. A dry run caches camera strings by input path so multiple branches and virtual copies can share the result. Classic TIFF and ORF use a primary-directory reader restricted to ASCII Make and Model tags. JPEG and other containers retain the EXIF library. No camera index is built in Browse.
@@ -1048,3 +1052,16 @@ Cached medians moved from 5.37 to 4.72 ms in one series and from 4.73 to 4.90 ms
 Five alternating rounds of `tools/rendered.py` with 64 visits passed all 1,280 frame checks on the five public RAWs. Pooled synthetic key-to-screenshot median / p95 went from 17.76 / 39.84 ms to 17.24 / 38.11 ms fresh and 11.22 / 15.02 ms to 10.79 / 12.96 ms reopened. Physical display latency and ARM64 speed remain unmeasured.
 
 Two read-ahead experiments were discarded. Raising the default to three increased the paired-folder cached median from 5.27 to 5.91 ms. Retaining an extra completed reply with depth two also slowed cached visits in both test orders and one fresh run peaked at 659 MB. Neither scheduling change is in this build.
+
+### Adaptive fourth export lane experiment
+
+A temporary candidate admitted a fourth export worker after one second without keyboard, pointer, touch or wheel activity, and stopped admitting fourth-lane work when activity resumed. Already-running renders were not interrupted. Two release unit tests checked the quiet threshold and controlled worker admission/cancellation. The candidate was removed after measurement; production remains capped at three workers.
+
+The native Windows release test exported 20 uniquely named copies of five public RAWs at 2,048 pixels, then began 32 synthetic Browse visits after two seconds of export. Three alternating baseline/candidate pairs yielded:
+
+| Mode | Visit median ms | Visit p95 ms | Batch seconds | Process peak MB |
+| --- | ---: | ---: | ---: | ---: |
+| Three workers | 5.059, 7.053, 6.824 | 12.722, 11.725, 12.407 | 16.777, 16.557, 16.637 | 685.81, 685.81, 686.19 |
+| Adaptive | 7.785, 6.221, 7.641 | 11.215, 9.831, 11.077 | 15.837, 15.856, 15.894 | 769.25, 744.80, 757.62 |
+
+Medians across rounds were 6.824 / 12.407 ms, 16.637 s and 685.81 MB for baseline versus 7.641 / 11.077 ms, 15.856 s and 757.62 MB for adaptive. The candidate reduced batch time by 4.7% and p95 by 10.7%, but increased median visit time by 12.0% and median process peak by 71.8 MB. Output JPEGs matched across all six runs except the separately validated ICC creation timestamp; all input hashes remained unchanged. Existing applications and system load were uncontrolled. The 32-path fixture used copies because sandbox hard-link creation was denied. A priming pass preceded timing, but the per-visit cache trace was omitted because its delivery timing included the artificial idle interval. The test excluded physical input/presentation, separate GPU allocations, and memory recovery; three rounds are insufficient to establish general performance. The prototype patch and runner are preserved outside the repository in the workspace references folder.

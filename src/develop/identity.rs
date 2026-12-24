@@ -92,10 +92,11 @@ fn replacing_a_draft_with_same_timestamp_rolls_back_the_whole_save() {
         stamp(&first).unwrap(),
         file_id(&first).unwrap(),
         &original,
+        false,
         &changed,
     )
     .unwrap();
-    let error = persist_draft(&tx, &second, s, id, &original, &changed).unwrap_err();
+    let error = persist_draft(&tx, &second, s, id, &original, false, &changed).unwrap_err();
     assert!(error.contains("changed elsewhere"));
     drop(tx);
     let count: usize = db

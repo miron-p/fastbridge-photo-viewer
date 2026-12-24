@@ -259,6 +259,7 @@ fn independent_copy_windows_share_decode_and_save_in_both_orders() {
         nav.collect_saved_settings(&mut main);
         nav.check_previous(&path, "Recovered", 0.75);
         main.initial = main.recipe.clone();
+        main.initial_display = main.recipe.clone();
         main.saved = true;
         nav.collect_saved_settings(&mut main);
         nav.check_previous(&path, "Recovered", 0.75);

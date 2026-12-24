@@ -264,19 +264,52 @@ pub fn sample(label: &str, ms: f64) {
         .unwrap_or_default();
     println!("METRIC,{label},{ms:.3},{rss},{peak},{anon}");
 }
+#[cfg(any(test, target_os = "linux"))]
+fn cached_working_set(
+    cache: &std::cell::Cell<Option<(Instant, f64)>>,
+    now: Instant,
+    read: impl FnOnce() -> Option<f64>,
+) -> Option<f64> {
+    if let Some((at, value)) = cache.get()
+        && now.saturating_duration_since(at) < std::time::Duration::from_millis(100)
+    {
+        return Some(value);
+    }
+    let value = read();
+    cache.set(value.map(|value| (now, value)));
+    value
+}
 #[cfg(target_os = "linux")]
 pub fn working_set() -> Option<f64> {
-    // Limit procfs sampling to ten reads per second even on high refresh displays.
-    thread_local! {static CHECKED:std::cell::Cell<Option<Instant>>=const{std::cell::Cell::new(None)};}
+    // Reuse recent readings while limiting procfs sampling to ten per second.
+    thread_local! {static CACHED:std::cell::Cell<Option<(Instant, f64)>>=const{std::cell::Cell::new(None)};}
+    CACHED.with(|cache| {
+        cached_working_set(cache, Instant::now(), || {
+            Some(memory(&std::fs::read_to_string("/proc/self/status").ok()?)?.0 as f64 / 1e6)
+        })
+    })
+}
+#[cfg(test)]
+#[test]
+fn cached_memory_reading_expires_and_failure_is_not_reused() {
+    use std::{cell::Cell, time::Duration};
+    let cache = Cell::new(None);
     let now = Instant::now();
-    if CHECKED
-        .get()
-        .is_some_and(|last| now.duration_since(last).as_millis() < 100)
-    {
-        return None;
-    }
-    CHECKED.set(Some(now));
-    Some(memory(&std::fs::read_to_string("/proc/self/status").ok()?)?.0 as f64 / 1e6)
+    assert_eq!(cached_working_set(&cache, now, || Some(125.)), Some(125.));
+    assert_eq!(
+        cached_working_set(&cache, now + Duration::from_millis(99), || panic!(
+            "unexpected read"
+        )),
+        Some(125.)
+    );
+    assert_eq!(
+        cached_working_set(&cache, now + Duration::from_millis(100), || None),
+        None
+    );
+    assert_eq!(
+        cached_working_set(&cache, now + Duration::from_millis(101), || Some(350.)),
+        Some(350.)
+    );
 }
 #[cfg(all(test, target_os = "linux"))]
 #[test]

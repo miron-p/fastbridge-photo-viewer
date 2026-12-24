@@ -547,6 +547,7 @@ fn select(s: &mut Controls, row: &Row) {
     s.erase = false;
     s.overlay_hidden = false;
     s.reveal_tool = true;
+    s.reveal_mask_row = true;
     s.mask_id = row.0;
     s.drawing = row.1.kind != Kind::Off && !row.1.hidden;
 }
@@ -626,9 +627,10 @@ fn tree_host(ui: &mut Ui, mut floating: bool, draw: impl FnOnce(&mut Ui, bool)) 
     floating
 }
 
-// Leave a row of context below the selection whenever the viewport permits.
-fn reveal_slot(height: f32, pitch: f32) -> usize {
-    ((height / pitch).floor() as usize).saturating_sub(2)
+fn reveal_offset(offset: f32, height: f32, row: usize, pitch: f32, row_height: f32) -> f32 {
+    let top = row as f32 * pitch;
+    let bottom = top + row_height;
+    if top < offset { top } else if bottom > offset + height { (bottom - height).max(0.) } else { offset }
 }
 
 // Plain arrows remain available for refining connected selection boundaries.
@@ -690,6 +692,9 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
         let h = ui.spacing().interact_size.y.max(25.);
         ui.spacing_mut().interact_size.y = h;
         let floating = tree_host(ui, s.floating_masks, |ui, detached| {
+            if s.mask_list_host.replace(detached).is_some_and(|previous| previous != detached) {
+                s.reveal_mask_row = true;
+            }
             ui.horizontal_wrapped(|ui| {
                 for (op, label, hint) in [
                     (
@@ -733,9 +738,6 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
             ui.spacing_mut().interact_size.y = h;
             let pitch = h + ui.spacing().item_spacing.y;
             let root_id = shown[group(&shown, i).start].0;
-            if reveal {
-                s.folded.remove(&root_id);
-            }
             let mut expanded = true;
             let visible: Vec<_> = shown
                 .iter()
@@ -765,22 +767,12 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
             } else {
                 5. * pitch
             };
-            let mut area = egui::ScrollArea::vertical()
+            let area = egui::ScrollArea::vertical()
                 .id_salt("mask-groups")
                 .min_scrolled_height(pitch)
                 .max_height(height)
                 .auto_shrink([false, true]);
-            if reveal || next.is_some() || s.floating_masks != detached {
-                area = area.vertical_scroll_offset(
-                    visible
-                        .iter()
-                        .position(|&j| j == i)
-                        .unwrap_or(0)
-                        .saturating_sub(reveal_slot(height, pitch)) as f32
-                        * pitch,
-                );
-            }
-            area.show_rows(ui, h, visible.len(), |ui, range| {
+            let output = area.show_rows(ui, h, visible.len(), |ui, range| {
                 for &j in &visible[range] {
                     let (id, mask) = &shown[j];
                     let child = mask.operation != 0;
@@ -874,6 +866,17 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                     });
                 }
             });
+            if std::mem::take(&mut s.reveal_mask_row) {
+                if let Some(row) = visible.iter().position(|&j| j == i) {
+                    let mut state = output.state;
+                    let offset = reveal_offset(state.offset.y, output.inner_rect.height(), row, pitch, h);
+                    if offset != state.offset.y {
+                        state.offset.y = offset;
+                        state.store(ui.ctx(), output.id);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
         });
         s.floating_masks = floating;
         let g = group(&shown, i);
@@ -992,6 +995,9 @@ pub(super) fn mask_list(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
     if let Some(op) = action {
         i = apply(&mut shown, i, op, || a.new_id());
         select(s, &shown[i]);
+        // The list is drawn before commands are applied. Unfold the selected
+        // group now so a moved or duplicated component is visible next frame.
+        s.folded.remove(&shown[group(&shown, i).start].0);
         reveal = true;
         changed = true;
     }
@@ -1028,15 +1034,33 @@ mod tests {
     }
 
     #[test]
-    fn short_mask_lists_keep_selection_in_a_complete_row() {
-        for rows in 1..=5 {
-            for fraction in [0., 0.4, 0.9] {
-                let height = (rows as f32 + fraction) * 29.;
-                let slot = reveal_slot(height, 29.);
-                assert!((slot + 1) as f32 * 29. <= height);
-                assert_eq!(slot, (rows as usize).saturating_sub(2));
-            }
-        }
+    fn reveal_moves_only_when_row_is_outside_viewport() {
+        assert_eq!(reveal_offset(30., 90., 2, 30., 25.), 30.);
+        assert_eq!(reveal_offset(30., 90., 0, 30., 25.), 0.);
+        assert_eq!(reveal_offset(30., 90., 5, 30., 25.), 85.);
+    }
+
+    #[test]
+    fn host_changes_reveal_a_selected_row_in_a_long_list() {
+        let ctx = egui::Context::default();
+        let mut a = Advanced::default();
+        a.replace_layers((7..17).map(|id| row(id, 0)).collect());
+        let mut s = Controls { section: 4, mask_id: 16, mask: 9, ..Default::default() };
+        let mut frame = |s: &mut Controls| {
+            let _ = ctx.run(egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760., 460.))), ..Default::default() }, |ctx| {
+                egui::SidePanel::right("mask-controls").exact_width(290.).show(ctx, |ui| mask_list(ui, &mut a, s));
+            });
+        };
+        frame(&mut s);
+        s.floating_masks = true;
+        frame(&mut s);
+        frame(&mut s);
+        assert!(s.thumbs.requested.contains(&16));
+        s.floating_masks = false;
+        frame(&mut s);
+        frame(&mut s);
+        assert!(s.thumbs.requested.contains(&16));
+        assert_eq!(s.mask_id, 16);
     }
 
     #[test]

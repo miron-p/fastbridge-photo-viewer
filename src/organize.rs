@@ -12,20 +12,16 @@ fn fresh_rating_key(event: &egui::Event, action: usize) -> bool {
     else {
         return false;
     };
-    match action {
-        0..=5 => {
-            *key == [
-                Key::Num0,
-                Key::Num1,
-                Key::Num2,
-                Key::Num3,
-                Key::Num4,
-                Key::Num5,
-            ][action]
-        }
-        11 => matches!(key, Key::X | Key::Delete),
-        _ => false,
-    }
+    let expected = match action {
+        0..=14 => [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5,
+            Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::V, Key::X,
+            Key::Quote, Key::Comma, Key::Period][action],
+        15 => Key::P,
+        16 => Key::U,
+        17 => Key::X,
+        _ => return false,
+    };
+    *key == expected || action == 11 && *key == Key::Delete
 }
 #[test]
 fn held_rating_cannot_cascade() {
@@ -40,6 +36,10 @@ fn held_rating_cannot_cascade() {
     assert!(!fresh_rating_key(&event(Key::Num4, true), 4));
     assert!(!fresh_rating_key(&event(Key::Num4, false), 3));
     assert!(fresh_rating_key(&event(Key::X, false), 11));
+    assert!(fresh_rating_key(&event(Key::X, false), 17));
+    assert!(!fresh_rating_key(&event(Key::X, true), 17));
+    assert!(fresh_rating_key(&event(Key::Num8, false), 8));
+    assert!(!fresh_rating_key(&event(Key::Num8, true), 8));
 }
 const LABELS: [(&str, C); 5] = [
     ("Red", C::from_rgb(240, 105, 99)),
@@ -129,6 +129,8 @@ pub struct Filter {
     pub(crate) search_metadata: bool,
     rating: u8,
     exact: bool,
+    #[serde(default)]
+    at_most: bool,
     label: String,
     rejected: u8,
     pub(crate) keyword: String,
@@ -149,6 +151,7 @@ impl Filter {
             && self.text.trim().is_empty()
             && self.rating == 0
             && !self.exact
+            && !self.at_most
             && self.label.is_empty()
             && self.rejected == 0
             && self.keyword.is_empty()
@@ -165,6 +168,7 @@ impl Filter {
             search_metadata: self.search_metadata,
             rating: self.rating,
             exact: self.exact,
+            at_most: self.at_most,
             label: self.label.clone(),
             rejected: self.rejected,
             keyword: self.keyword.clone(),
@@ -211,12 +215,15 @@ impl Filter {
             return false;
         }
         if self.rating > 0
-            && (m.stars < self.rating - 1
-                || (self.exact || self.rating == 1) && m.stars != self.rating - 1)
+            && (m.reject || if self.exact || self.rating == 1 { m.stars != self.rating - 1 } else if self.at_most { m.stars > self.rating - 1 } else { m.stars < self.rating - 1 })
         {
             return false;
         }
-        if self.rejected == 1 && m.reject || self.rejected == 2 && !m.reject {
+        if self.rejected == 1 && m.reject
+            || self.rejected == 2 && !m.reject
+            || self.rejected == 3 && (!m.pick || m.reject)
+            || self.rejected == 4 && (m.pick || m.reject || m.external_flag_conflict)
+        {
             return false;
         }
         if !self.label.is_empty()
@@ -272,6 +279,7 @@ pub struct Organizer {
     local: Rows,
     external: Rows,
     pub sidecars: Vec<PathBuf>,
+    path_source: bool,
     pub stamps: index::Stamps,
     import: Option<xmp::Job>,
     report: String,
@@ -310,6 +318,7 @@ impl Organizer {
             local: Rows::new(),
             external: Rows::new(),
             sidecars: vec![],
+            path_source: false,
             stamps: Default::default(),
             import: None,
             report: String::new(),
@@ -335,6 +344,7 @@ impl Organizer {
         self.local.clear();
         self.external.clear();
         self.sidecars.clear();
+        self.path_source = false;
         self.stamps.clear();
         self.import = None;
         self.report.clear();
@@ -358,6 +368,7 @@ impl Organizer {
         index: Option<PathBuf>,
         force: bool,
     ) {
+        self.path_source = false;
         self.load(paths);
         if !self.read_xmp {
             self.stamps.clear();
@@ -375,6 +386,7 @@ impl Organizer {
         }
     }
     pub(crate) fn start_path_source(&mut self, paths: &[PathBuf], ctx: egui::Context) {
+        self.path_source = true;
         self.generation += 1;
         self.import = None;
         self.local.clear();
@@ -406,14 +418,14 @@ impl Organizer {
         if self.read_xmp && !scanning {
             let paths = self.all.as_deref().unwrap_or(visible);
             if !paths.is_empty() {
-                self.import = Some(xmp::start(
+                self.import = Some(if self.path_source { xmp::start_sources(ctx.clone(), paths, None) } else { xmp::start(
                     ctx.clone(),
                     paths,
                     &self.sidecars,
                     None,
                     Default::default(),
                     true,
-                ));
+                ) });
             }
         }
         ctx.request_repaint();
@@ -450,6 +462,23 @@ impl Organizer {
     }
     pub(crate) fn editable(&self) -> bool {
         self.ready
+    }
+    pub(crate) fn marks_ready_for_sidecars(&self) -> bool {
+        self.ready && self.pending == 0 && self.import.is_none() && self.error.is_empty() && self.report != "XMP read failed"
+    }
+    fn catalog_loaded(&mut self, mut rows: Rows) {
+        for (k, m) in &mut rows {
+            m.inherit(self.external.get(k).unwrap_or(&Mark::default()));
+        }
+        self.tag_revision += 1;
+        self.local = rows;
+        self.ready = true;
+        if self.pending == 0 { self.error.clear(); }
+    }
+    pub(crate) fn sidecar_readiness_message(&self) -> &'static str {
+        if !self.error.is_empty() { "Catalog error. Reload the folder before opening File Info." }
+        else if self.report == "XMP read failed" { "XMP loading failed. Reload the folder before opening File Info." }
+        else { "Wait for folder, catalog and XMP loading and pending saves before opening File Info." }
     }
     pub(crate) fn save(&mut self, p: &Path, mark: Option<Mark>, remember: bool) {
         if !self.editable() {
@@ -488,16 +517,32 @@ impl Organizer {
         // update_catalog observes tag_revision. A rating in a name-sorted
         // folder must not tear down the selection, prefetch queue or pairs.
     }
+    pub(crate) fn save_batch(&mut self, edits: Vec<(PathBuf, Mark)>) {
+        let mut changes = Vec::new();
+        for (path, mark) in edits {
+            let pending = self.pending;
+            self.save(&path, Some(mark), true);
+            if self.pending > pending {
+                if let Some(mut item) = self.undo.pop_back() { changes.append(&mut item); }
+            }
+        }
+        if !changes.is_empty() {
+            self.undo.push_back(changes);
+            if self.undo.len() > 100 { self.undo.pop_front(); }
+        }
+    }
     // The second pane can target a folder outside the primary catalog view.
     // Use its real prior row for undo and only persist the explicitly edited mask.
-    pub(crate) fn save_from_pane(&mut self, p: &Path, previous: Option<Mark>, next: Mark) {
-        let pending = self.pending;
-        self.save(p, Some(next), false);
-        if self.pending > pending {
-            self.undo.push_back(vec![(p.to_owned(), previous)]);
-            if self.undo.len() > 100 {
-                self.undo.pop_front();
-            }
+    pub(crate) fn save_from_pane_batch(&mut self, edits: Vec<(PathBuf, Option<Mark>, Mark)>) {
+        let mut changes = Vec::new();
+        for (path, previous, next) in edits {
+            let pending = self.pending;
+            self.save(&path, Some(next), false);
+            if self.pending > pending { changes.push((path, previous)); }
+        }
+        if !changes.is_empty() {
+            self.undo.push_back(changes);
+            if self.undo.len() > 100 { self.undo.pop_front(); }
         }
     }
     pub fn undo(&mut self) {
@@ -565,6 +610,36 @@ impl Organizer {
             ui.small("Reading XMP…");
         }
     }
+    pub(crate) fn grid_marks(&self, p: &Path, painter: &egui::Painter, at: egui::Pos2, width: f32) {
+        let mark = self.mark(p);
+        let stars = mark.map_or(0, |m| m.stars.min(5));
+        let text = format!("{}{}", "★".repeat(stars as usize), "·".repeat((5 - stars) as usize));
+        if let Some(m) = mark {
+            if !m.label.is_empty() {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(at, egui::vec2(width.min(76.), 16.)),
+                    3.,
+                    panel().lerp_to_gamma(color(&m.label, &self.names), 0.32),
+                );
+            }
+        }
+        painter.text(at, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.), fg());
+    }
+    pub(crate) fn grid_flag(&self, p: &Path, painter: &egui::Painter, image: egui::Rect) {
+        if let Some(m) = self.mark(p) {
+            if m.external_flag_conflict {
+                painter.text(image.left_top() + egui::vec2(5., 5.), egui::Align2::LEFT_TOP, "!", egui::FontId::proportional(19.), C::from_rgb(255, 170, 60));
+                return;
+            }
+            if m.pick || m.reject {
+                let origin = image.left_top() + egui::vec2(5., 5.);
+                let ink = if m.reject { C::from_rgb(229, 77, 68) } else { C::WHITE };
+                painter.rect_filled(egui::Rect::from_min_size(origin, egui::vec2(18., 19.)), 2., bg());
+                painter.line_segment([origin + egui::vec2(5., 3.), origin + egui::vec2(5., 16.)], (1.5, ink));
+                painter.add(egui::Shape::convex_polygon(vec![origin + egui::vec2(6., 3.), origin + egui::vec2(14., 5.), origin + egui::vec2(6., 10.)], ink, egui::Stroke::NONE));
+            }
+        }
+    }
     pub fn badge(&self, p: &Path, painter: &egui::Painter, r: egui::Rect) {
         let Some(m) = self.mark(p) else {
             return;
@@ -574,8 +649,12 @@ impl Organizer {
         }
         let bg = bg();
         let origin = r.left_top() + egui::vec2(4., 4.);
-        let mut text = if m.reject {
+        let mut text = if m.external_flag_conflict {
+            "!  ".to_owned()
+        } else if m.reject {
             "X  ".to_owned()
+        } else if m.pick {
+            "P  ".to_owned()
         } else {
             String::new()
         };
@@ -609,19 +688,76 @@ impl Organizer {
     }
 }
 impl Browser {
+    pub(crate) fn quick_rating_filter(&mut self, ui: &mut Ui) {
+        let o = &mut self.org;
+        let previous = o.filter.clone();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(o.ready, |ui| {
+                ui.label("Quick filter");
+                egui::ComboBox::from_id_salt("quick-stars")
+                    .selected_text(quick_rating_label(o.filter.rating, o.filter.exact, o.filter.at_most))
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(o.filter.rating == 0, "All ratings").clicked() { o.filter.rating = 0; o.filter.exact = false; o.filter.at_most = false; }
+                        for stars in 1..=5 { for (symbol, exact, at_most) in [("≥", false, false), ("=", true, false), ("≤", false, true)] { if ui.selectable_label(o.filter.rating == stars + 1 && o.filter.exact == exact && o.filter.at_most == at_most, format!("{symbol} {stars} stars")).clicked() { o.filter.rating = stars + 1; o.filter.exact = exact; o.filter.at_most = at_most; } } }
+                    });
+                choose(ui, "quick-flags", &mut o.filter.rejected, &["All flags", "Hide rejected", "Rejected only", "Picked only", "Unflagged only"]);
+                if o.filter.rating != 0 && o.filter.rejected == 2 {
+                    ui.small("Rating filters exclude rejected photos; choose All ratings to see rejects.");
+                }
+            });
+        });
+        if previous != o.filter { o.dirty = true; ui.ctx().request_repaint(); }
+    }
+    pub(crate) fn browse_filter_menu(&mut self, ui: &mut Ui) {
+        let o = &mut self.org;
+        let previous = o.filter.clone();
+        let active = o.filter.rating != 0 || !o.filter.label.is_empty() || o.filter.rejected != 0;
+        ui.menu_button(if active { "Filters •" } else { "Filters" }, |ui| {
+            ui.add_enabled_ui(o.ready, |ui| {
+                ui.label("Rating");
+                ui.horizontal(|ui| {
+                    for i in 0..=6 {
+                        let label = if i == 0 { "All".to_owned() } else { (i - 1).to_string() };
+                        if ui.selectable_value(&mut o.filter.rating, i, label).clicked() && i == 0 {
+                            o.filter.exact = false;
+                            o.filter.at_most = false;
+                        }
+                    }
+                });
+                rating_comparison_ui(ui, &mut o.filter);
+                choose(ui, "footer-flags", &mut o.filter.rejected, &["All flags", "Hide rejected", "Rejected only", "Picked only", "Unflagged only"]);
+                egui::ComboBox::from_id_salt("footer-labels")
+                    .selected_text(if o.filter.label.is_empty() { "All labels" } else { filter_label_display(&o.filter.label) })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut o.filter.label, String::new(), "All labels");
+                        ui.selectable_value(&mut o.filter.label, "(none)".into(), "No label");
+                        for (name, (_, c)) in o.names.iter().zip(LABELS) {
+                            ui.selectable_value(&mut o.filter.label, name.clone(), label_text(name, c));
+                        }
+                        for label in other_labels(&o.local, &o.external, &o.names) {
+                            ui.selectable_value(&mut o.filter.label, filter_label_value(&label), label);
+                        }
+                    });
+                if ui.button("Clear these filters").clicked() {
+                    o.filter.rating = 0;
+                    o.filter.exact = false;
+                    o.filter.at_most = false;
+                    o.filter.rejected = 0;
+                    o.filter.label.clear();
+                }
+            });
+        });
+        if previous != o.filter {
+            o.dirty = true;
+            ui.ctx().request_repaint();
+        }
+    }
     pub fn update_catalog(&mut self, ctx: &egui::Context) {
         let o = &mut self.org;
         while let Ok(event) = o.db.rx.try_recv() {
             match event {
                 Event::Loaded(id, res) if id == o.generation => match res {
-                    Ok(mut rows) => {
-                        for (k, m) in &mut rows {
-                            m.inherit(o.external.get(k).unwrap_or(&Mark::default()));
-                        }
-                        o.tag_revision += 1;
-                        o.local = rows;
-                        o.ready = true;
-                    }
+                    Ok(rows) => o.catalog_loaded(rows),
                     Err(e) => o.error = format!("Catalog unavailable · {e}"),
                 },
                 Event::Loaded(..) => {}
@@ -883,6 +1019,7 @@ impl Browser {
                 Some(n @ 1..=5) => {
                     o.filter.rating = n as u8 + 1;
                     o.filter.exact = mods.shift;
+                    o.filter.at_most = false;
                 }
                 Some(n @ 6..=9) => o.filter.label = o.names[n - 6].clone(),
                 _ if ctx.input(|i| i.key_pressed(Key::A)) => o.filter.clear_criteria(),
@@ -892,11 +1029,17 @@ impl Browser {
             ctx.request_repaint();
             return;
         }
-        let action = if mods.alt && !mods.command && ctx.input(|i| i.key_pressed(Key::Delete)) {
+        let action = if mods.is_none() && ctx.input(|i| i.key_pressed(Key::P)) {
+            15
+        } else if mods.is_none() && ctx.input(|i| i.key_pressed(Key::U)) {
+            16
+        } else if mods.is_none() && ctx.input(|i| i.key_pressed(Key::X)) {
+            17
+        } else if mods.alt && !mods.command && ctx.input(|i| i.key_pressed(Key::Delete)) {
             11
         } else if let Some(n) = digit
             && !mods.alt
-            && ((!mods.shift && n <= 9) || (n <= 11 && mods.is_none()) || (n >= 12 && mods.command))
+            && ((n <= 11 && mods.is_none()) || (n >= 12 && mods.command && !mods.shift))
         {
             n
         } else {
@@ -904,8 +1047,11 @@ impl Browser {
         };
         let advance = self.desk.captions.advance
             && self.desk.multi.is_empty()
-            && matches!(action, 0..=5 | 11);
-        if advance && !ctx.input(|i| i.events.iter().any(|e| fresh_rating_key(e, action))) {
+            && matches!(action, 0..=5 | 11 | 17);
+        if !ctx.input(|i| i.events.iter().any(|e| {
+            matches!(e, egui::Event::Key { modifiers, .. } if *modifiers == mods)
+                && fresh_rating_key(e, action)
+        })) {
             return;
         }
         self.label_action(action);
@@ -919,34 +1065,32 @@ impl Browser {
         let Some(active) = self.paths.get(self.selected) else {
             return;
         };
-        let mut edit = |p: &Path| {
+        let targets: Vec<_> = if self.desk.multi.is_empty() { vec![active.clone()] } else { self.desk.multi.iter().cloned().collect() };
+        let clear_label = (6..=10).contains(&action) && targets.iter().all(|p| {
+            o.mark(p).is_some_and(|m| m.label.eq_ignore_ascii_case(&o.names[action - 6]))
+        });
+        let mut edits = Vec::new();
+        for p in &targets {
             let mut m = o.mark(p).cloned().unwrap_or_default();
             match action {
                 0..=5 => {
-                    m.stars = action as u8;
-                    m.mask |= 1;
+                    m.set_stars(action as u8);
                 }
-                6..=10 => toggle_label(&mut m, &o.names[action - 6]),
-                11 => m.reject = !m.reject,
+                6..=10 => { m.label = if clear_label { String::new() } else { o.names[action - 6].clone() }; m.mask |= 4; },
+                11 => { m.set_reject(!m.reject); }
+                15..=17 => { m.set_flag(match action { 15 => 1, 17 => 2, _ => 0 }); }
                 _ => {
-                    m.stars = match action {
+                    let stars = match action {
                         12 => u8::from(m.stars == 0),
                         13 => m.stars.saturating_sub(1),
                         _ => (m.stars + 1).min(5),
                     };
-                    m.mask |= 1;
+                    m.set_stars(stars);
                 }
             }
-            o.save(p, Some(m), true);
-        };
-
-        if self.desk.multi.is_empty() {
-            edit(active)
-        } else {
-            for p in &self.desk.multi {
-                edit(p)
-            }
+            edits.push((p.clone(), m));
         }
+        o.save_batch(edits);
     }
     pub fn filters(&mut self, ui: &mut Ui) {
         ui.small(format!(
@@ -991,19 +1135,12 @@ impl Browser {
             }
             if o.filter.rating != 0 {
                 if ui
-                    .small_button(format!(
-                        "Stars {}{} x",
-                        o.filter.rating - 1,
-                        if o.filter.exact || o.filter.rating == 1 {
-                            ""
-                        } else {
-                            "+"
-                        }
-                    ))
+                    .small_button(format!("{} x", quick_rating_label(o.filter.rating, o.filter.exact, o.filter.at_most)))
                     .clicked()
                 {
                     o.filter.rating = 0;
                     o.filter.exact = false;
+                    o.filter.at_most = false;
                 }
             }
             if !o.filter.label.is_empty()
@@ -1026,10 +1163,11 @@ impl Browser {
             }
             if o.filter.rejected != 0
                 && ui
-                    .small_button(if o.filter.rejected == 1 {
-                        "Hide rejected x"
-                    } else {
-                        "Rejected x"
+                    .small_button(match o.filter.rejected {
+                        1 => "Hide rejected x",
+                        2 => "Rejected x",
+                        3 => "Picked x",
+                        _ => "Unflagged x",
                     })
                     .clicked()
             {
@@ -1091,19 +1229,20 @@ impl Browser {
                         .clicked()
                     {
                         f.rating = i;
-                        if ui.input(|s| s.modifiers.shift) {
+                        if i == 0 || ui.input(|s| s.modifiers.shift) {
                             f.exact = false;
+                            f.at_most = false;
                         }
                     }
                 }
             });
-            ui.checkbox(&mut f.exact, "Exact stars")
-                .on_hover_text("Off means this many stars or more. 0 always means unrated.");
+            rating_comparison_ui(ui, f);
+            ui.small("0 means unrated.");
             choose(
                 ui,
                 "reject",
                 &mut f.rejected,
-                &["All flags", "Hide rejected", "Rejected only"],
+                &["All flags", "Hide rejected", "Rejected only", "Picked only", "Unflagged only"],
             );
             choose(
                 ui,
@@ -1140,7 +1279,7 @@ impl Browser {
                     .desired_width(f32::INFINITY),
             );
             if !o.read_xmp {
-                ui.small("XMP off · Settings (P)");
+                ui.small("XMP off · Settings (Ctrl+K)");
             } else if !o.report.is_empty() {
                 ui.small(&o.report);
             }
@@ -1166,6 +1305,9 @@ impl Browser {
         let o = &mut self.org;
         let old = o.mark(p).cloned().unwrap_or_default();
         let mut m = old.clone();
+        let targets: Vec<_> = std::iter::once(p.clone()).chain(self.desk.multi.iter().filter(|x| *x != p).cloned()).collect();
+        let mut star_clicked = false;
+        let mut label_clicked = false;
         ui.separator();
         ui.add_enabled_ui(o.editable(), |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(4., 5.);
@@ -1184,7 +1326,9 @@ impl Browser {
                         .on_hover_text(format!("{i} stars · click again to clear"))
                         .clicked()
                     {
-                        m.stars = if m.stars == i { 0 } else { i };
+                        let all_match = targets.iter().all(|path| o.mark(path).map_or(0, |mark| mark.stars) == i);
+                        m.set_stars(if all_match { 0 } else { i });
+                        star_clicked = true;
                     }
                 }
                 if ui
@@ -1196,10 +1340,10 @@ impl Browser {
                             fg()
                         }),
                     )
-                    .on_hover_text("X · Toggle reject, keep the file")
+                    .on_hover_text("X · Reject; click to toggle, keep the file")
                     .clicked()
                 {
-                    m.reject = !m.reject;
+                    m.set_reject(!m.reject);
                 }
             });
             ui.horizontal_wrapped(|ui| {
@@ -1216,13 +1360,16 @@ impl Browser {
                         .on_hover_text(format!("{} · {}", s, ["6", "7", "8", "9", "V"][i]))
                         .clicked()
                     {
-                        toggle_label(&mut m, s);
+                        let all_match = targets.iter().all(|path| o.mark(path).is_some_and(|mark| mark.label.eq_ignore_ascii_case(s)));
+                        m.label = if all_match { String::new() } else { s.clone() };
+                        label_clicked = true;
                     }
                 }
                 if m.label.is_empty() {
                     ui.small("No label");
                 } else if ui.small_button(format!("{} ×", m.label)).clicked() {
                     m.label.clear();
+                    label_clicked = true;
                 }
             });
             tags(ui, "Keywords", &mut o.keyword, &mut m.keywords);
@@ -1247,17 +1394,23 @@ impl Browser {
                 }
             });
         });
-        if old != m {
+        if old != m || star_clicked || label_clicked {
+            let mut edits = Vec::new();
             for other in self.desk.multi.iter().filter(|x| *x != p) {
                 let mut item = o.mark(other).cloned().unwrap_or_default();
-                if old.stars != m.stars {
-                    item.stars = m.stars;
+                if old.stars != m.stars || star_clicked {
+                    item.set_stars(m.stars);
                 }
-                if old.label != m.label {
+                if old.label != m.label || label_clicked {
                     item.label.clone_from(&m.label);
+                    item.mask |= 4;
                 }
-                if old.reject != m.reject {
-                    item.reject = m.reject;
+                if old.reject != m.reject || old.pick != m.pick {
+                    item.set_reject(m.reject);
+                    if old.pick != m.pick {
+                        item.pick = m.pick;
+                        item.mask |= 16;
+                    }
                 }
                 for (list, before, after) in [
                     (&mut item.keywords, &old.keywords, &m.keywords),
@@ -1270,9 +1423,12 @@ impl Browser {
                         }
                     }
                 }
-                o.save(other, Some(item), true);
+                edits.push((other.clone(), item));
             }
-            o.save(p, Some(m), true);
+            if star_clicked { m.mask |= 3; }
+            if label_clicked { m.mask |= 4; }
+            edits.push((p.clone(), m));
+            o.save_batch(edits);
         }
     }
     pub fn summary_mark(&self, ui: &mut Ui) {
@@ -1285,9 +1441,50 @@ impl Browser {
             }
             if m.reject {
                 ui.colored_label(ui.visuals().error_fg_color, "REJECT");
+            } else if m.pick {
+                ui.colored_label(accent(), "PICK");
             }
         }
     }
+}
+fn rating_comparison_ui(ui: &mut Ui, filter: &mut Filter) {
+    ui.horizontal_wrapped(|ui| {
+        if ui.selectable_label(!filter.exact && !filter.at_most, "At least").clicked() { filter.exact = false; filter.at_most = false; }
+        if ui.selectable_label(filter.exact, "Exactly").clicked() { filter.exact = true; filter.at_most = false; }
+        if ui.selectable_label(filter.at_most && !filter.exact, "At most").clicked() { filter.exact = false; filter.at_most = true; }
+    });
+}
+fn quick_rating_label(rating: u8, exact: bool, at_most: bool) -> String {
+    match rating {
+        0 => "All ratings".into(),
+        1 => "Unrated only".into(),
+        n if exact => format!("{} stars (exact)", n - 1),
+        n if at_most => format!("≤ {} stars", n - 1),
+        n => format!("{}+ stars", n - 1),
+    }
+}
+#[test]
+fn quick_rating_labels_match_filter_semantics() {
+    assert_eq!(quick_rating_label(0, false, false), "All ratings");
+    assert_eq!(quick_rating_label(1, false, false), "Unrated only");
+    assert_eq!(quick_rating_label(1, true, false), "Unrated only");
+    assert_eq!(quick_rating_label(4, false, false), "3+ stars");
+    assert_eq!(quick_rating_label(4, true, false), "3 stars (exact)");
+    assert_eq!(quick_rating_label(4, false, true), "≤ 3 stars");
+}
+#[test]
+fn rating_comparisons_and_legacy_settings() {
+    let path = Path::new("photo.jpg");
+    let mut f: Filter = serde_json::from_str(r#"{"rating":4,"exact":false,"label":"","rejected":0,"keyword":"","collection":"","kind":0,"text":""}"#).unwrap();
+    let mark = |stars, reject| Mark { stars, reject, ..Default::default() };
+    assert!(!f.at_most && f.matches(path, &mark(4, false)) && !f.matches(path, &mark(2, false)));
+    f.exact = true;
+    assert!(f.matches(path, &mark(3, false)) && !f.matches(path, &mark(4, false)));
+    f.exact = false; f.at_most = true;
+    assert!(f.matches(path, &mark(2, false)) && !f.matches(path, &mark(4, false)));
+    assert!(!f.matches(path, &mark(2, true)));
+    f.rating = 1;
+    assert!(f.matches(path, &mark(0, false)) && !f.matches(path, &mark(1, false)));
 }
 fn tags(ui: &mut Ui, title: &str, draft: &mut String, list: &mut Vec<String>) {
     ui.horizontal(|ui| {
@@ -1327,13 +1524,6 @@ fn choose(ui: &mut Ui, id: &str, index: &mut u8, choices: &[&str]) {
                 ui.selectable_value(index, i as u8, *s);
             }
         });
-}
-fn toggle_label(m: &mut Mark, s: &str) {
-    m.label = if m.label.eq_ignore_ascii_case(s) {
-        String::new()
-    } else {
-        s.into()
-    };
 }
 #[cfg(test)]
 mod tests {
@@ -1376,6 +1566,55 @@ mod tests {
         assert!(!filter.matches(path, &literal));
     }
     #[test]
+    fn batch_undo_restores_more_than_one_hundred_marks() {
+        let root = std::env::temp_dir().join(format!("fb-batch-{}", std::process::id()));
+        let mut o = Organizer::at(egui::Context::default(), Some(root.join("catalog.db")));
+        o.ready = true;
+        let paths: Vec<_> = (0..125).map(|i| root.join(format!("{i}.jpg"))).collect();
+        o.save_batch(paths.iter().map(|p| (p.clone(), Mark { stars: 3, ..Default::default() })).collect());
+        assert_eq!(o.undo.len(), 1);
+        o.undo();
+        assert!(paths.iter().all(|p| o.mark(p).is_none()));
+        o.save_from_pane_batch(paths.iter().map(|p| (p.clone(), None, Mark { stars: 4, mask: 1, ..Default::default() })).collect());
+        assert_eq!(o.undo.len(), 1);
+        o.undo();
+        assert!(paths.iter().all(|p| o.mark(p).is_none()));
+    }
+    #[test]
+    fn sidecar_review_waits_for_late_xmp_marks() {
+        let ctx = egui::Context::default();
+        let mut o = Organizer::isolated(ctx.clone());
+        let path = PathBuf::from("late.nef");
+        assert!(!o.marks_ready_for_sidecars());
+        o.ready = true;
+        o.import = Some(xmp::start_sources(ctx, std::slice::from_ref(&path), None));
+        assert!(!o.marks_ready_for_sidecars());
+        o.external.insert(key(&path).to_vec(), Mark { stars: 4, ..Default::default() });
+        assert!(!o.marks_ready_for_sidecars());
+        o.import = None;
+        assert!(o.marks_ready_for_sidecars());
+        assert_eq!(o.mark(&path).unwrap().stars, 4);
+        o.report = "XMP read failed".into();
+        assert!(!o.marks_ready_for_sidecars());
+        o.report.clear();
+        o.pending = 1;
+        assert!(!o.marks_ready_for_sidecars());
+    }
+    #[test]
+    fn successful_catalog_load_clears_prior_error_when_saves_are_finished() {
+        let mut o = Organizer::isolated(egui::Context::default());
+        o.read_xmp = false;
+        o.error = "Catalog unavailable".into();
+        o.pending = 1;
+        o.catalog_loaded(Rows::new());
+        assert!(!o.marks_ready_for_sidecars());
+        assert!(!o.error.is_empty());
+        o.pending = 0;
+        o.catalog_loaded(Rows::new());
+        assert!(o.error.is_empty());
+        assert!(o.marks_ready_for_sidecars());
+    }
+    #[test]
     fn painted_keywords_undo_as_one_gesture() {
         let root = std::env::temp_dir().join(format!("fb-keywords-{}", std::process::id()));
         let mut o = Organizer::at(egui::Context::default(), Some(root.join("catalog.db")));
@@ -1398,6 +1637,30 @@ mod tests {
         o.undo();
         assert_eq!(o.mark(&paths[0]).unwrap().keywords, ["Sea"]);
         assert!(o.mark(&paths[1]).is_none());
+    }
+    #[test]
+    fn path_source_xmp_toggle_rediscovers_sidecar() {
+        let dir = std::env::temp_dir().join(format!("fastbridge-toggle-source-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let photo = dir.join("photo.nef");
+        std::fs::write(&photo, b"raw").unwrap();
+        std::fs::write(dir.join("photo.xmp"), r#"<m xmlns:a="http://ns.adobe.com/xap/1.0/" a:Rating="3"/>"#).unwrap();
+        let ctx = egui::Context::default();
+        let mut o = Organizer::isolated(ctx.clone());
+        o.read_xmp = false;
+        o.start_path_source(&[photo.clone()], ctx.clone());
+        o.read_xmp = true;
+        o.toggle_xmp(&ctx, &[photo.clone()], false);
+        let job = o.import.as_ref().unwrap();
+        let mut found = false;
+        loop {
+            let report = job.rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            found |= report.rows.get(key(&photo)).is_some_and(|m| m.stars == 3);
+            if report.done { break; }
+        }
+        assert!(found);
+        drop(o);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn toggle_preserves_local_overrides_after_restart() {
@@ -1440,6 +1703,7 @@ mod tests {
             r#"<m xmlns:a="http://ns.adobe.com/xap/1.0/" a:Rating="2" a:Label="Blue"/>"#,
         )
         .unwrap();
+        std::fs::write(&p, b"raw fixture").unwrap();
         {
             let mut o = launch();
             assert!(!o.read_xmp);
@@ -1477,7 +1741,7 @@ mod tests {
             assert_eq!(o.mark(&p).unwrap().stars, 5);
         }
         assert!(launch().read_xmp);
-        for file in [side, db] {
+        for file in [side, db, p] {
             std::fs::remove_file(file).unwrap();
         }
         std::fs::remove_dir(root).unwrap();
@@ -1510,15 +1774,32 @@ mod tests {
         m.reject = true;
         assert!(!f.matches(p, &m));
         f.rejected = 2;
-        assert!(f.matches(p, &m));
+        assert!(!f.matches(p, &m));
         f.exact = false;
         f.rating = 1;
         assert!(!f.matches(p, &m));
         m.stars = 0;
+        assert!(!f.matches(p, &m));
+        f.rating = 0;
         assert!(f.matches(p, &m));
         f.kind = 2;
         assert!(!f.matches(p, &m));
     }
+    #[test]
+    fn flag_filters_distinguish_picked_unflagged_and_rejected() {
+        let path = Path::new("photo.jpg");
+        let picked = Mark { pick: true, ..Default::default() };
+        let unflagged = Mark::default();
+        let rejected = Mark { reject: true, ..Default::default() };
+        for (flag, expected) in [(0, [true, true, true]), (1, [true, true, false]),
+                                 (2, [false, false, true]), (3, [true, false, false]),
+                                 (4, [false, true, false])] {
+            let filter = Filter { rejected: flag, ..Default::default() };
+            assert_eq!([filter.matches(path, &picked), filter.matches(path, &unflagged),
+                        filter.matches(path, &rejected)], expected);
+        }
+    }
+
     #[test]
     fn edited_filter_combines_with_text() {
         let path = Path::new("portrait.nef");
@@ -1555,7 +1836,7 @@ mod tests {
         };
         m.inherit(&x);
         assert_eq!(m.stars, 2);
-        assert!(m.reject);
+        assert!(!m.reject);
         assert_eq!(m.label, "Red");
         assert_eq!(m.keywords, ["Sea"]);
         let old = m.clone();

@@ -207,6 +207,9 @@ pub(super) struct Survey {
     paths: Vec<PathBuf>,
     list: Shortlist,
     carousel: bool,
+    batch_marks: bool,
+    mark_notice: Option<(String, std::time::Instant)>,
+    catalog_error: String,
     lenses: lenses::Lenses,
     // At most nine small textures and one pending decode, regardless of folder size.
     images: HashMap<usize, Result<(colour::Preview, PathBuf), String>>,
@@ -455,6 +458,9 @@ impl Browser {
             },
             paths,
             carousel,
+            batch_marks: false,
+            mark_notice: None,
+            catalog_error: String::new(),
             lenses: Default::default(),
             images: Default::default(),
             job: None,
@@ -466,6 +472,13 @@ impl Browser {
     pub fn survey_ui(&mut self, ctx: &egui::Context) -> bool {
         if self.desk.compare.survey.is_some() && !ctx.wants_keyboard_input() {
             self.apply_browse_bindings(ctx);
+        }
+        if self.desk.compare.survey.is_some() && !ctx.wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
+        {
+            self.org.undo();
+            if let Some(s) = &mut self.desk.compare.survey { s.mark_notice = None; }
+            ctx.request_repaint();
         }
         let Some(s) = self.desk.compare.survey.as_mut() else {
             return false;
@@ -482,8 +495,14 @@ impl Browser {
             self.texture = None;
         }
         let current = s.list.current();
-        let toggle_set = !ctx.wants_keyboard_input() && ctx.input(|i| i.events.iter().any(crate::browser_ui::working_key_event));
-        if toggle_set {
+        let toggle_set = !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.events.iter().any(crate::browser_ui::working_key_event));
+        if toggle_set && self.working_set.unavailable().is_some() {
+            self.working_notice = Some((
+                self.working_set.unavailable().unwrap().to_owned(),
+                std::time::Instant::now(),
+            ));
+        } else if toggle_set {
             let (n, removed) = self.working_set.toggle(&[s.paths[current].clone()]);
             self.working_notice = Some((
                 format!(
@@ -512,6 +531,7 @@ impl Browser {
                 s.list.cursor = s.list.cursor.min(s.list.included.len() - 1);
             }
         }
+        s.catalog_error.clone_from(&self.org.error);
         let current = s.list.current();
         let stars = self.org.mark(&s.paths[current]).map_or(0, |m| m.stars);
         let (mut exit, apply, rating) = review_frame(
@@ -533,12 +553,46 @@ impl Browser {
             }
             exit = true;
         }
-        if let Some(stars) = rating {
-            let path = &s.paths[current];
-            let mut mark = self.org.mark(path).cloned().unwrap_or_default();
-            mark.stars = stars;
-            mark.mask |= 1;
-            self.org.save(path, Some(mark), true);
+        if let Some(action) = rating {
+            let targets: Vec<_> = if s.batch_marks {
+                s.list.included.iter().map(|&i| s.paths[i].clone()).collect()
+            } else {
+                vec![s.paths[current].clone()]
+            };
+            let clear_label = (6..=10).contains(&action) && targets.iter().all(|p| self.org.mark(p).is_some_and(|m| m.label.eq_ignore_ascii_case(&self.org.names[(action - 6) as usize])));
+            let mut edits = Vec::new();
+            for path in targets {
+                let mut mark = self.org.mark(&path).cloned().unwrap_or_default();
+                if action <= 5 {
+                    mark.set_stars(action);
+                } else if action <= 10 {
+                    mark.label = if clear_label { String::new() } else { self.org.names[(action - 6) as usize].clone() };
+                    mark.mask |= 4;
+                } else {
+                    mark.set_flag(match action { 15 => 1, 17 => 2, _ => 0 });
+                }
+                edits.push((path, mark));
+            }
+            let requested = edits.len();
+            let pending = self.org.pending;
+            self.org.save_batch(edits);
+            let count = self.org.pending.saturating_sub(pending);
+            let description = match action {
+                0 => "Rating cleared".to_owned(),
+                1..=5 => format!("{action} stars"),
+                6..=10 if clear_label => "Colour cleared".to_owned(),
+                6..=10 => format!("{} label", self.org.names[(action - 6) as usize]),
+                15 => "Picked".to_owned(),
+                16 => "Flag cleared".to_owned(),
+                _ => "Rejected".to_owned(),
+            };
+            let message = if count < requested {
+                format!("{} · submitted {count} of {requested}", self.org.error)
+            } else {
+                format!("{description} · submitted for {count} photo{}", if count == 1 { "" } else { "s" })
+            };
+            s.mark_notice = Some((message, std::time::Instant::now()));
+            ctx.request_repaint();
         }
         if exit || apply {
             let s = self.desk.compare.survey.take().unwrap();
@@ -586,14 +640,19 @@ fn review_frame(
     stars: u8,
     working_set: &crate::working_set::WorkingSet,
 ) -> (bool, bool, Option<u8>) {
-    let key = |k| ctx.input(|i| i.key_pressed(k));
+    let key = |k| !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(k));
+    let mark_key = |k| !ctx.wants_keyboard_input() && ctx.input(|i| {
+        i.modifiers.is_none() && i.events.iter().any(|e| matches!(e,
+            egui::Event::Key { key, modifiers, pressed: true, repeat: false, .. }
+                if *key == k && modifiers.is_none()))
+    });
     use egui::Key;
     let mut exit = key(Key::Escape);
     let mut apply = key(Key::Enter);
     let mut hide = key(Key::Delete);
     let mut restore = key(Key::Backspace);
     let mut step = i32::from(key(Key::ArrowRight)) - i32::from(key(Key::ArrowLeft));
-    let mut pin = key(Key::P);
+    let mut pin = !ctx.wants_keyboard_input() && ctx.input(|i| i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt && i.key_pressed(Key::P));
     let mut toggle = key(Key::Space);
     let mut target = None;
     let mut rating = None;
@@ -606,6 +665,14 @@ fn review_frame(
         let count = s.list.included.len();
         ui.horizontal_wrapped(|ui| {
             ui.heading("Review");
+            if !s.catalog_error.is_empty() {
+                ui.colored_label(ui.visuals().error_fg_color, &s.catalog_error);
+            } else if let Some((notice, at)) = &s.mark_notice {
+                if at.elapsed() < std::time::Duration::from_secs(3) {
+                    ui.colored_label(accent(), notice);
+                    ctx.request_repaint_after(std::time::Duration::from_secs(3).saturating_sub(at.elapsed()));
+                }
+            }
             ui.selectable_value(&mut s.carousel, true, "Carousel");
             ui.selectable_value(&mut s.carousel, false, "Survey")
                 .on_hover_text("G  ·  Switch layout");
@@ -651,7 +718,7 @@ fn review_frame(
             pin |= ui
                 .selectable_label(s.list.pin == Some(current), "Pin")
                 .on_hover_text(
-                    "P  ·  Keep this reference visible on every Survey page and in the carousel",
+                    "Shift+P  ·  Keep this reference visible on every Survey page and in the carousel",
                 )
                 .clicked();
             hide |= ui
@@ -684,6 +751,8 @@ fn review_frame(
                 .clicked();
             s.lenses.controls(ui);
             ui.separator();
+            ui.checkbox(&mut s.batch_marks, "Batch")
+                .on_hover_text("Apply ratings, colours and flags to the current shortlist; hidden photos are excluded.");
 
             ui.add_enabled_ui(ready, |ui| {
                 for (n, k) in [
@@ -706,14 +775,22 @@ fn review_frame(
                     };
                     if ui
                         .small_button(icon)
-                        .on_hover_text(format!("Rate this photo only  ·  {n}"))
+                        .on_hover_text(format!("Rate the current photo or shortlist  ·  {n}"))
                         .clicked()
-                        || ready && key(k)
+                        || ready && mark_key(k)
                     {
                         rating = Some(n as u8)
                     }
                 }
             });
+            if ready {
+                for (k, action) in [(Key::P, 15), (Key::U, 16), (Key::X, 17)] {
+                    if mark_key(k) { rating = Some(action); }
+                }
+                for (offset, k) in [Key::Num6, Key::Num7, Key::Num8, Key::Num9, Key::V].into_iter().enumerate() {
+                    if mark_key(k) { rating = Some(6 + offset as u8); }
+                }
+            }
             if !s.lenses.active(current) {
                 ui.weak(if ui.input(|i| i.has_touch_screen()) {
                     if s.carousel {
@@ -992,7 +1069,9 @@ fn review_frame(
 #[test]
 fn working_membership_follows_focused_carousel_photo_and_survives_navigation() {
     let mut survey = Survey::default();
-    survey.paths = (0..3).map(|i| PathBuf::from(format!("photo-{i}.jpg"))).collect();
+    survey.paths = (0..3)
+        .map(|i| PathBuf::from(format!("photo-{i}.jpg")))
+        .collect();
     survey.list.included = vec![0, 1, 2];
     let mut set = crate::working_set::WorkingSet::default();
     let first = survey.paths[survey.list.current()].clone();

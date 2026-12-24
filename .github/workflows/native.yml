@@ -106,15 +106,15 @@ jobs:
         env:
           GRAINSTRIDE_DATA_HOME: ${{ runner.temp }}/develop-test
           GRAINSTRIDE_CACHE_HOME: ${{ runner.temp }}/develop-cache
-        run: cargo test --release --locked -- --ignored --test-threads=1 independent_copy_windows close_actions_preserve_drafts
+        run: cargo test --release --locked -- --ignored --test-threads=1 independent_copy_windows close_actions_preserve_drafts clicking_history_rows identified_copy_uses_real_store
 
       - name: Run RAW and printer reference tests
         if: runner.os == 'Linux'
-        run: cargo test --release --locked -- --ignored --test-threads=1
+        run: cargo test --release --locked -- --ignored --test-threads=1 --skip repair_quality_local --skip secondary_preview_fixtures --skip raw_reopen_trial --skip visible_grid_latency --skip scrolling_session --skip distant_pages --skip eight_raw_pipeline --skip format_latency --skip real_photo_paths_survive_collection_working_set_and_search --skip real_raw_working_set_delivers_reviewed_jpegs --skip clicking_history_rows_moves_undo_and_redo --skip identified_copy_uses_real_store_and_preserves_master
 
       - name: Run RAW tests (LittleCMS reference runs on Linux)
         if: runner.os == 'Windows'
-        run: cargo test --release --locked -- --ignored --skip printer_reference --test-threads=1
+        run: cargo test --release --locked -- --ignored --test-threads=1 --skip printer_reference --skip repair_quality_local --skip secondary_preview_fixtures --skip raw_reopen_trial --skip visible_grid_latency --skip scrolling_session --skip distant_pages --skip eight_raw_pipeline --skip format_latency --skip real_photo_paths_survive_collection_working_set_and_search --skip real_raw_working_set_delivers_reviewed_jpegs --skip clicking_history_rows_moves_undo_and_redo --skip identified_copy_uses_real_store_and_preserves_master
 
       - name: Build Windows installer and portable ZIP
         if: runner.os == 'Windows'

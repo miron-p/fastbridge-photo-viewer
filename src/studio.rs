@@ -344,14 +344,18 @@ impl Browser {
                                 let path = editor.file.clone();
                                 match editor.working_copy_identity() {
                                     Ok((label, id, digest)) => {
-                                        let added =
-                                            self.working_set.add_copy(path, label, id, digest);
-                                        self.desk.message = if added {
-                                            "Saved version added to Working Set"
+                                        if let Some(error) = self.working_set.unavailable() {
+                                            self.desk.message = error.to_owned();
                                         } else {
-                                            "Version already in Working Set"
+                                            let added =
+                                                self.working_set.add_copy(path, label, id, digest);
+                                            self.desk.message = if added {
+                                                "Saved version added to Working Set (saving)"
+                                            } else {
+                                                "Version already in Working Set"
+                                            }
+                                            .into();
                                         }
-                                        .into();
                                     }
                                     Err(why) => self.desk.message = why,
                                 }
@@ -614,7 +618,7 @@ impl Browser {
             }
             if let Some(e) = self.editor.as_mut() {
                 let clean =
-                    e.recipe == e.initial && e.roll.drafts.values().all(|d| d.recipe == d.initial);
+                    e.recipe == e.initial_display && e.roll.drafts.values().all(|d| !d.dirty());
                 self.studio.clean_exit = clean;
                 self.studio.after_editor = Some(target);
                 if clean {

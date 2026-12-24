@@ -1357,6 +1357,10 @@ impl Browser {
         }
     }
     pub(crate) fn file_info(&mut self) {
+        if self.nav.scan.is_some() || !self.org.marks_ready_for_sidecars() {
+            self.desk.message = self.org.sidecar_readiness_message().into();
+            return;
+        }
         let files = self
             .selection()
             .into_iter()
@@ -1848,7 +1852,7 @@ impl Browser {
                             let key = match i {
                                 10 => "V".into(),
                                 11 => "Alt+Delete".into(),
-                                _ => format!("Ctrl+{i}"),
+                                _ => format!("{i}"),
                             };
                             if command(ui, n, &key) {
                                 self.label_action(i);
@@ -2127,7 +2131,7 @@ impl Browser {
         let mut req = None;
         ui.horizontal(|ui| {
             for i in start..(start + count).min(self.paths.len()) {
-                let (r, b) = ui.allocate_exact_size(vec2(96., 78.), egui::Sense::click());
+                let (r, b) = ui.allocate_exact_size(vec2(96., 96.), egui::Sense::click());
                 let p = &self.paths[i];
                 self.studio.pointer_tile(&b, p);
                 b.widget_info(|| {
@@ -2146,7 +2150,7 @@ impl Browser {
                     p,
                     self.store.pairs.contains_key(p),
                 );
-                let pic = egui::Rect::from_center_size(r.center() - vec2(0., 8.), vec2(90., 55.));
+                let pic = egui::Rect::from_min_size(r.min + vec2(3., 3.), vec2(90., 55.));
                 let tile = self.nav.tiles.get(p);
                 let front = stack.frame(
                     ui.painter(),
@@ -2165,6 +2169,14 @@ impl Browser {
                 } else if req.is_none() {
                     req = Some(p.clone());
                 }
+                self.org.grid_flag(p, ui.painter(), pic);
+                let marks_at = pic.center_bottom() + vec2(0., 8.);
+                ui.painter().rect_filled(
+                    egui::Rect::from_center_size(marks_at, vec2(76., 16.)),
+                    3.,
+                    panel(),
+                );
+                self.org.grid_marks(p, ui.painter(), marks_at, pic.width());
                 let mut caption = name(p);
                 if caption.chars().count() > 15 {
                     caption = format!(
@@ -2226,13 +2238,13 @@ const KEYS: &[(&str, &str)] = &[
         "Ctrl+A / Ctrl+Shift+A",
         "Select all / return to active photo",
     ),
-    ("Ctrl+0 … 5", "Rate selection (0 clears)"),
+    ("0 … 5", "Rate selection (0 clears)"),
     (
         "Ctrl+' / Ctrl+, / Ctrl+.",
         "Toggle one star / lower / raise",
     ),
-    ("Ctrl+6 … 9", "Red, yellow, green, blue"),
-    ("Alt+Delete / X", "Toggle rejection"),
+    ("6 … 9", "Red, yellow, green, blue"),
+    ("P / X / U", "Pick / reject / clear flag"),
     ("Ctrl+Z", "Undo last individual catalog edit"),
     ("Ctrl+Alt+1 … 5", "Filter by minimum stars"),
     ("Ctrl+Alt+Shift+1 … 5", "Filter by exact stars"),
@@ -2257,7 +2269,7 @@ const KEYS: &[(&str, &str)] = &[
         "Resize grid thumbnails (Shift for larger steps)",
     ),
     ("+ / − / Z", "Zoom in / out / toggle 100%"),
-    ("Ctrl+K / P", "Preferences"),
+    ("Ctrl+K", "Preferences"),
     ("Ctrl+Alt+Shift+I", "File Info · IPTC and XMP"),
     ("Ctrl+Alt+Shift+K / F1", "Shortcut reference"),
     (

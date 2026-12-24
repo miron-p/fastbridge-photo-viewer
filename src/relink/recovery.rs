@@ -105,6 +105,7 @@ mod tests {
     fn recipe() -> Recipe {
         Recipe {
             exposure: 1.25,
+            finish_process: false,
             contrast: 20.,
             crop: [0.125, 0., 0.125, 0.],
             ..Default::default()
@@ -115,6 +116,8 @@ mod tests {
             mask: 15,
             stars: 5,
             reject: false,
+            pick: false,
+            external_flag_conflict: false,
             label: "Green".into(),
             keywords: vec!["summer".into(), "coast".into()],
             collections: vec!["Favourites".into()],
@@ -149,6 +152,7 @@ mod tests {
         );
         let prior = Recipe {
             vibrance: 31.,
+            finish_process: false,
             ..Default::default()
         };
         let record =

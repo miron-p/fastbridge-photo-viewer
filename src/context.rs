@@ -243,7 +243,7 @@ impl Browser {
                     } else {
                         "★".repeat(i)
                     };
-                    if action(ui, true, &title, &format!("Ctrl+{i}")) {
+                    if action(ui, true, &title, &format!("{i}")) {
                         self.label_action(i);
                     }
                 }
@@ -254,10 +254,10 @@ impl Browser {
             });
             ui.menu_button("Label", |ui| {
                 for (i, (text, key, rgb)) in [
-                    ("Red", "Ctrl+6", [240, 105, 99]),
-                    ("Yellow", "Ctrl+7", [240, 190, 70]),
-                    ("Green", "Ctrl+8", [104, 201, 142]),
-                    ("Blue", "Ctrl+9", [108, 169, 244]),
+                    ("Red", "6", [240, 105, 99]),
+                    ("Yellow", "7", [240, 190, 70]),
+                    ("Green", "8", [104, 201, 142]),
+                    ("Blue", "9", [108, 169, 244]),
                     ("Purple", "V", [190, 141, 238]),
                 ]
                 .into_iter()

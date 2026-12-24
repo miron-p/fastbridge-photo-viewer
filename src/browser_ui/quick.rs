@@ -57,7 +57,7 @@ impl Navigation {
         // Done also closes an unchanged master after Save version.
         if editor.saved
             && !editor.finishing
-            && (editor.recipe != editor.initial || self.quick.previous.is_none())
+            && (editor.recipe != editor.initial_display || self.quick.previous.is_none())
         {
             self.quick
                 .remember(&editor.file, None, editor.recipe.clone());

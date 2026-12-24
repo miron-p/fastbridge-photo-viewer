@@ -69,9 +69,7 @@ impl Changes {
             if let Some(row) = rows.next().map_err(err)? {
                 let text = row.get_ref(0).map_err(err)?.as_str().map_err(err)?;
                 let saved: Current = serde_json::from_str(text).map_err(err)?;
-                if saved.recipe != Recipe::default() {
-                    edits.insert(key.to_vec(), (saved.stamp, saved.recipe.into()));
-                }
+                edits.insert(key.to_vec(), (saved.stamp, saved.recipe.into()));
             }
         }
         Ok(Self { paths, edits })
@@ -324,7 +322,7 @@ mod tests {
     use super::*;
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
-        c.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)")
+        c.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE browser04(k TEXT PRIMARY KEY,v TEXT NOT NULL)")
             .unwrap();
         c
     }

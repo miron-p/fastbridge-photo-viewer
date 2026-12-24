@@ -27,7 +27,24 @@ struct Fields {
     pick: [bool; 13],
     delta: [f32; 3],
 }
+#[test]
+fn changed_globals_ignores_finish_policy_without_effects() {
+    let source = Recipe { exposure: 1., finish_process: false, ..Default::default() };
+    assert!(Fields::changed_global(&source, 0));
+    assert!(!Fields::changed_global(&source, 7));
+    let mut fields = Fields::default();
+    fields.pick[7] = true;
+    assert!(!fields.merge(&source, &Recipe::default()).finish_process);
+}
 impl Fields {
+    fn changed_global(source: &Recipe, i: usize) -> bool {
+        let mut fields = Self::default();
+        fields.pick[i] = true;
+        let mut selected = fields.merge(source, &Recipe::default());
+        // A processing policy alone is not an adjustment to auto-select.
+        selected.finish_process = Recipe::default().finish_process;
+        selected != Recipe::default()
+    }
     fn active(&self) -> bool {
         self.pick.contains(&true) || self.delta != [0.; 3]
     }
@@ -47,6 +64,9 @@ impl Fields {
         r.camera_colour = policy.camera_colour;
         r.calibration = policy.calibration;
         r.advanced.transfer(&src.advanced, p);
+        if p[7] {
+            r.finish_process = src.finish_process;
+        }
         r.exposure = (r.exposure + self.delta[0]).clamp(-5., 5.);
         r.shadows = (r.shadows + self.delta[1]).clamp(-100., 100.);
         r.temperature = (r.temperature + self.delta[2]).clamp(-100., 100.);
@@ -195,6 +215,7 @@ struct Row {
     path: PathBuf,
     s: Stamp,
     prior: Option<String>,
+    initial: Option<Box<Recipe>>,
     summary: String,
 }
 struct Review {
@@ -249,7 +270,7 @@ fn previous(row: &Row) -> Result<Recipe> {
         Some(s) => serde_json::from_str::<Record>(s)
             .map(|v| v.recipe)
             .map_err(err),
-        None => Ok(Recipe::default()),
+        None => Ok(row.initial.as_deref().cloned().unwrap_or_default()),
     }
 }
 impl Plan {
@@ -301,7 +322,11 @@ impl Plan {
                 let prior = raw(db, catalog::key(path))?;
                 // Validate exactly the value retained for the later conflict
                 // check. Apply re-reads it inside the write transaction.
-                let before = checked_record(prior.as_deref(), path, s)?.recipe;
+                let before = if prior.is_none() {
+                    crate::profiles::checked_initial(db, path)?.unwrap_or_default()
+                } else {
+                    checked_record(prior.as_deref(), path, s)?.recipe
+                };
                 let after = self.fields.merge(src, &before).validate()?;
                 if after == before {
                     return Ok(None);
@@ -319,13 +344,14 @@ impl Plan {
                     identity,
                     path: path.clone(),
                     s,
+                    initial: (prior.is_none() && before != Recipe::default()).then(|| Box::new(before)),
                     prior,
                     summary,
                 }))
             })();
             match result {
                 Ok(Some(row)) => {
-                    bytes += row.prior.as_ref().map_or(0, String::len);
+                    bytes += row.prior.as_ref().map_or(0, String::len) + row.initial.as_ref().map_or(0, |r| size_of::<Recipe>() + advanced::history_bytes(&r.advanced, None));
                     if bytes > 32 * 1024 * 1024 {
                         return Err("Review exceeds 32 MiB. Select a smaller batch.".into());
                     }
@@ -361,9 +387,7 @@ impl Plan {
             if ui.button("Changed globals").clicked() {
                 self.fields = Fields::default();
                 for i in (0..8).chain([12]) {
-                    let mut f = Fields::default();
-                    f.pick[i] = true;
-                    self.fields.pick[i] = f.merge(src, &Recipe::default()) != Recipe::default();
+                    self.fields.pick[i] = Fields::changed_global(src, i);
                 }
             }
             if ui.button("All global").clicked() {
@@ -641,6 +665,9 @@ impl Plan {
                     name(&row.path)
                 ));
             }
+            if row.prior.is_none() && crate::profiles::checked_initial(db, &row.path)?.unwrap_or_default() != previous(row)? {
+                return Err(format!("{} camera defaults changed. Review again.", name(&row.path)));
+            }
             persist(
                 db,
                 &row.path,
@@ -849,9 +876,56 @@ impl Browser {
 mod tests {
     use super::*;
     #[test]
+    fn new_raw_batch_preserves_camera_defaults_and_rechecks_review() {
+        let photo = PathBuf::from("samples/Nikon D40X.NEF");
+        let model = crate::profiles::test_camera_model(&photo).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE browser04(k TEXT PRIMARY KEY,v TEXT NOT NULL)").unwrap();
+        let mut profile = Recipe::default();
+        profile.vignette = 35.;
+        let rules = |r: &Recipe| serde_json::json!([{ "model": model, "serial": "", "low": 0, "high": 9999999, "recipe": r }]);
+        desk::put(&db, "camera_defaults09", &rules(&profile)).unwrap();
+        assert_eq!(crate::profiles::initial(&db, &photo).unwrap().vignette, 35.);
+        let png = std::env::temp_dir().join(format!("fastbridge-no-exif-{}.png", std::process::id()));
+        image::RgbImage::new(4, 4).save(&png).unwrap();
+        assert!(crate::profiles::checked_initial(&db, &png).unwrap().is_none());
+        std::fs::remove_file(png).unwrap();
+        let files = vec![photo.clone()];
+        let mut paste = Paste::relative(files.clone(), [1., 0., 0.]);
+        paste.plan.review = Some(paste.plan.stage(&db, &files, &paste.source).unwrap());
+        db.execute("UPDATE browser04 SET v='invalid' WHERE k='camera_defaults09'", []).unwrap();
+        assert!(paste.plan.apply(&db, &files, &paste.source).is_err());
+        assert!(raw(&db, catalog::key(&photo)).unwrap().is_none());
+        profile.vignette = 40.;
+        desk::put(&db, "camera_defaults09", &rules(&profile)).unwrap();
+        assert!(paste.plan.apply(&db, &files, &paste.source).is_err());
+        assert!(raw(&db, catalog::key(&photo)).unwrap().is_none());
+        paste.quick(&mut db).unwrap();
+        let saved = load(&db, &photo, stamp(&photo).unwrap()).unwrap();
+        assert_eq!((saved.exposure, saved.vignette), (1., 40.));
+        let tx = db.transaction().unwrap();
+        undo::Review::inspect(&tx, &Default::default()).unwrap().restore(&tx).unwrap();
+        tx.commit().unwrap();
+        assert!(raw(&db, catalog::key(&photo)).unwrap().is_none());
+        assert_eq!(crate::profiles::initial(&db, &photo).unwrap().vignette, 40.);
+        db.execute("UPDATE browser04 SET v='invalid' WHERE k='camera_defaults09'", []).unwrap();
+        assert!(Paste::relative(files.clone(), [1., 0., 0.]).quick(&mut db).is_err());
+        assert!(raw(&db, catalog::key(&photo)).unwrap().is_none());
+        let mut malformed = rules(&profile);
+        malformed[0]["low"] = 2000.into();
+        malformed[0]["high"] = 100.into();
+        desk::put(&db, "camera_defaults09", &malformed).unwrap();
+        assert!(Paste::relative(files.clone(), [1., 0., 0.]).quick(&mut db).is_err());
+        assert!(raw(&db, catalog::key(&photo)).unwrap().is_none());
+        desk::put(&db, "camera_defaults09", &rules(&profile)).unwrap();
+        desk::put(&db, "lensfun_auto1", &Some(PathBuf::from("missing-fastbridge-lens-database"))).unwrap();
+        assert!(Paste::relative(files.clone(), [1., 0., 0.]).quick(&mut db).is_err());
+        assert!(raw(&db, catalog::key(&photo)).unwrap().is_none());
+    }
+    #[test]
     fn quick_develop_relative_global_and_atomic_undo() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)")
+        db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE browser04(k TEXT PRIMARY KEY,v TEXT NOT NULL)")
             .unwrap();
         let files = vec![PathBuf::from("Cargo.toml"), PathBuf::from("README.md")];
         let read =
@@ -902,7 +976,7 @@ mod tests {
     #[test]
     fn selective_multi_paste_preserves_target_and_checks_conflicts() {
         let mut db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)")
+        db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE browser04(k TEXT PRIMARY KEY,v TEXT NOT NULL)")
             .unwrap();
         let files = vec![PathBuf::from("Cargo.toml"), PathBuf::from("README.md")];
         let src = Recipe {

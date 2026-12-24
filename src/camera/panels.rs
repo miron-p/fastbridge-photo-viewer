@@ -231,21 +231,25 @@ pub(super) const GROUPS: [(Group, &str); 12] = [
 const TERMS: [&str; 12] = [
     "light exposure contrast shadows whites blacks highlights recovery clipping brightness",
     "color colour saturation vibrance temperature tint white balance wb kelvin",
-    "effects grain texture clarity dehaze vignette",
+    "effects grain size roughness texture clarity dehaze vignette midpoint feather highlights",
     "curve curves tone rgb red green blue points",
     "color colour mixer hsl hue saturation luminance point color colour sample swatch",
     "color colour grading shadows midtones highlights wheels",
     "split toning balance hue",
     "detail sharpening sharpness radius noise reduction chroma luminance denoise",
-    "optics lens distortion vignette aberration",
+    "optics lens profile lensfun distortion vignette aberration",
     "geometry perspective angle rotate straighten horizontal vertical",
     "mask masking portrait eyes iris brush radial gradient lasso wand foreground sky selection range",
-    "corrections repair heal clone dust spots remove defringe",
+    "corrections repair heal clone dust spots remove defringe opacity feather source",
 ];
 fn matches_tool(index: usize, query: &str) -> bool {
     query
         .split_whitespace()
         .all(|word| TERMS[index].contains(word))
+}
+fn profile_link(ui: &mut Ui) -> egui::Response {
+    ui.button("Camera defaults and lens profiles…")
+        .on_hover_text("Open the profile controls below. Camera defaults are separate from the Optics reset.")
 }
 #[test]
 fn find_panels_by_effect() {
@@ -255,6 +259,34 @@ fn find_panels_by_effect() {
     assert!(matches_tool(10, "iris brush"));
     assert!(!matches_tool(8, "tone curve"));
     assert!(matches_tool(3, "tone curve"));
+    assert!(matches_tool(2, "grain roughness"));
+    assert!(matches_tool(2, "vignette midpoint"));
+    assert!(matches_tool(2, "vignette highlights"));
+    assert!(matches_tool(11, "repair opacity"));
+    assert!(matches_tool(11, "clone source"));
+    assert!(matches_tool(8, "lens profile"));
+    assert!(matches_tool(8, "lensfun"));
+}
+#[test]
+fn optics_profile_link_is_clickable() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = egui::Context::default();
+    let mut at = egui::Pos2::ZERO;
+    let mut clicked = false;
+    for pressed in [None, Some(true), Some(false)] {
+        let mut events = vec![Event::PointerMoved(at)];
+        if let Some(pressed) = pressed {
+            events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::default() });
+        }
+        let _ = ctx.run(egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(600., 300.))), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = profile_link(ui);
+                at = response.rect.center();
+                clicked |= response.clicked();
+            });
+        });
+    }
+    assert!(clicked);
 }
 impl State {
     // Hide only once when entering a short viewport. Users can still
@@ -505,6 +537,7 @@ impl develop::Editor {
         let mut switch = None;
         let query = self.state.search.trim().to_lowercase();
         let mut visible = 0;
+        let mut profile_jump = false;
         for index in self.state.layout.current.panels {
             let (group, label) = GROUPS[index];
             let active = self.state.current_group() == Some(group);
@@ -645,6 +678,9 @@ impl develop::Editor {
                             self.white_balance(ui, raw);
                         }
                         adjustments(ui, &mut self.recipe, i, &mut self.state);
+                        if i == 3 {
+                            profile_jump = profile_link(ui).clicked();
+                        }
                     }
                     Advanced(_) => crate::advanced::ui(
                         ui,
@@ -664,7 +700,7 @@ impl develop::Editor {
             ui.ctx().request_repaint();
         }
         ui.separator();
-        self.state.profiles.ui(ui, &self.file, &mut self.recipe);
+        self.state.profiles.ui(ui, &self.file, &mut self.recipe, profile_jump);
         if ui.button("Reset all adjustments").clicked() {
             self.recipe = Recipe::default();
             self.state.fit();
@@ -1149,6 +1185,9 @@ impl develop::Editor {
     }
 
     fn edit_header(&mut self, ui: &mut Ui, ready: bool, raw: bool, automatic: &mut bool) {
+        if self.named.branch.is_some() && !self.roll.has_working_picks() {
+            super::chrome::before_reference_menu(ui, &mut self.named);
+        }
         if matches!(self.state.tab, 0 | 3) {
             let profile = raw && self.state.filmstrip_before_resize.is_none();
             if !self.state.layout.current.rail {

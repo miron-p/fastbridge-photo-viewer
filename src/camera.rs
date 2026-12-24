@@ -49,6 +49,7 @@ pub struct State {
     canvas_bounds: Option<Rect>,
     pub(crate) undo: Vec<Recipe>,
     pub(crate) redo: Vec<Recipe>,
+    pub(crate) history_jump: Option<(bool, usize)>,
     dragging: bool,
     mask_drag_start: Option<Box<Recipe>>,
     mask_drag_serial: u64,
@@ -170,6 +171,19 @@ impl State {
         self.picker = false;
         self.advanced_ui.stop();
     }
+    fn toggle_loupe(&mut self) {
+        self.ruler.clear();
+        self.loupe = !self.loupe;
+        self.advanced_ui.stop();
+        self.picker = false;
+        self.sampler = false;
+        if self.loupe {
+            self.native = false;
+            self.zoom = 1.;
+            self.pan = Vec2::ZERO;
+            self.focus_offset = Some(Vec2::ZERO);
+        }
+    }
     fn toggle_ruler(&mut self) {
         self.sampler = false;
         self.loupe = false;
@@ -194,17 +208,19 @@ impl State {
             }
             return changed;
         }
+        let mut committed_mask = false;
         if let Some(start) = self.mask_drag_start.take() {
             self.dragging = false;
             if *start != *recipe {
                 self.record(*start, false);
+                committed_mask = true;
             }
         } else if changed {
             self.record(previous, held);
         } else if !held {
             self.dragging = false;
         }
-        changed
+        changed || committed_mask
     }
 
     fn cancel_interrupted_mask_drag(&mut self, ctx: &egui::Context, recipe: &mut Recipe) {
@@ -267,6 +283,23 @@ impl State {
             develop::trim_live_history(&mut self.undo, &mut self.redo, !redo);
             self.dragging = false;
         }
+    }
+    pub(crate) fn jump_history(&mut self, recipe: &mut Recipe, redo: bool, steps: usize) -> bool {
+        let available = if redo { self.redo.len() } else { self.undo.len() };
+        if steps == 0 || steps > available { return false; }
+        let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
+        for _ in 0..steps {
+            let next = from.pop().expect("history length checked");
+            to.push(std::mem::replace(recipe, next));
+        }
+        develop::trim_live_history(&mut self.undo, &mut self.redo, !redo);
+        self.dragging = false;
+        true
+    }
+    pub(crate) fn apply_history_jump(&mut self, recipe: &mut Recipe, frame_changed: bool) -> bool {
+        let pending = self.history_jump.take();
+        !frame_changed && !self.advanced_ui.mask_drag_active() && self.mask_drag_start.is_none()
+            && pending.is_some_and(|(redo, steps)| self.jump_history(recipe, redo, steps))
     }
 
     fn fit(&mut self) {
@@ -698,7 +731,7 @@ fn diagnostic(label: &str) -> Option<Diagnostic> {
 }
 // egui's pointer click count is shared across widgets. A quick move from
 // another button or panel to this track must not reset its adjustment.
-fn slider_reset(ui: &Ui, hit: &egui::Response, label: &str) -> bool {
+pub(crate) fn slider_reset(ui: &Ui, hit: &egui::Response, label: &str) -> bool {
     let primary = egui::PointerButton::Primary;
     if !ui.is_enabled()
         || !hit.contains_pointer()
@@ -719,6 +752,14 @@ fn slider_reset(ui: &Ui, hit: &egui::Response, label: &str) -> bool {
             && prior
                 .is_some_and(|(id, at, t)| id == widget && at.distance(pos) < 8. && time - t < 0.5)
     })
+}
+// Keep reset scoped to the slider track: Home in a numeric text editor must
+// retain its normal cursor movement, and unfocused controls must not react.
+fn slider_key_reset(ui: &Ui, hit: &egui::Response) -> bool {
+    ui.is_enabled()
+        && hit.has_focus()
+        && ui.input(|i| i.modifiers.is_none())
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home))
 }
 fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f64, compact: bool) {
     let number = |ui: &mut Ui, value: &mut f32| {
@@ -794,7 +835,7 @@ fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f
                 (1., crate::bg()),
             ));
         }
-        if slider_reset(ui, &response, label) {
+        if slider_reset(ui, &response, label) || slider_key_reset(ui, &response) {
             *value = reset_value(label);
         }
         let help = if let Some(mode) = diagnostic(label) {
@@ -802,9 +843,9 @@ fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(egui::Id::new("camera-alt"), mode));
             }
-            "Double-click to reset  ·  Alt / Option-drag for a diagnostic view"
+            "Double-click or press Home on the focused slider to reset  ·  Alt / Option-drag for a diagnostic view"
         } else {
-            "Double-click to reset"
+            "Double-click or press Home on the focused slider to reset"
         };
         if !response.is_pointer_button_down_on() {
             response.clone().on_hover_text(help);
@@ -822,9 +863,117 @@ const PANELS: [&str; 5] = ["Light", "Color", "Geometry", "Optics", "Detail"];
 fn reset_group(r: Recipe, index: usize) -> Recipe {
     let mut groups = [false; 6];
     groups[index] = true;
-    r.merge(Recipe::default(), groups)
+    let mut reset = r.clone().merge(Recipe::default(), groups);
+    // These are shared processing policies or camera calibration, not panel sliders.
+    // Resetting one panel must not silently change the rendering of other panels.
+    reset.process18 = r.process18;
+    reset.soft_tone = r.soft_tone;
+    reset.refined_detail = r.refined_detail;
+    reset.display_chroma = r.display_chroma;
+    reset.calibration = r.calibration;
+    reset.camera_colour = r.camera_colour;
+    reset
 }
 
+fn detail_inspection_controls(ui: &mut Ui, state: &mut State) -> egui::Response {
+    if ui.selectable_label(state.native, "Inspect at 100%")
+        .on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), "Toggle native detail   Z"))
+        .clicked() {
+        state.toggle_native();
+    }
+    let loupe = ui.selectable_label(state.loupe, "Detail loupe")
+        .on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), "Inspect a movable magnified patch while viewing the full photo   L"));
+    if loupe.clicked() { state.toggle_loupe(); }
+    loupe
+}
+#[test]
+fn detail_loupe_control_reuses_existing_inspection_without_changing_recipe() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = egui::Context::default();
+    let mut state = State { native: true, picker: true, ..Default::default() };
+    let recipe = Recipe { sharpening: 55., ..Default::default() };
+    let original = recipe.clone();
+    let undo = Recipe { exposure: -1., ..Default::default() };
+    let redo = Recipe { exposure: 1., ..Default::default() };
+    state.undo.push(undo.clone());
+    state.redo.push(redo.clone());
+    let mut at = egui::Pos2::ZERO;
+    let mut states = Vec::new();
+    for pressed in [None, Some(true), Some(false), Some(true), Some(false)] {
+        let mut events = vec![Event::PointerMoved(at)];
+        if let Some(pressed) = pressed {
+            events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::default() });
+        }
+        let _ = ctx.run(egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600., 200.))), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| { at = detail_inspection_controls(ui, &mut state).rect.center(); });
+            });
+        });
+        assert!(!state.finish_edit_frame(original.clone(), &recipe, pressed == Some(true)));
+        if pressed == Some(false) { states.push((state.loupe, state.native, state.picker)); }
+    }
+    assert_eq!(states, vec![(true, false, false), (false, false, false)]);
+    assert_eq!(recipe, original);
+    assert_eq!(state.undo, vec![undo]);
+    assert_eq!(state.redo, vec![redo]);
+}
+#[test]
+fn queued_history_jump_is_not_recorded_as_a_new_edit() {
+    let mut state = State::default();
+    let mut recipe = Recipe::default();
+    for exposure in [1., 2., 3.] {
+        state.record(recipe.clone(), false);
+        recipe.exposure = exposure;
+    }
+    let previous = recipe.clone();
+    state.history_jump = Some((false, 2));
+    assert!(!state.finish_edit_frame(previous, &recipe, false));
+    assert!(state.apply_history_jump(&mut recipe, false));
+    assert_eq!(recipe.exposure, 1.);
+    assert_eq!(state.redo.len(), 2);
+    let previous = recipe.clone();
+    assert!(!state.finish_edit_frame(previous, &recipe, false));
+    assert_eq!(state.redo.len(), 2);
+    state.history_jump = Some((true, 2));
+    assert!(state.apply_history_jump(&mut recipe, false));
+    assert_eq!(recipe.exposure, 3.);
+}
+#[test]
+fn history_jump_is_cancelled_if_the_same_frame_changes_the_edit() {
+    let mut state = State::default();
+    let mut recipe = Recipe::default();
+    state.record(recipe.clone(), false);
+    recipe.exposure = 1.;
+    state.history_jump = Some((false, 1));
+    let previous = recipe.clone();
+    recipe.contrast = 20.;
+    let changed = state.finish_edit_frame(previous, &recipe, false);
+    assert!(changed);
+    assert!(!state.apply_history_jump(&mut recipe, changed));
+    assert_eq!((recipe.exposure, recipe.contrast), (1., 20.));
+    assert!(state.history_jump.is_none());
+    assert_eq!(state.undo.len(), 2);
+}
+#[test]
+fn history_jump_is_cancelled_when_mask_transaction_commits_without_final_delta() {
+    let mut state = State::default();
+    let start = Recipe::default();
+    let recipe = Recipe { exposure: 1., ..start.clone() };
+    state.mask_drag_start = Some(Box::new(start.clone()));
+    state.history_jump = Some((false, 1));
+    let mut current = recipe.clone();
+    let changed = state.finish_edit_frame(recipe, &current, false);
+    assert!(changed);
+    assert!(!state.apply_history_jump(&mut current, changed));
+    assert_eq!(current.exposure, 1.);
+    assert_eq!(state.undo, vec![start]);
+    let original_redo = Recipe { exposure: 2., ..Default::default() };
+    state.redo.push(original_redo.clone());
+    state.mask_drag_start = Some(Box::new(current.clone()));
+    let changed = state.finish_edit_frame(current.clone(), &current, false);
+    assert!(!changed);
+    assert_eq!(state.redo, vec![original_redo]);
+}
 fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
     let show_all = !state.search.is_empty() || state.changed_only;
     ui.spacing_mut().item_spacing = vec2(5., 2.);
@@ -840,20 +989,9 @@ fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
             state.view.sliders(ui, r, 6..10, compact, show_all);
         }
         4 => {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.strong("Sharpening");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .selectable_label(state.native, "Inspect at 100%")
-                        .on_hover_text(crate::hotkeys::tool_hint(
-                            ui.ctx(),
-                            "Toggle native detail   Z",
-                        ))
-                        .clicked()
-                    {
-                        state.toggle_native();
-                    }
-                });
+                detail_inspection_controls(ui, state);
             });
             state.view.sliders(ui, r, 10..14, compact, show_all);
             ui.add_space(4.);
@@ -1094,17 +1232,7 @@ impl develop::Editor {
         self.clipping = [!self.clipping.iter().all(|b| *b); 2];
     }
     fn toggle_loupe(&mut self) {
-        self.state.ruler.clear();
-        self.state.loupe = !self.state.loupe;
-        self.state.advanced_ui.stop();
-        self.state.picker = false;
-        self.state.sampler = false;
-        if self.state.loupe {
-            self.state.native = false;
-            self.state.zoom = 1.;
-            self.state.pan = Vec2::ZERO;
-            self.state.focus_offset = Some(Vec2::ZERO);
-        }
+        self.state.toggle_loupe();
     }
     fn toggle_picker(&mut self) {
         self.state.ruler.clear();
@@ -1464,8 +1592,8 @@ impl develop::Editor {
                     }
                 } else if let Some(opening) = self.opening.take() {
                     let bounds = ui.available_rect_before_wrap();
-                    let scale = (bounds.width() / opening.size.x)
-                        .min(bounds.height() / opening.size.y);
+                    let scale =
+                        (bounds.width() / opening.size.x).min(bounds.height() / opening.size.y);
                     ui.painter().image(
                         opening.id,
                         egui::Rect::from_center_size(bounds.center(), opening.size * scale),
@@ -1522,13 +1650,25 @@ impl develop::Editor {
             return false;
         }
         self.sync_chart(&previous);
-        if self.state.finish_edit_frame(
+        let changed = self.state.finish_edit_frame(
             previous,
             &self.recipe,
             ctx.input(|i| i.pointer.primary_down()),
-        ) {
+        );
+        if changed {
             self.state.advanced_ui.eyes.clear();
             self.before = false;
+        }
+        if self.state.history_jump.is_some() {
+            let before_jump = self.recipe.clone();
+            if self.state.apply_history_jump(&mut self.recipe, changed) {
+                self.sync_chart(&before_jump);
+                self.state.advanced_ui.eyes.clear();
+                self.before = false;
+                ctx.request_repaint();
+            } else {
+                self.status = "The edit changed. Select the history entry again.".into();
+            }
         }
         // The canvas may have started a gesture in this same input frame.
         // Never save or export a partial mask before release or cancellation.
@@ -1730,6 +1870,68 @@ mod tests {
         assert!(matches!(diagnostic("Masking"), Some(Diagnostic::Masking)));
     }
     #[test]
+    fn keyboard_reset_requires_enabled_focused_track_and_plain_home() {
+        let ctx = egui::Context::default();
+        let mut value = 2.;
+        let mut frame =
+            |focus: bool, enabled: bool, modifiers: egui::Modifiers, key: Option<egui::Key>| {
+                let events = key
+                    .into_iter()
+                    .map(|key| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    })
+                    .collect();
+                let _ = ctx.run(
+                    egui::RawInput {
+                        modifiers,
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.add_enabled_ui(enabled, |ui| {
+                                let hit = ui.add(egui::Slider::new(&mut value, 0.5..=3.));
+                                if focus {
+                                    hit.request_focus();
+                                } else {
+                                    hit.surrender_focus();
+                                }
+                                if slider_key_reset(ui, &hit) {
+                                    value = reset_value("Radius");
+                                }
+                            });
+                        });
+                    },
+                );
+                value
+            };
+        assert_eq!(
+            frame(false, true, egui::Modifiers::NONE, Some(egui::Key::Home)),
+            2.
+        );
+        assert_eq!(
+            frame(true, false, egui::Modifiers::NONE, Some(egui::Key::Home)),
+            2.
+        );
+        assert_eq!(
+            frame(true, true, egui::Modifiers::CTRL, Some(egui::Key::Home)),
+            2.
+        );
+        assert_eq!(
+            frame(true, true, egui::Modifiers::NONE, Some(egui::Key::End)),
+            2.
+        );
+        assert_eq!(
+            frame(true, true, egui::Modifiers::NONE, Some(egui::Key::Home)),
+            1.
+        );
+    }
+
+    #[test]
     fn opening_controls_preserves_precise_edits() {
         let ctx = egui::Context::default();
         for compact in [true, false] {
@@ -1831,6 +2033,37 @@ mod tests {
         assert_eq!(reset_group(edit.clone(), 3).distortion, 0.);
         assert_eq!(reset_group(edit.clone(), 2).vertical, 0.);
         assert_eq!((0..PANELS.len()).fold(edit, reset_group), Recipe::default());
+    }
+
+    #[test]
+    fn panel_reset_preserves_shared_processing_and_calibration() {
+        let edit = Recipe {
+            process18: false,
+            soft_tone: false,
+            refined_detail: false,
+            display_chroma: false,
+            calibration: [17; 9],
+            camera_colour: false,
+            exposure: 1.,
+            sharpening: 30.,
+            temperature: 10.,
+            ..Default::default()
+        };
+        for panel in [0, 1, 4] {
+            let reset = reset_group(edit.clone(), panel);
+            assert!(!reset.process18 && !reset.soft_tone && !reset.refined_detail);
+            assert!(!reset.display_chroma);
+            assert_eq!(reset.calibration, edit.calibration);
+            assert!(!reset.camera_colour);
+        }
+        let profile_only = Recipe {
+            camera_colour: false,
+            ..Default::default()
+        };
+        assert_eq!(reset_group(profile_only.clone(), 1), profile_only);
+        assert_eq!(reset_group(edit.clone(), 0).exposure, 0.);
+        assert_eq!(reset_group(edit.clone(), 1).temperature, 0.);
+        assert_eq!(reset_group(edit, 4).sharpening, 0.);
     }
 
     #[test]

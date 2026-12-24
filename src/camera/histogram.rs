@@ -23,7 +23,7 @@ pub(super) fn edit(ui: &mut Ui, area: Rect, r: &mut Recipe) {
             _ => &mut r.whites,
         };
         let limit = if i == 2 { 5. } else { 100. };
-        if hit.double_clicked() {
+        if super::slider_reset(ui, &hit, name) {
             *value = 0.;
         } else if hit.dragged() {
             let fine = ui.input(|s| s.modifiers.shift);

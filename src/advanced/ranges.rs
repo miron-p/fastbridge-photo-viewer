@@ -12,8 +12,15 @@ pub(super) struct Samples {
     rgb: [[u8; 3]; 5],
 }
 impl Samples {
-    pub(super) fn single(rgb: [u8; 3]) -> Self { Self { count: 1, rgb: [rgb, [0; 3], [0; 3], [0; 3], [0; 3]] } }
-    pub(super) fn single_rgb(&self) -> Option<[u8; 3]> { (self.count == 1).then_some(self.rgb[0]) }
+    pub(super) fn single(rgb: [u8; 3]) -> Self {
+        Self {
+            count: 1,
+            rgb: [rgb, [0; 3], [0; 3], [0; 3], [0; 3]],
+        }
+    }
+    pub(super) fn single_rgb(&self) -> Option<[u8; 3]> {
+        (self.count == 1).then_some(self.rgb[0])
+    }
     pub(super) fn valid(self) -> bool {
         (1..=5).contains(&self.count)
     }
@@ -82,7 +89,7 @@ pub(super) fn sample(
     }
 }
 
-fn tonal_strip(ui: &mut Ui, m: &mut Mask) {
+fn tonal_strip(ui: &mut Ui, m: &mut Mask, mask_id: u64) {
     let c = m.center as f32;
     let r = m.range as f32;
     let inner = r * (1. - m.feather as f32 * 0.01);
@@ -106,15 +113,19 @@ fn tonal_strip(ui: &mut Ui, m: &mut Mask) {
         )
     };
     let id = response.id.with("handle");
-    if response.double_clicked() {
+    let target = response.interact_pointer_pos().map(|pos| {
+        let at = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+        (0..4)
+            .min_by(|&a, &b| pt(a).distance_sq(at).total_cmp(&pt(b).distance_sq(at)))
+            .unwrap()
+    });
+    if target.is_some_and(|i| {
+        crate::camera::slider_reset(ui, &response, &format!("mask {mask_id} tonal handle {i}"))
+    }) {
         m.band = Some([0, 0, 100, 100]);
     } else if let Some(pos) = response.interact_pointer_pos() {
         if response.drag_started() || response.clicked() {
-            let at = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-            let nearest = (0..4)
-                .min_by(|&a, &b| pt(a).distance_sq(at).total_cmp(&pt(b).distance_sq(at)))
-                .unwrap();
-            ui.data_mut(|d| d.insert_temp(id, nearest));
+            ui.data_mut(|d| d.insert_temp(id, target.unwrap()));
         }
         if (response.dragged() || response.clicked() || response.drag_stopped())
             && let Some(i) = ui.data(|d| d.get_temp::<usize>(id))
@@ -172,7 +183,7 @@ fn tonal_strip(ui: &mut Ui, m: &mut Mask) {
 pub(super) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
     let old = (m.colors, m.band, m.center, m.range);
     if m.kind.tonal() {
-        tonal_strip(ui, m);
+        tonal_strip(ui, m, s.mask_id);
         if ui
             .checkbox(&mut s.range_map, "Show luminance map")
             .changed()
@@ -219,6 +230,49 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Mask, s: &mut Controls) {
     }
 }
 
+#[test]
+fn nearby_tonal_handles_do_not_share_double_click_reset() {
+    let ctx = egui::Context::default();
+    let mut m = Mask {
+        kind: Kind::Luminance,
+        band: Some([48, 49, 51, 52]),
+        ..Default::default()
+    };
+    let mut frame = |time, p, pressed: Option<bool>| {
+        let mut events = vec![egui::Event::PointerMoved(p)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos: p,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            });
+        }
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(200., 200.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| tonal_strip(ui, &mut m, 42));
+            },
+        );
+        m.band.unwrap()
+    };
+    let first = pos2(98.69, 21.);
+    let second = pos2(101.31, 21.);
+    frame(0., first, None);
+    frame(0.1, first, Some(true));
+    frame(0.13, first, Some(false));
+    frame(0.18, second, Some(true));
+    assert_ne!(frame(0.21, second, Some(false)), [0, 0, 100, 100]);
+    frame(1.0, second, Some(true));
+    frame(1.03, second, Some(false));
+    frame(1.08, second, Some(true));
+    assert_eq!(frame(1.11, second, Some(false)), [0, 0, 100, 100]);
+}
 #[test]
 fn range_samples_preserve_soft_edges_and_color_choices() {
     let mut m = Mask {

@@ -131,7 +131,10 @@ impl Bindings {
                 _ => None,
             };
         }
-        if digit && !c.shift {
+        if !c.cmd && !c.alt && c.shift && k == P {
+            return Some("Pin review reference");
+        }
+        if digit && !c.shift && !c.cmd {
             return Some("a rating or colour label");
         }
         if zoom {
@@ -153,13 +156,13 @@ impl Bindings {
             (true, Quote | Period | Comma) => Some("Adjust rating"),
             (false, F11 | Space) => Some("Full screen"),
             (false, Z) => Some("Native detail"),
-            (false, P) => Some("Preferences"),
+            (false, P | U | X) if !c.shift => Some("Pick, unflag or reject"),
             (false, W) => Some("Toggle Working Set"),
             (false, F5) => Some("Refresh"),
             (false, ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Home | End) => {
                 Some("Photo navigation")
             }
-            (false, X | V) if !c.shift => Some("Reject or colour label"),
+            (false, V) if !c.shift => Some("Purple label"),
             _ => None,
         }
     }
@@ -188,7 +191,8 @@ fn detects_builtins_by_context() {
     let cmd = |k| Chord::new(k, egui::Modifiers::COMMAND);
     let bare = |k| Chord::new(k, egui::Modifiers::NONE);
     assert!(b.assign(cmd(Key::O), cmd(Key::R)).is_err());
-    assert!(b.assign(cmd(Key::S), cmd(Key::Num1)).is_err());
+    assert!(b.assign(cmd(Key::S), cmd(Key::Num1)).is_ok());
+    b.assign(cmd(Key::S), cmd(Key::S)).unwrap();
     assert!(b.assign(cmd(Key::S), bare(Key::F2)).is_err());
     b.editor = true;
     assert!(b.assign(bare(Key::C), bare(Key::W)).is_err());

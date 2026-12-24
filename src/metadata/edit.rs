@@ -180,6 +180,9 @@ pub(super) enum Action {
     Shift(i32),
     Undo,
     Xmp,
+    Ratings,
+    Flags,
+
     Privacy(bool),
 }
 pub(super) struct Clock {
@@ -196,6 +199,7 @@ impl Review {
     pub(super) fn plan(rows: Vec<Row>, action: Action, marks: bool, adobe: bool, develop: bool) -> Result<Self> {
         let mut cache = Default::default();
         let mut adobe_cache = AdobeStems::new();
+        let mut private_cache = PrivateCache::new();
         let c = connection()?;
         let mut unique = HashSet::new();
         let mut plans = vec![];
@@ -209,10 +213,15 @@ impl Review {
                 return Err("Local metadata changed. Reopen File Info.".into());
             }
             match action {
-                Action::Xmp | Action::Privacy(_) => {
-                    let before = if matches!(action, Action::Xmp) { write_packet_cached(&row.path, adobe, &mut adobe_cache)? } else { with_directory(&row.path, &mut cache)? };
+                Action::Xmp | Action::Ratings | Action::Flags | Action::Privacy(_) => {
+                    let before = if matches!(action, Action::Xmp | Action::Ratings | Action::Flags) { write_packet_cached(&row.path, adobe, &mut adobe_cache, &mut private_cache)? } else { check_private_write_cached(&row.path, &mut private_cache)?; with_directory(&row.path, &mut cache)? };
                     let proposed = if let Action::Privacy(personal) = action {
                         privacy::clean(row.path, row.identity, before, personal)?
+                    } else if matches!(action, Action::Ratings) {
+                        preview_rating(&row, before)?
+                    } else if matches!(action, Action::Flags) {
+                        preview_flag(&row, before)?
+
                     } else {
                         preview(&row, before, marks, develop)?
                     };
@@ -358,10 +367,12 @@ impl Review {
             }
             Self::Sidecars(plans) => {
                 let mut seen = HashSet::new();
+                let mut adobe_cache = AdobeStems::new();
+                let mut private_cache = PrivateCache::new();
                 for p in &plans {
                     if !seen.insert(&p.before.path)
                         || safe_id(&p.file)? != p.id
-                        || write_packet(&p.file, p.before.adobe)? != p.before
+                        || write_packet_cached(&p.file, p.before.adobe, &mut adobe_cache, &mut private_cache)? != p.before
                     {
                         return Err("Duplicate or changed file. No sidecars written.".into());
                     }

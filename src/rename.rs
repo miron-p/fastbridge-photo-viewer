@@ -478,7 +478,7 @@ mod tests {
         let new = dir.0.join("Shoot_009.NEF");
         put(&c, "stacks", &vec![vec![p.clone(), dir.0.join("B.dng")]]).unwrap();
         c.execute(
-            "INSERT INTO marks VALUES (?, ?, 4,0,'Red','','',1)",
+            "INSERT INTO marks(path,folder,stars,reject,label,keywords,collections,mask) VALUES (?, ?, 4,0,'Red','','',1)",
             [catalog::key(&p), catalog::key(&dir.0)],
         )
         .unwrap();

@@ -17,22 +17,24 @@ enum Action {
     Stars(u8),
     Label(&'static str),
     Reject(bool),
+    Flag(u8),
     Keywords(String),
 }
 impl Action {
     fn apply(&self, m: &mut Mark) {
         match self {
             Self::Stars(s) => {
-                m.stars = *s;
-                m.mask |= 1;
+                m.set_stars(*s);
             }
             Self::Label(l) => {
                 m.label = (*l).into();
                 m.mask |= 4;
             }
             Self::Reject(r) => {
-                m.reject = *r;
-                m.mask |= 2;
+                m.set_reject(*r);
+            }
+            Self::Flag(flag) => {
+                m.set_flag(*flag);
             }
             Self::Keywords(s) => {
                 catalog::add(&mut m.keywords, s);
@@ -87,7 +89,7 @@ fn read_marks(files: Vec<PathBuf>, xmp: bool) -> Result<Vec<Row>, String> {
     use rusqlite::OptionalExtension;
     let db = desk::db()?;
     let mut q = db
-        .prepare("SELECT stars,reject,label,keywords,collections,mask FROM marks WHERE path=?")
+        .prepare("SELECT stars,reject,label,keywords,collections,mask,pick FROM marks WHERE path=?")
         .map_err(|e| e.to_string())?;
     let mut cache = HashMap::new();
     files
@@ -102,6 +104,8 @@ fn read_marks(files: Vec<PathBuf>, xmp: bool) -> Result<Vec<Row>, String> {
                         keywords: r.get::<_, String>(3)?.lines().map(str::to_owned).collect(),
                         collections: r.get::<_, String>(4)?.lines().map(str::to_owned).collect(),
                         mask: r.get(5)?,
+                        pick: r.get(6)?,
+                        external_flag_conflict: false,
                     })
                 })
                 .optional()
@@ -113,6 +117,8 @@ fn read_marks(files: Vec<PathBuf>, xmp: bool) -> Result<Vec<Row>, String> {
                     None => xmp::embedded(&path).unwrap_or_default(),
                 };
                 effective.inherit(&external);
+            } else {
+                effective.inherit(&Mark::default());
             }
             Ok(Row {
                 path,
@@ -475,7 +481,9 @@ impl Pane {
                     self.toggle_preview();
                 }
                 Key::Enter => self.request = Some(Action::Open),
-                Key::X if !m.shift => self.request = Some(Action::Reject(true)),
+                Key::P if !m.shift => self.request = Some(Action::Flag(1)),
+                Key::X if !m.shift => self.request = Some(Action::Flag(2)),
+                Key::U if !m.shift => self.request = Some(Action::Flag(0)),
                 Key::V if !m.shift => self.request = Some(Action::Label("Purple")),
                 Key::F5 => self.refresh = true,
                 _ => {}
@@ -499,8 +507,7 @@ impl Pane {
         if m.alt && !m.command && k == Key::Delete {
             self.request = Some(Action::Reject(true));
         }
-        if !m.alt
-            && !m.shift
+        if m.is_none()
             && let Some(n) = [
                 Key::Num0,
                 Key::Num1,
@@ -766,6 +773,9 @@ impl Browser {
         }
     }
     pub(super) fn content_body(&mut self, ctx: &egui::Context, detached: bool) {
+        if detached && ctx.input(|i| i.focused) && !ctx.wants_keyboard_input() {
+            self.apply_browse_bindings(ctx);
+        }
         let w = &mut self.extra.pane;
         if !self.extra.second {
             *w = Default::default();
@@ -1237,6 +1247,10 @@ impl Browser {
             match read.rx.try_recv() {
                 Ok(Ok(rows)) if read.revision == self.org.tag_revision && self.org.editable() => {
                     if matches!(read.action, Action::Info) {
+                        if self.nav.scan.is_some() || !self.org.marks_ready_for_sidecars() {
+                            self.desk.message = self.org.sidecar_readiness_message().into();
+                            return;
+                        }
                         self.metadata.open(
                             rows.into_iter().map(|r| (r.path, r.effective)).collect(),
                             self.org.read_xmp,
@@ -1245,10 +1259,25 @@ impl Browser {
                         );
                     } else {
                         let n = rows.len();
+                        let label_target = if let Action::Label(label) = &read.action {
+                            ["Red", "Yellow", "Green", "Blue", "Purple"].iter().position(|name| name == label).map(|i| self.org.names[i].clone())
+                        } else { None };
+                        let clear_label = label_target.as_ref().is_some_and(|target| rows.iter().all(|row| row.effective.label.eq_ignore_ascii_case(target)));
+                        let mut edits = Vec::new();
                         for mut row in rows {
-                            read.action.apply(&mut row.effective);
-                            self.org.save_from_pane(&row.path, row.old, row.effective);
+                            if let Action::Label(_) = &read.action {
+                                if let Some(target) = &label_target {
+                                    row.effective.label = if clear_label { String::new() } else { target.clone() };
+                                    row.effective.mask |= 4;
+                                } else {
+                                    read.action.apply(&mut row.effective);
+                                }
+                            } else {
+                                read.action.apply(&mut row.effective);
+                            }
+                            edits.push((row.path, row.old, row.effective));
                         }
+                        self.org.save_from_pane_batch(edits);
                         w.notice = if self.org.ready {
                             format!("Submitted catalog edits for {n} photos")
                         } else {

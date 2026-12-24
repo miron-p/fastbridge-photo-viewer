@@ -98,13 +98,42 @@ pub(crate) fn working_key_event(e: &egui::Event) -> bool {
 #[test]
 fn working_key_rejects_repeats_releases_and_modifiers() {
     let event = |key, pressed, repeat, modifiers| egui::Event::Key {
-        key, physical_key: None, pressed, repeat, modifiers,
+        key,
+        physical_key: None,
+        pressed,
+        repeat,
+        modifiers,
     };
-    assert!(working_key_event(&event(egui::Key::W, true, false, egui::Modifiers::NONE)));
-    assert!(!working_key_event(&event(egui::Key::W, true, true, egui::Modifiers::NONE)));
-    assert!(!working_key_event(&event(egui::Key::W, false, false, egui::Modifiers::NONE)));
-    assert!(!working_key_event(&event(egui::Key::W, true, false, egui::Modifiers::CTRL)));
-    assert!(!working_key_event(&event(egui::Key::A, true, false, egui::Modifiers::NONE)));
+    assert!(working_key_event(&event(
+        egui::Key::W,
+        true,
+        false,
+        egui::Modifiers::NONE
+    )));
+    assert!(!working_key_event(&event(
+        egui::Key::W,
+        true,
+        true,
+        egui::Modifiers::NONE
+    )));
+    assert!(!working_key_event(&event(
+        egui::Key::W,
+        false,
+        false,
+        egui::Modifiers::NONE
+    )));
+    assert!(!working_key_event(&event(
+        egui::Key::W,
+        true,
+        false,
+        egui::Modifiers::CTRL
+    )));
+    assert!(!working_key_event(&event(
+        egui::Key::A,
+        true,
+        false,
+        egui::Modifiers::NONE
+    )));
 }
 
 pub(crate) fn painter_working_badge(painter: &egui::Painter, at: egui::Pos2) {
@@ -515,6 +544,10 @@ impl Browser {
         self.select(snapshot.selected.min(self.paths.len().saturating_sub(1)));
     }
     pub(crate) fn add_to_working_set(&mut self, paths: &[PathBuf]) {
+        if let Some(error) = self.working_set.unavailable() {
+            self.working_notice = Some((error.to_owned(), Instant::now()));
+            return;
+        }
         let n = self.working_set.add(paths);
         self.working_notice = Some((
             format!(
@@ -526,6 +559,10 @@ impl Browser {
         self.sync_working_source();
     }
     fn toggle_working_set(&mut self, paths: &[PathBuf]) {
+        if let Some(error) = self.working_set.unavailable() {
+            self.working_notice = Some((error.to_owned(), Instant::now()));
+            return;
+        }
         let (n, removed) = self.working_set.toggle(paths);
         self.working_notice = Some((
             format!(
@@ -757,7 +794,8 @@ impl Browser {
         }
     }
     pub(crate) fn handle_working_key(&mut self, ctx: &egui::Context) -> bool {
-        let pressed = !ctx.wants_keyboard_input() && ctx.input(|i| i.events.iter().any(working_key_event));
+        let pressed =
+            !ctx.wants_keyboard_input() && ctx.input(|i| i.events.iter().any(working_key_event));
         if pressed {
             let paths = self.working_selection();
             self.toggle_working_set(&paths);
@@ -819,8 +857,6 @@ impl Browser {
                 } else {
                     self.review.toggle_zoom();
                 }
-            } else if ctx.input(|i| i.key_pressed(Key::P)) {
-                self.settings = !self.settings;
             } else if self.fullscreen && (ctx.input(|i| i.key_pressed(Key::Escape)) || space_toggle)
             {
                 self.fullscreen = false;
@@ -961,6 +997,7 @@ impl Browser {
                     ui.colored_label(accent(), "Adjusted");
                 }
                 self.org.status(ui);
+                self.browse_filter_menu(ui);
                 if self.nav.scan.is_some() || self.nav.tiles.busy() || self.busy.is_some() {
                     ui.small(if self.nav.scan.is_some() {
                         "Scanning…"
@@ -1012,8 +1049,18 @@ impl Browser {
             });
         });
         self.working_strip_ui(ctx);
+        egui::TopBottomPanel::bottom("quick-rating-filter").show(ctx, |ui| self.quick_rating_filter(ui));
     }
     pub(crate) fn working_notice_ui(&mut self, ctx: &egui::Context) {
+        if let Some(error) = &self.working_set.error {
+            egui::Area::new(egui::Id::new("working-set-persistent-error"))
+                .anchor(Align2::RIGHT_TOP, vec2(-24., 48.))
+                .show(ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.colored_label(C::LIGHT_RED, error);
+                    });
+                });
+        }
         let Some((text, started)) = &self.working_notice else {
             return;
         };
@@ -1099,7 +1146,7 @@ impl Browser {
                                             self.working_notice = Some(("Choose a supported photograph".into(), Instant::now()));
                                         } else {
                                             match self.working_set.locate_master(&old, replacement) {
-                                                Ok(()) => { self.sync_working_source(); self.working_notice = Some(("Reference updated".into(), Instant::now())); }
+                                                Ok(()) => { self.sync_working_source(); self.working_notice = Some(("Reference updated (saving)".into(), Instant::now())); }
                                                 Err(error) => self.working_notice = Some((error.into(), Instant::now())),
                                             }
                                         }
@@ -1415,7 +1462,8 @@ impl Browser {
         }
         let caption_font = egui::TextStyle::Small.resolve(ui.style()).size;
         let line_height = (caption_font * 1.35).ceil();
-        let caption_height = 7.
+        let marks_height = if captions.badges && !self.desk.details { line_height } else { 0. };
+        let caption_height = 7. + marks_height
             + line_height
                 * (u8::from(captions.filename)
                     + u8::from(captions.extra != Caption::None)
@@ -1702,12 +1750,19 @@ impl Browser {
                         if self.working_set.contains(path) {
                             painter_working_badge(ui.painter(), r.right_top() + vec2(-12., 12.));
                         }
+                        if self.org.mark(path).is_some_and(|m| m.external_flag_conflict) {
+                            response.clone().on_hover_text("Lightroom flag and rating conflict or cannot be read safely. Resolve the flag in Lightroom before writing ratings.");
+                            if details && list && w <= 340. { self.org.grid_flag(path, painter, pic); }
+                        }
+                        if !details {
+                            self.org.grid_flag(path, painter, pic);
+                        }
                         let badge_area = if details && w > 340. {
                             Rect::from_min_size(r.right_center() - vec2(150., 11.), vec2(140., 24.))
                         } else {
                             pic
                         };
-                        if (details && (!list || w > 340.)) || (captions.badges && !details) {
+                        if details && (!list || w > 340.) {
                             self.org.badge(path, painter, badge_area);
                         }
                         if (details || captions.badges) && self.is_edited(path) {
@@ -1767,6 +1822,10 @@ impl Browser {
                             }
                         } else {
                             let mut top = r.bottom() - caption_height;
+                            if captions.badges {
+                                self.org.grid_marks(path, painter, egui::pos2(r.center().x, top + line_height * 0.5), w);
+                                top += line_height;
+                            }
                             let mut line = |text: String, size: f32, color: C| {
                                 let label = egui::WidgetText::from(text).into_galley(
                                     ui,
@@ -2013,6 +2072,9 @@ impl Browser {
                     ui.colored_label(accent(), "Working Set");
                 }
                 self.summary_mark(ui);
+                if self.desk.multi.len() > 1 {
+                    ui.small(format!("{} selected", self.desk.multi.len()));
+                }
                 self.org.status(ui);
                 ui.small(&self.info);
             });

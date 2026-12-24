@@ -225,6 +225,47 @@ fn smooth_iso_anchors() {
     c.iso = 0;
     assert!(interpolate(&points, &c, &mut r).is_none());
 }
+#[cfg(test)]
+pub(crate) fn test_camera_model(file: &Path) -> Option<String> { camera(file).map(|c| c.model) }
+pub(crate) fn checked_initial(db: &rusqlite::Connection, file: &Path) -> Result<Option<Recipe>, String> {
+    let rules = desk::get::<Vec<Rule>>(db, KEY)?;
+    let path = desk::get::<Option<std::path::PathBuf>>(db, LENS_KEY)?;
+    if rules.is_empty() && path.is_none() { return Ok(None); }
+    let cam = match camera(file) {
+        Some(cam) => cam,
+        None if !crate::decode::raw(file) => {
+            let mut probe = File::open(file).map_err(|e| format!("Cannot read photo: {e}"))?;
+            let mut byte = [0];
+            probe.read_exact(&mut byte).map_err(|e| format!("Cannot read photo: {e}"))?;
+            return Ok(None);
+        }
+        None => return Err("Cannot read camera metadata for configured defaults".into()),
+    };
+    if crate::decode::raw(file) && cam.model.is_empty() {
+        return Err("Cannot identify camera for configured defaults".into());
+    }
+    for rule in rules.iter().filter(|r| r.model.eq_ignore_ascii_case(&cam.model) && (r.serial.is_empty() || r.serial == cam.serial)) {
+        if rule.low > rule.high || (rule.anchor && (rule.low == 0 || rule.low != rule.high)) {
+            return Err("Invalid ISO range in camera defaults".into());
+        }
+    }
+    let mut recipe = match rules.iter().rev().find(|r| !r.anchor && r.matches(&cam)) {
+        Some(rule) => rule.recipe.clone().validate()?,
+        None => Recipe::default(),
+    };
+    for rule in rules.iter().filter(|r| r.anchor && r.model.eq_ignore_ascii_case(&cam.model) && (r.serial.is_empty() || r.serial == cam.serial)) {
+        rule.recipe.clone().validate()?;
+    }
+    interpolate(&rules, &cam, &mut recipe);
+    if let Some(path) = path {
+        let index = lensfun::cached(&path, false).map_err(|e| format!("Cannot read configured lens database: {e}"))?;
+        if let Some(hit) = index.matched(&cam) {
+            let controls = desk::get::<lensfun::Options>(db, lensfun::PREFS)?;
+            hit.apply(&cam, &mut recipe, controls);
+        }
+    }
+    Ok(Some(recipe))
+}
 pub fn initial(db: &rusqlite::Connection, file: &Path) -> Option<Recipe> {
     let rules = desk::get::<Vec<Rule>>(db, KEY).ok()?;
     let path = desk::get::<Option<std::path::PathBuf>>(db, LENS_KEY)
@@ -444,12 +485,15 @@ pub struct Panel {
     high: u32,
     notice: String,
     lenses: lensfun::Browser,
+    scroll_pending: bool,
 }
 impl Panel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, file: &Path, r: &mut Recipe) {
-        ui.collapsing("Camera defaults and lens profiles", |ui| {
+    pub fn ui(&mut self, ui: &mut egui::Ui, file: &Path, r: &mut Recipe, jump: bool) {
+        let pending = jump || self.scroll_pending;
+        let open = profile_header(ui, pending, |ui| {
             self.contents(ui, file, r)
         });
+        self.scroll_pending = pending && !open;
     }
     fn contents(&mut self, ui: &mut egui::Ui, file: &Path, r: &mut Recipe) {
         if self.camera.is_none() {
@@ -562,9 +606,66 @@ list.push(Rule{anchor:true,model:c.model.clone(),serial,low:c.iso,high:c.iso,rec
         }
     }
 }
+fn profile_header(ui: &mut egui::Ui, jump: bool, body: impl FnOnce(&mut egui::Ui)) -> bool {
+    let response = egui::CollapsingHeader::new("Camera defaults and lens profiles")
+        .open(jump.then_some(true)).show(ui, body);
+    if jump { response.header_response.scroll_to_me(Some(egui::Align::Min)); }
+    response.fully_open()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_link_opens_existing_section_and_keeps_it_open() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut visible = Vec::new();
+        for jump in [false, true, false] {
+            let mut shown = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    profile_header(ui, jump, |ui| { shown = true; ui.label("Lens controls"); });
+                });
+            });
+            visible.push(shown);
+        }
+        assert_eq!(visible, [false, true, true]);
+    }
+    #[test]
+    fn animated_profile_jump_scrolls_body_into_short_view() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
+        let ctx = egui::Context::default();
+        let mut at = Pos2::ZERO;
+        let mut pending = false;
+        let mut body_visible = false;
+        let mut clicked = false;
+        for frame in 0..24 {
+            let mut events = vec![Event::PointerMoved(at)];
+            if frame == 1 || frame == 2 {
+                events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: frame == 1, modifiers: Modifiers::default() });
+            }
+            let _ = ctx.run(egui::RawInput { events, time: Some(frame as f64 * 0.05), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 200.))), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical().max_height(160.).animated(false).show(ui, |ui| {
+                        let button = ui.button("Profile link");
+                        if frame == 0 { at = button.rect.center(); }
+                        clicked |= button.clicked();
+                        pending |= button.clicked();
+                        ui.add_space(700.);
+                        let open = profile_header(ui, pending, |ui| {
+                            let body = ui.label("Lens controls");
+                            body_visible = ui.clip_rect().intersects(body.rect);
+                            ui.add_space(300.);
+                        });
+                        pending &= !open;
+                    });
+                });
+            });
+        }
+        assert!(clicked);
+        assert!(body_visible);
+        assert!(!pending);
+    }
     #[test]
     fn combined_lensfun() {
         let list=profiles(r#"<lensdatabase><lens><model>My lens</model><calibration><distortion model="poly5" focal="40" k1="-0.02" k2="0.01"/><tca model="linear" focal="40" kr="1.001" kb="0.999"/><vignetting model="pa" focal="40" aperture="2" k1="-0.5" k2="0" k3="0"/></calibration></lens></lensdatabase>"#, &mut lensfun::Index::default()).unwrap();

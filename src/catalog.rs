@@ -13,17 +13,42 @@ pub struct Mark {
     pub mask: u8,
     pub stars: u8,
     pub reject: bool,
+    pub pick: bool,
+    pub external_flag_conflict: bool,
     pub label: String,
     pub keywords: Vec<String>,
     pub collections: Vec<String>,
 }
 impl Mark {
+    pub fn set_stars(&mut self, stars: u8) {
+        self.stars = stars.min(5);
+        self.reject = false;
+        self.mask |= 3;
+    }
+    pub fn set_reject(&mut self, reject: bool) {
+        if self.reject || reject { self.stars = 0; self.mask |= 1; }
+        self.reject = reject;
+        if reject { self.pick = false; self.mask |= 16; }
+        self.mask |= 2;
+    }
+    pub fn rating(&self) -> i8 { if self.reject { -1 } else { self.stars as i8 } }
+    pub fn set_flag(&mut self, flag: u8) {
+        match flag {
+            1 => { if self.reject { self.set_reject(false); } else { self.mask |= 2; } self.pick = true; }
+            2 => self.set_reject(true),
+            _ => { if self.reject { self.set_reject(false); } else { self.mask |= 2; } self.pick = false; }
+        }
+        self.mask |= 16;
+    }
     pub fn edited(&mut self, old: &Self) {
         if old.stars != self.stars {
             self.mask |= 1;
         }
         if old.reject != self.reject {
             self.mask |= 2;
+        }
+        if old.pick != self.pick {
+            self.mask |= 16;
         }
         if old.label != self.label {
             self.mask |= 4;
@@ -33,11 +58,15 @@ impl Mark {
         }
     }
     pub fn inherit(&mut self, source: &Self) {
+        self.external_flag_conflict = source.external_flag_conflict;
         if self.mask & 1 == 0 {
             self.stars = source.stars;
         }
         if self.mask & 2 == 0 {
             self.reject = source.reject;
+        }
+        if self.mask & 16 == 0 {
+            self.pick = source.pick;
         }
         if self.mask & 4 == 0 {
             self.label.clone_from(&source.label);
@@ -45,9 +74,44 @@ impl Mark {
         if self.mask & 8 == 0 {
             self.keywords.clone_from(&source.keywords);
         }
+        // Legacy rows could store stars and rejection independently. A local
+        // rating edit wins over an inherited rejection; otherwise rejection
+        // displays as the single rating -1 without resurrecting old stars.
+        if self.reject && self.mask & 3 == 1 {
+            self.reject = false;
+        } else if self.reject {
+            self.stars = 0;
+            self.pick = false;
+        }
     }
 }
 pub type Rows = HashMap<Vec<u8>, Mark>;
+#[test]
+fn rating_actions_keep_rejection_and_stars_exclusive() {
+    let mut m = Mark::default();
+    m.set_flag(1);
+    m.set_stars(4);
+    assert_eq!((m.stars, m.reject, m.pick), (4, false, true));
+    m.set_reject(true);
+    assert_eq!((m.stars, m.reject, m.pick), (0, true, false));
+    m.set_stars(3);
+    assert_eq!((m.stars, m.reject), (3, false));
+    assert_eq!(m.mask & 3, 3);
+    m.set_reject(true);
+    m.set_stars(0);
+    assert_eq!((m.stars, m.reject), (0, false));
+    m.set_flag(1);
+    m.set_stars(5);
+    m.set_flag(0);
+    assert_eq!((m.stars, m.reject, m.pick), (5, false, false));
+    let mut legacy = Mark { stars: 4, reject: true, ..Default::default() };
+    legacy.set_flag(1);
+    assert_eq!((legacy.stars, legacy.reject, legacy.pick), (0, false, true));
+    let mut pending = Mark::default();
+    pending.set_reject(false);
+    pending.inherit(&Mark { stars: 4, ..Default::default() });
+    assert_eq!((pending.stars, pending.reject), (4, false));
+}
 pub fn key(p: &Path) -> &[u8] {
     p.as_os_str().as_encoded_bytes()
 }
@@ -121,13 +185,31 @@ pub fn open(path: &Path) -> Result<Connection, String> {
     db.execute_batch("PRAGMA cache_size=-2048; PRAGMA synchronous=FULL; PRAGMA busy_timeout=2000;
  CREATE TABLE IF NOT EXISTS marks(path BLOB PRIMARY KEY,folder BLOB NOT NULL,stars INTEGER NOT NULL CHECK(stars BETWEEN 0 AND 5),reject INTEGER NOT NULL,label TEXT NOT NULL,keywords TEXT NOT NULL,collections TEXT NOT NULL,mask INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE IF NOT EXISTS browser04(k TEXT PRIMARY KEY,v TEXT NOT NULL); CREATE INDEX IF NOT EXISTS by_folder ON marks(folder);").map_err(|e|e.to_string())?;
+    db.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
+    let migration = (|| -> Result<(), String> {
+    let has_pick = {
+        let mut columns = db.prepare("PRAGMA table_info(marks)").map_err(|e| e.to_string())?;
+        let names = columns.query_map([], |row| row.get::<_, String>(1)).map_err(|e| e.to_string())?;
+        let mut found = false;
+        for name in names { if name.map_err(|e| e.to_string())? == "pick" { found = true; } }
+        found
+    };
+    if !has_pick {
+        db.execute("ALTER TABLE marks ADD COLUMN pick INTEGER NOT NULL DEFAULT 0", []).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+    })();
+    match migration {
+        Ok(()) => db.execute_batch("COMMIT").map_err(|e| e.to_string())?,
+        Err(e) => { let _ = db.execute_batch("ROLLBACK"); return Err(e); }
+    }
     Ok(db)
 }
 fn save(db: &Connection, p: &Path, m: Option<&Mark>) -> rusqlite::Result<()> {
     if let Some(m) = m {
         let mut m = m.clone();
         m.inherit(&Mark::default());
-        db.execute("INSERT OR REPLACE INTO marks(path,folder,stars,reject,label,keywords,collections,mask) VALUES(?,?,?,?,?,?,?,?)",params![key(p),key(p.parent().unwrap_or(Path::new(""))),m.stars,m.reject,m.label,m.keywords.join("\n"),m.collections.join("\n"),m.mask])?;
+        db.execute("INSERT OR REPLACE INTO marks(path,folder,stars,reject,label,keywords,collections,mask,pick) VALUES(?,?,?,?,?,?,?,?,?)",params![key(p),key(p.parent().unwrap_or(Path::new(""))),m.stars,m.reject,m.label,m.keywords.join("\n"),m.collections.join("\n"),m.mask,m.pick])?;
     } else {
         db.execute("DELETE FROM marks WHERE path=?", [key(p)])?;
     }
@@ -136,7 +218,7 @@ fn save(db: &Connection, p: &Path, m: Option<&Mark>) -> rusqlite::Result<()> {
 fn load(db: &Connection, dirs: Vec<PathBuf>) -> rusqlite::Result<Rows> {
     let mut rows = Rows::new();
     let mut q = db.prepare(
-        "SELECT path,stars,reject,label,keywords,collections,mask FROM marks WHERE folder=?",
+        "SELECT path,stars,reject,label,keywords,collections,mask,pick FROM marks WHERE folder=?",
     )?;
     for dir in dirs {
         let mut result = q.query([key(&dir)])?;
@@ -147,6 +229,8 @@ fn load(db: &Connection, dirs: Vec<PathBuf>) -> rusqlite::Result<Rows> {
                     mask: r.get(6)?,
                     stars: r.get(1)?,
                     reject: r.get(2)?,
+                    pick: r.get(7)?,
+                    external_flag_conflict: false,
                     label: r.get(3)?,
                     keywords: r.get::<_, String>(4)?.lines().map(String::from).collect(),
                     collections: r.get::<_, String>(5)?.lines().map(String::from).collect(),
@@ -224,6 +308,32 @@ impl Drop for Catalog {
 mod tests {
     use super::*;
     #[test]
+    fn migrates_existing_marks_and_persists_pick() {
+        let root = std::env::temp_dir().join(format!("fb-pick-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("catalog.sqlite");
+        let photo = Path::new("one/photo.jpg");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE marks(path BLOB PRIMARY KEY,folder BLOB NOT NULL,stars INTEGER NOT NULL,reject INTEGER NOT NULL,label TEXT NOT NULL,keywords TEXT NOT NULL,collections TEXT NOT NULL,mask INTEGER NOT NULL);").unwrap();
+        db.execute("INSERT INTO marks VALUES(?,?,3,1,'Red','','',7)", params![key(photo),key(Path::new("one"))]).unwrap();
+        drop(db);
+        let db = open(&path).unwrap();
+        let mut mark = load(&db, vec![PathBuf::from("one")]).unwrap().remove(key(photo)).unwrap();
+        assert_eq!((mark.stars, mark.reject, mark.pick, mark.label.as_str()), (3, true, false, "Red"));
+        let old = mark.clone();
+        mark.reject = false;
+        mark.pick = true;
+        mark.edited(&old);
+        save(&db, photo, Some(&mark)).unwrap();
+        drop(db);
+        let db = open(&path).unwrap();
+        assert_eq!(load(&db, vec![PathBuf::from("one")]).unwrap().get(key(photo)), Some(&mark));
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn restart_folder_isolation_revert_and_validation() {
         let root = std::env::temp_dir().join(format!(
             "gs-marks-{}-{}",
@@ -238,7 +348,7 @@ mod tests {
         let mut m = Mark {
             mask: 15,
             stars: 4,
-            reject: true,
+            reject: false,
             label: "Red".into(),
             ..Default::default()
         };

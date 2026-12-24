@@ -48,7 +48,7 @@ pub(super) fn revert(db: &mut Connection, requests: &[(PathBuf, i64)]) -> Result
     let tx = db.transaction().map_err(err)?;
     for (p, id) in requests {
         let rec = super::super::record(&tx, p, stamp(p)?)?;
-        if !rec.history.is_empty() || rec.recipe==Recipe::default() ||
+        if !rec.history.is_empty() ||
             tx.execute("DELETE FROM recipes WHERE path=? AND EXISTS(SELECT 1 FROM migration_undo WHERE ticket=? AND path=recipes.path)",params![catalog::key(p),id]).map_err(err)?!=1{
             return Err(format!("{} changed after review. No edits removed.",name(p)))
         }

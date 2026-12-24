@@ -164,9 +164,9 @@ impl develop::Editor {
         self.roll
             .drafts
             .values()
-            .filter(|d| d.recipe != d.initial)
+            .filter(|d| d.dirty())
             .count()
-            + usize::from(self.recipe != self.initial)
+            + usize::from(self.recipe != self.initial_display)
     }
 
     pub(crate) fn has_pending_edits(&self) -> bool {
@@ -234,7 +234,7 @@ impl develop::Editor {
             .roll
             .drafts
             .iter()
-            .find(|(_, d)| d.recipe != d.initial)
+            .find(|(_, d)| d.dirty())
             .map_or(&self.file, |(path, _)| path);
         format!("Save changes to {}?", name(photo))
     }

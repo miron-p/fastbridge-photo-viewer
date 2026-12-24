@@ -798,7 +798,7 @@ impl<T: Send + 'static> Inspection<T> {
                 ctx.request_repaint();
                 return;
             } else {
-                decode::controlled(&path, false, &token).map(|(i, _)| i)
+                decode::controlled_detail(&path, &token).map(|(i, _)| i)
             }
             .and_then(|i| {
                 if cancelled(&token) {

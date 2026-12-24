@@ -2,6 +2,55 @@
 use super::*;
 use crate::develop::Editor;
 
+pub(super) fn before_reference_menu(ui: &mut Ui, named: &mut crate::develop::versions::Named) {
+    if named.baseline.is_none() { return; }
+    let name = if named.label.is_empty() { "Snapshot" } else { &named.label };
+    let short: String = name.chars().take(18).collect();
+    let caption = if name.chars().count() > 18 { format!("Reference: {short}…") } else { format!("Reference: {short}") };
+    let full = name.to_owned();
+    let response = ui.menu_button(caption, |ui| {
+        ui.label(format!("Before: {full}"));
+        let reset = ui.button("Use original as Before");
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("before-reference-reset"), reset.rect));
+        if reset.clicked() {
+            named.baseline = None;
+            named.label = "Original".into();
+            ui.close_menu();
+            ui.ctx().request_repaint();
+        }
+    }).response.on_hover_text(format!("Before: {full}"));
+    #[cfg(test)]
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("before-reference-menu"), response.rect));
+    #[cfg(not(test))]
+    let _ = response;
+}
+#[test]
+fn before_reference_menu_restores_original() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
+    let ctx = egui::Context::default();
+    let baseline = develop::Recipe { exposure: -1., ..Default::default() };
+    let mut named = crate::develop::versions::Named::default();
+    named.set_before("A long snapshot name for comparison".into(), baseline);
+    let mut frame = |events: Vec<Event>| {
+        let _ = ctx.run(egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 400.))), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| before_reference_menu(ui, &mut named));
+        });
+    };
+    let event = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    frame(vec![]);
+    let at = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("before-reference-menu"))).unwrap().center();
+    frame(vec![Event::PointerMoved(at), event(at, true)]);
+    frame(vec![event(at, false)]);
+    frame(vec![]);
+    let at = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("before-reference-reset"))).unwrap().center();
+    frame(vec![Event::PointerMoved(at), event(at, true)]);
+    frame(vec![event(at, false)]);
+    drop(frame);
+    assert!(named.baseline.is_none());
+    assert_eq!(named.label, "Original");
+}
+
 pub(super) fn icon(
     ui: &mut Ui,
     index: usize,
@@ -181,11 +230,12 @@ impl Editor {
         ui.separator();
         if ui
             .selectable_label(self.before, "Before")
-            .on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), "Toggle original   P"))
+            .on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), "Toggle Before reference   P"))
             .clicked()
         {
             self.before = !self.before;
         }
+        before_reference_menu(ui, &mut self.named);
         if ui
             .selectable_label(self.clipping.contains(&true), "Clipping")
             .on_hover_text(crate::hotkeys::tool_hint(ui.ctx(), "Both warnings   J"))

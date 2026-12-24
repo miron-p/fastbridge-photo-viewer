@@ -32,6 +32,9 @@ pub struct Recipe {
     pub refined_detail: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub process18: bool,
+    // Missing in existing recipes: preserve their original vignette rendering.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finish_process: bool,
     #[serde(default, skip_serializing_if = "advanced::neutral")]
     pub advanced: advanced::Advanced,
     pub temperature: f32,
@@ -70,6 +73,7 @@ impl Default for Recipe {
             calibration: [0; 9],
             refined_detail: true,
             process18: true,
+            finish_process: true,
             advanced: Default::default(),
             temperature: 0.0,
             tint: 0.0,
@@ -104,6 +108,8 @@ pub(crate) mod migration;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finish_revisions: Option<u64>,
     // v9 bit zero describes the current recipe, bits 1..32 the saved revisions.
     // This distinguishes a missing group payload from an intentionally blank edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,15 +124,24 @@ struct Record {
 #[serde(deny_unknown_fields)]
 struct Portable {
     grainstride: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grouped: Option<bool>,
     settings: Recipe,
 }
-const CURRENT_RECIPE: u32 = 9;
+const CURRENT_RECIPE: u32 = 10;
 mod history;
 pub(crate) use history::{stack_bytes, trim_live_history};
 impl Recipe {
+    fn preview_neutral(&self) -> bool {
+        let mut r = self.clone();
+        r.finish_process = true;
+        r == Self::default()
+    }
     pub(crate) fn storage_version(&self) -> u32 {
-        if advanced::uses_groups(&self.advanced) {
-            CURRENT_RECIPE
+        if self.finish_process {
+            10
+        } else if advanced::uses_groups(&self.advanced) {
+            9
         } else if self.advanced.has_source_paths() {
             8
         } else {
@@ -215,6 +230,7 @@ impl Recipe {
         }
         if groups[5] {
             self.advanced = from.advanced;
+            self.finish_process = from.finish_process;
         }
         if groups[4] {
             self.refined_detail = from.refined_detail;
@@ -240,6 +256,9 @@ fn stamp(p: &Path) -> Result<Stamp> {
     ))
 }
 fn record(db: &rusqlite::Connection, p: &Path, s: Stamp) -> Result<Record> {
+    Ok(record_with_presence(db, p, s)?.0)
+}
+fn record_with_presence(db: &rusqlite::Connection, p: &Path, s: Stamp) -> Result<(Record, bool)> {
     let value: Option<String> = db
         .query_row(
             "SELECT v FROM recipes WHERE path=?",
@@ -248,13 +267,14 @@ fn record(db: &rusqlite::Connection, p: &Path, s: Stamp) -> Result<Record> {
         )
         .optional()
         .map_err(err)?;
-    checked_record(value.as_deref(), p, s)
+    Ok((checked_record(value.as_deref(), p, s)?, value.is_some()))
 }
 fn checked_record(value: Option<&str>, p: &Path, s: Stamp) -> Result<Record> {
     let Some(v) = value else {
         return Ok(Record {
             version: 1,
             group_revisions: None,
+            finish_revisions: None,
             stamp: s,
             recipe: Recipe::default(),
             history: vec![],
@@ -302,9 +322,11 @@ fn persist_draft(
     s: Stamp,
     photo_id: crate::metadata::PhotoId,
     initial: &Recipe,
+    initial_exists: bool,
     recipe: &Recipe,
 ) -> Result<()> {
-    if file_id(p)? != photo_id || load(db, p, s)? != *initial {
+    let (current, exists) = record_with_presence(db, p, s)?;
+    if file_id(p)? != photo_id || current.recipe != *initial || exists != initial_exists {
         return Err(format!(
             "{} changed elsewhere. Save your settings to a file before reopening.",
             name(p)
@@ -325,16 +347,87 @@ fn editor_cannot_replace_a_newer_saved_edit() {
         ..Default::default()
     };
     let id = file_id(p).unwrap();
-    persist_draft(&db, p, s, id, &original, &updated).unwrap();
-    assert!(persist_draft(&db, p, s, id, &original, &original).is_err());
+    persist_draft(&db, p, s, id, &original, false, &updated).unwrap();
+    assert!(persist_draft(&db, p, s, id, &original, false, &original).is_err());
     assert_eq!(load(&db, p, s).unwrap().exposure, 0.25);
+}
+#[test]
+fn stale_editor_cannot_replace_new_neutral_record() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)").unwrap();
+    let p = Path::new("README.md");
+    let s = stamp(p).unwrap();
+    let id = file_id(p).unwrap();
+    let initial = Recipe::default();
+    persist(&db, p, s, initial.clone()).unwrap();
+    let changed = Recipe { exposure: 1., ..initial.clone() };
+    assert!(persist_draft(&db, p, s, id, &initial, false, &changed).is_err());
+    assert_eq!(load(&db, p, s).unwrap(), initial);
+}
+#[test]
+fn neutral_saved_record_remains_distinct_from_absent_record() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)")
+        .unwrap();
+    let p = Path::new("README.md");
+    let s = stamp(p).unwrap();
+    let (fresh, exists) = record_with_presence(&db, p, s).unwrap();
+    assert!(!exists);
+    assert_eq!(fresh.recipe, Recipe::default());
+
+    persist(&db, p, s, Recipe::default()).unwrap();
+    let (saved, exists) = record_with_presence(&db, p, s).unwrap();
+    assert!(exists);
+    assert_eq!(saved.recipe, Recipe::default());
+    assert!(saved.history.is_empty());
+    let index = Edits::from_connection(&db).unwrap();
+    assert_eq!(index.saved(p), Some(Recipe::default()));
+    assert!(!index.contains(p));
+    assert!(index.get(p).is_none());
+    let profile = Recipe { exposure: 1., ..Default::default() };
+    assert_eq!(recipe_or_initial(&fresh, false, || profile.clone()), profile);
+    assert_eq!(recipe_or_initial(&saved, true, || panic!("saved recipe used profile")), Recipe::default());
+    assert!(record_with_presence(&db, p, (s.0 + 1, s.1)).is_err());
+}
+#[test]
+fn legacy_finish_process_survives_neutral_and_active_reopen() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)").unwrap();
+    let p = Path::new("README.md");
+    let s = stamp(p).unwrap();
+    let mut json = serde_json::to_value(Recipe::default()).unwrap();
+    json.as_object_mut().unwrap().remove("finish_process");
+    let legacy: Recipe = serde_json::from_value(json).unwrap();
+    assert!(!legacy.finish_process);
+    let legacy_record = Record { version: 7, group_revisions: None, finish_revisions: None, stamp: s, recipe: legacy.clone(), history: vec![] };
+    db.execute("INSERT INTO recipes VALUES(?,?)", rusqlite::params![catalog::key(p), serde_json::to_string(&legacy_record).unwrap()]).unwrap();
+    let idx = Edits::from_connection(&db).unwrap();
+    assert_eq!(idx.saved(p), Some(legacy.clone()));
+    assert!(idx.get(p).is_none());
+    let mut edit = load(&db, p, s).unwrap();
+    edit.exposure = 0.5;
+    persist(&db, p, s, edit.clone()).unwrap();
+    assert_eq!(load(&db, p, s).unwrap(), edit);
+    assert!(!edit.finish_process);
+    let mut modern = edit.clone();
+    modern.finish_process = true;
+    persist(&db, p, s, modern.clone()).unwrap();
+    let reopened = record(&db, p, s).unwrap();
+    assert_eq!(reopened.version, 10);
+    assert_eq!(reopened.recipe, modern);
+    assert!(reopened.history.iter().any(|r| !r.finish_process));
+    let mut damaged = serde_json::to_value(&reopened).unwrap();
+    damaged["recipe"].as_object_mut().unwrap().remove("finish_process");
+    db.execute("UPDATE recipes SET v=? WHERE path=?", rusqlite::params![damaged.to_string(), catalog::key(p)]).unwrap();
+    assert!(record(&db, p, s).is_err());
+    assert!(Edits::from_connection(&db).unwrap().saved(p).is_none());
 }
 fn persist(db: &rusqlite::Connection, p: &Path, s: Stamp, recipe: Recipe) -> Result<()> {
     if stamp(p)? != s {
         return Err("Source changed during editing".into());
     }
-    let mut rec = record(db, p, s)?;
-    if recipe == rec.recipe {
+    let (mut rec, exists) = record_with_presence(db, p, s)?;
+    if exists && recipe == rec.recipe {
         return Ok(());
     }
     if rec.recipe != Recipe::default() {
@@ -342,19 +435,23 @@ fn persist(db: &rusqlite::Connection, p: &Path, s: Stamp, recipe: Recipe) -> Res
     }
     history::trim_saved(&mut rec.history)?;
     rec.recipe = recipe.validate()?;
-    rec.group_revisions = rec.groups();
     // All versions retained in history must be readable too.
     rec.version = rec
         .history
         .iter()
         .map(Recipe::storage_version)
         .fold(rec.recipe.storage_version(), u32::max);
+    rec.group_revisions = rec.groups();
+    rec.finish_revisions = rec.finishes();
     db.execute(
         "INSERT OR REPLACE INTO recipes VALUES(?,?)",
         rusqlite::params![catalog::key(p), serde_json::to_string(&rec).map_err(err)?],
     )
     .map_err(err)?;
     Ok(())
+}
+fn recipe_or_initial(rec: &Record, exists: bool, initial: impl FnOnce() -> Recipe) -> Recipe {
+    if exists { rec.recipe.clone() } else { initial() }
 }
 fn sync_to(
     db: &rusqlite::Connection,
@@ -394,15 +491,11 @@ pub(crate) fn rotate_selection(files: &[PathBuf], clockwise: bool, edits: &Edits
     let tx = db.transaction().map_err(err)?;
     for path in files {
         let s = stamp(path)?;
-        let rec = record(&tx, path, s)?;
-        if edits.get(path).unwrap_or_default() != rec.recipe {
+        let (rec, exists) = record_with_presence(&tx, path, s)?;
+        if edits.saved(path) != exists.then_some(rec.recipe.clone()) {
             return Err("Saved adjustments changed. Refresh before rotating.".into());
         }
-        let r = if rec.recipe == Recipe::default() && rec.history.is_empty() {
-            crate::profiles::initial(&tx, path).unwrap_or_default()
-        } else {
-            rec.recipe.clone()
-        };
+        let r = recipe_or_initial(&rec, exists, || crate::profiles::initial(&tx, path).unwrap_or_default());
         persist(&tx, path, s, quarter_turn(r, clockwise))?;
     }
     tx.commit().map_err(err)
@@ -536,6 +629,7 @@ impl Edits {
         #[derive(Deserialize)]
         struct Current {
             group_revisions: Option<u64>,
+            finish_revisions: Option<u64>,
             version: u32,
             stamp: Stamp,
             recipe: Recipe,
@@ -548,7 +642,7 @@ impl Edits {
             if let Ok(rec) = serde_json::from_str::<Current>(v)
                 && (1..=CURRENT_RECIPE).contains(&rec.version)
                 && history::matches_current(rec.version, rec.group_revisions, &rec.recipe)
-                && rec.recipe != Recipe::default()
+                && history::matches_finish(rec.version, rec.finish_revisions, &rec.recipe)
                 && rec.recipe.check_ranges().is_ok()
             {
                 map.insert(row.get(0).map_err(err)?, (rec.stamp, rec.recipe.into()));
@@ -557,9 +651,13 @@ impl Edits {
         Ok(Self(Arc::new(map)))
     }
     pub fn contains(&self, p: &Path) -> bool {
-        self.0.contains_key(catalog::key(p))
+        self.0.get(catalog::key(p)).is_some_and(|(_, r)| !r.preview_neutral())
     }
     pub fn get(&self, p: &Path) -> Option<Recipe> {
+        let (s, r) = self.0.get(catalog::key(p))?;
+        (stamp(p).ok() == Some(*s) && !r.preview_neutral()).then(|| r.expand())
+    }
+    fn saved(&self, p: &Path) -> Option<Recipe> {
         let (s, r) = self.0.get(catalog::key(p))?;
         (stamp(p).ok() == Some(*s)).then(|| r.expand())
     }
@@ -576,7 +674,8 @@ impl Browser {
                 .iter()
                 .map(|p| {
                     let s = stamp(p)?;
-                    Ok((catalog::key(p).to_vec(), s, load(&db, p, s)?))
+                    let (rec, exists) = record_with_presence(&db, p, s)?;
+                    Ok((catalog::key(p).to_vec(), s, exists.then_some(rec.recipe)))
                 })
                 .collect()
         })();
@@ -587,10 +686,10 @@ impl Browser {
         self.nav.tiles.edits = Default::default();
         let index = Arc::make_mut(&mut self.store.edits.0);
         for (key, s, r) in rows {
-            if r == Recipe::default() {
-                index.remove(&key);
-            } else {
+            if let Some(r) = r {
                 index.insert(key, (s, r.into()));
+            } else {
+                index.remove(&key);
             }
         }
         self.nav.tiles.edits = self.store.edits.clone();
@@ -1409,6 +1508,8 @@ pub struct Editor {
     pub finishing: bool,
     pub roll: roll::Session,
     pub initial: Recipe,
+    pub(crate) initial_display: Recipe,
+    pub(crate) initial_exists: bool,
     pub(crate) others: Vec<PathBuf>,
     pub(crate) stamp: Stamp,
     pub(crate) photo_id: crate::metadata::PhotoId,
@@ -1844,7 +1945,7 @@ impl Editor {
             return Err("The source changed. Reopen it before comparing versions.".into());
         }
         let db = desk::db()?;
-        let rec = record(&db, &file, s)?;
+        let (rec, exists) = record_with_presence(&db, &file, s)?;
         // A rejected switch must not launch a RAW worker or consume the draft.
         if let Some(e) = previous {
             if same_photo(e.photo_id, photo_id)
@@ -1858,18 +1959,14 @@ impl Editor {
             if e.roll
                 .drafts
                 .get(&file)
-                .is_some_and(|d| d.photo_id != photo_id || d.stamp != s || d.initial != rec.recipe)
+                .is_some_and(|d| d.photo_id != photo_id || d.stamp != s || d.initial != rec.recipe || d.initial_exists != exists)
             {
                 return Err(
                     "File changed since editing. Check the original before continuing.".into(),
                 );
             }
         }
-        let defaulted = if rec.recipe == Recipe::default() && rec.history.is_empty() {
-            crate::profiles::initial(&db, &file).unwrap_or_default()
-        } else {
-            rec.recipe.clone()
-        };
+        let defaulted = recipe_or_initial(&rec, exists, || crate::profiles::initial(&db, &file).unwrap_or_default());
         let (tx, jobs) = mpsc::channel();
         let (send, rx) = mpsc::channel();
         let cancel = speed::Cancel::default();
@@ -1895,7 +1992,7 @@ impl Editor {
         });
         Ok(Self {
             file,
-            recipe: defaulted,
+            recipe: defaulted.clone(),
             before: false,
             clipping: [
                 prefs.clipping || prefs.shadows,
@@ -1960,6 +2057,8 @@ impl Editor {
                 ..Default::default()
             },
             initial: rec.recipe,
+            initial_display: defaulted,
+            initial_exists: exists,
             ready: false,
             quality: 720,
             settled: prefs.edge.clamp(1024, 2048),
@@ -1969,7 +2068,7 @@ impl Editor {
     // Only reuse a converged, overlay-free image matching the committed settings.
     pub fn browser_preview(&mut self, edge: u32) -> Option<(PathBuf, Recipe, Photo)> {
         let q = self.last.as_ref()?;
-        if !self.saved || q.recipe != self.recipe || q.recipe == Recipe::default() {
+        if !self.saved || q.recipe != self.recipe || q.recipe.preview_neutral() {
             return None;
         }
         let display = self.displayed.as_ref()?;
@@ -2022,13 +2121,14 @@ impl Editor {
         let mut c = desk::db()?;
         let tx = c.transaction().map_err(err)?;
         for (file, draft) in &self.roll.drafts {
-            if draft.recipe != draft.initial {
+            if draft.dirty() {
                 persist_draft(
                     &tx,
                     file,
                     draft.stamp,
                     draft.photo_id,
                     &draft.initial,
+                    draft.initial_exists,
                     &draft.recipe,
                 )?;
             }
@@ -2039,6 +2139,7 @@ impl Editor {
             self.stamp,
             self.photo_id,
             &self.initial,
+            self.initial_exists,
             &self.recipe,
         )?;
         self.sync.apply(
@@ -2350,7 +2451,7 @@ impl Editor {
         if self.saved {
             self.before = false;
             if self.failed
-                || self.recipe == Recipe::default()
+                || self.recipe.preview_neutral()
                 || self
                     .last
                     .as_ref()
@@ -2510,7 +2611,9 @@ fn read_portable(path: &Path) -> Result<Recipe> {
     if !(1..=CURRENT_RECIPE).contains(&v.grainstride) {
         return Err("Unsupported settings version".into());
     }
-    if (v.grainstride == CURRENT_RECIPE) != advanced::uses_groups(&v.settings.advanced) {
+    if (v.grainstride == 9) != (advanced::uses_groups(&v.settings.advanced) && !v.settings.finish_process)
+        || (v.grainstride == 10) != v.settings.finish_process
+        || v.grouped != (v.grainstride == 10).then(|| advanced::uses_groups(&v.settings.advanced)) {
         return Err("Missing or incompatible mask groups in settings".into());
     }
     v.settings.validate()
@@ -2524,6 +2627,7 @@ fn write_portable(path: &Path, r: Recipe) -> Result<()> {
     }
     let document = Portable {
         grainstride: r.storage_version(),
+        grouped: r.finish_process.then(|| advanced::uses_groups(&r.advanced)),
         settings: r.validate()?,
     };
     let mut bytes = serde_json::to_vec_pretty(&document).map_err(err)?;
@@ -2668,12 +2772,28 @@ mod tests {
 mod regression06 {
     use super::*;
     #[test]
+    fn modern_portable_rejects_stripped_groups() {
+        let dir = std::env::temp_dir().join(format!("fastbridge-portable-groups-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("grouped.json");
+        let mut r = Recipe::default();
+        r.advanced = serde_json::from_str(r#"{"groups":{"version":1,"layers":[[9,{"kind":"Linear","exposure":40}]]}}"#).unwrap();
+        write_portable(&path, r.clone()).unwrap();
+        assert_eq!(read_portable(&path).unwrap(), r);
+        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        doc["settings"].as_object_mut().unwrap().remove("advanced");
+        std::fs::write(&path, doc.to_string()).unwrap();
+        assert!(read_portable(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn raster_recipes_and_native_pixels() {
         let dir = std::env::temp_dir().join(format!("grainstride-raster-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let db = dir.join("catalog.db");
         let recipe = Recipe {
             exposure: 0.65,
+            finish_process: false,
             sharpening: 65.,
             radius: 1.7,
             detail: 33.,
@@ -2698,7 +2818,7 @@ mod regression06 {
         assert_eq!(read_portable(&portable).unwrap(), recipe);
         let mut v: Portable = serde_json::from_slice(&std::fs::read(&portable).unwrap()).unwrap();
         assert_eq!(v.grainstride, 7);
-        v.grainstride = CURRENT_RECIPE;
+        v.grainstride = 9;
         std::fs::write(&portable, serde_json::to_vec(&v).unwrap()).unwrap();
         assert!(read_portable(&portable).is_err(), "v9 requires mask groups");
         v.grainstride = CURRENT_RECIPE + 1;
@@ -2764,6 +2884,7 @@ mod regression07 {
                 camera_colour: false,
                 refined_detail: false,
                 process18: false,
+                finish_process: false,
                 ..Default::default()
             }
         );

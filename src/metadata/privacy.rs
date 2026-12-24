@@ -93,6 +93,13 @@ fn sensitive(ns: Option<&str>, key: &str, personal: bool) -> bool {
 
 fn removals(packet: &str, personal: bool) -> Result<Vec<(Range<usize>, String)>> {
     let doc = xml(packet)?;
+    if !crate::xmp::writable_subject(&doc) || doc.descendants()
+        .filter(|n| crate::xmp::photo_description(*n))
+        .any(|n| n.attribute((RDF, "about")).is_some_and(|s| !s.is_empty())) {
+        // A named subject itself may carry identifying information. Removing it
+        // changes the RDF resource; leaving it would undermine privacy cleanup.
+        return Err("Cannot safely clean XMP with a named or ambiguous RDF subject.".into());
+    }
     if doc
         .descendants()
         .filter(|n| n.has_tag_name((RDF, "RDF")))
@@ -100,6 +107,13 @@ fn removals(packet: &str, personal: bool) -> Result<Vec<(Range<usize>, String)>>
         != 1
     {
         return Err("Expected one RDF packet for privacy review.".into());
+    }
+    let rdf = doc.descendants().find(|n| n.has_tag_name((RDF, "RDF"))).unwrap();
+    if !crate::xmp::supported_rdf(rdf) || rdf.children().any(|n| n.is_element() && !crate::xmp::photo_description(n)) || doc.descendants().any(|n| {
+        n.is_element() && !crate::xmp::photo_description(n)
+            && ["about", "ID", "nodeID"].iter().any(|a| n.attribute((RDF, *a)).is_some())
+    }) {
+        return Err("Cannot safely clean unsupported RDF resources.".into());
     }
     let mut ranges = Vec::new();
     let mut skip_to = 0;
@@ -121,6 +135,17 @@ fn removals(packet: &str, personal: bool) -> Result<Vec<(Range<usize>, String)>>
         }
     }
     Ok(ranges)
+}
+
+#[test]
+fn privacy_rejects_named_and_unsupported_resources() {
+    let named = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:exif="http://ns.adobe.com/exif/1.0/"><rdf:Description rdf:about="other" exif:GPSLatitude="1"/></rdf:RDF>"#;
+    assert!(removals(named, false).is_err());
+    let nested = named.replace("<rdf:RDF ", "<outer><rdf:RDF ").replace("</rdf:RDF>", "</rdf:RDF></outer>").replace("rdf:about=\"other\"", "rdf:about=\"\"");
+    assert!(removals(&nested, false).is_err());
+    let typed = named.replace("rdf:Description", "exif:Photo").replace("rdf:about=\"other\"", "rdf:about=\"\"");
+    assert!(removals(&typed, false).is_err());
+    assert!(!removals(&named.replace("rdf:about=\"other\"", "rdf:about=\"\""), false).unwrap().is_empty());
 }
 
 pub(super) fn clean(
@@ -179,14 +204,14 @@ mod tests {
             r#"<rdf:RDF xmlns:rdf="{RDF}" xmlns:geo="{EXIF}" xmlns:p="{PS}"
             xmlns:i="{IPTC}" xmlns:e="{EXT}" xmlns:a="{AUX}" xmlns:d="{DC}"
             xmlns:mine="urn:unrelated" xmlns:x="{XMP}">
-            <rdf:Description geo:GPSLatitude="50,0N" geo:GPSAltitude="19/1" p:City="HiddenTown"
+            <rdf:Description rdf:about="" geo:GPSLatitude="50,0N" geo:GPSAltitude="19/1" p:City="HiddenTown"
                 mine:City="KeepCustom" x:Rating="4" a:SerialNumber="ABC123">
                 <geo:GPSLongitude>4,0E</geo:GPSLongitude>
                 <i:CreatorContactInfo rdf:parseType="Resource"><i:CiEmailWork>me@example.org</i:CiEmailWork></i:CreatorContactInfo>
                 <d:subject><rdf:Bag><rdf:li>Family</rdf:li></rdf:Bag></d:subject>
                 <e:LocationShown><rdf:Bag><rdf:li rdf:parseType="Resource"><e:City>HiddenTown</e:City></rdf:li></rdf:Bag></e:LocationShown>
             </rdf:Description>
-            <rdf:Description geo:GPSLatitude="50,0N" geo:GPSDestLongitude="3,0E"/>
+            <rdf:Description rdf:about="" geo:GPSLatitude="50,0N" geo:GPSDestLongitude="3,0E"/>
         </rdf:RDF>"#
         )
     }

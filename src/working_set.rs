@@ -3,6 +3,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+enum WriteCommand {
+    Save(Vec<Pick>),
+    Flush(std::sync::mpsc::Sender<Result<(), String>>),
+}
+
 /// One ordered list of references; membership never owns or changes source files.
 #[derive(Default)]
 pub(crate) struct WorkingSet {
@@ -10,10 +15,14 @@ pub(crate) struct WorkingSet {
     paths: Vec<PathBuf>,
     members: HashSet<PathBuf>,
     undo: Vec<Vec<Pick>>,
-    writer: Option<std::sync::mpsc::Sender<Vec<Pick>>>,
-    errors: Option<std::sync::mpsc::Receiver<String>>,
+    writer: Option<std::sync::mpsc::Sender<WriteCommand>>,
+    errors: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     worker: Option<std::thread::JoinHandle<()>>,
     pub error: Option<String>,
+    load_failed: bool,
+    pending: bool,
+    close_frame: bool,
+    closing: Option<(std::sync::mpsc::Receiver<Result<(), String>>, bool)>,
 }
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub(crate) struct Pick {
@@ -93,6 +102,7 @@ impl WorkingSet {
             crate::catalog::location().map(|p| p.with_file_name("working-set.sqlite3"))
         else {
             result.error = Some("Working Set has no local data directory".into());
+            result.load_failed = true;
             return result;
         };
         Self::at(file)
@@ -110,6 +120,7 @@ impl WorkingSet {
             Ok(db) => {
                 let loaded: rusqlite::Result<String> =
                     db.query_row("SELECT paths FROM working_set WHERE id=1", [], |r| r.get(0));
+                let initial_raw = loaded.as_ref().ok().cloned();
                 match loaded {
                     Ok(data) => match serde_json::from_str::<Vec<Pick>>(&data).or_else(|_| {
                         serde_json::from_str::<Vec<PathBuf>>(&data).map(|paths| {
@@ -122,7 +133,12 @@ impl WorkingSet {
                                 .collect()
                         })
                     }) {
-                        Ok(picks) => result.replace(picks),
+                        Ok(picks) => match merge_additions(&[], &picks) {
+                            Ok(validated) => result.replace(validated),
+                            Err(e) => {
+                                result.error = Some(format!("Working Set could not be read: {e}"))
+                            }
+                        },
                         Err(e) => {
                             result.error = Some(format!("Working Set could not be read: {e}"))
                         }
@@ -131,19 +147,66 @@ impl WorkingSet {
                     Err(e) => result.error = Some(format!("Working Set could not be read: {e}")),
                 }
                 if result.error.is_some() {
+                    result.load_failed = true;
                     return result;
                 }
-                let (tx, rx) = std::sync::mpsc::channel::<Vec<Pick>>();
+                let (tx, rx) = std::sync::mpsc::channel::<WriteCommand>();
                 let (errors_tx, errors_rx) = std::sync::mpsc::channel();
                 let worker = std::thread::spawn(move || {
-                    while let Ok(mut paths) = rx.recv() {
-                        while let Ok(next) = rx.try_recv() {
-                            paths = next;
-                        }
-                        let saved = serde_json::to_string(&paths).map_err(|e| e.to_string()).and_then(|json|
-                            db.execute("INSERT INTO working_set(id, paths) VALUES(1, ?1) ON CONFLICT(id) DO UPDATE SET paths=excluded.paths", [&json]).map(|_| ()).map_err(|e| e.to_string()));
-                        if let Err(e) = saved {
-                            let _ = errors_tx.send(format!("Working Set not saved: {e}"));
+                    let mut db = db;
+                    let mut expected = initial_raw;
+                    let mut last_result = Ok(());
+                    while let Ok(command) = rx.recv() {
+                        match command {
+                            WriteCommand::Flush(reply) => {
+                                let _ = reply.send(last_result.clone());
+                            }
+                            WriteCommand::Save(mut picks) => {
+                                let mut flush = None;
+                                while let Ok(next) = rx.try_recv() {
+                                    match next {
+                                        WriteCommand::Save(next) => picks = next,
+                                        WriteCommand::Flush(reply) => {
+                                            flush = Some(reply);
+                                            break;
+                                        }
+                                    }
+                                }
+                                last_result = (|| -> Result<(), String> {
+                                    use rusqlite::OptionalExtension;
+                                    let json =
+                                        serde_json::to_string(&picks).map_err(|e| e.to_string())?;
+                                    let tx = db
+                                        .transaction_with_behavior(
+                                            rusqlite::TransactionBehavior::Immediate,
+                                        )
+                                        .map_err(|e| format!("Working Set not saved: {e}"))?;
+                                    let actual: Option<String> = tx
+                                        .query_row(
+                                            "SELECT paths FROM working_set WHERE id=1",
+                                            [],
+                                            |r| r.get(0),
+                                        )
+                                        .optional()
+                                        .map_err(|e| format!("Working Set not saved: {e}"))?;
+                                    if actual != expected {
+                                        return Err("Working Set not saved: another instance changed it. Keep this window open to preserve your unsaved set.".into());
+                                    }
+                                    let changed = tx.execute("INSERT INTO working_set(id, paths) VALUES(1, ?1) ON CONFLICT(id) DO UPDATE SET paths=excluded.paths", [&json])
+                                        .map_err(|e| format!("Working Set not saved: {e}"))?;
+                                    if changed != 1 {
+                                        return Err("Working Set not saved: database did not update the stored set.".into());
+                                    }
+                                    tx.commit()
+                                        .map_err(|e| format!("Working Set not saved: {e}"))?;
+                                    expected = Some(json);
+                                    Ok(())
+                                })();
+                                let _ = errors_tx.send(last_result.clone());
+                                if let Some(reply) = flush {
+                                    let _ = reply.send(last_result.clone());
+                                }
+                            }
                         }
                     }
                 });
@@ -151,14 +214,27 @@ impl WorkingSet {
                 result.errors = Some(errors_rx);
                 result.worker = Some(worker);
             }
-            Err(e) => result.error = Some(format!("Working Set unavailable: {e}")),
+            Err(e) => {
+                result.error = Some(format!("Working Set unavailable: {e}"));
+                result.load_failed = true;
+            }
         }
         result
     }
+    pub fn set_close_frame(&mut self, close_frame: bool) {
+        self.close_frame = close_frame;
+    }
+    pub fn unavailable(&self) -> Option<&str> {
+        if self.load_failed {
+            self.error.as_deref()
+        } else {
+            None
+        }
+    }
     pub fn poll(&mut self) {
         if let Some(rx) = &self.errors {
-            while let Ok(e) = rx.try_recv() {
-                self.error = Some(e);
+            while let Ok(result) = rx.try_recv() {
+                self.error = result.err();
             }
         }
     }
@@ -194,10 +270,102 @@ impl WorkingSet {
     }
     fn save(&mut self) {
         if let Some(writer) = &self.writer {
-            if writer.send(self.picks.clone()).is_err() {
+            self.pending = true;
+            if writer.send(WriteCommand::Save(self.picks.clone())).is_err() {
                 self.error = Some("Working Set save worker stopped".into());
             }
         }
+    }
+    /// Start a close barrier without waiting for the database worker on the UI thread.
+    pub fn begin_close(&mut self) -> Result<bool, String> {
+        if self.load_failed || !self.pending {
+            return Ok(true);
+        }
+        let writer = self.writer.as_ref().ok_or("Working Set save worker stopped")?;
+        let (reply, result) = std::sync::mpsc::channel();
+        writer.send(WriteCommand::Flush(reply))
+            .map_err(|_| "Working Set save worker stopped".to_owned())?;
+        self.closing = Some((result, false));
+        Ok(false)
+    }
+
+    pub fn close_pending(&self) -> bool {
+        self.closing.is_some()
+    }
+
+    /// Poll the barrier, retrying the latest snapshot once after a failed save.
+    pub fn poll_close(&mut self) -> Option<Result<(), String>> {
+        use std::sync::mpsc::TryRecvError;
+        let (receiver, retried) = self.closing.as_ref()?;
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("Working Set save worker stopped".to_owned()),
+        };
+        if result.is_err() && !*retried {
+            let retry = self.writer.as_ref().ok_or("Working Set save worker stopped".to_owned())
+                .and_then(|writer| {
+                    writer.send(WriteCommand::Save(self.picks.clone()))
+                        .map_err(|_| "Working Set save worker stopped".to_owned())?;
+                    let (reply, receiver) = std::sync::mpsc::channel();
+                    writer.send(WriteCommand::Flush(reply))
+                        .map_err(|_| "Working Set save worker stopped".to_owned())?;
+                    Ok(receiver)
+                });
+            match retry {
+                Ok(receiver) => { self.closing = Some((receiver, true)); return None; }
+                Err(error) => return Some(self.finish_close(Err(error))),
+            }
+        }
+        Some(self.finish_close(result))
+    }
+
+    fn finish_close(&mut self, result: Result<(), String>) -> Result<(), String> {
+        self.closing = None;
+        self.poll();
+        match &result {
+            Ok(()) => { self.error = None; self.pending = false; }
+            Err(error) => self.error = Some(error.clone()),
+        }
+        result
+    }
+    /// Retry the latest snapshot and wait for its actual database result before closing.
+    pub fn flush(&mut self) -> Result<(), String> {
+        if self.load_failed || !self.pending {
+            return Ok(());
+        }
+        let Some(writer) = &self.writer else {
+            return Ok(());
+        };
+        let saved = (|| {
+            let wait = |writer: &std::sync::mpsc::Sender<WriteCommand>| {
+                let (reply, result) = std::sync::mpsc::channel();
+                writer
+                    .send(WriteCommand::Flush(reply))
+                    .map_err(|_| "Working Set save worker stopped".to_owned())?;
+                result
+                    .recv()
+                    .map_err(|_| "Working Set save worker stopped".to_owned())?
+            };
+            match wait(writer) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    writer
+                        .send(WriteCommand::Save(self.picks.clone()))
+                        .map_err(|_| "Working Set save worker stopped".to_owned())?;
+                    wait(writer)
+                }
+            }
+        })();
+        self.poll();
+        match &saved {
+            Ok(()) => {
+                self.error = None;
+                self.pending = false;
+            }
+            Err(error) => self.error = Some(error.clone()),
+        }
+        saved
     }
     fn checkpoint(&mut self) {
         if self.undo.len() == 20 {
@@ -206,6 +374,9 @@ impl WorkingSet {
         self.undo.push(self.picks.clone());
     }
     pub fn add(&mut self, items: &[PathBuf]) -> usize {
+        if self.load_failed || self.close_frame {
+            return 0;
+        }
         let mut seen = HashSet::new();
         let add: Vec<_> = items
             .iter()
@@ -226,6 +397,12 @@ impl WorkingSet {
         n
     }
     pub fn add_picks(&mut self, picks: &[Pick]) -> Result<usize, String> {
+        if self.close_frame {
+            return Err("Working Set changes are disabled while closing.".into());
+        }
+        if let Some(error) = self.unavailable() {
+            return Err(error.to_owned());
+        }
         let additions = merge_additions(&self.picks, picks)?;
         if additions.is_empty() {
             return Ok(0);
@@ -238,6 +415,9 @@ impl WorkingSet {
         Ok(count)
     }
     pub fn add_copy(&mut self, path: PathBuf, label: String, id: String, digest: u64) -> bool {
+        if self.load_failed || self.close_frame {
+            return false;
+        }
         if self
             .picks
             .iter()
@@ -255,6 +435,9 @@ impl WorkingSet {
         true
     }
     pub fn toggle(&mut self, items: &[PathBuf]) -> (usize, bool) {
+        if self.load_failed || self.close_frame {
+            return (0, false);
+        }
         if items.is_empty() {
             return (0, false);
         }
@@ -273,6 +456,9 @@ impl WorkingSet {
         }
     }
     pub fn clear(&mut self) -> usize {
+        if self.load_failed || self.close_frame {
+            return 0;
+        }
         let n = self.picks.len();
         if n > 0 {
             self.checkpoint();
@@ -283,6 +469,9 @@ impl WorkingSet {
         n
     }
     pub fn undo(&mut self) -> bool {
+        if self.load_failed || self.close_frame {
+            return false;
+        }
         let Some(picks) = self.undo.pop() else {
             return false;
         };
@@ -294,6 +483,9 @@ impl WorkingSet {
         !self.undo.is_empty()
     }
     pub fn move_to(&mut self, from: usize, to: usize) {
+        if self.load_failed || self.close_frame {
+            return;
+        }
         if from >= self.picks.len() || to >= self.picks.len() || from == to {
             return;
         }
@@ -304,6 +496,9 @@ impl WorkingSet {
         self.save();
     }
     pub fn locate_master(&mut self, old: &Path, new: PathBuf) -> Result<(), &'static str> {
+        if self.load_failed || self.close_frame {
+            return Err("Working Set unavailable; changes are disabled.");
+        }
         if self
             .picks
             .iter()
@@ -313,7 +508,9 @@ impl WorkingSet {
                 "This source has named copies. Relink it in the version library first to preserve their identities.",
             );
         }
-        if self.members.contains(&new) {
+        // A named copy also occupies its source path, even when its master is
+        // not separately present. Relinking onto it would conflate two sources.
+        if self.paths.contains(&new) {
             return Err("This file is already in the Working Set.");
         }
         let Some(index) = self
@@ -330,6 +527,9 @@ impl WorkingSet {
         Ok(())
     }
     pub fn remove_at(&mut self, index: usize) -> bool {
+        if self.load_failed || self.close_frame {
+            return false;
+        }
         if index >= self.picks.len() {
             return false;
         }
@@ -353,6 +553,18 @@ mod tests {
     use super::*;
     fn p(s: &str) -> PathBuf {
         s.into()
+    }
+    #[test]
+    fn relink_rejects_a_source_already_present_as_a_named_copy() {
+        let mut set = WorkingSet::default();
+        set.add(&[p("missing.raw")]);
+        set.add_copy(p("other.raw"), "edit".into(), "id".into(), 1);
+        let before = set.picks().to_vec();
+        assert!(
+            set.locate_master(&p("missing.raw"), p("other.raw"))
+                .is_err()
+        );
+        assert_eq!(set.picks(), before);
     }
     #[test]
     fn mixed_selection_adds_missing_then_removes_together_and_undoes() {
@@ -389,6 +601,316 @@ mod tests {
             assert_eq!(set.paths(), &[p("two"), p("one"), p("missing")]);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn conflicting_persisted_copy_identities_are_not_silently_discarded() {
+        let path = std::env::temp_dir().join(format!(
+            "fastbridge-working-set-conflict-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pick = Pick {
+            path: p("photo.raw"),
+            version: Some(CopyVersion {
+                label: "edit".into(),
+                id: "same-id".into(),
+                digest: 1,
+            }),
+        };
+        let mut conflicting = pick.clone();
+        conflicting.version.as_mut().unwrap().digest = 2;
+        let original = serde_json::to_string(&vec![pick, conflicting]).unwrap();
+        {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(
+                "CREATE TABLE working_set (id INTEGER PRIMARY KEY, paths TEXT NOT NULL)",
+            )
+            .unwrap();
+            db.execute("INSERT INTO working_set VALUES(1, ?1)", [&original])
+                .unwrap();
+        }
+        {
+            let mut set = WorkingSet::at(path.clone());
+            assert!(set.error.as_deref().unwrap().contains("changed since"));
+            assert_eq!(set.add(&[p("another.raw")]), 0);
+            assert!(
+                set.add_picks(&[Pick {
+                    path: p("another.raw"),
+                    version: None
+                }])
+                .is_err()
+            );
+            assert!(!set.add_copy(p("another.raw"), "edit".into(), "id".into(), 1));
+            assert_eq!(set.toggle(&[p("another.raw")]), (0, false));
+            assert!(set.picks().is_empty());
+        }
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let stored: String = db
+            .query_row("SELECT paths FROM working_set WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, original);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn untouched_second_instance_does_not_overwrite_newer_working_set() {
+        let path = std::env::temp_dir().join(format!(
+            "fastbridge-two-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut first = WorkingSet::at(path.clone());
+        let mut untouched = WorkingSet::at(path.clone());
+        first.add(&[p("new.raw")]);
+        first.flush().unwrap();
+        untouched.flush().unwrap();
+        drop(first);
+        drop(untouched);
+        let reopened = WorkingSet::at(path.clone());
+        assert_eq!(reopened.paths(), &[p("new.raw")]);
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn acknowledged_async_save_is_not_rewritten_after_another_instance_saves() {
+        let path = std::env::temp_dir().join(format!(
+            "fastbridge-two-edited-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut first = WorkingSet::at(path.clone());
+        first.add(&[p("x.raw")]);
+        // Observe the first writer completing without clearing its pending flag.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let stored: rusqlite::Result<String> =
+                db.query_row("SELECT paths FROM working_set WHERE id=1", [], |r| r.get(0));
+            if stored.as_deref().is_ok_and(|s| s.contains("x.raw")) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut second = WorkingSet::at(path.clone());
+        second.add(&[p("y.raw")]);
+        second.flush().unwrap();
+        first.flush().unwrap();
+        drop(first);
+        drop(second);
+        let reopened = WorkingSet::at(path.clone());
+        assert_eq!(reopened.paths(), &[p("x.raw"), p("y.raw")]);
+        drop(reopened);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn failed_write_retry_does_not_overwrite_another_instances_newer_set() {
+        let path = std::env::temp_dir().join(format!(
+            "fastbridge-conflict-retry-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut first = WorkingSet::at(path.clone());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_working_set BEFORE INSERT ON working_set BEGIN SELECT RAISE(FAIL, 'test failure'); END;").unwrap();
+        first.add(&[p("unsaved.raw")]);
+        assert!(first.flush().is_err());
+        db.execute_batch("DROP TRIGGER reject_working_set").unwrap();
+        let mut second = WorkingSet::at(path.clone());
+        second.add(&[p("newer.raw")]);
+        second.flush().unwrap();
+        assert!(
+            first
+                .flush()
+                .unwrap_err()
+                .contains("another instance changed")
+        );
+        assert_eq!(first.paths(), &[p("unsaved.raw")]);
+        drop(first);
+        drop(second);
+        let reopened = WorkingSet::at(path.clone());
+        assert_eq!(reopened.paths(), &[p("newer.raw")]);
+        drop(reopened);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ignored_database_write_is_not_reported_as_saved() {
+        let path = std::env::temp_dir().join(format!(
+            "fastbridge-ignore-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut set = WorkingSet::at(path.clone());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER ignore_working_set BEFORE INSERT ON working_set BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+        set.add(&[p("unsaved.raw")]);
+        assert!(set.flush().unwrap_err().contains("did not update"));
+        assert_eq!(set.paths(), &[p("unsaved.raw")]);
+        drop(set);
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM working_set", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn close_flush_reports_failure_then_retries_latest_snapshot() {
+        let path = std::env::temp_dir().join(format!(
+            "fastbridge-close-{}-{}.sqlite3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut set = WorkingSet::at(path.clone());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_working_set BEFORE INSERT ON working_set BEGIN SELECT RAISE(FAIL, 'test failure'); END;").unwrap();
+        set.add(&[p("unsaved.raw")]);
+        assert!(set.flush().is_err());
+        assert_eq!(set.picks()[0].path, p("unsaved.raw"));
+        assert!(set.error.is_some());
+        db.execute_batch("DROP TRIGGER reject_working_set").unwrap();
+        set.flush().unwrap();
+        assert!(set.error.is_none());
+        drop(set);
+        let reopened = WorkingSet::at(path.clone());
+        assert_eq!(reopened.paths(), &[p("unsaved.raw")]);
+        drop(reopened);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn await_close(set: &mut WorkingSet) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(result) = set.poll_close() { return result; }
+            assert!(std::time::Instant::now() < deadline, "close barrier timed out");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn closing_frame_rejects_mutations_then_unblocks_after_cancellation() {
+        let mut set = WorkingSet::default();
+        set.add(&[p("existing.raw")]);
+        set.set_close_frame(true);
+        assert_eq!(set.toggle(&[p("new.raw")]), (0, false));
+        assert_eq!(set.clear(), 0);
+        assert!(!set.remove_at(0));
+        assert!(set.add_picks(&[Pick { path: p("other.raw"), version: None }]).is_err());
+        assert_eq!(set.paths(), &[p("existing.raw")]);
+        set.set_close_frame(false);
+        assert_eq!(set.add(&[p("new.raw")]), 1);
+    }
+
+    #[test]
+    fn close_barrier_does_not_wait_for_locked_database() {
+        let path = std::env::temp_dir().join(format!("fastbridge-async-close-{}-{}.sqlite3", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut set = WorkingSet::at(path.clone());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        set.add(&[p("locked.raw")]);
+        let started = std::time::Instant::now();
+        assert_eq!(set.begin_close(), Ok(false));
+        assert!(set.poll_close().is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        db.execute_batch("COMMIT").unwrap();
+        await_close(&mut set).unwrap();
+        assert!(!set.close_pending());
+        drop(set);
+        let reopened = WorkingSet::at(path.clone());
+        assert_eq!(reopened.paths(), &[p("locked.raw")]);
+        drop(reopened);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn close_barrier_failure_can_be_retried_after_repair() {
+        let path = std::env::temp_dir().join(format!("fastbridge-async-retry-{}-{}.sqlite3", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut set = WorkingSet::at(path.clone());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_working_set BEFORE INSERT ON working_set BEGIN SELECT RAISE(FAIL, 'test failure'); END;").unwrap();
+        set.add(&[p("retry.raw")]);
+        assert_eq!(set.begin_close(), Ok(false));
+        assert!(await_close(&mut set).is_err());
+        assert_eq!(set.paths(), &[p("retry.raw")]);
+        db.execute_batch("DROP TRIGGER reject_working_set").unwrap();
+        assert_eq!(set.begin_close(), Ok(false));
+        await_close(&mut set).unwrap();
+        drop(set);
+        let reopened = WorkingSet::at(path.clone());
+        assert_eq!(reopened.paths(), &[p("retry.raw")]);
+        drop(reopened);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn close_barrier_preserves_other_instance_and_reports_conflict() {
+        let path = std::env::temp_dir().join(format!("fastbridge-async-conflict-{}-{}.sqlite3", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let mut first = WorkingSet::at(path.clone());
+        let mut second = WorkingSet::at(path.clone());
+        first.add(&[p("first.raw")]);
+        first.flush().unwrap();
+        second.add(&[p("second.raw")]);
+        assert_eq!(second.begin_close(), Ok(false));
+        assert!(await_close(&mut second).unwrap_err().contains("another instance"));
+        assert_eq!(second.paths(), &[p("second.raw")]);
+        drop(first);
+        drop(second);
+        let reopened = WorkingSet::at(path.clone());
+        assert_eq!(reopened.paths(), &[p("first.raw")]);
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unavailable_database_blocks_mutations() {
+        let path = std::env::temp_dir();
+        let mut set = WorkingSet::at(path);
+        assert!(set.unavailable().is_some());
+        assert_eq!(set.add(&[p("photo.raw")]), 0);
+        assert!(
+            set.add_picks(&[Pick {
+                path: p("photo.raw"),
+                version: None
+            }])
+            .is_err()
+        );
+        assert!(!set.add_copy(p("photo.raw"), "edit".into(), "id".into(), 1));
+        assert!(set.picks().is_empty());
+        let mut library = crate::collections::Library::default();
+        library.create("existing", &[p("kept.raw")]).unwrap();
+        assert!(library.create_from_working_set("new", &set).is_err());
+        assert!(library.add_from_working_set("existing", &set).is_err());
+        assert!(!library.items.contains_key("new"));
+        assert_eq!(library.items["existing"], [p("kept.raw")]);
     }
 
     #[test]

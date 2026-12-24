@@ -171,6 +171,82 @@ fn publishing_same_jpeg_twice_skips_second_render() {
 }
 
 #[test]
+#[ignore = "requires FASTBRIDGE_PHOTO_FIXTURES with 000.CR2 and 001.NEF"]
+fn real_raw_working_set_delivers_reviewed_jpegs() {
+    const CHILD: &str = "FASTBRIDGE_REAL_DELIVERY_CHILD";
+    let lab = Lab::new();
+    if std::env::var_os(CHILD).is_none() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "deliver::tests::real_raw_working_set_delivers_reviewed_jpegs",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("GRAINSTRIDE_DATA_HOME", &lab.0)
+            .env("GRAINSTRIDE_CACHE_HOME", &lab.0)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        return;
+    }
+    let fixtures =
+        PathBuf::from(std::env::var_os("FASTBRIDGE_PHOTO_FIXTURES").expect("fixture folder"));
+    let source_dir = lab.0.join("sources");
+    let output_dir = lab.0.join("output");
+    fs::create_dir(&source_dir).unwrap();
+    fs::create_dir(&output_dir).unwrap();
+    let sources: Vec<_> = ["000.CR2", "001.NEF"]
+        .iter()
+        .map(|name| {
+            let path = source_dir.join(name);
+            fs::copy(fixtures.join(name), &path).unwrap();
+            path
+        })
+        .collect();
+    let before: Vec<_> = sources.iter().map(|p| fs::read(p).unwrap()).collect();
+    let mut set = crate::working_set::WorkingSet::default();
+    assert_eq!(set.add(&sources), 2);
+    let mut project = Project::default();
+    project.include_picks(set.picks(), false).unwrap();
+    assert_eq!(project.items.len(), 2);
+    let folder = crate::ingest::directory_id(&output_dir).unwrap();
+    for (index, item) in project.items.iter_mut().enumerate() {
+        assert_eq!(item.path, sources[index]);
+        assert_eq!(
+            publish::run_one(item, &output_dir, 800, None, &Default::default())
+                .unwrap()
+                .0,
+            Status::New
+        );
+        assert!(!item.file(&output_dir).exists());
+        let publication = publish::run_one(item, &output_dir, 800, Some(folder), &Default::default())
+            .unwrap()
+            .1
+            .unwrap();
+        let jpeg = image::open(&publication.output).unwrap();
+        assert!(jpeg.width() > 0 && jpeg.height() > 0);
+        assert!(jpeg.width().max(jpeg.height()) <= 800);
+        item.record(publication);
+        assert_eq!(
+            publish::run_one(item, &output_dir, 800, Some(folder), &Default::default())
+                .unwrap()
+                .0,
+            Status::Current
+        );
+    }
+    for (path, original) in sources.iter().zip(before) {
+        assert_eq!(fs::read(path).unwrap(), original);
+    }
+}
+
+#[test]
 fn jpeg_review_does_not_authorize_another_folder_at_the_same_path() {
     let lab = Lab::new();
     let dir = lab.0.join("client");

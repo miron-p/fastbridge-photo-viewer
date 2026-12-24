@@ -12,6 +12,12 @@ In **Settings → Metadata**, Read XMP and Adobe sidecar naming for RAW are on b
 
 Select photos and open **File Info** with Ctrl+Alt+Shift+I to review an explicit XMP write. Its **Also write saved Develop settings** checkbox starts from the preference. Review the paths and changes before confirming; supported Adobe fields are updated when selected, while unsupported masks and profiles are preserved rather than translated. XMP writes and migrations are separate operations. FastBridge stores a native recipe in the packet for an exact FastBridge round trip when the corresponding Adobe settings remain unchanged; otherwise the report uses compatible Adobe settings and reports limitations. `.acr` files are not modified.
 
+When writing ratings, labels and keywords, FastBridge blocks the write if the existing or proposed XMP contains more than 1,024 flat and hierarchical keyword entries combined. The count is conservative and includes duplicates. This prevents a browsing limit from silently removing keywords. Snapshot metadata is not treated as the current photo's metadata.
+
+The write review flags active FastBridge-only global adjustments, including parametric curves, Point Color, finish effects, retouching, rotation, lens or perspective corrections, chart calibration, RAW highlight recovery and the Standard profile selection for RAW files. These remain in the native FastBridge recipe but are not translated into Adobe settings. Adobe may also apply unsupported settings already present in the packet, so compare the result in Adobe before relying on its appearance.
+
+If Adobe settings have changed since a FastBridge recipe was written, FastBridge blocks replacement by a different recipe when the earlier one contains native-only global adjustments or masks, or a crop or white-balance adjustment. Crop and white-balance protection is conservative even when those settings could have been translated. Preserve or recover the earlier recipe before proceeding.
+
 | File | XMP write behavior and Adobe interoperability |
 | --- | --- |
 | Proprietary RAW | Adobe naming uses `filename.xmp` when ownership is unambiguous. An existing `filename.ext.xmp` conflicts with that choice and must be resolved before writing; it is not silently replaced. |
@@ -29,6 +35,8 @@ Select the imported photographs in the browser and reopen the report. Choose **U
 The importer recognizes Exposure, Contrast, Highlights, Shadows, Whites and Blacks from Process 2012, Saturation, Vibrance, sharpening amount, radius, detail and masking, luminance and colour noise reduction, Texture, Clarity 2012 and Dehaze. It also recognizes the eight HSL colour bands, split-toning shadows and highlights, midtone and global grading, four grading luminance controls, blending and balance.
 
 RGB, red, green and blue Process 2012 point curves are resampled onto FastBridge’s nine knots. Steep or densely spaced control points may look different. Colour rendering and slider response differ between engines. Unrotated normalized crops transfer approximately for RAW files with a confirmed upright camera header. Validate edges because decoders can use different sensor bounds. Adobe profiles, lens profiles, unsupported masks, healing, rotated crops and unrecognized fields remain in the source packet. Local adjustments are never treated as global sliders.
+
+Camera Raw's Glow effect has no FastBridge equivalent and is not rendered by FastBridge. Keep an Adobe-rendered reference when the appearance matters. The report lists unrecognized Camera Raw fields, but Glow's XMP representation has not been independently verified here; do not rely on the report to identify every Glow edit.
 
 ### White balance and exposure
 
@@ -55,3 +63,11 @@ Ratings, labels and keywords have their own **Read XMP** preference. See [File I
 ## Visual checks
 
 Compare a few representative renders before migrating a large shoot. Check contrast on DNG files, the strength of lifted blacks and vibrance on skin and dark colours. The comparison used one scene per family. Preserve rendered references for critical edits.
+
+## XMP subject safety
+
+XMP packets with conflicting RDF subjects or xml:base are rejected. Export and metadata editing support a single named RDF subject and split descriptions for the same subject; unsupported named resource types are rejected. Privacy cleanup continues to reject named subjects because their identifiers may themselves disclose personal data. These restrictions prevent changes to unrelated resources.
+
+### Concurrent sidecar writes
+
+Close or pause Adobe applications and any sync or metadata tools that may write the same sidecar while saving from FastBridge. FastBridge checks for changes immediately before replacing an existing sidecar, but the check and replacement are separate operations: another writer can still change the file in between and have that change overwritten. The `.bak` file contains the sidecar captured before this save; it cannot recover a later concurrent change and is not a substitute for an independent backup. Review any reported conflict and reopen File Info before retrying.

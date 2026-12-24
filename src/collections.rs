@@ -47,15 +47,38 @@ impl Library {
                 .collect()
         })
     }
+    pub(crate) fn create_from_working_set(
+        &mut self,
+        name: &str,
+        set: &crate::working_set::WorkingSet,
+    ) -> Result<(), String> {
+        if let Some(error) = set.unavailable() {
+            return Err(error.to_owned());
+        }
+        self.create_snapshot(name, set.picks())
+    }
+    pub(crate) fn add_from_working_set(
+        &mut self,
+        name: &str,
+        set: &crate::working_set::WorkingSet,
+    ) -> Result<usize, String> {
+        if let Some(error) = set.unavailable() {
+            return Err(error.to_owned());
+        }
+        self.add_snapshot(name, set.picks())
+    }
     pub(crate) fn create_snapshot(
         &mut self,
         name: &str,
         picks: &[crate::working_set::Pick],
     ) -> Result<(), String> {
+        // Apply the same identity and digest checks used when adding to an
+        // existing collection, before creating anything in the library.
+        let picks = crate::working_set::merge_additions(&[], picks)?;
         let paths: Vec<_> = picks.iter().map(|p| p.path.clone()).collect();
         self.create(name, &paths)?;
         let key = self.matching(name.trim()).unwrap();
-        self.snapshots.insert(key, picks.to_vec());
+        self.snapshots.insert(key, picks);
         Ok(())
     }
     pub(crate) fn add_snapshot(
@@ -298,5 +321,67 @@ mod tests {
         set.add_picks(&[copy.clone()]).unwrap();
         assert!(set.add_picks(&[extra, changed]).is_err());
         assert_eq!(set.picks(), &[copy]);
+    }
+    #[test]
+    fn new_snapshot_deduplicates_and_rejects_conflicting_copies_atomically() {
+        use crate::working_set::{CopyVersion, Pick};
+        let copy = Pick {
+            path: "shoot/portrait.CR2".into(),
+            version: Some(CopyVersion {
+                label: "Print".into(),
+                id: "copy-1".into(),
+                digest: 1,
+            }),
+        };
+        let mut changed = copy.clone();
+        changed.version.as_mut().unwrap().digest = 2;
+        let mut lib = Library::default();
+        assert!(
+            lib.create_snapshot("Conflict", &[copy.clone(), changed])
+                .is_err()
+        );
+        assert!(lib.items.is_empty());
+        assert!(lib.snapshots.is_empty());
+        lib.create_snapshot("Prints", &[copy.clone(), copy.clone()])
+            .unwrap();
+        assert_eq!(lib.ordered("Prints"), [copy]);
+    }
+
+    #[test]
+    #[ignore = "requires FASTBRIDGE_PHOTO_FIXTURES with 000.CR2 and 001.NEF"]
+    fn real_photo_paths_survive_collection_working_set_and_search() {
+        use crate::working_set::WorkingSet;
+        let root =
+            PathBuf::from(std::env::var_os("FASTBRIDGE_PHOTO_FIXTURES").expect("fixture folder"));
+        let photos = [root.join("000.CR2"), root.join("001.NEF")];
+        for photo in &photos {
+            assert!(photo.is_file(), "missing fixture: {}", photo.display());
+            assert!(std::fs::metadata(photo).unwrap().len() > 0);
+        }
+        let originals: Vec<_> = photos.iter().map(|p| std::fs::read(p).unwrap()).collect();
+        let mut set = WorkingSet::default();
+        assert_eq!(set.add(&photos), 2);
+        let mut lib = Library::default();
+        lib.create_snapshot("Real RAWs", set.picks()).unwrap();
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE browser04(k TEXT PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE marks(path BLOB,collections TEXT NOT NULL);").unwrap();
+        desk::put(&db, KEY, &lib).unwrap();
+        let restored = load_from(&db).unwrap();
+        let mut reopened = WorkingSet::default();
+        assert_eq!(
+            reopened.add_picks(&restored.ordered("Real RAWs")).unwrap(),
+            2
+        );
+        assert_eq!(reopened.paths(), &photos);
+        let mut filter = crate::organize::Filter::default();
+        filter.text = "001.nef".into();
+        let basic = crate::organize::Filter::default();
+        let facts = crate::order::Facts::default();
+        let mark = crate::catalog::Mark::default();
+        assert!(!filter.matches_search(&basic, &photos[0], &mark, &facts, false));
+        assert!(filter.matches_search(&basic, &photos[1], &mark, &facts, false));
+        for (photo, original) in photos.iter().zip(originals) {
+            assert_eq!(std::fs::read(photo).unwrap(), original);
+        }
     }
 }

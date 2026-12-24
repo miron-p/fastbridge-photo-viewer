@@ -8,9 +8,14 @@ pub struct Draft {
     pub(crate) photo_id: crate::metadata::PhotoId,
     pub recipe: Recipe,
     pub initial: Recipe,
+    pub(crate) initial_display: Recipe,
+    pub(crate) initial_exists: bool,
     undo: Vec<Recipe>,
     redo: Vec<Recipe>,
     pins: Vec<[f32; 2]>,
+}
+impl Draft {
+    pub(crate) fn dirty(&self) -> bool { self.recipe != self.initial_display }
 }
 #[derive(Default)]
 pub struct Session {
@@ -29,6 +34,9 @@ pub struct Session {
 }
 
 impl Session {
+    pub(crate) fn has_working_picks(&self) -> bool {
+        self.film.as_ref().is_some_and(|film| film.picks.is_some())
+    }
     // Filmstrip input runs before the canvas. Let the release frame finish
     // the stroke and its Undo entry before moving the recipe into a draft.
     pub(crate) fn page_key(&mut self, ctx: &egui::Context, mask_active: bool) -> Option<egui::Key> {
@@ -238,7 +246,7 @@ impl Browser {
             return;
         };
         e.opening = None;
-        if e.texture.is_some() || e.named.branch.is_some() || e.recipe != e.initial {
+        if e.texture.is_some() || e.named.branch.is_some() || e.recipe != e.initial_display {
             return;
         }
         let full = egui::pos2(1., 1.);
@@ -459,17 +467,17 @@ impl Browser {
                                 if e.named.branch.is_some() {
                                     !e.copy_unchanged()
                                 } else {
-                                    e.recipe != e.initial
+                                    e.recipe != e.initial_display
                                 }
                             } else if is_copy {
                                 false
                             } else if path == &e.file && e.named.branch.is_some() {
-                                e.master_for_pick().0 != e.initial
+                                e.master_for_pick().0 != e.initial_display
                             } else {
                                 e.roll
                                     .drafts
                                     .get(path)
-                                    .is_some_and(|d| d.recipe != d.initial)
+                                    .is_some_and(|d| d.dirty())
                             };
                             if dirty {
                                 paint.circle_filled(
@@ -586,10 +594,12 @@ impl Browser {
                                     .on_hover_text(format!("{r} stars · click again to clear"))
                                     .clicked()
                                 {
-                                    m.stars = if m.stars == r { 0 } else { r };
+                                    m.set_stars(if m.stars == r { 0 } else { r });
                                 }
                             }
-                            ui.toggle_value(&mut m.reject, "Reject");
+                            if ui.selectable_label(m.reject, "Reject").clicked() {
+                                m.set_reject(!m.reject);
+                            }
                         })
                     })
                     .response
@@ -605,9 +615,9 @@ impl Browser {
                         .roll
                         .drafts
                         .values()
-                        .filter(|d| d.recipe != d.initial)
+                        .filter(|d| d.dirty())
                         .count()
-                        + usize::from(e.recipe != e.initial);
+                        + usize::from(e.recipe != e.initial_display);
                     if changed > 0 {
                         ui.small(format!("{changed} unsaved"))
                             .on_hover_text("Done saves all drafts. Cancel discards them.");
@@ -808,19 +818,21 @@ impl Browser {
             return Switch::Deferred;
         }
         if same {
-            if new.photo_id != e.photo_id || new.stamp != e.stamp || new.initial != e.initial {
+            if new.photo_id != e.photo_id || new.stamp != e.stamp || new.initial != e.initial || new.initial_exists != e.initial_exists {
                 e.status =
                     "Photo or master settings changed. Reopen before switching picks.".into();
                 return Switch::Failed(e.status.clone());
             }
             let (recipe, undo, redo, proof) = e.master_for_pick();
             new.recipe = recipe;
+            new.initial_display = e.initial_display.clone();
             new.state.undo = undo;
             new.state.redo = redo;
             new.state.proof = proof;
             new.roll.pins = e.roll.pins.clone();
         } else if let Some(d) = e.roll.drafts.get(&pick.path) {
             new.recipe = d.recipe.clone();
+            new.initial_display = d.initial_display.clone();
             new.state.undo = d.undo.clone();
             new.state.redo = d.redo.clone();
             new.roll.pins = d.pins.clone();
@@ -835,7 +847,7 @@ impl Browser {
         if e.named.branch.is_some() {
             e.finish_branch(false);
         }
-        if e.recipe != e.initial
+        if e.recipe != e.initial_display
             || !e.state.undo.is_empty()
             || !e.state.redo.is_empty()
             || !e.roll.pins.is_empty()
@@ -847,6 +859,8 @@ impl Browser {
                     photo_id: e.photo_id,
                     recipe: std::mem::take(&mut e.recipe),
                     initial: std::mem::take(&mut e.initial),
+                    initial_display: std::mem::take(&mut e.initial_display),
+                    initial_exists: e.initial_exists,
                     undo: std::mem::take(&mut e.state.undo),
                     redo: std::mem::take(&mut e.state.redo),
                     pins: std::mem::take(&mut e.roll.pins),
@@ -940,7 +954,7 @@ impl Browser {
             return Switch::Deferred;
         }
         let drafts = &mut e.roll.drafts;
-        if e.recipe != e.initial
+        if e.recipe != e.initial_display
             || !e.state.undo.is_empty()
             || !e.state.redo.is_empty()
             || !e.roll.pins.is_empty()
@@ -950,6 +964,8 @@ impl Browser {
                 Draft {
                     recipe: std::mem::take(&mut e.recipe),
                     initial: std::mem::take(&mut e.initial),
+                    initial_display: std::mem::take(&mut e.initial_display),
+                    initial_exists: e.initial_exists,
                     stamp: e.stamp,
                     photo_id: e.photo_id,
                     undo: std::mem::take(&mut e.state.undo),
@@ -960,6 +976,7 @@ impl Browser {
         }
         if let Some(d) = drafts.remove(&p) {
             new.recipe = d.recipe;
+            new.initial_display = d.initial_display;
             new.state.undo = d.undo;
             new.state.redo = d.redo;
             new.roll.pins = d.pins;
@@ -993,16 +1010,20 @@ impl Editor {
         ui.separator();
         let original = Recipe::default();
         let mut choice = None;
-        let mut row = |ui: &mut egui::Ui, title: String, r: &Recipe| {
+        let mut row = |ui: &mut egui::Ui, title: String, r: &Recipe, selected: bool, jump: Option<(bool, usize)>| {
             let response = ui
-                .selectable_label(self.recipe == *r, &title)
+                .selectable_label(selected, &title)
                 .on_hover_text("Click to restore. Right-click to compare.");
+            #[cfg(test)]
+            if let Some((redo, steps)) = jump {
+                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(("history-test-row", redo, steps)), response.rect));
+            }
             if response.clicked() {
-                choice = Some((title.clone(), r.clone(), false));
+                choice = Some((title.clone(), r.clone(), false, jump));
             }
             response.context_menu(|ui| {
                 if ui.button("Use as Before").clicked() {
-                    choice = Some((title, r.clone(), true));
+                    choice = Some((title, r.clone(), true, None));
                     ui.close_menu();
                 }
             });
@@ -1010,24 +1031,28 @@ impl Editor {
         egui::CollapsingHeader::new("History")
             .default_open(true)
             .show(ui, |ui| {
-                let previous = self.state.undo.last().unwrap_or(&original);
-                if self.recipe != *previous && self.recipe != original {
-                    row(
-                        ui,
-                        format!("Current  ·  {}", history_title(previous, &self.recipe)),
-                        &self.recipe,
-                    );
+                for (i, r) in self.state.redo.iter().enumerate() {
+                    let prev = self.state.redo.get(i + 1).unwrap_or(&self.recipe);
+                    row(ui, format!("Redo · {}", history_title(prev, r)), r, false, Some((true, self.state.redo.len() - i)));
                 }
+                let previous = self.state.undo.last().unwrap_or(&original);
+                let current = if self.state.undo.is_empty() && self.recipe == original {
+                    "Current · Original".to_owned()
+                } else {
+                    format!("Current · {}", history_title(previous, &self.recipe))
+                };
+                row(ui, current, &self.recipe, true, None);
                 for (i, r) in self.state.undo.iter().enumerate().rev() {
                     let prev = i
                         .checked_sub(1)
                         .map(|j| &self.state.undo[j])
                         .unwrap_or(&original);
-                    if r != prev {
-                        row(ui, format!("{}  ·  {}", i + 1, history_title(prev, r)), r);
-                    }
+                    let title = if i == 0 && *r == original { "Original".to_owned() } else { format!("{}  ·  {}", i + 1, history_title(prev, r)) };
+                    row(ui, title, r, false, Some((false, self.state.undo.len() - i)));
                 }
-                row(ui, "Original".into(), &original);
+                if self.recipe != original && !self.state.undo.iter().any(|r| *r == original) {
+                    row(ui, "Original".into(), &original, false, None);
+                }
             });
         if !self.versions.is_empty() {
             ui.collapsing("Saved edits", |ui| {
@@ -1036,13 +1061,17 @@ impl Editor {
                         ui,
                         format!("Version {}  ·  {:+.2} EV", i + 1, r.exposure),
                         r,
+                        false,
+                        None,
                     );
                 }
             });
         }
-        if let Some((name, r, compare)) = choice {
+        if let Some((name, r, compare, jump)) = choice {
             if compare {
                 self.named.set_before(name, r);
+            } else if let Some(jump) = jump {
+                self.state.history_jump = Some(jump);
             } else {
                 self.recipe = r;
                 self.before = false;
@@ -1052,6 +1081,21 @@ impl Editor {
 }
 
 fn history_title(a: &Recipe, b: &Recipe) -> String {
+    let changes = [
+        a.exposure != b.exposure, a.contrast != b.contrast, a.highlights != b.highlights,
+        a.shadows != b.shadows, a.whites != b.whites, a.blacks != b.blacks,
+        a.temperature != b.temperature, a.tint != b.tint, a.vibrance != b.vibrance,
+        a.saturation != b.saturation, a.sharpening != b.sharpening, a.radius != b.radius,
+        a.detail != b.detail, a.masking != b.masking, a.luminance != b.luminance,
+        a.chroma != b.chroma, a.distortion != b.distortion, a.vignette != b.vignette,
+        a.ca_red != b.ca_red, a.ca_blue != b.ca_blue, a.vertical != b.vertical,
+        a.horizontal != b.horizontal, a.crop != b.crop || a.turns != b.turns || a.angle != b.angle,
+        a.advanced != b.advanced, a.finish_process != b.finish_process,
+        a.soft_tone != b.soft_tone || a.display_chroma != b.display_chroma || a.recover != b.recover
+            || a.camera_colour != b.camera_colour || a.calibration != b.calibration
+            || a.refined_detail != b.refined_detail || a.process18 != b.process18,
+    ].into_iter().filter(|v| *v).count();
+    if changes > 1 { return "Multiple adjustments".into(); }
     if a.exposure != b.exposure {
         return format!("Exposure {:+.2} EV", b.exposure);
     }
@@ -1066,11 +1110,23 @@ fn history_title(a: &Recipe, b: &Recipe) -> String {
         ("Vibrance", a.vibrance, b.vibrance),
         ("Saturation", a.saturation, b.saturation),
         ("Sharpening", a.sharpening, b.sharpening),
-        ("Noise reduction", a.luminance, b.luminance),
+        ("Sharpening detail", a.detail, b.detail),
+        ("Sharpening mask", a.masking, b.masking),
+        ("Luminance noise reduction", a.luminance, b.luminance),
+        ("Color noise reduction", a.chroma, b.chroma),
+        ("Lens distortion", a.distortion, b.distortion),
+        ("Lens vignette", a.vignette, b.vignette),
+        ("Red shift", a.ca_red, b.ca_red),
+        ("Blue shift", a.ca_blue, b.ca_blue),
+        ("Vertical perspective", a.vertical, b.vertical),
+        ("Horizontal perspective", a.horizontal, b.horizontal),
     ] {
         if x != y {
             return format!("{name} {y:+.0}");
         }
+    }
+    if a.radius != b.radius {
+        return format!("Sharpening radius {:.1}", b.radius);
     }
     if a.crop != b.crop || a.turns != b.turns || a.angle != b.angle {
         return "Crop and rotate".into();
@@ -1078,12 +1134,57 @@ fn history_title(a: &Recipe, b: &Recipe) -> String {
     if a.advanced != b.advanced {
         return b.advanced.history_change(&a.advanced).into();
     }
+    if a.finish_process != b.finish_process { return "Vignette processing".into(); }
     "Adjustments".into()
 }
 
 #[cfg(test)]
 mod history_tests {
     use super::*;
+    #[test]
+    fn working_pick_detection_controls_named_copy_filmstrip_fallback() {
+        let mut session = Session::default();
+        assert!(!session.has_working_picks());
+        session.film = Some(Film::default());
+        assert!(!session.has_working_picks());
+        session.film.as_mut().unwrap().picks = Some(vec![crate::working_set::Pick { path: "test.nef".into(), version: None }]);
+        assert!(session.has_working_picks());
+    }
+    #[test]
+    #[ignore = "requires an isolated GRAINSTRIDE_DATA_HOME"]
+    fn clicking_history_rows_moves_undo_and_redo() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};
+        let home = PathBuf::from(std::env::var_os("GRAINSTRIDE_DATA_HOME").expect("isolated profile"));
+        std::fs::create_dir_all(&home).unwrap();
+        let photo = home.join("history-ui.png");
+        image::RgbImage::new(8, 8).save(&photo).unwrap();
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(photo, ctx.clone(), None, vec![], &Default::default(), &Default::default()).unwrap();
+        for exposure in [1., 2., 3.] {
+            editor.state.record(editor.recipe.clone(), false);
+            editor.recipe.exposure = exposure;
+        }
+        let mut frame = |events: Vec<Event>| {
+            let _ = ctx.run(egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700., 700.))), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| { editor.snapshot_controls(ui); });
+            });
+            if editor.state.history_jump.is_some() {
+                assert!(editor.state.apply_history_jump(&mut editor.recipe, false));
+            }
+        };
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+        frame(vec![]);
+        let at = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("history-test-row", false, 2usize)))).unwrap().center();
+        frame(vec![Event::PointerMoved(at), button(at, true)]);
+        frame(vec![button(at, false)]);
+        frame(vec![]);
+        let at = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new(("history-test-row", true, 2usize)))).unwrap().center();
+        frame(vec![Event::PointerMoved(at), button(at, true)]);
+        frame(vec![button(at, false)]);
+        drop(frame);
+        assert_eq!(editor.recipe.exposure, 3.);
+        assert!(editor.state.redo.is_empty());
+    }
     #[test]
     fn history_describes_the_last_change() {
         let mut a = Recipe::default();
@@ -1094,6 +1195,80 @@ mod history_tests {
         a = b.clone();
         b.angle = 3.;
         assert_eq!(history_title(&a, &b), "Crop and rotate");
+        a = b.clone();
+        b.vignette = -25.;
+        assert_eq!(history_title(&a, &b), "Lens vignette -25");
+        a = b.clone();
+        b.vertical = 18.;
+        assert_eq!(history_title(&a, &b), "Vertical perspective +18");
+        a = b.clone();
+        b.radius = 1.7;
+        assert_eq!(history_title(&a, &b), "Sharpening radius 1.7");
+        a = b.clone();
+        b.chroma = 15.;
+        assert_eq!(history_title(&a, &b), "Color noise reduction +15");
+        a = b.clone();
+        b.vignette = 5.;
+        b.contrast = 20.;
+        assert_eq!(history_title(&a, &b), "Multiple adjustments");
+    }
+    #[test]
+    fn descriptive_history_does_not_change_undo_or_redo() {
+        let mut state = crate::camera::State::default();
+        let original = Recipe::default();
+        let mut edited = original.clone();
+        state.record(original.clone(), false);
+        edited.vignette = -20.;
+        assert_eq!(history_title(&original, &edited), "Lens vignette -20");
+        state.step(&mut edited, false);
+        assert_eq!(edited, original);
+        state.step(&mut edited, true);
+        assert_eq!(edited.vignette, -20.);
+    }
+    #[test]
+    fn history_jumps_preserve_order_redo_and_branching() {
+        let mut state = crate::camera::State::default();
+        let mut r = Recipe::default();
+        for exposure in [1., 2., 3.] {
+            state.record(r.clone(), false);
+            r.exposure = exposure;
+        }
+        assert!(state.jump_history(&mut r, false, 2));
+        assert_eq!(r.exposure, 1.);
+        assert_eq!(state.redo.iter().map(|r| r.exposure).collect::<Vec<_>>(), [3., 2.]);
+        assert!(!state.jump_history(&mut r, true, 3));
+        assert_eq!(r.exposure, 1.);
+        assert!(state.jump_history(&mut r, true, 2));
+        assert_eq!(r.exposure, 3.);
+        assert!(state.jump_history(&mut r, false, 2));
+        state.record(r.clone(), false);
+        r.exposure = 1.5;
+        assert!(state.redo.is_empty());
+        assert!(state.jump_history(&mut r, false, 1));
+        assert_eq!(r.exposure, 1.);
+    }
+    #[test]
+    fn history_jumps_survive_filmstrip_draft_storage() {
+        let mut state = crate::camera::State::default();
+        let mut recipe = Recipe::default();
+        for exposure in [1., 2., 3.] {
+            state.record(recipe.clone(), false);
+            recipe.exposure = exposure;
+        }
+        assert!(state.jump_history(&mut recipe, false, 2));
+        let draft = Draft { stamp: (1, 1), photo_id: (1, 1, 1, 1),
+            initial: Recipe::default(), initial_display: Recipe::default(), initial_exists: false,
+            recipe: recipe.clone(), undo: std::mem::take(&mut state.undo), redo: std::mem::take(&mut state.redo), pins: vec![] };
+        let mut other = Recipe { exposure: -1., ..Default::default() };
+        state.record(other.clone(), false);
+        other.exposure = -2.;
+        assert_eq!(other.exposure, -2.);
+        state.undo = draft.undo;
+        state.redo = draft.redo;
+        recipe = draft.recipe;
+        assert!(state.jump_history(&mut recipe, true, 2));
+        assert_eq!(recipe.exposure, 3.);
+        assert_eq!(other.exposure, -2.);
     }
     #[test]
     fn pinned_strip_survives_folder_changes_without_overwriting_other_metadata() {
@@ -1158,6 +1333,8 @@ mod history_tests {
                         ..Default::default()
                     },
                     initial: Recipe::default(),
+                    initial_display: Recipe::default(),
+                    initial_exists: false,
                     undo: vec![Recipe::default()],
                     redo: vec![],
                     pins: vec![[0.5, 0.5]],
@@ -1170,6 +1347,17 @@ mod history_tests {
         assert_eq!(a.recipe.exposure, 2.);
         assert_eq!(a.pins, [[0.5, 0.5]]);
         assert_eq!(roll.drafts[Path::new("b")].undo.len(), 1);
+    }
+    #[test]
+    fn reset_against_camera_defaults_remains_a_dirty_draft() {
+        let draft = Draft {
+            stamp: (1, 1), photo_id: (1, 1, 1, 1),
+            recipe: Recipe::default(), initial: Recipe::default(), initial_exists: false,
+            initial_display: Recipe { exposure: 1., ..Default::default() },
+            undo: vec![], redo: vec![], pins: vec![],
+        };
+        assert_eq!(draft.recipe, draft.initial);
+        assert!(draft.dirty());
     }
 }
 

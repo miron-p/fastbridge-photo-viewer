@@ -416,7 +416,7 @@ mod tests {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO marks VALUES(?,?,3,0,'','','',1)",
+            "INSERT INTO marks(path,folder,stars,reject,label,keywords,collections,mask) VALUES(?,?,3,0,'','','',1)",
             [catalog::key(&old), catalog::key(&from)],
         )
         .unwrap();

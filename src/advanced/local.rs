@@ -15,9 +15,12 @@ fn is_zero(v: &u8) -> bool {
     *v == 0
 }
 impl Local {
-    pub(super) fn set_export_amount(&mut self, amount: u8) { self.reduction = 100 - amount.min(100); }
+    pub(super) fn set_export_amount(&mut self, amount: u8) {
+        self.reduction = 100 - amount.min(100);
+    }
     pub(super) fn export_amount(&self) -> Option<u8> {
-        (!self.linear && self.sliders == [0; 5] && self.curve == [0; 9]).then_some(100 - self.reduction)
+        (!self.linear && self.sliders == [0; 5] && self.curve == [0; 9])
+            .then_some(100 - self.reduction)
     }
     pub fn amount(&self) -> f32 {
         1. - self.reduction as f32 * 0.01
@@ -39,14 +42,18 @@ impl Local {
                 .enumerate()
                 .all(|(i, &v)| (0..=256).contains(&(v as i32 + 32 * i as i32)))
     }
-    fn curve_panel(&mut self, ui: &mut Ui) {
+    fn curve_panel(&mut self, ui: &mut Ui, mask_id: u64) {
         let (r, res) = ui.allocate_exact_size(
             vec2(ui.available_width(), 120.),
             egui::Sense::click_and_drag(),
         );
         if let Some(p) = res.interact_pointer_pos() {
             let i = ((p.x - r.left()) * 8. / r.width()).round().clamp(0., 8.) as usize;
-            self.curve[i] = if res.double_clicked() {
+            self.curve[i] = if crate::camera::slider_reset(
+                ui,
+                &res,
+                &format!("mask {mask_id} curve point {i}"),
+            ) {
                 0
             } else {
                 ((r.bottom() - p.y) * 256. / r.height())
@@ -355,10 +362,51 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Mask, id: u64, eyes: &mut Eyes) {
                 slider(ui, "Sharpness", &mut m.local.sliders[3], -100..=100, 0);
                 slider(ui, "Noise reduction", &mut m.local.sliders[4], 0..=100, 0);
             }
-            Part::Curve => m.local.curve_panel(ui),
+            Part::Curve => m.local.curve_panel(ui, id),
             Part::Layer => {}
         });
     }
+}
+#[test]
+fn nearby_local_curve_points_do_not_share_reset() {
+    let ctx = egui::Context::default();
+    let mut local = Local::default();
+    let mut frame = |time, p, pressed: Option<bool>| {
+        let mut events = vec![egui::Event::PointerMoved(p)];
+        if let Some(pressed) = pressed {
+            events.push(egui::Event::PointerButton {
+                pos: p,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: Default::default(),
+            });
+        }
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(200., 200.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    local.curve_panel(ui, 42);
+                });
+            },
+        );
+        local.curve[3]
+    };
+    let first = pos2(65., 68.);
+    let second = pos2(66., 68.);
+    frame(0., first, None);
+    frame(0.1, first, Some(true));
+    frame(0.13, first, Some(false));
+    frame(0.18, second, Some(true));
+    assert_eq!(frame(0.21, second, Some(false)), 32);
+    frame(1.0, second, Some(true));
+    frame(1.03, second, Some(false));
+    frame(1.08, second, Some(true));
+    assert_eq!(frame(1.11, second, Some(false)), 0);
 }
 #[test]
 fn bypass_uses_stable_mask_ids_without_mutating_sources() {

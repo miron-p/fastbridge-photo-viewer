@@ -1,6 +1,6 @@
 //! Read baseline JPEG detail in encoded coordinates before ICC conversion and
 //! orientation. Any unsupported input goes through the regular full decoder.
-use super::{DynamicImage, ImageDecoder, Orientation, Path, Read, jpeg_metadata};
+use super::{DynamicImage, ImageDecoder, Orientation, Path, Read, input_budget, jpeg_metadata};
 use crate::speed::{Cancel, cancelled};
 
 pub(crate) fn read(
@@ -16,8 +16,11 @@ pub(crate) fn read(
     if !(1..=256 << 20).contains(&len) {
         return None;
     }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(len).read_to_end(&mut bytes).ok()?;
+    // Share the browse input budget and keep the permit until the patch is
+    // decoded. Cancellation is checked between bounded filesystem reads.
+    let _permit = input_budget::acquire_for_decode(len as usize + 1, token).ok()?;
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    input_budget::read_input(file.take(len + 1), &mut bytes, token).ok()?;
     if bytes.len() != len as usize || cancelled(token) {
         return None;
     }
@@ -96,6 +99,22 @@ mod tests {
             .unwrap();
         enc.encode_image(&photo).unwrap();
         bytes
+    }
+    #[test]
+    fn optional_real_jpeg_detail_read_matches_in_memory_decode() {
+        let Some(path) = std::env::var_os("FASTBRIDGE_TEST_JPEG") else { return };
+        let path = Path::new(&path);
+        let bytes = std::fs::read(path).unwrap();
+        let window = |_: u32, _: u32| [0, 0, 64, 64];
+        let expected = decode(&bytes, &Cancel::default(), window).expect("supported JPEG fixture");
+        let actual = read(path, &Cancel::default(), window).expect("JPEG detail read");
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+        let full = super::super::controlled(path, false, &Cancel::default()).unwrap().0;
+        let fallback = super::super::controlled_detail(path, &Cancel::default()).unwrap().0;
+        assert_eq!(fallback.as_bytes(), full.as_bytes());
+        let cancelled = Cancel::default();
+        crate::speed::stop(&cancelled);
+        assert!(read(path, &cancelled, window).is_none());
     }
     #[test]
     fn native_windows_match_full_platform_decode_in_all_orientations() {

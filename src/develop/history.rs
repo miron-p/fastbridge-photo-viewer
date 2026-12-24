@@ -54,27 +54,44 @@ fn grouped(r: &Recipe) -> bool {
 // The browser reads only the current revision. Do not inflate undo data here.
 pub(super) fn matches_current(version: u32, marker: Option<u64>, recipe: &Recipe) -> bool {
     match (version, marker) {
-        (CURRENT_RECIPE, Some(bits)) if bits != 0 && bits >> (SAVED_COUNT + 1) == 0 => {
+        (9, Some(bits)) if bits != 0 && bits >> (SAVED_COUNT + 1) == 0 => {
+            grouped(recipe) == (bits & 1 != 0)
+        }
+        (CURRENT_RECIPE, Some(bits)) if bits & (1 << 63) != 0 && (bits & !(1 << 63)) >> (SAVED_COUNT + 1) == 0 => {
             grouped(recipe) == (bits & 1 != 0)
         }
         (1..=8, None) => !grouped(recipe),
         _ => false,
     }
 }
+pub(super) fn matches_finish(version: u32, marker: Option<u64>, recipe: &Recipe) -> bool {
+    match (version, marker) {
+        (CURRENT_RECIPE, Some(bits)) if bits != 0 && bits >> (SAVED_COUNT + 1) == 0 => recipe.finish_process == (bits & 1 != 0),
+        (1..=9, None) => !recipe.finish_process,
+        _ => false,
+    }
+}
 
 impl Record {
+    pub(super) fn finishes(&self) -> Option<u64> {
+        let bits = std::iter::once(&self.recipe).chain(&self.history).enumerate()
+            .fold(0u64, |acc, (i, r)| acc | ((r.finish_process as u64) << i));
+        (bits != 0).then_some(bits)
+    }
     pub(super) fn groups(&self) -> Option<u64> {
         let bits = std::iter::once(&self.recipe)
             .chain(&self.history)
             .enumerate()
             .fold(0u64, |acc, (i, r)| acc | ((grouped(r) as u64) << i));
-        (bits != 0).then_some(bits)
+        if self.version == CURRENT_RECIPE { Some(bits | (1 << 63)) } else { (bits != 0).then_some(bits) }
     }
 
     pub(super) fn check_groups(&self) -> Result<()> {
         if self.history.len() > SAVED_COUNT
             || !matches_current(self.version, self.group_revisions, &self.recipe)
             || self.groups() != self.group_revisions
+            || !matches_finish(self.version, self.finish_revisions, &self.recipe)
+            || self.finishes() != self.finish_revisions
         {
             return Err("Missing or incompatible mask groups. Original settings retained.".into());
         }
@@ -205,7 +222,7 @@ mod tests {
         assert_eq!(index.get(&p), Some(recipe.clone()));
         super::super::persist(&db, &p, stamp, Recipe::default()).unwrap();
         let mut second = super::super::record(&db, &p, stamp).unwrap();
-        assert_eq!(second.group_revisions, Some(2));
+        assert_eq!(second.group_revisions, Some((1 << 63) | 2));
         assert_eq!(second.history, vec![recipe]);
         second.history[0].advanced = Default::default();
         assert!(second.check_groups().is_err());
@@ -221,6 +238,7 @@ mod tests {
             let record = Record {
                 version: CURRENT_RECIPE,
                 group_revisions: marker,
+                finish_revisions: Some(3),
                 stamp,
                 recipe: Recipe::default(),
                 history: vec![Recipe::default()],

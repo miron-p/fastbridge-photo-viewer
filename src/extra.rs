@@ -319,7 +319,7 @@ impl Browser {
             if let Some(name) = state.save_set.take() {
                 let mut next = library.clone();
                 match next
-                    .add_snapshot(&name, self.working_set.picks())
+                    .add_from_working_set(&name, &self.working_set)
                     .and_then(|n| next.save().map(|_| n))
                 {
                     Ok(n) => {
@@ -518,7 +518,7 @@ impl Browser {
             match self.working_set.add_picks(&picks) {
                 Ok(n) => {
                     self.sync_working_source();
-                    state.status = format!("{n} added to Working Set");
+                    state.status = format!("{n} added to Working Set (saving)");
                 }
                 Err(error) => state.status = error,
             }
@@ -560,9 +560,8 @@ impl Browser {
                                 let mut next = library.clone();
                                 let created = match state.create_source {
                                     0 => next.create(&state.draft, &selected),
-                                    1 => {
-                                        next.create_snapshot(&state.draft, self.working_set.picks())
-                                    }
+                                    1 => next
+                                        .create_from_working_set(&state.draft, &self.working_set),
                                     _ => next.create(&state.draft, &[]),
                                 };
                                 match created.and_then(|_| next.save()) {

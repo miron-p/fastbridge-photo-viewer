@@ -63,6 +63,12 @@ The read-only ACR tool checks exact identifiers and flags ambiguity. The real sa
 
 Set FASTBRIDGE_FOURTH_LAB to the local folder containing the EraseArea and Lightroom NEF/XMP pairs to enable desktop_fourth_exchange and lightroom_fourth_return in the Rust suite. Keep the optional output paths unset to avoid writing test packets.
 
+## Local regression coverage
+
+The December 2026 regression ran 49 Develop migration tests with FASTBRIDGE_ADOBE_MASK_READBACK and FASTBRIDGE_FOURTH_LAB set to the Adobe-returned fixture folders above, and FASTBRIDGE_XMP_READBACK set to a separate folder containing FastBridge-written XMP alongside CR2 and DNG test photos. It exercised the saved Lightroom and Camera Raw mask changes, re-export, stale FastBridge payload detection and native recipe readback. Six browser XMP tests also passed, covering rating, labels, keywords, nested descriptions and the keyword limit. The fixture-gated tests return early when their environment variables are unset; a passing default run alone does not establish that the real-photo fixtures ran. These checks cover metadata and the specific cases described here, not pixel-level agreement, all cameras, all Adobe versions or all mask types. They do not replace the visual comparisons and limitations above.
+
+A later full offline run passed 762 tests, with 29 ignored, using `FASTBRIDGE_ADOBE_MASK_READBACK=references/FBMaskTest01` and `FASTBRIDGE_FOURTH_LAB=references/XmpFourth` (paths relative to the workspace containing the repository). `FASTBRIDGE_XMP_READBACK` was unset in that run, so its native real-photo readback test returned early. The Adobe-returned EraseArea packet contains a stale FastBridge recipe; the regression checks that saving over it is refused, then tests Adobe mask preservation on an in-memory copy with that recipe attribute removed. It does not modify the fixture.
+
 ## Working safely
 
 Use File Info and explicitly select **Also write saved Develop settings** to share a saved master. Review the projected masks first. When another application changes the XMP, use the Adobe Migration Report and review **New copies** to keep an existing FastBridge master intact. A virtual copy does not automatically replace the master sent to XMP. Lightroom Classic stores edits in its catalog. Before reading external metadata into an existing catalog entry, protect any catalog-only edits. See [Adobe metadata actions](https://helpx.adobe.com/lightroom-classic/desktop/organize-photos-in-lightroom-classic/advanced-metadata-actions.html).

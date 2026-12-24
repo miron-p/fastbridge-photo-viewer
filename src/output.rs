@@ -1303,6 +1303,40 @@ fn native_grid_parallel_matches_tile() {
 
 /// Run explicitly on a folder of RAW fixtures. Never write into that folder.
 #[test]
+fn lightroom_comparison_render() {
+    let Some(photo) = std::env::var_os("FASTBRIDGE_COMPARE_PHOTO").map(PathBuf::from) else { return; };
+    let out = PathBuf::from(std::env::var_os("FASTBRIDGE_COMPARE_OUTPUT").expect("output folder"));
+    let recipe = crate::develop::migration::fixture_recipe(&photo).unwrap();
+    let mut batch = Batch::benchmark_fixture(out, photo, recipe);
+    batch.prefs.format = Format::Jpeg;
+    batch.prefs.quality = 100;
+    let file = batch.one(0, &Default::default()).unwrap();
+    println!("FASTBRIDGE_COMPARISON {}", file.display());
+    if let Some(reference) = std::env::var_os("FASTBRIDGE_COMPARE_REFERENCE") {
+        use image::ImageDecoder;
+        let paths = [file, PathBuf::from(reference)];
+        let mut images = Vec::new();
+        for path in &paths {
+            let mut decoder = image::ImageReader::open(path).unwrap().into_decoder().unwrap();
+            let icc = decoder.icc_profile().unwrap();
+            let orientation = decoder.orientation().unwrap();
+            let mut image = image::DynamicImage::from_decoder(decoder).unwrap();
+            image.apply_orientation(orientation);
+            println!("COMPARE_INPUT {} dimensions={:?} icc_bytes={} icc_srgb_text={}", path.display(), (image.width(), image.height()), icc.as_ref().map_or(0, Vec::len), icc.as_ref().is_some_and(|b| b.windows(4).any(|s| s.eq_ignore_ascii_case(b"srgb"))));
+            images.push(image.into_rgb8());
+        }
+        if images[0].dimensions() == images[1].dimensions() {
+            let (mut sum_abs, mut sum_sq) = (0_f64, 0_f64);
+            for (&a, &b) in images[0].as_raw().iter().zip(images[1].as_raw()) {
+                let d = a as f64 - b as f64;
+                sum_abs += d.abs(); sum_sq += d * d;
+            }
+            let n = images[0].as_raw().len() as f64;
+            println!("COMPARE_RGB mae_8bit={:.4} rmse_8bit={:.4}", sum_abs/n, (sum_sq/n).sqrt());
+        } else { println!("COMPARE_RGB skipped: dimensions differ; no alignment assumed"); }
+    }
+}
+#[test]
 fn raw_compatibility_exports() {
     let Some(root) = std::env::var_os("FASTBRIDGE_EXPORT_SAMPLES") else {
         return;

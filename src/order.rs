@@ -392,7 +392,7 @@ impl Order {
             }
             1 => paths.sort_by_cached_key(|p| name(p).to_lowercase()),
             2 => paths.sort_by_cached_key(|p| decode::extension(p).to_ascii_lowercase()),
-            3 => paths.sort_by_key(|p| org.mark(p).map_or(0, |m| m.stars)),
+            3 => paths.sort_by_key(|p| org.mark(p).map_or(0, |m| m.rating())),
             4 => paths.sort_by_cached_key(|p| org.mark(p).map(|m| m.label.clone())),
             8 => paths.sort_by_key(|p| facts.manual.get(p).copied().unwrap_or(usize::MAX)),
             6..=7 => {
@@ -466,7 +466,7 @@ impl Facts {
                     }
                 })
                 .unwrap_or_default(),
-            7 => m.map_or(0, |m| m.stars).to_string(),
+            7 => m.map_or(0, |m| m.rating()).to_string(),
             8 => m.map(|m| m.label.clone()).unwrap_or_default(),
             9 => m.map(|m| m.keywords.join(", ")).unwrap_or_default(),
             _ => String::new(),
@@ -593,6 +593,13 @@ impl Browser {
         self.nav.facts.manual = paths.into_iter().enumerate().map(|(i, p)| (p, i)).collect();
         self.org.dirty = true;
     }
+}
+#[test]
+fn rejected_rating_is_below_unrated_and_shown_as_minus_one() {
+    let rejected = catalog::Mark { stars: 4, reject: true, ..Default::default() };
+    let unrated = catalog::Mark::default();
+    assert!(rejected.rating() < unrated.rating());
+    assert_eq!(Facts::default().value(Path::new("photo.nef"), 7, Some(&rejected)), "-1");
 }
 #[test]
 fn matching_facets() {

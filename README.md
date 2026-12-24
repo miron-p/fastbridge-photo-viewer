@@ -5,6 +5,12 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
+## Version 1.9.5 preview
+
+[Download the Windows x64 preview installer](https://github.com/miron-p/fastbridge-photo-viewer/releases/download/v1.9.5/FastBridge-Photo-Viewer-1.9.5-x64.msi)
+
+This preview improves the Develop history, comparison, repair and optics workflows, and adds reviewed XMP interoperability. See the [release notes](RELEASE-1.9.5.md) for what was tested and the remaining limits.
+
 ## Version 1.9.4 preview
 
 [Download the Windows x64 preview installer](https://github.com/miron-p/fastbridge-photo-viewer/releases/download/v1.9.4/FastBridge-Photo-Viewer-1.9.4-x64.msi)

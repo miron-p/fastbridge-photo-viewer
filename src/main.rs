@@ -277,7 +277,7 @@ impl Browser {
             working_set: working_set::WorkingSet::load(),
             path_source: None,
             folder_snapshot: None,
-            working_strip: false,
+            working_strip: true,
             working_pick: None,
             working_notice: None,
             working_check: None,
@@ -756,6 +756,7 @@ impl eframe::App for Browser {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.working_set.set_close_frame(false);
         if let Some(trace) = self.bench.as_mut().and_then(|b| b.trace.as_mut()) {
             trace.begin_update(Instant::now());
         }
@@ -873,6 +874,74 @@ impl Browser {
                 if !self.activity.intercepted && self.delivery.guard_close(ctx) {
                     return;
                 }
+            }
+        }
+        if !self.smoke
+            && self.bench.is_none()
+            && self.editor.is_none()
+            && !self.activity.intercepted
+        {
+            let dialog = egui::Id::new("working-set-close-failure");
+            let bypass = egui::Id::new("working-set-close-without-saving");
+            let force_close = ctx
+                .data_mut(|d| d.remove_temp::<bool>(bypass))
+                .unwrap_or(false);
+            let warning_open = ctx.data(|d| d.get_temp::<bool>(dialog)).unwrap_or(false);
+            let close_requested = ctx.input(|i| i.viewport().close_requested());
+            let mut closing_frame = close_requested && force_close;
+            if close_requested && !force_close {
+                if warning_open || self.working_set.close_pending() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                } else {
+                    match self.working_set.begin_close() {
+                        Ok(true) => closing_frame = true,
+                        Ok(false) => ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose),
+                        Err(error) => {
+                            self.working_set.error = Some(error);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                            ctx.data_mut(|d| d.insert_temp(dialog, true));
+                        }
+                    }
+                }
+            }
+            if self.working_set.close_pending() {
+                match self.working_set.poll_close() {
+                    Some(Ok(())) => {
+                        ctx.data_mut(|d| d.insert_temp(bypass, true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Some(Err(_)) => ctx.data_mut(|d| d.insert_temp(dialog, true)),
+                    None => {
+                        egui::Window::new("Saving Working Set")
+                            .collapsible(false).resizable(false).show(ctx, |ui| {
+                                ui.label("Waiting for the Working Set to be saved...");
+                            });
+                        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                        return;
+                    }
+                }
+                if !ctx.data(|d| d.get_temp::<bool>(dialog)).unwrap_or(false) {
+                    return;
+                }
+            }
+            if ctx.data(|d| d.get_temp::<bool>(dialog)).unwrap_or(false) {
+                egui::Window::new("Working Set could not be saved")
+                    .collapsible(false).resizable(false).show(ctx, |ui| {
+                        ui.label(self.working_set.error.as_deref().unwrap_or("The latest Working Set could not be saved."));
+                        ui.label("Keep the window open to retry, or close and lose unsaved Working Set changes.");
+                        ui.horizontal(|ui| {
+                            if ui.button("Keep open").clicked() { ctx.data_mut(|d| d.remove::<bool>(dialog)); }
+                            if ui.button("Close without saving").clicked() {
+                                ctx.data_mut(|d| { d.remove::<bool>(dialog); d.insert_temp(bypass, true); });
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        });
+                    });
+                return;
+            }
+            if closing_frame {
+                self.working_set.set_close_frame(true);
+                suppress_close_frame_input(ctx);
             }
         }
         // Review owns its shortlist until Enter or Escape. Keep the module
@@ -1844,9 +1913,48 @@ fn main() -> eframe::Result {
     launch(options)
 }
 
+// Preserve viewport close events for downstream guards while removing all user
+// input on the final close frame. The Working Set also rejects mutations in that
+// frame because egui may already have computed a widget response.
+fn suppress_close_frame_input(ctx: &egui::Context) {
+    ctx.input_mut(|input| {
+        let mut clean = egui::InputState::default();
+        clean.raw = input.raw.clone();
+        clean.raw.events.clear();
+        clean.raw.hovered_files.clear();
+        clean.raw.dropped_files.clear();
+        clean.screen_rect = input.screen_rect;
+        clean.pixels_per_point = input.pixels_per_point;
+        clean.max_texture_side = input.max_texture_side;
+        clean.time = input.time;
+        clean.unstable_dt = input.unstable_dt;
+        clean.predicted_dt = input.predicted_dt;
+        clean.stable_dt = input.stable_dt;
+        clean.focused = input.focused;
+        *input = clean;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_close_frame_discards_user_actions_but_preserves_close_for_guards() {
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        raw.events.push(egui::Event::Key { key: egui::Key::W, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        let output = ctx.run(raw, |ctx| {
+            assert!(ctx.input(|i| i.viewport().close_requested() && i.key_pressed(egui::Key::W)));
+            suppress_close_frame_input(ctx);
+            assert!(ctx.input(|i| i.viewport().close_requested()));
+            assert!(!ctx.input(|i| i.key_pressed(egui::Key::W)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        });
+        assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose)));
+    }
+
     #[cfg(windows)]
     #[test]
     fn memory_pressure_uses_hysteresis_and_adapter_keeps_hardware_priority() {

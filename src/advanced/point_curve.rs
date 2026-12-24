@@ -225,6 +225,22 @@ fn reset_point(points: &mut [Point], i: usize) {
     points[i].x = x;
     points[i].y = x;
 }
+fn hover_target(rect: egui::Rect, p: egui::Pos2, points: &[Point], guides: &[egui::Pos2], spline: &Spline, radius: f32) -> Option<Point> {
+    if !rect.contains(p) || rect.width() <= 0. || rect.height() <= 0. { return None; }
+    let at = |pt: &Point| pos2(rect.left() + f(pt.x) * rect.width(), rect.bottom() - f(pt.y) * rect.height());
+    if let Some(pt) = points.iter().min_by(|a, b| at(a).distance(p).total_cmp(&at(b).distance(p))).filter(|pt| at(pt).distance(p) <= radius) {
+        return Some(*pt);
+    }
+    if points.len() >= MAX { return None; }
+    let start = guides.iter().find(|pt| pt.distance(p) <= radius).copied().unwrap_or(p);
+    let x = (start.x - rect.left()) / rect.width();
+    let mut y = (rect.bottom() - start.y) / rect.height();
+    let on_line = spline.sample(f(q(x)));
+    if (on_line - y).abs() * rect.height() <= 5. { y = on_line; }
+    let mut projected = points.to_vec();
+    let i = insert(&mut projected, x, y);
+    Some(projected[i])
+}
 pub(super) fn edit(
     ui: &mut Ui,
     a: &mut Advanced,
@@ -265,7 +281,9 @@ pub(super) fn edit(
             .min_by(|(_, a), (_, b)| at(a).distance(start).total_cmp(&at(b).distance(start)))
             .filter(|(_, pt)| at(pt).distance(start) <= radius)
             .map(|(i, _)| i);
-        if response.double_clicked() {
+        if closest.is_some_and(|i| {
+            crate::camera::slider_reset(ui, &response, &format!("curve channel {ch} point {i}"))
+        }) {
             if let Some(i) = closest {
                 reset_point(&mut points, i);
                 s.sampled = Some(i);
@@ -333,30 +351,20 @@ pub(super) fn edit(
         painter.circle_stroke(p, 3.5, (1.3, accent));
     }
     let hover = response.hover_pos().filter(|p| r.contains(*p));
-    let over = hover.and_then(|p| points.iter().position(|v| at(v).distance(p) <= radius));
+    let target = hover.and_then(|p| hover_target(r, p, &points, &guides, &spline, radius));
+    let over = target.and_then(|pt| points.iter().position(|v| *v == pt));
     let removing = s.knot.is_some_and(|k| k > 0 && k + 1 < points.len())
         && response.dragged()
         && response
             .interact_pointer_pos()
             .is_some_and(|p| !r.contains(p));
-    if let Some(p) = hover
+    if let Some(pt) = target
         && over.is_none()
         && s.knot.is_none()
         && points.len() < MAX
     {
-        let x = f(q((p.x - r.left()) / r.width()));
-        let y = spline.sample(x);
-        let mark = guides
-            .iter()
-            .find(|pt| pt.distance(p) <= radius)
-            .copied()
-            .unwrap_or_else(|| {
-                if (pos(x, y).y - p.y).abs() <= 5. {
-                    pos(x, y)
-                } else {
-                    p
-                }
-            });
+        let x = f(pt.x);
+        let mark = at(&pt);
         if x > f(points[0].x) && x < f(points.last().unwrap().x) {
             painter.circle(mark, 4., crate::bg(), (1.4, accent));
         }
@@ -447,12 +455,33 @@ pub(super) fn edit(
                 a.save_points(ch, points);
             }
         });
+    } else if let Some(pt) = target {
+        let input = (f(pt.x) * 255.).round() as u8;
+        let output = (f(pt.y) * 255.).round() as u8;
+        ui.small(format!("Input {input}   Output {output}"));
     }
     // Linear resets the current channel. The panel reset clears all channels.
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn curve_hover_reports_graph_coordinates_without_modifying_settings() {
+        let rect = egui::Rect::from_min_size(pos2(10., 20.), vec2(200., 100.));
+        let a = Advanced::default();
+        let points = a.points(0);
+        let spline = a.spline(0);
+        let near_line = hover_target(rect, pos2(110., 72.), &points, &[], &spline, 10.).unwrap();
+        assert_eq!((near_line.x, near_line.y), (128, 128));
+        let guide = pos2(60., 95.);
+        let snapped = hover_target(rect, pos2(63., 95.), &points, &[guide], &spline, 10.).unwrap();
+        assert_eq!((snapped.x, snapped.y), (64, 64));
+        assert_eq!(hover_target(rect, pos2(9., 45.), &points, &[], &spline, 10.), None);
+        let mut existing = points.clone();
+        let i = insert(&mut existing, 0.5, 0.5);
+        let same_x = hover_target(rect, pos2(110., 25.), &existing, &[], &spline, 10.).unwrap();
+        assert_eq!(same_x, existing[i]);
+    }
     #[test]
     fn free_curve_saves_pastes_and_renders_each_channel() {
         for ch in 0..4 {
@@ -519,7 +548,8 @@ mod tests {
             button: PointerButton::Primary,
             modifiers: Default::default(),
         };
-        frame(vec![], 0.1);
+        let initial = frame(vec![], 0.1);
+        assert_eq!(frame(vec![Event::PointerMoved(pos2(100., 110.))], 0.1), initial);
         for x in [128., 64., 192.] {
             let p = pos2(40. + x, 296. - x);
             frame(vec![Event::PointerMoved(p), button(p, true)], 0.6);
@@ -543,6 +573,119 @@ mod tests {
         let outside = pos2(104., 330.);
         frame(vec![Event::PointerMoved(outside)], 0.05);
         assert_eq!(frame(vec![button(outside, false)], 0.05).len(), 4);
+    }
+    #[test]
+    fn curve_point_is_not_reset_after_another_widget_click() {
+        use egui::{Event, PointerButton};
+        let ctx = egui::Context::default();
+        let mut a = Advanced::default();
+        a.curves[0][4] = 50;
+        let mut s = Controls::default();
+        let p = pos2(168., 118.);
+        let mut frame = |time, graph, pressed: Option<bool>| {
+            let mut events = vec![Event::PointerMoved(p)];
+            if let Some(pressed) = pressed {
+                events.push(Event::PointerButton {
+                    pos: p,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(512., 512.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r = egui::Rect::from_min_size(pos2(40., 40.), vec2(256., 256.));
+                        let hit = ui.allocate_rect(r, egui::Sense::click_and_drag());
+                        if graph {
+                            edit(ui, &mut a, &mut s, r, hit, C::WHITE);
+                        }
+                    });
+                },
+            );
+            a.points(0)[4].y
+        };
+        frame(0., false, None);
+        frame(0.1, false, Some(true));
+        frame(0.13, false, Some(false));
+        frame(0.18, true, Some(true));
+        assert_eq!(frame(0.21, true, Some(false)), 178);
+    }
+    #[test]
+    fn adjacent_curve_points_do_not_share_double_click_reset() {
+        use egui::{Event, PointerButton};
+        let ctx = egui::Context::default();
+        let mut a = Advanced::default();
+        a.save_points(
+            0,
+            vec![
+                Point {
+                    x: 0,
+                    y: 0,
+                    origin: 0,
+                },
+                Point {
+                    x: 128,
+                    y: 178,
+                    origin: 128,
+                },
+                Point {
+                    x: 132,
+                    y: 178,
+                    origin: 132,
+                },
+                Point {
+                    x: 256,
+                    y: 256,
+                    origin: 256,
+                },
+            ],
+        );
+        let mut s = Controls::default();
+        let mut frame = |time, p, pressed: Option<bool>| {
+            let mut events = vec![Event::PointerMoved(p)];
+            if let Some(pressed) = pressed {
+                events.push(Event::PointerButton {
+                    pos: p,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(pos2(0., 0.), vec2(512., 512.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r = egui::Rect::from_min_size(pos2(40., 40.), vec2(256., 256.));
+                        let hit = ui.allocate_rect(r, egui::Sense::click_and_drag());
+                        edit(ui, &mut a, &mut s, r, hit, C::WHITE);
+                    });
+                },
+            );
+            a.points(0)[2].y
+        };
+        let first = pos2(168., 118.);
+        let second = pos2(172., 118.);
+        frame(0., first, None);
+        frame(0.1, first, Some(true));
+        frame(0.13, first, Some(false));
+        frame(0.18, second, Some(true));
+        assert_eq!(frame(0.21, second, Some(false)), 178);
+        frame(1.0, second, Some(true));
+        frame(1.03, second, Some(false));
+        frame(1.08, second, Some(true));
+        assert_eq!(frame(1.11, second, Some(false)), 132);
     }
     #[test]
     fn legacy_curves_and_flat_endpoints() {

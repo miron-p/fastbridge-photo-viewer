@@ -1,3 +1,4 @@
+mod input_budget;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage, metadata::Orientation};
 use std::{
     ffi::{c_int, c_void},
@@ -163,7 +164,9 @@ pub(crate) fn migration_header(path: &Path) -> Option<(i32, Option<f32>)> {
 pub(crate) fn migration_aspect(path: &Path) -> Option<f32> {
     let ctx = header(path)?;
     let mut size = [0u32; 2];
-    unsafe { grainstride_active_size(ctx.0, size.as_mut_ptr()); }
+    unsafe {
+        grainstride_active_size(ctx.0, size.as_mut_ptr());
+    }
     (size[0] > 0 && size[1] > 0).then(|| size[1] as f32 / size[0] as f32)
 }
 impl Drop for Context {
@@ -388,6 +391,18 @@ pub fn controlled(
 ) -> Result<(DynamicImage, String), String> {
     full_or_preview(path, preview, crate::baseline(), cancel)
 }
+// Inspector fallback may decode a complete JPEG after a region decode fails.
+// Share the browse budget without changing normal Develop/full-image loads.
+pub(crate) fn controlled_detail(
+    path: &Path,
+    cancel: &crate::speed::Cancel,
+) -> Result<(DynamicImage, String), String> {
+    if matches!(extension(path).as_str(), "jpg" | "jpeg" | "jpe") {
+        decode_file(path, false, crate::baseline(), cancel, None, None, None, true)
+    } else {
+        controlled(path, false, cancel)
+    }
+}
 #[path = "cr3_preview.rs"]
 mod cr3_preview;
 fn canon_preview(path: &Path, cancel: &crate::speed::Cancel) -> Option<(DynamicImage, String)> {
@@ -408,7 +423,7 @@ fn full_or_preview(
     {
         return linear_display(linear, cancel);
     }
-    decode_file(path, preview, baseline, cancel, None, None, None).or_else(|e| {
+    decode_file(path, preview, baseline, cancel, None, None, None, false).or_else(|e| {
         if preview && let Some(image) = canon_preview(path, cancel) {
             return Ok(image);
         }
@@ -465,6 +480,7 @@ pub(crate) fn browser_fallback(
             Some((edge, &mut None)),
             None,
             None,
+            false,
         ) {
             return Ok(result);
         }
@@ -486,6 +502,7 @@ pub fn browse(
         Some((edge, size)),
         None,
         None,
+        false,
     )
     .or_else(|e| {
         if let Some(image) = canon_preview(path, cancel) {
@@ -682,7 +699,7 @@ pub(crate) fn editor_source(
     {
         return Ok(rgb);
     }
-    let (img, _) = decode_file(path, false, false, cancel, None, Some(settings), white)?;
+    let (img, _) = decode_file(path, false, false, cancel, None, Some(settings), white, false)?;
     match img {
         DynamicImage::ImageRgb16(i) => Ok(i),
         _ => Err("No 16-bit sensor output".into()),
@@ -762,10 +779,12 @@ fn decode_file(
     mut limit: Option<(u32, &mut Option<(u32, u32)>)>,
     sensor: Option<RawSettings>,
     white: Option<&mut Option<as_shot::Reading>>,
+    detail_fallback: bool,
 ) -> Result<(DynamicImage, String), String> {
     if crate::speed::cancelled(cancel) {
         return Err("Superseded".into());
     }
+    let mut _input_permit = None;
     let mut bytes = Vec::new();
     const MAX: usize = 256 << 20;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -807,13 +826,37 @@ fn decode_file(
         && pi.is_none()
         && (preview || len > 16 << 20);
     if !stream {
-        if !baseline {
+        // Account for browse and inspector JPEG input while it is alive, including the
+        // decoder call. Use this open handle's size and reject a growing file.
+        let jpeg_browse =
+            (limit.is_some() || detail_fallback)
+                && matches!(extension(path).as_str(), "jpg" | "jpeg" | "jpe");
+        _input_permit = if jpeg_browse {
+            Some(input_budget::acquire_for_decode(
+                input_budget::browse_reservation(len as usize),
+                cancel,
+            )?)
+        } else {
+            None
+        };
+        if !baseline || jpeg_browse {
             bytes.reserve_exact(len as usize + 1);
         }
-        (&mut file)
-            .take(MAX as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
+        let read_limit = if jpeg_browse { len + 1 } else { MAX as u64 + 1 };
+        if jpeg_browse {
+            input_budget::read_input((&mut file).take(read_limit), &mut bytes, cancel)?;
+            if crate::speed::cancelled(cancel) {
+                return Err("Superseded".into());
+            }
+        } else {
+            (&mut file)
+                .take(read_limit)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        if jpeg_browse && bytes.len() as u64 > len {
+            return Err("File changed while reading".into());
+        }
         if bytes.is_empty() || bytes.len() > MAX {
             return Err("Empty file or over 256 MiB".into());
         }
@@ -830,6 +873,9 @@ fn decode_file(
             return Ok((img, exif_summary(&bytes)));
         }
         if !raw(path) {
+            if jpeg_browse && crate::speed::cancelled(cancel) {
+                return Err("Superseded".into());
+            }
             let (img, warning) = standard(&bytes, Orientation::NoTransforms, limit)?;
             let mut summary = exif_summary(&bytes);
             if let Some(w) = warning {

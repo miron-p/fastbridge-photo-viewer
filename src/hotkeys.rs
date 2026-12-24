@@ -167,15 +167,7 @@ impl Browser {
             Some(5) => self.settings = true,
             Some(6) => self.ingest.open(false),
             Some(7) => {
-                let files = self
-                    .selection()
-                    .into_iter()
-                    .map(|p| {
-                        let m = self.org.mark(&p).cloned().unwrap_or_default();
-                        (p, m)
-                    })
-                    .collect();
-                self.metadata.open(files, self.org.read_xmp, self.desk.adobe_xmp_naming, self.desk.xmp_develop);
+                self.file_info();
             }
             Some(8) => self.extra.second = !self.extra.second,
             _ => {}

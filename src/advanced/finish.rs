@@ -41,6 +41,7 @@ impl Finish {
         xy: Vec2,
         size: Vec2,
         scale: f32,
+        modern: bool,
         edge: impl FnOnce() -> f32,
     ) -> [f32; 3] {
         let y = luma(c).clamp(0., 1.);
@@ -61,8 +62,8 @@ impl Finish {
             let w = smooth(
                 (distance - self.midpoint as f32 * 0.007) / (0.3 + self.feather as f32 * 0.007),
             );
-            let amt =
-                self.vignette as f32 * 0.01 * w * (1. - self.preserve as f32 * 0.01 * smooth(y));
+            let preserve = if !modern || self.vignette < 0 { self.preserve as f32 * 0.01 * smooth(y) } else { 0. };
+            let amt = self.vignette as f32 * 0.01 * w * (1. - preserve);
             c = c.map(|v| {
                 if amt < 0. {
                     v * (1. + amt)
@@ -87,6 +88,15 @@ impl Finish {
         }
         c
     }
+}
+#[test]
+fn vignette_process_preserves_legacy_and_limits_modern_highlights_to_darkening() {
+    let f = Finish { vignette: 80, preserve: 100, ..Default::default() };
+    let render = |f: Finish, modern| f.apply([0.75; 3], Vec2::ZERO, Vec2::splat(1.), 1., modern, || 0.);
+    assert!(render(f, true)[0] > render(f, false)[0]);
+    let dark = Finish { vignette: -80, ..f };
+    assert_eq!(render(dark, true), render(dark, false));
+    assert!(render(dark, true)[0] > render(Finish { preserve: 0, ..dark }, true)[0]);
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

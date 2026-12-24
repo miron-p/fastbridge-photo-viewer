@@ -228,11 +228,16 @@ fn sweep_index(at: usize, len: usize) -> usize {
     (base + pos) * IDLE_BATCH + shift + at % IDLE_BATCH
 }
 
+#[cfg(any(test, windows, target_os = "linux"))]
+fn thumbnail_pressure(working_mb: Option<f64>) -> bool {
+    working_mb.is_none_or(|mb| mb >= 340.)
+}
+
 fn lanes(count: usize, heavy: usize, idle: bool, cores: usize, pressure: bool) -> usize {
     if pressure || cores < 3 || count == heavy {
         return 1;
     }
-    let limit = if idle { 2 } else { (cores / 2).clamp(2, 4) };
+    let limit = if idle { 2 } else { (cores / 2).clamp(2, 6) };
     limit.min(count - heavy + usize::from(heavy > 0))
 }
 
@@ -455,7 +460,8 @@ impl Thumbs {
     }
     pub fn poll(&mut self, ctx: &egui::Context) {
         // Drain ready chunks together instead of waiting a frame per worker.
-        // Producers can only send VIEW_BATCH tiles, even if the UI is paused.
+        // Normal producer chunks contain at most four tiles, so checking the
+        // threshold after each chunk allows at most 15 uploads in one poll.
         let mut uploaded = 0;
         while let Some(rx) = &self.busy {
             match rx.try_recv() {
@@ -721,8 +727,9 @@ impl Thumbs {
             keys.into_iter().partition(|k| !self.lightweight(&k.0));
         self.heavy_batch = !heavy.is_empty();
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        // Leave headroom for the transient memory used by concurrent decodes.
         #[cfg(any(windows, target_os = "linux"))]
-        let pressure = crate::bench::working_set().is_some_and(|mb| mb >= 380.);
+        let pressure = thumbnail_pressure(crate::bench::working_set());
         #[cfg(not(any(windows, target_os = "linux")))]
         let pressure = false;
         let workers = lanes(
@@ -789,6 +796,7 @@ impl Thumbs {
                 }
                 let mut batch = Vec::new();
                 let mut last = Instant::now();
+                let mut first = true;
                 let remaining = std::iter::from_fn(|| light.lock().unwrap().next());
                 for key in heavy.into_iter().chain(remaining) {
                     if crate::speed::cancelled(&cancel) {
@@ -808,11 +816,17 @@ impl Thumbs {
                         continue;
                     }
                     batch.push((key, img));
-                    if last.elapsed() >= Duration::from_millis(5) {
+                    // Deliver the first tile before reading another file. A
+                    // fast cache hit must not wait behind the next slow decode
+                    // just because it completed inside the batching window.
+                    // Bound the work handed to a single UI poll even when
+                    // cached tiles arrive faster than the time window expires.
+                    if first || batch.len() >= 4 || last.elapsed() >= Duration::from_millis(5) {
                         if tx.send((std::mem::take(&mut batch), false)).is_err() {
                             return;
                         }
                         ctx.request_repaint();
+                        first = false;
                         last = Instant::now();
                     }
                 }
@@ -930,7 +944,10 @@ mod tests {
     }
     #[test]
     fn view_workers_respect_heavy_decoders_and_pressure() {
-        assert_eq!(lanes(24, 0, false, 12, false), 4);
+        assert!(!thumbnail_pressure(Some(339.9)));
+        assert!(thumbnail_pressure(Some(340.)));
+        assert!(thumbnail_pressure(None));
+        assert_eq!(lanes(24, 0, false, 12, false), 6);
         assert_eq!(lanes(24, 0, false, 6, false), 3);
         assert_eq!(lanes(24, 0, true, 12, false), 2);
         assert_eq!(lanes(24, 24, false, 12, false), 1);
@@ -980,19 +997,20 @@ mod tests {
         assert!(t.neighbors(&files[..5], 0..5, false, 5).is_empty());
     }
     #[test]
-    #[ignore = "Requires FASTBRIDGE_SESSION with exactly 500 photos"]
+    #[ignore = "Requires FASTBRIDGE_SESSION with at least 150 photos"]
     fn scrolling_session() {
         let path = PathBuf::from(std::env::var_os("FASTBRIDGE_SESSION").unwrap());
         let mut files = decode::files(&path).unwrap();
         files.sort();
-        assert_eq!(files.len(), 500);
+        assert!(files.len() >= 150);
         let ctx = egui::Context::default();
         for predict in [false, true] {
             let mut t = Thumbs::default();
             let mut previous = 0;
-            for start in [
+            for position in [
                 0, 24, 48, 72, 96, 72, 48, 288, 312, 336, 360, 384, 408, 432, 456, 476, 452, 428, 0,
             ] {
+                let start = position * (files.len() - 24) / 476;
                 let window = start..start + 24;
                 let visible = &files[window.clone()];
                 let now = Instant::now();
@@ -1071,6 +1089,30 @@ mod tests {
         .unwrap();
         t.poll(&egui::Context::default());
         assert_eq!(t.len(), 8);
+        assert!(!t.busy());
+    }
+    #[test]
+    fn polling_stops_after_bounded_chunks() {
+        let ctx = egui::Context::default();
+        let mut t = Thumbs::default();
+        let (tx, rx) = mpsc::channel();
+        t.busy = Some(rx);
+        let mut n = 0;
+        for size in [3, 4, 4, 4, 1] {
+            let batch = (0..size)
+                .map(|_| {
+                    n += 1;
+                    (TileKey(format!("{n}.jpg").into(), None), Err("bad".into()))
+                })
+                .collect();
+            tx.send((batch, false)).unwrap();
+        }
+        tx.send((vec![], true)).unwrap();
+        t.poll(&ctx);
+        assert_eq!(t.len(), 15);
+        assert!(t.busy());
+        t.poll(&ctx);
+        assert_eq!(t.len(), 16);
         assert!(!t.busy());
     }
     #[test]

@@ -48,6 +48,8 @@ This list supplements [the 2.0 plan](PLAN-2.0.md). A checked item describes the 
 - [ ] Compare Detail and sharpening masks across all three applications. Use a genuine purple and green optical fringe for Defringe.
 - [ ] Compare profile handling, calibration, distortion, perspective and Guided Upright. Check horizon placement and edge cropping.
 - [ ] Compare grain, vignette and non-AI lens blur with manual depth. Verify bokeh, transition edges and export consistency.
+- [x] Add an explicit vignette processing flag: older recipes retain their previous response, while new edits apply Highlights to darkening only. History, transfers, reopening and a Nikon RAW render have automated coverage.
+- [ ] Compare vignette styles and rendered pixels with Adobe on representative photographs; the processing change alone does not establish parity.
 - [ ] Revisit repair mode changes, source selection, range mask refinement and skin texture. Compare snapshot creation, history, templates and before/after with virtual copies.
 - [x] Review all 19 Bridge preference pages and map the controls to FastBridge. See [settings and colour review](PREFERENCES-AND-COLOUR.md).
 - [ ] Test laptop readability at high DPI, keyboard navigation and compact controls in all four workspaces.

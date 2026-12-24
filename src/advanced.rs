@@ -73,7 +73,11 @@ pub struct Advanced {
     effects: [i8; 3],
     #[serde(skip_serializing_if = "Option::is_none")]
     groups: Option<groups::Bank>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "migration::read_identities")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "migration::read_identities"
+    )]
     adobe_masks: Option<Box<Vec<migration::AdobeIdentity>>>,
     masks: [Mask; 2],
     #[serde(deserialize_with = "more_masks")]
@@ -83,27 +87,41 @@ pub struct Advanced {
 }
 impl Advanced {
     pub(crate) fn history_change(&self, a: &Self) -> &'static str {
-        if self.regions != a.regions
+        let mut finish = self.finish;
+        finish.hue = a.finish.hue;
+        finish.width = a.finish.width;
+        finish.amount = a.finish.amount;
+        let changes = [
+        ("Curve", self.regions != a.regions
             || self.curves != a.curves
             || self.curve_inputs != a.curve_inputs
-            || self.free_curves != a.free_curves
-        {
-            "Curve"
-        } else if self.mixer != a.mixer
+            || self.free_curves != a.free_curves),
+        ("Color mixer", self.mixer != a.mixer
             || self.point_color != a.point_color
-            || self.point_samples != a.point_samples
-        {
-            "Color mixer"
-        } else if self.spots != a.spots {
-            "Corrections"
-        } else if self.groups != a.groups || self.masks != a.masks || self.more != a.more {
-            "Masking"
-        } else if self.effects != a.effects || self.finish != a.finish {
-            "Effects"
-        } else {
-            "Color grading"
-        }
+            || self.point_samples != a.point_samples),
+        ("Corrections", self.spots != a.spots),
+        ("Masking", self.groups != a.groups || self.masks != a.masks || self.more != a.more || self.adobe_masks != a.adobe_masks),
+        ("Effects", self.effects != a.effects || finish != a.finish),
+        ("Defringe", self.finish.hue != a.finish.hue || self.finish.width != a.finish.width || self.finish.amount != a.finish.amount),
+        ("Depth", self.depth != a.depth),
+        ("Color grading", self.grade != a.grade || self.global != a.global || self.lightness != a.lightness || self.balance != a.balance || self.blend_offset != a.blend_offset),
+        ];
+        let mut changed = changes.into_iter().filter(|(_, changed)| *changed);
+        let first = changed.next().map(|(label, _)| label).unwrap_or("Adjustments");
+        if changed.next().is_some() { "Multiple adjustments" } else { first }
     }
+}
+#[test]
+fn history_labels_distinguish_advanced_categories() {
+    let before = Advanced::default();
+    let mut after = before.clone();
+    after.finish.amount = 25;
+    assert_eq!(after.history_change(&before), "Defringe");
+    after.curves[0][4] = 10;
+    assert_eq!(after.history_change(&before), "Multiple adjustments");
+    after = before.clone();
+    after.grade[0][1] = 10;
+    assert_eq!(after.history_change(&before), "Color grading");
 }
 // Only materialize the four extra legacy slots for old files using them.
 // Keep the original JSON representation for cache and recipe compatibility.
@@ -961,7 +979,7 @@ pub fn apply_source(
                         (x + area[0] as usize) as f32 + 0.5,
                         (start + row + area[1] as usize) as f32 + 0.5,
                     );
-                    c = a.finish.apply(c, xy, size, scale, || {
+                    c = a.finish.apply(c, xy, size, scale, r.finish_process, || {
                         source_pixels.map_or(0., |src| fringe_edge(src, projection.map(xy / size)))
                     });
                 }
@@ -1062,11 +1080,13 @@ pub struct Controls {
     pub(crate) keep_overlay_on_adjustment: bool,
     manual_overlay: bool,
     reveal_tool: bool,
+    reveal_mask_row: bool,
     overlay_hidden: bool,
     last_overlay: usize,
     brushes: picker::Brushes,
     folded: std::collections::BTreeSet<u64>,
     floating_masks: bool,
+    mask_list_host: Option<bool>,
     mask_picker: Option<groups_ui::Action>,
     thumbs: thumbnails::Strip,
     component_only: bool,
@@ -1291,19 +1311,56 @@ fn slider<T: egui::emath::Numeric>(
         );
         ui.spacing_mut().slider_width = (ui.available_width() - 54.).max(40.);
         let slider = ui.add(egui::Slider::new(v, range));
-        if label.double_clicked()
-            || (slider.contains_pointer()
-                && ui.input(|i| {
-                    i.pointer
-                        .button_double_clicked(egui::PointerButton::Primary)
-                }))
+        if crate::camera::slider_reset(ui, &label, name)
+            || crate::camera::slider_reset(ui, &slider, name)
         {
             *v = reset;
         }
+        label.on_hover_text("Double-click the name to reset");
+        slider.on_hover_text("Double-click the slider to reset");
         if *v != old {
             ui.ctx().request_repaint();
         }
     });
+}
+
+#[test]
+fn advanced_slider_reset_requires_two_clicks_on_the_same_control() {
+    let ctx = egui::Context::default();
+    let mut value = 45_i16;
+    let pos = pos2(20., 15.);
+    let mut frame = |time, name, pressed| {
+        let events = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    slider(ui, name, &mut value, -100..=100, 0);
+                });
+            },
+        );
+        value
+    };
+    frame(0.10, "Texture", true);
+    frame(0.13, "Texture", false);
+    frame(0.18, "Clarity", true);
+    assert_eq!(frame(0.21, "Clarity", false), 45);
+    frame(1.0, "Clarity", true);
+    frame(1.03, "Clarity", false);
+    frame(1.08, "Clarity", true);
+    assert_eq!(frame(1.11, "Clarity", false), 0);
 }
 /// Native keyboard, numeric and drag behavior with the tint of each HSL range.
 fn mixer_slider(ui: &mut Ui, band: usize, axis: usize, name: &str, v: &mut i8) {
@@ -1318,7 +1375,9 @@ fn mixer_slider(ui: &mut Ui, band: usize, axis: usize, name: &str, v: &mut i8) {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new("mixer-range"), 8 + band as u8));
         }
-        if label.double_clicked() || response.double_clicked() {
+        if crate::camera::slider_reset(ui, &label, name)
+            || crate::camera::slider_reset(ui, &response, name)
+        {
             *v = 0;
         }
         let r = response.rect;
@@ -1435,7 +1494,7 @@ fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histo
                 .line_segment([center + dir * 4., center + dir * 9.], (1., ink));
         }
         if target
-            .on_hover_text("Target on photo Â· Click to sample a tone or drag to adjust it")
+            .on_hover_text("Target on photo · Click to sample a tone or drag to adjust it")
             .clicked()
         {
             s.drawing = !s.drawing;
@@ -1601,7 +1660,7 @@ fn wheel(ui: &mut Ui, h: &mut i16, sat: &mut i16, size: f32) -> bool {
     ui.painter().add(egui::Shape::mesh(mesh));
     let id = res.id.with("wheel-drag");
     let down = res.is_pointer_button_down_on();
-    if res.double_clicked() {
+    if crate::camera::slider_reset(ui, &res, "color grading wheel") {
         *h = 0;
         *sat = 0;
     } else if (down || res.clicked() || res.drag_stopped())
@@ -1639,10 +1698,110 @@ fn wheel(ui: &mut Ui, h: &mut i16, sat: &mut i16, size: f32) -> bool {
     ui.painter().circle_stroke(at, 5., (1., C::WHITE));
     res.is_pointer_button_down_on() || res.clicked()
 }
+fn begin_new_repair(a: &Advanced, s: &mut Controls, previous: Spot) {
+    s.stop();
+    s.spot = a.spots.len();
+    s.drawing = true;
+    s.move_source = false;
+    s.pending_spot = Some(Spot {
+        heal: previous.heal, patch: previous.patch, radius: previous.radius,
+        opacity: previous.opacity, feather: previous.feather, ..Default::default()
+    });
+}
+fn repair_header(ui: &mut Ui, used: bool) -> Option<egui::Response> {
+    let response = ui.horizontal_wrapped(|ui| {
+        ui.strong(if used { "Selected correction" } else { "New correction" });
+        used.then(|| ui.button("+ New correction")
+            .on_hover_text("Start another correction without changing this one"))
+    }).inner;
+    #[cfg(test)]
+    if let Some(response) = &response {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("repair-test-new"), response.rect));
+    }
+    response
+}
+#[test]
+fn new_repair_keeps_selected_correction_and_copies_brush_settings() {
+    let mut a = Advanced::default();
+    let previous = Spot {
+        to: Some([10000, 20000]), from: Some([30000, 40000]),
+        heal: false, radius: 32, feather: 48, opacity: 66, ..Default::default()
+    };
+    a.spots[0] = previous;
+    let before = a.clone();
+    let mut s = Controls { drawing: true, move_source: true, ..Default::default() };
+    begin_new_repair(&a, &mut s, previous);
+    assert_eq!(a, before);
+    assert_eq!(s.spot, 1);
+    assert!(s.drawing && !s.move_source);
+    let pending = s.pending_spot.unwrap();
+    assert_eq!((pending.heal, pending.radius, pending.feather, pending.opacity), (false, 32, 48, 66));
+    assert!(pending.to.is_none() && pending.from.is_none());
+    let saved: Advanced = serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
+    assert_eq!(saved, before);
+}
+#[test]
+fn repair_header_click_starts_a_new_correction() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = egui::Context::default();
+    let mut a = Advanced::default();
+    let previous = Spot { to: Some([10000, 20000]), from: Some([30000, 40000]), ..Default::default() };
+    a.spots[0] = previous;
+    let before = a.clone();
+    let mut state = Controls::default();
+    let mut at = egui::Pos2::ZERO;
+    for pressed in [None, Some(true), Some(false)] {
+        let mut events = vec![Event::PointerMoved(at)];
+        if let Some(pressed) = pressed {
+            events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::default() });
+        }
+        let _ = ctx.run(egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600., 300.))), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                if let Some(response) = repair_header(ui, state.spot < a.spots.len()) {
+                    at = response.rect.center();
+                    if response.clicked() { begin_new_repair(&a, &mut state, previous); }
+                }
+            });
+        });
+    }
+    assert_eq!(state.spot, 1);
+    assert!(state.pending_spot.is_some());
+    assert_eq!(a, before);
+}
+#[test]
+fn new_repair_from_first_of_two_keeps_narrow_panel_populated() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = egui::Context::default();
+    let mut a = Advanced::default();
+    a.spots[0] = Spot { to: Some([10000, 20000]), from: Some([30000, 40000]), ..Default::default() };
+    a.spots[1] = Spot { to: Some([11000, 21000]), from: Some([31000, 41000]), heal: false, ..Default::default() };
+    let original = a.clone();
+    let mut state = Controls { spot: 0, ..Default::default() };
+    let mut at = egui::Pos2::ZERO;
+    let mut height = 0.;
+    for pressed in [None, Some(true), Some(false)] {
+        let mut events = vec![Event::PointerMoved(at)];
+        if let Some(pressed) = pressed {
+            events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::default() });
+        }
+        let _ = ctx.run(egui::RawInput { events, screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(260., 600.))), ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let start_y = ui.next_widget_position().y;
+                spots_ui(ui, &mut a, &mut state);
+                height = ui.next_widget_position().y - start_y;
+            });
+        });
+        if pressed.is_none() { at = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("repair-test-new"))).unwrap().center(); }
+    }
+    assert_eq!(state.spot, 2);
+    assert!(state.pending_spot.is_some());
+    assert_eq!(a, original);
+    assert!(height > 100.);
+}
 fn spots_ui(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
     s.spot = s.spot.min(a.spots.len());
-    let current = s.spot;
-    let used = a.spots[current].to.is_some();
+    let mut current = s.spot;
+    let mut used = a.spots[current].to.is_some();
     // A brush choice on an empty slot is tool state, not an edit.
     let mut draft = if used {
         a.spots[current]
@@ -1652,6 +1811,13 @@ fn spots_ui(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
             ..Default::default()
         })
     };
+    let new_repair = repair_header(ui, used).is_some_and(|response| response.clicked());
+    if new_repair {
+        begin_new_repair(a, s, draft);
+        current = s.spot;
+        used = false;
+        draft = s.pending_spot.unwrap_or_default();
+    }
     ui.horizontal_wrapped(|ui| {
         for (patch, heal, title) in [
             (true, true, "Patch"),
@@ -1714,11 +1880,11 @@ fn spots_ui(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
             }
             if response
                 .on_hover_text(if patch {
-                    "Patch Â· Match surrounding edges and blend local color"
+                    "Patch · Match surrounding edges and blend local color"
                 } else if heal {
-                    "Heal Â· Blend the sample with its surroundings"
+                    "Heal · Blend the sample with its surroundings"
                 } else {
-                    "Clone Â· Copy the source exactly"
+                    "Clone · Copy the source exactly"
                 })
                 .clicked()
             {
@@ -1738,7 +1904,7 @@ fn spots_ui(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
         } else {
             "Clone"
         });
-        ui.menu_button("â€¦", |ui| {
+        ui.menu_button("…", |ui| {
             ui.checkbox(&mut s.manual_spot, "Drag to choose source")
                 .on_hover_text("Drag from the blemish to the sample instead of painting a stroke");
             ui.checkbox(&mut s.hide_repairs, "Hide pins");
@@ -1808,22 +1974,6 @@ fn spots_ui(ui: &mut Ui, a: &mut Advanced, s: &mut Controls) {
                         },
                     );
                 });
-            if ui.selectable_label(!used, "+ New").clicked() {
-                let i = count;
-                let previous = draft;
-                s.stop();
-                s.spot = i;
-                s.drawing = true;
-                s.move_source = false;
-                s.pending_spot = Some(Spot {
-                    heal: previous.heal,
-                    patch: previous.patch,
-                    radius: previous.radius,
-                    opacity: previous.opacity,
-                    feather: previous.feather,
-                    ..Default::default()
-                });
-            }
             if used
                 && ui
                     .button("Refresh")
@@ -2162,7 +2312,7 @@ pub fn ui(
                     for (i, t) in NAMES.iter().enumerate() {
                         let (rect, res) =
                             ui.allocate_exact_size(vec2(21., 23.), egui::Sense::click());
-                        if res.double_clicked() {
+                        if crate::camera::slider_reset(ui, &res, t) {
                             a.mixer[i] = [0; 3];
                         }
                         if res
@@ -2321,12 +2471,7 @@ pub fn ui(
                         if slider.dragged() || slider.clicked() {
                             s.tone = index;
                         }
-                        if slider.contains_pointer()
-                            && ui.input(|i| {
-                                i.pointer
-                                    .button_double_clicked(egui::PointerButton::Primary)
-                            })
-                        {
+                        if crate::camera::slider_reset(ui, &slider, label) {
                             a.lightness[index] = 0;
                         }
                         wheel_eye(ui, a, s, index);
@@ -2403,6 +2548,8 @@ pub fn ui(
                 slider(ui, "Midpoint", &mut f.midpoint, 0..=100, 0);
                 slider(ui, "Feather", &mut f.feather, 0..=100, 0);
                 slider(ui, "Highlights", &mut f.preserve, 0..=100, 0);
+                ui.checkbox(&mut r.finish_process, "Highlights affect darkening only")
+                    .on_hover_text("Turn off to retain the legacy response for bright vignettes.");
             });
             slider(ui, "Grain", &mut f.grain, 0..=100, 0);
             ui.collapsing("Grain options", |ui| {
@@ -2712,16 +2859,37 @@ fn defringe_preserves_flat_colour_and_limits_the_change_to_edges() {
         ..Default::default()
     };
     let apply = |x| {
-        f.apply(color, Vec2::ZERO, Vec2::splat(1.), 1., || {
+        f.apply(color, Vec2::ZERO, Vec2::splat(1.), 1., true, || {
             fringe_edge(&src, vec2(x, 0.5))
         })
     };
     assert_eq!(apply(0.1), color);
     assert!(apply(0.47)[2] < 0.6);
     assert_eq!(
-        Finish::default().apply(color, Vec2::ZERO, Vec2::splat(1.), 1., || panic!()),
+        Finish::default().apply(color, Vec2::ZERO, Vec2::splat(1.), 1., true, || panic!()),
         color
     );
+}
+
+#[test]
+#[ignore = "uses the local public Nikon RAW sample"]
+fn vignette_process_on_camera_sample_matches_native_tile() {
+    let path = std::path::Path::new("samples/Nikon D40X.NEF");
+    let source = crate::decode::linear(path, &Default::default()).unwrap();
+    let source = image::imageops::resize(&source, 320, 214, image::imageops::FilterType::Triangle);
+    let mut legacy = Recipe::default();
+    legacy.finish_process = false;
+    legacy.advanced.finish = Finish { vignette: 80, preserve: 100, ..Default::default() };
+    let old = crate::develop::render(&source, legacy.clone(), u32::MAX);
+    let mut modern = legacy.clone();
+    modern.finish_process = true;
+    let new = crate::develop::render(&source, modern.clone(), u32::MAX);
+    assert_ne!(old, new);
+    let tile = crate::develop::native_tile(&source, modern.clone(), [0, 0, 80, 60]);
+    assert_eq!(tile, image::imageops::crop_imm(&new, 0, 0, 80, 60).to_image());
+    legacy.advanced.finish.vignette = -80;
+    modern.advanced.finish.vignette = -80;
+    assert_eq!(crate::develop::render(&source, legacy, u32::MAX), crate::develop::render(&source, modern, u32::MAX));
 }
 
 fn source_color(src: &Linear, p: Vec2) -> [f32; 3] {
@@ -3957,6 +4125,7 @@ mod tests {
         assert_eq!(
             Recipe {
                 advanced: a.clone(),
+                finish_process: false,
                 ..Default::default()
             }
             .storage_version(),
@@ -3965,6 +4134,7 @@ mod tests {
         assert_eq!(
             Recipe {
                 advanced: before.clone(),
+                finish_process: false,
                 ..Default::default()
             }
             .storage_version(),

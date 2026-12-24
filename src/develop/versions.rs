@@ -551,12 +551,12 @@ impl Editor {
             self.named
                 .branch
                 .as_ref()
-                .is_some_and(|b| b.master != self.initial),
+                .is_some_and(|b| b.master != self.initial_display),
         ) + self
             .roll
             .drafts
             .values()
-            .filter(|d| d.recipe != d.initial)
+            .filter(|d| d.dirty())
             .count()
     }
 

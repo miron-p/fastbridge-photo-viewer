@@ -69,7 +69,7 @@ impl PointColor {
         self.hue = ((uv.x - 0.5) * 360.).round().clamp(-180., 180.) as i16;
         self.sat = ((0.5 - uv.y) * 200.).round().clamp(-100., 100.) as i8;
     }
-    fn draw(&mut self, ui: &mut Ui) {
+    fn draw(&mut self, ui: &mut Ui, sample: usize) {
         let original = self.original();
         let center = self.center();
         let color = |rgb: [f32; 3]| {
@@ -100,7 +100,7 @@ impl PointColor {
             egui::Sense::click_and_drag(),
         );
         if let Some(pos) = response.interact_pointer_pos() {
-            if response.double_clicked() {
+            if crate::camera::slider_reset(ui, &response, &format!("point color sample {sample}")) {
                 self.hue = 0;
                 self.sat = 0;
             } else if response.clicked() || response.dragged() || response.drag_stopped() {
@@ -236,7 +236,7 @@ pub(super) fn ui(ui: &mut Ui, s: &mut Controls, a: &mut Advanced) {
         .chain(&mut a.point_samples)
         .nth(s.sample)
     {
-        point.draw(ui);
+        point.draw(ui, s.sample);
         ui.checkbox(&mut s.show_range, "Visualize Range")
             .on_hover_text(
                 "Outside colors turn gray. Hold Alt/Option over the panel for a temporary preview.",

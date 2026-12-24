@@ -25,6 +25,7 @@ pub struct Workspace {
     ratio: usize,
     swap: bool,
     grid: usize,
+    show_guides: bool,
     drag: Option<(Drag, Recipe, Pos2)>,
     lines: Vec<Segment>,
     start: Option<Pos2>,
@@ -161,6 +162,7 @@ impl Workspace {
             ratio: 0,
             swap: false,
             grid: 1,
+            show_guides: true,
             drag: None,
             lines: Vec::new(),
             start: None,
@@ -324,8 +326,9 @@ impl Workspace {
                     egui::ComboBox::from_id_salt("crop guides")
                         .selected_text(GUIDES[self.grid])
                         .show_ui(ui, |ui| {
-                            guides_menu(ui, &mut self.grid, true);
+                            guides_menu(ui, &mut self.grid, false);
                         });
+                    guide_visibility(ui, &mut self.show_guides);
                     ui.add(
                         egui::Slider::new(&mut self.draft.angle, -45.0..=45.0)
                             .suffix("°")
@@ -632,7 +635,9 @@ impl Workspace {
         ] {
             p.rect_filled(rect, 0., C::from_black_alpha(170));
         }
-        draw_guides(&p, c, self.grid);
+        if self.show_guides {
+            draw_guides(&p, c, self.grid);
+        }
         p.rect_stroke(c, 0., (1., C::WHITE), egui::StrokeKind::Inside);
         for point in [
             c.left_top(),
@@ -661,6 +666,10 @@ fn pair(r: Rect, stacked: bool) -> [Rect; 2] {
         Rect::from_min_max(r.min + delta, r.max),
     ]
 }
+fn guide_visibility(ui: &mut Ui, visible: &mut bool) -> Response {
+    ui.checkbox(visible, "Show guides")
+        .on_hover_text("Show or hide composition guides while keeping the selected pattern. Crop handles and the Develop grid are separate.")
+}
 #[test]
 fn linked_panes_have_matching_sizes() {
     for stacked in [false, true] {
@@ -673,6 +682,36 @@ fn linked_panes_have_matching_sizes() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hiding_guides_retains_pattern_and_recipe() {
+        use egui::{Event, PointerButton, Modifiers};
+        let ctx = egui::Context::default();
+        let mut workspace = Workspace::new(Mode::Crop, Recipe::default());
+        workspace.grid = 4;
+        let initial = workspace.draft.clone();
+        let mut click_at = Pos2::ZERO;
+        let mut saw_hidden = false;
+        for pressed in [None, Some(true), Some(false), Some(true), Some(false)] {
+            let mut events = vec![Event::PointerMoved(click_at)];
+            if let Some(pressed) = pressed {
+                events.push(Event::PointerButton { pos: click_at, button: PointerButton::Primary, pressed, modifiers: Modifiers::default() });
+            }
+            let _ = ctx.run(egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 200.))), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    click_at = guide_visibility(ui, &mut workspace.show_guides).rect.center();
+                });
+            });
+            if pressed == Some(false) && !workspace.show_guides {
+                saw_hidden = true;
+                assert_eq!(workspace.grid, 4);
+                assert_eq!(workspace.draft, initial);
+            }
+        }
+        assert!(saw_hidden);
+        assert!(workspace.show_guides);
+        assert_eq!(workspace.grid, 4);
+        assert_eq!(workspace.draft, initial);
+    }
     #[test]
     fn crop_roundtrip() {
         let b = Rect::from_min_size(pos2(20., 50.), vec2(200., 120.));

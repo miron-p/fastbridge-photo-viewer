@@ -81,8 +81,8 @@ pub(super) fn edit(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, r: Rect, res
     } else {
         s.region_drag = None;
     }
-    if response.double_clicked()
-        && let Some(i) = hover
+    if let Some(i) = hover
+        && crate::camera::slider_reset(ui, &response, &format!("curve region {i}"))
     {
         v.amount[i] = 0;
     }
@@ -120,7 +120,7 @@ pub(super) fn edit(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, r: Rect, res
         let e = v.edges();
         let lo = e[i] + 5;
         let hi = e[i + 2] - 5;
-        if h.double_clicked() {
+        if crate::camera::slider_reset(ui, &h, &format!("curve divider {i}")) {
             v.split[i] = Regions::default().split[i].clamp(lo, hi);
         } else if (h.dragged() || h.drag_stopped() || h.clicked())
             && let Some(q) = h.interact_pointer_pos()
@@ -195,6 +195,51 @@ pub(super) fn edit(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, r: Rect, res
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adjacent_regions_do_not_share_double_click_reset() {
+        let ctx = egui::Context::default();
+        let mut a = Advanced::default();
+        a.regions.amount = [10, 20, 30, 40];
+        let mut s = Controls::default();
+        let mut frame = |time, p, pressed: Option<bool>| {
+            let mut events = vec![egui::Event::PointerMoved(p)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos: p,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    events,
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(512., 512.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let r = Rect::from_min_size(pos2(40., 40.), vec2(200., 100.));
+                        let hit = ui.allocate_rect(r, egui::Sense::click_and_drag());
+                        edit(ui, &mut a, &mut s, r, hit);
+                    });
+                },
+            );
+            a.regions.amount[2]
+        };
+        let first = pos2(139., 80.);
+        let second = pos2(141., 80.);
+        frame(0., first, None);
+        frame(0.1, first, Some(true));
+        frame(0.13, first, Some(false));
+        frame(0.18, second, Some(true));
+        assert_eq!(frame(0.21, second, Some(false)), 30);
+        frame(1.0, second, Some(true));
+        frame(1.03, second, Some(false));
+        frame(1.08, second, Some(true));
+        assert_eq!(frame(1.11, second, Some(false)), 0);
+    }
     #[test]
     fn regional_limits_preserve_order_and_endpoints() {
         for split in [[25, 50, 75], [5, 10, 15], [85, 90, 95], [5, 50, 95]] {

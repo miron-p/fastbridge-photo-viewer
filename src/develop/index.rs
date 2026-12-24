@@ -8,14 +8,17 @@ macro_rules! compact {
         pub(super) struct Indexed {
             $($field:$kind,)*
             advanced:Option<Arc<advanced::Compact>>,
+            preview_neutral: bool,
         }
         impl From<Recipe> for Indexed {
             fn from(r:Recipe)->Self {
+                let preview_neutral = r.preview_neutral();
                 let Recipe{$($field,)*advanced}=r;
-                Self{$($field,)*advanced:(!advanced::neutral(&advanced)).then(||Arc::new(advanced.into()))}
+                Self{$($field,)*advanced:(!advanced::neutral(&advanced)).then(||Arc::new(advanced.into())),preview_neutral}
             }
         }
         impl Indexed {
+            pub(super) fn preview_neutral(&self) -> bool { self.preview_neutral }
             pub(super) fn expand(&self)->Recipe {
                 Recipe{$($field:self.$field,)*advanced:self.advanced.as_deref().map(advanced::Compact::expand).unwrap_or_default()}
             }
@@ -30,6 +33,7 @@ compact! {
     calibration: [i16; 9],
     refined_detail: bool,
     process18: bool,
+    finish_process: bool,
     temperature: f32,
     tint: f32,
     exposure: f32,
@@ -146,7 +150,7 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute_batch("CREATE TABLE recipes (path BLOB PRIMARY KEY,v TEXT NOT NULL)")
             .unwrap();
-        let doc=serde_json::json!({"version":7,"stamp":[100,5],"recipe":basic,"history":[basic,basic,basic]}).to_string();
+        let doc=serde_json::json!({"version":10,"group_revisions":1u64<<63,"finish_revisions":15,"stamp":[100,5],"recipe":basic,"history":[basic,basic,basic]}).to_string();
         db.execute(
             "INSERT INTO recipes VALUES(?,?)",
             rusqlite::params![key(0), doc],
