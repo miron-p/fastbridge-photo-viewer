@@ -29,7 +29,8 @@ const N: usize = 18;
 const CAPTURE: usize = N - 1;
 const LABEL: usize = N + 1;
 const KEYWORDS: usize = N + 2;
-const FIELDS: [(&str, &str, &str); N + 5] = [
+const HIERARCHICAL: usize = N + 5;
+const FIELDS: [(&str, &str, &str); N + 6] = [
     ("Title", DC, "title"),
     ("Caption", DC, "description"),
     ("Creator", DC, "creator"),
@@ -57,6 +58,7 @@ const FIELDS: [(&str, &str, &str); N + 5] = [
     ("Keywords", DC, "subject"),
     ("Latitude", EXIF, "GPSLatitude"),
     ("Longitude", EXIF, "GPSLongitude"),
+    ("Hierarchical keywords", "http://ns.adobe.com/lightroom/1.0/", "hierarchicalSubject"),
 ];
 const EMPTY: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"></rdf:RDF></x:xmpmeta>"#;
 type Fields = [Option<String>; N];
@@ -165,7 +167,7 @@ fn update(old: &str, changes: &[(usize, Vec<String>)]) -> Result<String> {
                 escaped[0]
             ),
             2 => format!("<rdf:Seq><rdf:li>{}</rdf:li></rdf:Seq>", escaped[0]),
-            KEYWORDS => format!(
+            KEYWORDS | HIERARCHICAL => format!(
                 "<rdf:Bag><rdf:li>{}</rdf:li></rdf:Bag>",
                 escaped.join("</rdf:li><rdf:li>")
             ),
@@ -177,6 +179,7 @@ fn update(old: &str, changes: &[(usize, Vec<String>)]) -> Result<String> {
             XMP => "xmp",
             EXIF => "exif",
             IPTC => "Iptc4xmpCore",
+            "http://ns.adobe.com/lightroom/1.0/" => "lr",
             _ => "xmpRights",
         };
         add.push_str(&format!(
@@ -260,6 +263,7 @@ struct Packet {
     path: PathBuf,
     old: Option<String>,
     base: Option<String>,
+    adobe: bool,
 }
 pub(crate) type Stems = std::collections::HashMap<PathBuf, (usize, usize)>;
 pub(crate) fn migration_sidecar(
@@ -355,6 +359,9 @@ pub(crate) fn gps_plan(points: Vec<GpsChange>) -> Result<GpsPlan> {
             before,
             after,
             diff,
+            recipe: None,
+            compatibility: None,
+            recipe_watch: false,
         });
     }
     if plans.is_empty() {
@@ -398,7 +405,40 @@ fn with_directory(
             }
         }
     }
-    Ok(Packet { path, old, base })
+    Ok(Packet { path, old, base, adobe: false })
+}
+type AdobeStems = std::collections::HashMap<PathBuf, std::collections::HashMap<String, (usize, usize, usize)>>;
+fn write_packet(p: &Path, adobe: bool) -> Result<Packet> {
+    write_packet_cached(p, adobe, &mut AdobeStems::new())
+}
+fn write_packet_cached(p: &Path, adobe: bool, cache: &mut AdobeStems) -> Result<Packet> {
+    if !adobe || !crate::decode::raw(p) {
+        return packet(p);
+    }
+    let private = case_path(suffix(p, ".xmp"))?;
+    if read(&private)?.is_some() {
+        return Err(format!("Existing FastBridge sidecar conflicts with Adobe naming: {}", private.display()));
+    }
+    let stem = p.file_stem().ok_or("Missing filename")?.to_string_lossy().to_lowercase();
+    let dir = p.parent().ok_or("Missing parent")?;
+    if !cache.contains_key(dir) {
+        let mut stems: std::collections::HashMap<String, (usize, usize, usize)> = Default::default();
+        for entry in fs::read_dir(dir).map_err(err)? {
+            let path = entry.map_err(err)?.path();
+            if !crate::decode::supported(&path) { continue; }
+            let Some(name) = path.file_stem() else { continue };
+            let count = stems.entry(name.to_string_lossy().to_lowercase()).or_default();
+            if crate::decode::raw(&path) { count.0 += 1; }
+            else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("jpg") || x.eq_ignore_ascii_case("jpeg")) { count.1 += 1; }
+            else { count.2 += 1; }
+        }
+        cache.insert(dir.to_path_buf(), stems);
+    }
+    let (raw, jpeg, other) = cache[dir].get(&stem).copied().unwrap_or_default();
+    if raw != 1 || jpeg > 1 || other != 0 { return Err("Ambiguous same-stem files. Cannot choose Adobe sidecar.".into()); }
+    let path = case_path(p.with_extension("xmp"))?;
+    let old = read(&path)?;
+    Ok(Packet { path, old, base: None, adobe: true })
 }
 impl Packet {
     fn data(&self) -> &str {
@@ -413,17 +453,37 @@ fn save_new(path: &Path, data: &str) -> Result<()> {
     file.write_all(data.as_bytes()).map_err(err)?;
     file.sync_all().map_err(err)
 }
+struct Compatibility {
+    route: &'static str,
+    eligible: usize,
+    native: usize,
+    check: bool,
+}
+impl Compatibility {
+    fn review(file: &Path, sidecar: &Path, eligible: usize, native: usize) -> Self {
+        let conventional = crate::decode::raw(file) && file.with_extension("xmp").as_os_str()
+            .to_string_lossy().eq_ignore_ascii_case(&sidecar.as_os_str().to_string_lossy());
+        let dng = crate::decode::extension(file) == "dng";
+        let route = if !conventional { "Private sidecar · open in FastBridge" }
+            else if dng { "DNG · check Adobe sidecar settings" }
+            else { "Adobe RAW sidecar" };
+        Self { route, eligible, native, check: !conventional || dng || native > 0 }
+    }
+}
 struct Plan {
     before: Packet,
     after: String,
     diff: Vec<String>,
+    recipe: Option<crate::develop::Recipe>,
+    compatibility: Option<Compatibility>,
+    recipe_watch: bool,
     file: PathBuf,
     id: (u64, u64, u64, u64),
 }
 impl Plan {
     fn confirm(&self) -> Result<String> {
         let verify = || -> Result<()> {
-            if safe_id(&self.file)? != self.id || packet(&self.file)? != self.before {
+            if safe_id(&self.file)? != self.id || write_packet(&self.file, self.before.adobe)? != self.before || self.recipe_watch && crate::develop::saved_recipe_if_present(&self.file)? != self.recipe {
                 return Err("Photo or sidecar changed. Reopen File Info.".into());
             }
             Ok(())
@@ -489,6 +549,8 @@ struct State {
     editor: edit::Editor,
     technical: String,
     marks: bool,
+    adobe_naming: bool,
+    include_develop: bool,
 }
 fn connection() -> Result<Connection> {
     let c = desk::db()?;
@@ -611,7 +673,11 @@ impl State {
         Ok(s)
     }
 }
-fn preview(row: &Row, before: Packet, marks: bool) -> Result<Option<Plan>> {
+fn preview(row: &Row, before: Packet, marks: bool, include_develop: bool) -> Result<Option<Plan>> {
+    let recipe = if include_develop { crate::develop::saved_recipe_if_present(&row.path)? } else { None };
+    preview_recipe(row, before, marks, recipe, include_develop)
+}
+fn preview_recipe(row: &Row, before: Packet, marks: bool, recipe: Option<crate::develop::Recipe>, recipe_watch: bool) -> Result<Option<Plan>> {
     let doc = xml(before.data())?;
     let mut changes = vec![];
     let mut diff = vec![];
@@ -624,7 +690,15 @@ fn preview(row: &Row, before: Packet, marks: bool) -> Result<Option<Plan>> {
                 row.mark.stars.to_string()
             }],
             LABEL if marks => vec![row.mark.label.clone()],
-            KEYWORDS if marks => row.mark.keywords.clone(),
+            KEYWORDS if marks => {
+                let mut flat = Vec::new();
+                for keyword in &row.mark.keywords {
+                    let leaf = keyword.rsplit('|').next().unwrap_or_default().trim();
+                    if !leaf.is_empty() && !flat.iter().any(|x: &String| x == leaf) { flat.push(leaf.to_owned()); }
+                }
+                flat
+            },
+            HIERARCHICAL if marks => row.mark.keywords.iter().filter(|x| x.contains('|')).cloned().collect(),
             _ if i < N && row.local[i].is_some() => {
                 vec![row.local[i].clone().unwrap_or_default()]
             }
@@ -636,16 +710,26 @@ fn preview(row: &Row, before: Packet, marks: bool) -> Result<Option<Plan>> {
             changes.push((i, next));
         }
     }
-    if changes.is_empty() {
-        return Ok(None);
+    let mut after = update(before.data(), &changes)?;
+    let mut compatibility = None;
+    if let Some(recipe) = &recipe {
+        let (eligible, native) = crate::develop::migration::mask_projection(recipe, Some(&row.path));
+        compatibility = Some(Compatibility::review(&row.path, &before.path, eligible, native.len()));
+        for (id, reason) in native { diff.push(format!("Mask {id}: {reason}")); }
+        let merged = crate::develop::migration::merge_develop_for_photo(&after, recipe, &row.path)?;
+        if merged != after { diff.push(format!("Saved Develop settings: Exposure {:+.2} EV; tone, color, detail and curves", recipe.exposure)); }
+        after = merged;
     }
-    let after = update(before.data(), &changes)?;
+    if after == before.data() { return Ok(None); }
     Ok(Some(Plan {
         file: row.path.clone(),
         id: row.identity,
         before,
         after,
         diff,
+        recipe,
+        compatibility,
+        recipe_watch,
     }))
 }
 #[derive(Default)]
@@ -664,14 +748,14 @@ impl Dialog {
     pub fn visible(&self) -> bool {
         self.visible
     }
-    pub fn open(&mut self, files: Vec<(PathBuf, Mark)>, read_xmp: bool) {
+    pub fn open(&mut self, files: Vec<(PathBuf, Mark)>, read_xmp: bool, adobe_naming: bool, include_develop: bool) {
         *self = Self::default();
         self.visible = true;
         if files.is_empty() {
             self.status = "Select a photo first.".into();
             return;
         }
-        self.job = Some(thread::spawn(move || State::load(files, read_xmp)))
+        self.job = Some(thread::spawn(move || { let mut state = State::load(files, read_xmp)?; state.adobe_naming = adobe_naming; state.include_develop = include_develop; Ok(state) }))
     }
     pub fn ui(&mut self, ctx: &egui::Context) {
         if self.job.as_ref().is_some_and(|j| j.is_finished()) {
@@ -764,7 +848,8 @@ impl Dialog {
         if let Some(time)=s.time_ui(ui){action=Some(time)}
         if s.xmp{
             ui.small("Optional • write saved local IPTC fields for the selection to XMP.");
-            ui.checkbox(&mut s.marks,"Also replace rating, label and flat keywords with browser values");
+            ui.checkbox(&mut s.marks,"Also replace rating, label and keywords with browser values");
+            ui.checkbox(&mut s.include_develop,"Also write saved Develop settings (Adobe Camera Raw)");
             if ui.button("Review XMP changes…").clicked(){action=Some(edit::Action::Xmp)}
         }else{ui.small("Enable Read XMP to review sidecar writes.");}
     });
@@ -773,7 +858,9 @@ impl Dialog {
         self.status.clear();
         let rows=s.rows.clone();
         let marks=s.marks;
-        self.planning=Some(thread::spawn(move||edit::Review::plan(rows,action,marks)));
+        let adobe=s.adobe_naming;
+        let develop=s.include_develop;
+        self.planning=Some(thread::spawn(move||edit::Review::plan(rows,action,marks,adobe,develop)));
     }
    }
    if !self.status.is_empty(){ui.add(egui::Label::new(&self.status).truncate()).on_hover_text(&self.status);}
@@ -787,6 +874,116 @@ impl Dialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hierarchical_keywords_round_trip_and_unrelated_edits_preserve_them() {
+        let existing = update(EMPTY, &[(KEYWORDS, vec!["Birds".into()]), (HIERARCHICAL, vec!["Nature|Birds".into()])]).unwrap();
+        let before = Packet { path: "test.nef.xmp".into(), old: Some(existing.clone()), base: None, adobe: false };
+        let mut row = Row { identity: Default::default(), path: "test.nef".into(), local: Default::default(), effective: Default::default(), mark: Mark { keywords: vec!["Birds".into(), "Nature|Birds".into(), "Places|City".into(), "Travel".into()], ..Default::default() } };
+        row.local[0] = Some("A title".into());
+        let unchanged = preview(&row, before.clone(), false, false).unwrap().unwrap().after;
+        assert_eq!(values(&xml(&unchanged).unwrap(), HIERARCHICAL), vec!["Nature|Birds"]);
+        let changed = preview(&row, before, true, false).unwrap().unwrap().after;
+        let doc = xml(&changed).unwrap();
+        assert_eq!(values(&doc, KEYWORDS), vec!["Birds", "City", "Travel"]);
+        assert_eq!(values(&doc, HIERARCHICAL), vec!["Nature|Birds", "Places|City"]);
+        assert!(update("<bad>", &[(KEYWORDS, vec!["x".into()])]).is_err());
+    }
+    #[test]
+    fn compatibility_marks_private_and_partial_writes() {
+        let status = |photo: &str, xmp: &str, skipped| Compatibility::review(Path::new(photo), Path::new(xmp), 2, skipped);
+        assert!(!status("photo.NEF", "photo.XMP", 0).check);
+        assert!(status("photo.NEF", "photo.xmp", 1).check);
+        assert!(status("photo.NEF", "photo.NEF.xmp", 0).check);
+        assert!(status("photo.DNG", "photo.xmp", 0).check);
+        assert!(status("photo.jpg", "photo.jpg.xmp", 0).check);
+    }
+    #[test]
+    fn adobe_sidecar_ownership_and_stale_writes() {
+        let root = std::env::temp_dir().join(format!("fb-xmp-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        let raw = root.join("pair.nef");
+        fs::write(&raw, b"raw").unwrap();
+        fs::write(root.join("pair.jpg"), b"jpeg").unwrap();
+        let before = write_packet(&raw, true).unwrap();
+        assert_eq!(before.path, root.join("pair.xmp"));
+        let row = Row { identity: safe_id(&raw).unwrap(), path: raw.clone(), local: Default::default(), effective: Default::default(), mark: Mark { stars: 4, keywords: vec!["FastBridge".into()], ..Default::default() } };
+        let plan = preview(&row, before, true, false).unwrap().unwrap();
+        fs::write(root.join("pair.xmp"), EMPTY).unwrap();
+        assert!(plan.confirm().is_err());
+        let plan = preview(&row, write_packet(&raw, true).unwrap(), true, false).unwrap().unwrap();
+        plan.confirm().unwrap();
+        let written = fs::read_to_string(root.join("pair.xmp")).unwrap();
+        let doc = xml(&written).unwrap();
+        assert_eq!(values(&doc, N), vec!["4"]);
+        assert_eq!(values(&doc, KEYWORDS), vec!["FastBridge"]);
+        assert!(fs::read_dir(&root).unwrap().any(|e| e.unwrap().path().extension().is_some_and(|x| x == "bak")));
+        fs::write(suffix(&raw, ".xmp"), EMPTY).unwrap();
+        assert!(write_packet(&raw, true).is_err());
+        fs::remove_file(suffix(&raw, ".xmp")).unwrap();
+        fs::write(root.join("pair.cr2"), b"raw").unwrap();
+        assert!(write_packet(&raw, true).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn real_fixture_sidecar_round_trip() {
+        let Some(fixtures) = std::env::var_os("FASTBRIDGE_XMP_FIXTURES") else { return };
+        let fixtures = PathBuf::from(fixtures);
+        let keep = std::env::var_os("FASTBRIDGE_XMP_KEEP").is_some_and(|v| v == "1");
+        let parent = if keep { fixtures.parent().unwrap().to_path_buf() } else { std::env::temp_dir() };
+        let root = parent.join(format!("fb-xmp-fixtures-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        for entry in fs::read_dir(&fixtures).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() { fs::copy(entry.path(), root.join(entry.file_name())).unwrap(); }
+        }
+        for name in ["F01.CR2", "F02.NEF", "F03.ORF", "F04.DNG", "F05.ARW", "Antenna.NEF", "Portrait.NEF"] {
+            let photo = root.join(name);
+            let row = Row { identity: safe_id(&photo).unwrap(), path: photo.clone(), local: Default::default(), effective: Default::default(), mark: Mark { stars: 4, keywords: vec!["FastBridge".into()], ..Default::default() } };
+            let mut recipe = crate::develop::Recipe::default();
+            recipe.exposure = 0.75;
+            let mut plan = preview_recipe(&row, write_packet(&photo, true).unwrap(), true, Some(recipe), false).unwrap().unwrap();
+            // Synthetic test recipe is not saved to the real catalog.
+            plan.recipe = None;
+            plan.confirm().unwrap();
+            let written = read(&plan.before.path).unwrap().unwrap();
+            let doc = xml(&written).unwrap();
+            assert_eq!(values(&doc, N), vec!["4"]);
+            assert_eq!(values(&doc, KEYWORDS), vec!["FastBridge"]);
+            assert!(written.contains("0.75"));
+        }
+        if keep { println!("Fixture output: {}", root.display()); } else { fs::remove_dir_all(root).unwrap(); }
+    }
+    #[test]
+    fn custom_and_foreign_labels_survive_sidecar_round_trips() {
+        let root = std::env::temp_dir().join(format!("fastbridge-label-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        let photo = root.join("photo.jpg");
+        fs::write(&photo, b"sample").unwrap();
+        let side = suffix(&photo, ".xmp");
+        let original = update(EMPTY, &[(LABEL, vec!["Foreign & label".into()])]).unwrap();
+        fs::write(&side, original).unwrap();
+        let external = crate::xmp::parse(&fs::read_to_string(&side).unwrap()).unwrap();
+        assert_eq!(external.label, "Foreign & label");
+        // Editing a rating retains an imported label in the effective catalog mark.
+        let mut mark = external.clone();
+        mark.stars = 4;
+        mark.edited(&external);
+        mark.inherit(&external);
+        let mut local: Fields = Default::default();
+        local[0] = Some("A title".into());
+        let mut row = Row { identity: safe_id(&photo).unwrap(), path: photo.clone(), local, effective: Default::default(), mark };
+        preview(&row, packet(&photo).unwrap(), false, false).unwrap().unwrap().confirm().unwrap();
+        assert_eq!(crate::xmp::parse(&fs::read_to_string(&side).unwrap()).unwrap().label, "Foreign & label");
+        // An explicitly authored custom label is written and read as its exact name.
+        row.mark.label = "Client's pick & review".into();
+        row.mark.mask |= 4;
+        preview(&row, packet(&photo).unwrap(), true, false).unwrap().unwrap().confirm().unwrap();
+        let loaded = crate::xmp::parse(&fs::read_to_string(&side).unwrap()).unwrap();
+        assert_eq!(loaded.label, "Client's pick & review");
+        assert_eq!(loaded.stars, 4);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn gps_batch_checks_every_input_before_writing_and_keeps_backups() {
         let root = std::env::temp_dir().join(format!(

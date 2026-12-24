@@ -464,6 +464,9 @@ impl Browser {
         ctx.request_repaint();
     }
     pub fn survey_ui(&mut self, ctx: &egui::Context) -> bool {
+        if self.desk.compare.survey.is_some() && !ctx.wants_keyboard_input() {
+            self.apply_browse_bindings(ctx);
+        }
         let Some(s) = self.desk.compare.survey.as_mut() else {
             return false;
         };
@@ -479,8 +482,46 @@ impl Browser {
             self.texture = None;
         }
         let current = s.list.current();
+        let toggle_set = !ctx.wants_keyboard_input() && ctx.input(|i| i.events.iter().any(crate::browser_ui::working_key_event));
+        if toggle_set {
+            let (n, removed) = self.working_set.toggle(&[s.paths[current].clone()]);
+            self.working_notice = Some((
+                format!(
+                    "{n} {} · {} in Working Set",
+                    if removed { "removed" } else { "added" },
+                    self.working_set.picks().len()
+                ),
+                std::time::Instant::now(),
+            ));
+            if removed
+                && matches!(
+                    self.path_source,
+                    Some(crate::working_set::PathSource::WorkingSet)
+                )
+                && !self.working_set.paths().contains(&s.paths[current])
+            {
+                s.list.pin = s.list.pin.filter(|p| *p != current);
+                s.list.removed.retain(|(_, p)| *p != current);
+                s.list.included.remove(s.list.cursor);
+                if s.list.included.is_empty() {
+                    self.desk.compare.survey = None;
+                    self.store.resize(self.preview_budget());
+                    self.sync_working_source();
+                    return false;
+                }
+                s.list.cursor = s.list.cursor.min(s.list.included.len() - 1);
+            }
+        }
+        let current = s.list.current();
         let stars = self.org.mark(&s.paths[current]).map_or(0, |m| m.stars);
-        let (mut exit, apply, rating) = review_frame(s, ctx, &self.store, self.org.ready, stars);
+        let (mut exit, apply, rating) = review_frame(
+            s,
+            ctx,
+            &self.store,
+            self.org.ready,
+            stars,
+            &self.working_set,
+        );
         if self.smoke && std::env::var("GRAINSTRIDE_DESK_TEST").as_deref() == Ok("survey") {
             assert!(
                 self.nav.last_selection.elapsed().as_secs() < 90,
@@ -529,6 +570,10 @@ impl Browser {
             }
             ctx.request_repaint()
         }
+        if toggle_set {
+            self.sync_working_source();
+        }
+        self.working_notice_ui(ctx);
         true
     }
 }
@@ -539,6 +584,7 @@ fn review_frame(
     store: &speed::Store,
     ready: bool,
     stars: u8,
+    working_set: &crate::working_set::WorkingSet,
 ) -> (bool, bool, Option<u8>) {
     let key = |k| ctx.input(|i| i.key_pressed(k));
     use egui::Key;
@@ -792,6 +838,10 @@ fn review_frame(
                     muted(),
                 );
             }
+            if working_set.contains(&s.paths[i]) {
+                let at = r.right_top() + vec2(-14., 14.);
+                crate::browser_ui::painter_working_badge(&p, at);
+            }
             let hit = ui.interact(
                 r,
                 ui.id().with(("review-card", i)),
@@ -940,6 +990,27 @@ fn review_frame(
 }
 
 #[test]
+fn working_membership_follows_focused_carousel_photo_and_survives_navigation() {
+    let mut survey = Survey::default();
+    survey.paths = (0..3).map(|i| PathBuf::from(format!("photo-{i}.jpg"))).collect();
+    survey.list.included = vec![0, 1, 2];
+    let mut set = crate::working_set::WorkingSet::default();
+    let first = survey.paths[survey.list.current()].clone();
+    assert_eq!(set.toggle(&[first.clone()]), (1, false));
+    survey.list.step(1);
+    let second = survey.paths[survey.list.current()].clone();
+    assert_ne!(first, second);
+    assert!(set.contains(&first));
+    assert!(!set.contains(&second));
+    assert_eq!(set.toggle(&[second.clone()]), (1, false));
+    survey.list.step(-1);
+    assert_eq!(survey.paths[survey.list.current()], first);
+    assert!(set.contains(&first) && set.contains(&second));
+    assert!(set.undo());
+    assert!(set.contains(&first) && !set.contains(&second));
+}
+
+#[test]
 fn carousel_pointer_and_keyboard_review_on_laptop() {
     use egui::{Event, Key, PointerButton};
     for size in [vec2(910., 512.), vec2(1366., 768.), vec2(1920., 1080.)] {
@@ -973,7 +1044,14 @@ fn carousel_pointer_and_keyboard_review_on_laptop() {
                     ..Default::default()
                 },
                 |ctx| {
-                    answer = review_frame(s, ctx, &store, true, 0);
+                    answer = review_frame(
+                        s,
+                        ctx,
+                        &store,
+                        true,
+                        0,
+                        &crate::working_set::WorkingSet::default(),
+                    );
                 },
             );
             answer
@@ -1162,7 +1240,14 @@ fn survey_last_candidate_hide_restore_and_keyboard_paging() {
                     ..Default::default()
                 },
                 |ctx| {
-                    review_frame(s, ctx, &store, true, 0);
+                    review_frame(
+                        s,
+                        ctx,
+                        &store,
+                        true,
+                        0,
+                        &crate::working_set::WorkingSet::default(),
+                    );
                 },
             );
         };
@@ -1211,7 +1296,14 @@ fn survey_pointer_removes_last_card_without_hiding_the_reference() {
                 ..Default::default()
             },
             |ctx| {
-                review_frame(s, ctx, &store, true, 0);
+                review_frame(
+                    s,
+                    ctx,
+                    &store,
+                    true,
+                    0,
+                    &crate::working_set::WorkingSet::default(),
+                );
             },
         );
     };

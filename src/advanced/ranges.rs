@@ -12,6 +12,8 @@ pub(super) struct Samples {
     rgb: [[u8; 3]; 5],
 }
 impl Samples {
+    pub(super) fn single(rgb: [u8; 3]) -> Self { Self { count: 1, rgb: [rgb, [0; 3], [0; 3], [0; 3], [0; 3]] } }
+    pub(super) fn single_rgb(&self) -> Option<[u8; 3]> { (self.count == 1).then_some(self.rgb[0]) }
     pub(super) fn valid(self) -> bool {
         (1..=5).contains(&self.count)
     }

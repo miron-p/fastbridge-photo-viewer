@@ -32,6 +32,35 @@ pub(crate) fn delivery_by_id(path: &Path, id: &str) -> Result<(String, Recipe)> 
     Book::snapshot(&desk::db()?, &Book::key(path, stamp(path)?), false)?.resolve(id)
 }
 
+// A reviewed import binds the entire existing book, including copy identities.
+#[derive(Clone, PartialEq)]
+pub(super) struct ImportCopies(Book);
+impl ImportCopies {
+    pub(super) fn contains(&self, recipe: &Recipe) -> bool { self.0.items.values().any(|r| r == recipe) }
+    pub(super) fn next_name(&self) -> Option<String> {
+        if self.0.items.len() >= MAX { return None; }
+        (1..=MAX + 1).map(|i| format!("Adobe import {i}"))
+            .find(|name| !self.0.items.contains_key(name))
+    }
+}
+pub(super) fn import_snapshot(db: &rusqlite::Connection, path: &Path, s: Stamp) -> Result<ImportCopies> {
+    Ok(ImportCopies(Book::load(db, &Book::key(path, s))?))
+}
+pub(super) fn import_copy(db: &rusqlite::Connection, path: &Path, s: Stamp, prior: &ImportCopies, recipe: Recipe) -> Result<String> {
+    let key = Book::key(path, s);
+    let mut book = Book::load(db, &key)?;
+    if book != prior.0 { return Err("Named copies changed. Scan again.".into()); }
+    if book.items.len() >= MAX { return Err("Maximum 32 versions".into()); }
+    let name = prior.next_name().ok_or("No free copy name")?;
+    recipe.check_ranges()?;
+    book.items.insert(name.clone(), recipe);
+    book.assign_ids(db)?;
+    desk::put(db, &key, &book.items)?;
+    desk::put(db, &format!("proof19/{key}"), &book.papers)?;
+    desk::put(db, &format!("copy20/{key}"), &book.ids)?;
+    Ok(name)
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Book {
     items: BTreeMap<String, Recipe>,
@@ -431,6 +460,37 @@ impl Editor {
         }
     }
 
+    pub(crate) fn working_copy_identity(&self) -> Result<(String, String, u64)> {
+        if !self.can_send_copy() || !self.copy_unchanged() {
+            return Err("Save the version first, then reopen it to add it.".into());
+        }
+        let label = self.named.editing_name().ok_or("No version is open")?;
+        let id = self
+            .named
+            .book
+            .as_ref()
+            .and_then(|b| b.ids.get(label))
+            .ok_or("Reopen the saved version first.")?;
+        let (current, recipe) = delivery_by_id(&self.file, id)?;
+        if recipe != self.recipe {
+            return Err("Copy changed elsewhere. Reopen it before adding.".into());
+        }
+        Ok((current, id.clone(), crate::deliver::copy_hash(&recipe)?))
+    }
+
+    pub(crate) fn open_identified_copy(&mut self, id: &str, digest: u64) -> Result<()> {
+        if self.named.branch.is_some() {
+            return Err("Finish the current version before opening another.".into());
+        }
+        let book = Book::snapshot(&desk::db()?, &Book::key(&self.file, self.stamp), false)?;
+        let (label, recipe) = book.clone().resolve(id)?;
+        if crate::deliver::copy_hash(&recipe)? != digest {
+            return Err(format!("Copy “{label}” changed. Review it before opening."));
+        }
+        self.named.book = Some(book);
+        self.named_action(Action::Edit(label))
+    }
+
     pub(crate) fn can_send_copy(&self) -> bool {
         self.named.branch.is_some()
             && !self.named.separate
@@ -448,6 +508,31 @@ impl Editor {
 
     // A detached copy's initial recipe belongs to its master. Compare against
     // the saved copy instead, including proof settings and recovery work.
+    pub(crate) fn master_for_pick(
+        &self,
+    ) -> (
+        Recipe,
+        Vec<Recipe>,
+        Vec<Recipe>,
+        crate::colour::proof::Proof,
+    ) {
+        if let Some(branch) = &self.named.branch {
+            (
+                branch.master.clone(),
+                branch.undo.clone(),
+                branch.redo.clone(),
+                branch.proof.clone(),
+            )
+        } else {
+            (
+                self.recipe.clone(),
+                self.state.undo.clone(),
+                self.state.redo.clone(),
+                self.state.proof.clone(),
+            )
+        }
+    }
+
     pub(crate) fn copy_unchanged(&self) -> bool {
         let (Some(branch), Some(book)) = (&self.named.branch, &self.named.book) else {
             return false;
@@ -941,6 +1026,89 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires an isolated GRAINSTRIDE_DATA_HOME"]
+    fn identified_copy_uses_real_store_and_preserves_master() {
+        let home = std::path::PathBuf::from(
+            std::env::var_os("GRAINSTRIDE_DATA_HOME").expect("isolated profile required"),
+        );
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("working-pick-fixture.jpg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([20, 50, 90]))
+            .save(&path)
+            .unwrap();
+        let db = desk::db().unwrap();
+        let key = Book::key(&path, stamp(&path).unwrap());
+        let mut book = Book::default();
+        let copy = Recipe {
+            exposure: 0.75,
+            ..Default::default()
+        };
+        book.items.insert("First".into(), copy.clone());
+        book.assign_ids(&db).unwrap();
+        let id = book.ids["First"].clone();
+        desk::put(&db, &key, &book.items).unwrap();
+        desk::put(&db, &format!("copy20/{key}"), &book.ids).unwrap();
+        let digest = crate::deliver::copy_hash(&copy).unwrap();
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(
+            path.clone(),
+            ctx,
+            None,
+            vec![],
+            &Default::default(),
+            &Default::default(),
+        )
+        .unwrap();
+        editor.recipe.exposure = -0.5;
+        assert!(editor.open_identified_copy(&id, digest + 1).is_err());
+        assert_eq!(editor.recipe.exposure, -0.5);
+        assert!(editor.open_identified_copy("missing", digest).is_err());
+        editor.open_identified_copy(&id, digest).unwrap();
+        assert_eq!(editor.recipe.exposure, 0.75);
+        editor.recipe.exposure = 1.0;
+        assert!(!editor.copy_unchanged());
+        editor.finish_branch(false);
+        assert_eq!(editor.recipe.exposure, -0.5);
+        book.transfer("First", "Renamed", true).unwrap();
+        desk::put(&db, &key, &book.items).unwrap();
+        desk::put(&db, &format!("copy20/{key}"), &book.ids).unwrap();
+        editor.open_identified_copy(&id, digest).unwrap();
+        assert_eq!(editor.named.editing_name(), Some("Renamed"));
+        editor.finish_branch(false);
+        book.ids
+            .insert("Renamed".into(), "11111111111111111111111111111111".into());
+        desk::put(&db, &format!("copy20/{key}"), &book.ids).unwrap();
+        assert!(editor.open_identified_copy(&id, digest).is_err());
+        assert_eq!(editor.recipe.exposure, -0.5);
+    }
+
+    #[test]
+    fn reviewed_import_preserves_existing_copies_and_rejects_stale_book() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE browser04(k TEXT PRIMARY KEY, v TEXT NOT NULL)").unwrap();
+        let path = Path::new("reviewed-import.raw");
+        let stamp = (123, 456);
+        let key = Book::key(path, stamp);
+        let mut original = Book::default();
+        let mut old = Recipe::default(); old.exposure = 1.;
+        original.items.insert("Client".into(), old.clone());
+        original.assign_ids(&db).unwrap();
+        desk::put(&db, &key, &original.items).unwrap();
+        desk::put(&db, &format!("copy20/{key}"), &original.ids).unwrap();
+        let prior = import_snapshot(&db, path, stamp).unwrap();
+        let mut incoming = Recipe::default(); incoming.exposure = -1.;
+        let tx = db.transaction().unwrap();
+        assert_eq!(import_copy(&tx, path, stamp, &prior, incoming.clone()).unwrap(), "Adobe import 1");
+        tx.commit().unwrap();
+        let after = Book::load(&db, &key).unwrap();
+        assert_eq!(after.items["Client"], old);
+        assert_eq!(after.ids["Client"], original.ids["Client"]);
+        assert_eq!(after.items["Adobe import 1"], incoming);
+        assert!(import_copy(&db, path, stamp, &prior, Recipe::default()).is_err());
+        assert!(Book::load(&db, &key).unwrap() == after);
+    }
+
     #[test]
     fn legacy_ids_survive_rename_and_edit_but_not_recreation() {
         let db = rusqlite::Connection::open_in_memory().unwrap();

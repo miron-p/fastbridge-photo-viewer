@@ -594,7 +594,13 @@ fn inspect_guarded(
             let source = shared_source.get_or_insert_with(|| Arc::new(recipe.clone()));
             (b.sync_fields, Arc::clone(source))
         });
+        let schedule_folder = if pdf.is_none() {
+            fs::canonicalize(&dir).ok()
+        } else {
+            None
+        };
         plan.batches.push_back(Batch {
+            schedule_folder,
             placement,
             sync,
             copies: (!branch_copies.is_empty()).then(|| Arc::new(branch_copies)),
@@ -1023,9 +1029,13 @@ impl Dialog {
         let Some(first) = plan.batches.pop_front() else {
             return;
         };
-        match first.start(ctx.clone()) {
+        let parallel = SERIAL_EXPORTS.load(std::sync::atomic::Ordering::Relaxed)
+            || !plan.batches.front().is_some_and(|next| independent_batches(&first, next));
+        let tasks = (0..first.task_count()).collect();
+        match Arc::new(first).run_with_schedule(ctx.clone(), tasks, parallel) {
             Ok(job) => {
                 self.running = Some(job);
+                self.workflow_parallel = true;
                 self.queue.append(&mut plan.batches);
                 if !plan.sites.is_empty() {
                     plan.placement = Default::default();
@@ -1173,6 +1183,7 @@ impl Dialog {
         }
         if let Some(job) = self.running.as_ref() {
             let p = job.progress.lock().unwrap_or_else(|e| e.into_inner());
+            ui.label(format!("Destination: {}", job.batch.folder.display()));
             ui.add(
                 egui::ProgressBar::new((p.done + p.errors) as f32 / p.total.max(1) as f32).text(
                     format!(
@@ -1198,12 +1209,36 @@ impl Dialog {
                     .clicked()
                 {
                     job.pause.store(!paused, Ordering::Relaxed);
+                    if let Some(other) = &self.secondary {
+                        other.pause.store(!paused, Ordering::Relaxed);
+                    }
+                }
+                if self.secondary.is_some() && ui.button("Stop this job").clicked() {
+                    speed::stop(&job.cancel);
                 }
                 if ui.button("Stop all").clicked() {
                     self.queue.clear();
                     speed::stop(&job.cancel);
+                    if let Some(other) = &self.secondary {
+                        speed::stop(&other.cancel);
+                    }
                 }
             });
+            if let Some(other) = &self.secondary {
+                let p = other.progress.lock().unwrap_or_else(|e| e.into_inner());
+                ui.label(format!("Destination: {}", other.batch.folder.display()));
+                ui.add(
+                    egui::ProgressBar::new((p.done + p.errors) as f32 / p.total.max(1) as f32)
+                        .text(format!(
+                            "{} / {}    {} failed    {}",
+                            p.done + p.errors,
+                            p.total,
+                            p.errors,
+                            p.active
+                        )),
+                );
+                if ui.button("Stop other job").clicked() { speed::stop(&other.cancel); }
+            }
             self.waiting_ui(ui);
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if let Some((batch, failed)) = &self.retry

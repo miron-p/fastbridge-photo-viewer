@@ -11,6 +11,40 @@ struct Tags {
     draft: String,
 }
 
+#[derive(Default, Clone)]
+struct CollectionPanel {
+    library: Option<crate::collections::Library>,
+    library_dirty: bool,
+    draft: String,
+    status: String,
+    smart: bool,
+    create_open: bool,
+    create_source: u8,
+    load_set: Option<Vec<crate::working_set::Pick>>,
+    save_set: Option<String>,
+    rename: Option<String>,
+    delete: Option<String>,
+    missing: Option<MissingScan>,
+}
+
+#[derive(Clone)]
+struct MissingScan {
+    name: String,
+    result: Arc<std::sync::Mutex<Option<Vec<PathBuf>>>>,
+}
+fn scan_missing(name: String, paths: Vec<PathBuf>, ctx: egui::Context) -> MissingScan {
+    let result = Arc::new(std::sync::Mutex::new(None));
+    let target = result.clone();
+    std::thread::spawn(move || {
+        let missing = paths.into_iter().filter(|path| !path.is_file()).collect();
+        if let Ok(mut slot) = target.lock() {
+            *slot = Some(missing);
+        }
+        ctx.request_repaint();
+    });
+    MissingScan { name, result }
+}
+
 fn entries(m: &catalog::Mark, collections: bool) -> &[String] {
     if collections {
         &m.collections
@@ -54,11 +88,27 @@ fn edit_tags(m: &mut catalog::Mark, collections: bool, names: &[String], add: bo
 }
 
 impl Browser {
-    pub(crate) fn tag_panel(&mut self, ui: &mut Ui, collections: bool) {
-        if collections {
-            self.smart_ui(ui);
+    pub(crate) fn collection_library_cached(
+        ctx: &egui::Context,
+    ) -> Option<Arc<crate::collections::Library>> {
+        ctx.data(|d| d.get_temp(egui::Id::new("collection-scope-library")))
+    }
+    fn publish_collection_scopes(ctx: &egui::Context, state: &mut CollectionPanel) {
+        if let Some(library) = &state.library {
+            if state.library_dirty || Self::collection_library_cached(ctx).is_none() {
+                ctx.data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new("collection-scope-library"),
+                        Arc::new(library.clone()),
+                    )
+                });
+                state.library_dirty = false;
+            }
         }
-        let key = egui::Id::new(("tag-panel", collections));
+    }
+
+    pub(crate) fn tag_panel(&mut self, ui: &mut Ui, _collections: bool) {
+        let key = egui::Id::new("tag-panel");
         let mut tags = ui.data_mut(|d| d.get_temp::<Tags>(key).unwrap_or_default());
         let paths = self.org.all.as_deref().unwrap_or(&self.paths);
         let revision = (self.org.tag_revision, paths.len());
@@ -66,7 +116,7 @@ impl Browser {
             tags.revision = Some(revision);
             tags.list = Arc::new(index_tags(
                 paths.iter().filter_map(|p| self.org.mark(p)),
-                collections,
+                false,
             ));
         }
         let count = if self.desk.multi.is_empty() {
@@ -74,21 +124,13 @@ impl Browser {
         } else {
             self.desk.multi.len()
         };
-        let mut action = if collections {
-            None
-        } else {
-            keyword_library(ui, &tags.list, count, self.org.editable())
-        };
+        let mut action = keyword_library(ui, &tags.list, count, self.org.editable());
         ui.small(format!("{count} selected  ·  {} in folder", paths.len()));
         ui.add_enabled_ui(count > 0 && self.org.editable(), |ui| {
             ui.horizontal(|ui| {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut tags.draft)
-                        .hint_text(if collections {
-                            "New collection"
-                        } else {
-                            "New keyword"
-                        })
+                        .hint_text("New keyword")
                         .desired_width((ui.available_width() - 45.).max(40.))
                         .char_limit(500),
                 );
@@ -102,22 +144,11 @@ impl Browser {
                 }
             });
         });
-        let filter = if collections {
-            &self.org.filter.collection
-        } else {
-            &self.org.filter.keyword
-        };
+        let filter = &self.org.filter.keyword;
         let mut show = None;
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(
-                    filter.is_empty(),
-                    if collections {
-                        "All collections"
-                    } else {
-                        "All keywords"
-                    },
-                )
+                .selectable_label(filter.is_empty(), "All keywords")
                 .clicked()
             {
                 show = Some(String::new())
@@ -141,7 +172,7 @@ impl Browser {
                     let normalized = name.to_lowercase();
                     let has = |p: &Path| {
                         self.org.mark(p).is_some_and(|m| {
-                            entries(m, collections)
+                            entries(m, false)
                                 .iter()
                                 .any(|t| t.to_lowercase() == normalized)
                         })
@@ -168,11 +199,7 @@ impl Browser {
                         {
                             action = Some((vec![name.clone()], checked));
                         }
-                        let value = if collections {
-                            name.clone()
-                        } else {
-                            normalized
-                        };
+                        let value = normalized;
                         let active = filter == &value;
                         if ui
                             .add_sized(
@@ -192,24 +219,381 @@ impl Browser {
                 }
             });
         if let Some(value) = show {
-            if collections {
-                self.org.filter.collection = value
-            } else {
-                self.org.filter.keyword = value
-            }
+            self.org.filter.keyword = value;
             self.org.dirty = true;
             ui.ctx().request_repaint();
         }
         if let Some((names, add)) = action {
             for p in self.selection() {
                 let mut m = self.org.mark(&p).cloned().unwrap_or_default();
-                if edit_tags(&mut m, collections, &names, add) {
+                if edit_tags(&mut m, false, &names, add) {
                     self.org.save(&p, Some(m), true)
                 }
             }
             ui.ctx().request_repaint();
         }
         ui.data_mut(|d| d.insert_temp(key, tags));
+    }
+
+    fn collection_selection(&self) -> Vec<PathBuf> {
+        let chosen: std::collections::HashSet<_> = self.selection().into_iter().collect();
+        self.paths
+            .iter()
+            .filter(|path| chosen.contains(*path))
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn collections_panel(&mut self, ui: &mut Ui) {
+        let key = egui::Id::new("named-collections-v1");
+        let mut state = ui
+            .data_mut(|d| d.remove_temp::<CollectionPanel>(key))
+            .unwrap_or_else(|| match crate::collections::load() {
+                Ok(library) => CollectionPanel {
+                    library: Some(library),
+                    ..Default::default()
+                },
+                Err(error) => CollectionPanel {
+                    status: error,
+                    ..Default::default()
+                },
+            });
+        ui.horizontal(|ui| {
+            if ui
+                .button("New...")
+                .on_hover_text("Create a named collection")
+                .clicked()
+            {
+                state.create_open = true;
+                state.draft.clear();
+                state.create_source = 0;
+            }
+            if ui
+                .button("Smart...")
+                .on_hover_text("Saved searches and smart rules")
+                .clicked()
+            {
+                state.smart = true;
+            }
+            if ui
+                .button("Folder")
+                .on_hover_text("Return to the folder source")
+                .clicked()
+            {
+                self.restore_folder_source();
+            }
+        });
+        if let Some(library) = &mut state.library {
+            let mut action: Option<(String, Vec<PathBuf>, bool)> = None;
+            let mut open = None;
+            egui::ScrollArea::vertical().id_salt("named-collections").max_height(280.).show(ui, |ui| {
+                for (name, paths) in &library.items {
+                    ui.horizontal(|ui| {
+                        let active = self.path_source.as_ref().is_some_and(|source| source.label() == format!("Collection: {name}"));
+                        let response = ui.add_sized([(ui.available_width() - 100.).max(35.), 20.], egui::Button::new(name).selected(active).truncate()).on_hover_text("Browse source files; named copies remain in the collection. Drop photos here to add.");
+                        ui.label(library.snapshots.get(name).map_or(paths.len(), Vec::len).to_string());
+                        if response.clicked() { open = Some((name.clone(), paths.clone())); }
+                        if let Some(payload) = response.dnd_release_payload::<crate::working_set::DragPhotos>() {
+                            action = Some((name.clone(), payload.0.clone(), true));
+                        }
+                        response.context_menu(|ui| {
+                            if ui.button("Add selected").clicked() { action = Some((name.clone(), self.collection_selection(), true)); ui.close_menu(); }
+                            if ui.button("Remove selected files and their copies").clicked() { action = Some((name.clone(), self.collection_selection(), false)); ui.close_menu(); }
+                            if ui.button("Rename...").clicked() { state.rename = Some(name.clone()); state.draft = name.clone(); ui.close_menu(); }
+                            if ui.button("Delete...").clicked() { state.delete = Some(name.clone()); ui.close_menu(); }
+                        });
+                        if ui.small_button("+").on_hover_text("Add selected photos").clicked() { action = Some((name.clone(), self.collection_selection(), true)); }
+                        ui.menu_button("...", |ui| {
+                            if ui.button("Add selected").clicked() { action = Some((name.clone(), self.collection_selection(), true)); ui.close_menu(); }
+                            if ui.button("Remove selected files and their copies").clicked() { action = Some((name.clone(), self.collection_selection(), false)); ui.close_menu(); }
+                            if ui.button("Add Working Set (including copies)").clicked() { state.save_set = Some(name.clone()); ui.close_menu(); }
+                            if ui.button("Rename…").clicked() { state.rename = Some(name.clone()); state.draft = name.clone(); ui.close_menu(); }
+                            if ui.button("Delete collection…").clicked() { state.delete = Some(name.clone()); ui.close_menu(); }
+                            if ui.button("Add collection to Working Set").clicked() {
+                                state.load_set = Some(library.ordered(name)); ui.close_menu();
+                            }
+                        });
+                    });
+                }
+            });
+            if let Some(name) = state.save_set.take() {
+                let mut next = library.clone();
+                match next
+                    .add_snapshot(&name, self.working_set.picks())
+                    .and_then(|n| next.save().map(|_| n))
+                {
+                    Ok(n) => {
+                        *library = next;
+                        state.library_dirty = true;
+                        state.status = format!("{n} added · {name}");
+                        if self
+                            .path_source
+                            .as_ref()
+                            .is_some_and(|source| source.label() == format!("Collection: {name}"))
+                        {
+                            let paths = library.items[&name].clone();
+                            state.missing =
+                                Some(scan_missing(name.clone(), paths.clone(), ui.ctx().clone()));
+                            self.open_path_source(format!("Collection: {name}"), paths);
+                        }
+                    }
+                    Err(error) => state.status = error,
+                }
+            }
+            if let Some((name, paths, add)) = action {
+                let mut next = library.clone();
+                let n = if add {
+                    next.add(&name, &paths)
+                } else {
+                    next.remove(&name, &paths)
+                };
+                match next.save() {
+                    Ok(()) => {
+                        *library = next;
+                        state.library_dirty = true;
+                        state.status =
+                            format!("{} {} · {}", n, if add { "added" } else { "removed" }, name);
+                        if self
+                            .path_source
+                            .as_ref()
+                            .is_some_and(|source| source.label() == format!("Collection: {name}"))
+                        {
+                            let paths = library.items[&name].clone();
+                            state.missing =
+                                Some(scan_missing(name.clone(), paths.clone(), ui.ctx().clone()));
+                            self.open_path_source(format!("Collection: {name}"), paths);
+                        }
+                    }
+                    Err(e) => state.status = e,
+                }
+            }
+            if let Some(name) = state.rename.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!("Rename {name}:"));
+                    ui.text_edit_singleline(&mut state.draft);
+                    if ui.button("Rename").clicked() {
+                        let mut next = library.clone();
+                        match next.rename(&name, &state.draft).and_then(|_| next.save()) {
+                            Ok(()) => {
+                                let renamed = state.draft.trim().to_owned();
+                                *library = next;
+                                state.library_dirty = true;
+                                if self.path_source.as_ref().is_some_and(|source| {
+                                    source.label() == format!("Collection: {name}")
+                                }) {
+                                    let paths = library.items[&renamed].clone();
+                                    state.missing = Some(scan_missing(
+                                        renamed.clone(),
+                                        paths.clone(),
+                                        ui.ctx().clone(),
+                                    ));
+                                    self.open_path_source(format!("Collection: {renamed}"), paths);
+                                }
+                                state.rename = None;
+                                state.draft.clear();
+                                state.status = "Collection renamed.".into();
+                            }
+                            Err(e) => state.status = e,
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        state.rename = None;
+                    }
+                });
+            }
+            if let Some(name) = state.delete.clone() {
+                ui.label(format!(
+                    "Delete collection {name}? Original files are untouched."
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Delete collection").clicked() {
+                        let mut next = library.clone();
+                        next.delete(&name);
+                        match next.save() {
+                            Ok(()) => {
+                                *library = next;
+                                state.library_dirty = true;
+                                state.delete = None;
+                                state.status = "Collection deleted; originals unchanged.".into();
+                                if self.path_source.as_ref().is_some_and(|source| {
+                                    source.label() == format!("Collection: {name}")
+                                }) {
+                                    self.restore_folder_source();
+                                    state.missing = None;
+                                }
+                            }
+                            Err(e) => state.status = e,
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
+                        state.delete = None;
+                    }
+                });
+            }
+            if let Some((name, paths)) = open {
+                state.missing = Some(scan_missing(name.clone(), paths.clone(), ui.ctx().clone()));
+                self.open_path_source(format!("Collection: {name}"), paths);
+            }
+            if let Some(scan) = &state.missing {
+                if self
+                    .path_source
+                    .as_ref()
+                    .is_some_and(|source| source.label() == format!("Collection: {}", scan.name))
+                {
+                    let missing = scan.result.lock().ok().and_then(|result| {
+                        result
+                            .as_ref()
+                            .map(|paths| (paths.len(), paths.first().cloned()))
+                    });
+                    if let Some((count, first)) = missing {
+                        if let Some(old) = first {
+                            ui.label(format!("{} unavailable", count));
+                            ui.small(format!("Missing: {}", old.display()));
+                            if ui.button("Locate this file…").clicked() {
+                                if let Some(replacement) = rfd::FileDialog::new().pick_file() {
+                                    let mut next = library.clone();
+                                    let items = next.items.get_mut(&scan.name).unwrap();
+                                    if !decode::supported(&replacement) {
+                                        state.status = "Choose a supported photograph.".into();
+                                    } else if next.snapshots.get(&scan.name).is_some_and(|picks| {
+                                        picks.iter().any(|p| p.path == old && p.version.is_some())
+                                    }) {
+                                        state.status = "This file has saved versions. Reconnect its original source to preserve copy identities.".into();
+                                    } else if items.contains(&replacement) {
+                                        state.status =
+                                            "That file is already in this collection.".into();
+                                    } else if let Some(item) = items.iter_mut().find(|p| **p == old)
+                                    {
+                                        *item = replacement.clone();
+                                        if let Some(picks) = next.snapshots.get_mut(&scan.name) {
+                                            for pick in picks.iter_mut().filter(|p| p.path == old) {
+                                                pick.path = replacement.clone();
+                                            }
+                                        }
+                                        match next.save() {
+                                            Ok(()) => {
+                                                *library = next;
+                                                state.library_dirty = true;
+                                                let paths = library.items[&scan.name].clone();
+                                                let name = scan.name.clone();
+                                                self.open_path_source(
+                                                    format!("Collection: {name}"),
+                                                    paths.clone(),
+                                                );
+                                                state.missing = Some(scan_missing(
+                                                    name,
+                                                    paths,
+                                                    ui.ctx().clone(),
+                                                ));
+                                                state.status =
+                                                    "Reference updated; originals were not moved."
+                                                        .into();
+                                            }
+                                            Err(e) => state.status = e,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        ui.small("Checking availability…");
+                    }
+                }
+            }
+        }
+        if !state.status.is_empty() {
+            ui.small(&state.status);
+        }
+        if state.library.is_none() && ui.button("Retry loading collections").clicked() {
+            match crate::collections::load() {
+                Ok(library) => {
+                    state.library = Some(library);
+                    state.library_dirty = true;
+                    state.status.clear();
+                }
+                Err(error) => state.status = error,
+            }
+        }
+        if let Some(picks) = state.load_set.take() {
+            match self.working_set.add_picks(&picks) {
+                Ok(n) => {
+                    self.sync_working_source();
+                    state.status = format!("{n} added to Working Set");
+                }
+                Err(error) => state.status = error,
+            }
+        }
+        Self::publish_collection_scopes(ui.ctx(), &mut state);
+        ui.data_mut(|d| d.insert_temp(key, state));
+    }
+
+    pub(crate) fn collection_smart_window(&mut self, ctx: &egui::Context) {
+        let key = egui::Id::new("named-collections-v1");
+        let Some(mut state) = ctx.data_mut(|d| d.remove_temp::<CollectionPanel>(key)) else {
+            return;
+        };
+        if state.create_open {
+            let mut open = true;
+            egui::Window::new("New collection")
+                .open(&mut open)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut state.draft);
+                    let selected = self.collection_selection();
+                    ui.radio_value(
+                        &mut state.create_source,
+                        0,
+                        format!("Selected ({})", selected.len()),
+                    );
+                    ui.radio_value(
+                        &mut state.create_source,
+                        1,
+                        format!(
+                            "Working Set including copies ({})",
+                            self.working_set.picks().len()
+                        ),
+                    );
+                    ui.radio_value(&mut state.create_source, 2, "Empty");
+                    ui.horizontal(|ui| {
+                        if ui.button("Create").clicked() {
+                            if let Some(library) = &mut state.library {
+                                let mut next = library.clone();
+                                let created = match state.create_source {
+                                    0 => next.create(&state.draft, &selected),
+                                    1 => {
+                                        next.create_snapshot(&state.draft, self.working_set.picks())
+                                    }
+                                    _ => next.create(&state.draft, &[]),
+                                };
+                                match created.and_then(|_| next.save()) {
+                                    Ok(()) => {
+                                        *library = next;
+                                        state.library_dirty = true;
+                                        state.draft.clear();
+                                        state.status = "Collection created.".into();
+                                        state.create_open = false;
+                                    }
+                                    Err(e) => state.status = e,
+                                }
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            state.create_open = false;
+                        }
+                    });
+                });
+            state.create_open &= open;
+        }
+        if state.smart {
+            let mut open = true;
+            egui::Window::new("Smart collections and search")
+                .open(&mut open)
+                .resizable(true)
+                .show(ctx, |ui| self.smart_ui(ui));
+            state.smart = open;
+        }
+        Self::publish_collection_scopes(ctx, &mut state);
+        ctx.data_mut(|d| d.insert_temp(key, state));
     }
 
     pub(crate) fn preview_loupe(&mut self, ui: &mut Ui) {
@@ -279,7 +663,14 @@ impl Browser {
             C::WHITE,
         );
         let mut pan = (Vec2::splat(0.5) - center) * size;
-        if crate::panning::bars(ui, response.id, area, size, &mut pan, (size - display) * 0.5) {
+        if crate::panning::bars(
+            ui,
+            response.id,
+            area,
+            size,
+            &mut pan,
+            (size - display) * 0.5,
+        ) {
             center = Vec2::splat(0.5) - pan / size;
         }
         response

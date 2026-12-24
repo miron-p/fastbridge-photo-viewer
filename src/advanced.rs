@@ -73,6 +73,8 @@ pub struct Advanced {
     effects: [i8; 3],
     #[serde(skip_serializing_if = "Option::is_none")]
     groups: Option<groups::Bank>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "migration::read_identities")]
+    adobe_masks: Option<Box<Vec<migration::AdobeIdentity>>>,
     masks: [Mask; 2],
     #[serde(deserialize_with = "more_masks")]
     more: Spare,
@@ -243,6 +245,7 @@ impl Advanced {
     pub fn keep_masks(&mut self, old: &Self) {
         self.depth = old.depth.clone();
         self.groups = old.groups.clone();
+        self.adobe_masks = old.adobe_masks.clone();
         self.masks = old.masks;
         self.more = old.more.clone();
         self.spots = old.spots.clone();

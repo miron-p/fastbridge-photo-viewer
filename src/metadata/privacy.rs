@@ -165,6 +165,9 @@ pub(super) fn clean(
         before,
         after,
         diff,
+        recipe: None,
+        compatibility: None,
+        recipe_watch: false,
     }))
 }
 
@@ -194,6 +197,7 @@ mod tests {
             path: "one.jpg.xmp".into(),
             old: None,
             base: Some(base),
+            adobe: false,
         };
         let plan = clean(
             "one.jpg".into(),

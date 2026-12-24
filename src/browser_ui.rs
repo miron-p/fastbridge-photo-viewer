@@ -91,6 +91,29 @@ impl Navigation {
         }
     }
 }
+pub(crate) fn working_key_event(e: &egui::Event) -> bool {
+    matches!(e, egui::Event::Key { key: egui::Key::W, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())
+}
+
+#[test]
+fn working_key_rejects_repeats_releases_and_modifiers() {
+    let event = |key, pressed, repeat, modifiers| egui::Event::Key {
+        key, physical_key: None, pressed, repeat, modifiers,
+    };
+    assert!(working_key_event(&event(egui::Key::W, true, false, egui::Modifiers::NONE)));
+    assert!(!working_key_event(&event(egui::Key::W, true, true, egui::Modifiers::NONE)));
+    assert!(!working_key_event(&event(egui::Key::W, false, false, egui::Modifiers::NONE)));
+    assert!(!working_key_event(&event(egui::Key::W, true, false, egui::Modifiers::CTRL)));
+    assert!(!working_key_event(&event(egui::Key::A, true, false, egui::Modifiers::NONE)));
+}
+
+pub(crate) fn painter_working_badge(painter: &egui::Painter, at: egui::Pos2) {
+    painter.circle_filled(at, 9., bg());
+    painter.line(
+        vec![at + vec2(-5., 0.), at + vec2(-1., 4.), at + vec2(5., -4.)],
+        Stroke::new(2_f32, accent()),
+    );
+}
 fn display_name(p: &Path) -> String {
     if p.file_name().is_none() {
         p.display().to_string()
@@ -420,6 +443,152 @@ mod breadcrumb_tests {
 }
 
 impl Browser {
+    pub(crate) fn open_path_source(&mut self, label: String, paths: Vec<PathBuf>) {
+        self.switch_path_source(working_set::PathSource::Collection(label), paths);
+    }
+    pub(crate) fn switch_path_source(
+        &mut self,
+        source: working_set::PathSource,
+        paths: Vec<PathBuf>,
+    ) {
+        if self.path_source.is_none() && self.nav.scan.is_some() {
+            self.desk.message = "Wait for the folder scan to finish before switching source".into();
+            return;
+        }
+        if self.path_source.is_none() {
+            self.folder_snapshot = Some(working_set::FolderSnapshot {
+                paths: self.paths.clone(),
+                all: self.org.all.clone(),
+                filter: self.org.filter.clone(),
+                sidecars: self.org.sidecars.clone(),
+                stamps: self.org.stamps.clone(),
+                selected: self.selected,
+                multi: self.desk.multi.clone(),
+                scroll: self.desk.grid_scroll(),
+            });
+        }
+        self.working_pick = None;
+        self.nav.scan = None;
+        speed::stop(&self.nav.fact_cancel);
+        self.nav.fact_cancel = Default::default();
+        self.nav.facts = Default::default();
+        self.org.reset();
+        self.desk.clear_folder();
+        self.store.pairs = Default::default();
+        self.nav.tiles.pairs = self.store.pairs.clone();
+        self.ahead.cancel();
+        self.paths = paths;
+        self.path_source = Some(source);
+        self.org
+            .start_path_source(&self.paths, self.nav.ctx.clone());
+        self.selected = 0;
+        self.select(0);
+        if self.paths.is_empty() {
+            self.info = "This source is empty".into();
+        }
+    }
+    pub(crate) fn restore_folder_source(&mut self) {
+        let Some(snapshot) = self.folder_snapshot.take() else {
+            return;
+        };
+        self.path_source = None;
+        self.nav.scan = None;
+        speed::stop(&self.nav.fact_cancel);
+        self.nav.fact_cancel = Default::default();
+        self.nav.facts = Default::default();
+        self.org.reset();
+        self.org.sidecars = snapshot.sidecars;
+        self.org.stamps = snapshot.stamps;
+        self.desk.clear_folder();
+        self.paths = snapshot.paths;
+        self.org.start(
+            snapshot.all.as_deref().unwrap_or(&self.paths),
+            self.nav.ctx.clone(),
+            None,
+            false,
+        );
+        self.org.all = snapshot.all;
+        self.org.filter = snapshot.filter;
+        self.org.dirty = true;
+        self.desk.multi = snapshot.multi;
+        self.desk.restore = Some(snapshot.scroll);
+        self.select(snapshot.selected.min(self.paths.len().saturating_sub(1)));
+    }
+    pub(crate) fn add_to_working_set(&mut self, paths: &[PathBuf]) {
+        let n = self.working_set.add(paths);
+        self.working_notice = Some((
+            format!(
+                "{n} added · {} in Working Set",
+                self.working_set.picks().len()
+            ),
+            Instant::now(),
+        ));
+        self.sync_working_source();
+    }
+    fn toggle_working_set(&mut self, paths: &[PathBuf]) {
+        let (n, removed) = self.working_set.toggle(paths);
+        self.working_notice = Some((
+            format!(
+                "{n} {} · {} in Working Set",
+                if removed { "removed" } else { "added" },
+                self.working_set.picks().len()
+            ),
+            Instant::now(),
+        ));
+        self.sync_working_source();
+    }
+    pub(crate) fn sync_working_source(&mut self) {
+        self.working_missing = None;
+        self.working_check = None;
+        if !matches!(self.path_source, Some(working_set::PathSource::WorkingSet)) {
+            return;
+        }
+        let previous = self.paths.get(self.selected).cloned();
+        if self.working_pick.as_ref().is_some_and(|(path, id)| {
+            !self
+                .working_set
+                .picks()
+                .iter()
+                .any(|p| &p.path == path && &p.version.as_ref().map(|v| v.id.clone()) == id)
+        }) {
+            self.working_pick = None;
+        }
+        let index = self.selected;
+        let old_paths: std::collections::HashSet<_> = self
+            .org
+            .all
+            .as_ref()
+            .unwrap_or(&self.paths)
+            .iter()
+            .cloned()
+            .collect();
+        let needs_load = self
+            .working_set
+            .paths()
+            .iter()
+            .any(|p| !old_paths.contains(p));
+        self.paths = self.working_set.paths().to_vec();
+        if needs_load {
+            speed::stop(&self.nav.fact_cancel);
+            self.nav.fact_cancel = Default::default();
+            self.nav.facts = Default::default();
+            self.org
+                .start_path_source(&self.paths, self.nav.ctx.clone());
+        }
+        self.org.all = None;
+        self.org.dirty = self.org.filter != organize::Filter::default();
+        let selected = previous
+            .as_ref()
+            .and_then(|p| self.paths.iter().position(|q| q == p));
+        let next = selected.unwrap_or(index.min(self.paths.len().saturating_sub(1)));
+        if selected.is_none() {
+            self.select(next);
+        } else {
+            self.selected = next;
+        }
+        let visible: std::collections::HashSet<_> = self.paths.iter().collect();
+        self.desk.multi.retain(|p| visible.contains(p));
+    }
     pub fn open(&mut self, path: PathBuf) {
         if !self.nav.folder.as_os_str().is_empty() && path != self.nav.folder {
             self.nav.back.push(self.nav.folder.clone());
@@ -428,6 +597,10 @@ impl Browser {
         self.navigate(path);
     }
     pub(crate) fn refresh_view(&mut self) {
+        if self.path_source.is_some() {
+            self.org.dirty = true;
+            return;
+        }
         let selection = std::mem::take(&mut self.desk.multi);
         let filter = self.org.filter.clone();
         let scroll = self.desk.grid_scroll();
@@ -443,6 +616,8 @@ impl Browser {
         self.desk.restore = Some(scroll);
     }
     pub fn navigate(&mut self, path: PathBuf) {
+        self.path_source = None;
+        self.folder_snapshot = None;
         self.nav.restore_selection.clear();
         self.nav.paint = None;
         self.desk.restore = None;
@@ -570,7 +745,27 @@ impl Browser {
             self.navigate(p);
         }
     }
+    pub(crate) fn working_selection(&self) -> Vec<PathBuf> {
+        if self.fullscreen || self.desk.multi.is_empty() {
+            self.paths.get(self.selected).cloned().into_iter().collect()
+        } else {
+            self.paths
+                .iter()
+                .filter(|p| self.desk.multi.contains(*p))
+                .cloned()
+                .collect()
+        }
+    }
+    pub(crate) fn handle_working_key(&mut self, ctx: &egui::Context) -> bool {
+        let pressed = !ctx.wants_keyboard_input() && ctx.input(|i| i.events.iter().any(working_key_event));
+        if pressed {
+            let paths = self.working_selection();
+            self.toggle_working_set(&paths);
+        }
+        pressed
+    }
     pub fn controls(&mut self, ctx: &egui::Context) {
+        self.working_set.poll();
         if self.desk.rename.open {
             return;
         }
@@ -607,7 +802,8 @@ impl Browser {
                 } else {
                     ctx.input(|i| i.key_pressed(Key::Space))
                 };
-            if ctx.input(|i| i.key_pressed(Key::F11)) {
+            if self.handle_working_key(ctx) {
+            } else if ctx.input(|i| i.key_pressed(Key::F11)) {
                 if !self.fullscreen {
                     self.desk.return_focus = self.nav.focus;
                 }
@@ -669,6 +865,7 @@ impl Browser {
                 }
             }
         }
+        self.working_notice_ui(ctx);
         if self.fullscreen {
             return;
         }
@@ -797,8 +994,7 @@ impl Browser {
                     });
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.content_footer(ui);
-                    if ui.available_width() > 67. {
+                    {
                         let quality = match self.desk.captions.preview_quality {
                             1 => "Fast",
                             2 => "HQ",
@@ -811,9 +1007,207 @@ impl Browser {
                         .response
                         .on_hover_text("Preview size and speed");
                     }
+                    self.content_footer(ui);
                 });
             });
         });
+        self.working_strip_ui(ctx);
+    }
+    pub(crate) fn working_notice_ui(&mut self, ctx: &egui::Context) {
+        let Some((text, started)) = &self.working_notice else {
+            return;
+        };
+        let remaining = std::time::Duration::from_secs(3).saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            self.working_notice = None;
+            return;
+        }
+        egui::Area::new(egui::Id::new("working-set-notice"))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-24., -48.))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.label(text);
+                });
+            });
+        ctx.request_repaint_after(remaining);
+    }
+    fn working_strip_ui(&mut self, ctx: &egui::Context) {
+        let count = self.working_set.picks().len();
+        if let Some((paths, rx)) = &self.working_check {
+            if let Ok(missing) = rx.try_recv() {
+                if paths.as_slice() == self.working_set.paths() {
+                    self.working_missing = Some(missing);
+                }
+                self.working_check = None;
+            }
+        }
+        let mut add = None;
+        let mut select = None;
+        let mut develop = false;
+        let mut reorder = None;
+        let mut request = Vec::new();
+        egui::TopBottomPanel::bottom(if self.working_strip { "working-set-strip-open" } else { "working-set-strip-closed" })
+            .resizable(self.working_strip)
+            .default_height(if self.working_strip { 145. } else { 30. })
+            .min_height(if self.working_strip { 105. } else { 30. })
+            .max_height(if self.working_strip { 240. } else { 30. })
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let toggle = ui.add_sized(vec2(24., 22.), egui::Button::new(" ")).on_hover_text("Show or hide Working Set strip");
+                    let c = toggle.rect.center();
+                    let points = if self.working_strip { vec![c + vec2(-5., -3.), c + vec2(5., -3.), c + vec2(0., 4.)] } else { vec![c + vec2(-3., -5.), c + vec2(-3., 5.), c + vec2(4., 0.)] };
+                    ui.painter().add(egui::Shape::convex_polygon(points, fg(), Stroke::NONE));
+                    if toggle.clicked() { self.working_strip = !self.working_strip; }
+                    if let Some(payload) = toggle.dnd_release_payload::<working_set::DragPhotos>() {
+                        add = Some(payload.0.clone()); self.working_strip = true;
+                    }
+                    if ui.selectable_label(self.path_source.is_none(), "Folder").clicked() { self.restore_folder_source(); }
+                    let source = ui.selectable_label(matches!(self.path_source, Some(working_set::PathSource::WorkingSet)), format!("Working Set ({count})")).on_hover_text("Browse shows source files once. Named copies are shown in the strip. Drop photos here to add them.");
+                    if source.hovered() && egui::DragAndDrop::has_payload_of_type::<working_set::DragPhotos>(ctx) {
+                        ui.painter().rect_stroke(source.rect, 3., Stroke::new(2_f32, accent()), StrokeKind::Inside);
+                    }
+                    if source.clicked() {
+                        self.switch_path_source(working_set::PathSource::WorkingSet, self.working_set.paths().to_vec());
+                    }
+                    if let Some(payload) = source.dnd_release_payload::<working_set::DragPhotos>() {
+                        add = Some(payload.0.clone()); self.working_strip = true;
+                    }
+                    if self.working_set.can_undo() && ui.button("Undo").clicked() {
+                        self.working_set.undo(); self.sync_working_source();
+                    }
+                    if count > 0 && ui.button("Clear").on_hover_text("Remove references only; originals remain untouched").clicked() {
+                        self.working_set.clear(); self.sync_working_source();
+                    }
+                    if matches!(self.path_source, Some(working_set::PathSource::WorkingSet)) {
+                        if self.working_check.is_some() { ui.small("Checking files…"); }
+                        else if ui.button("Check files").on_hover_text("Check Working Set availability in the background").clicked() {
+                            let paths = self.working_set.paths().to_vec();
+                            let input = paths.clone();
+                            let (tx, rx) = mpsc::channel();
+                            let ctx = ctx.clone();
+                            std::thread::spawn(move || { let result = input.into_iter().filter(|p| !p.is_file()).collect(); let _ = tx.send(result); ctx.request_repaint(); });
+                            self.working_check = Some((paths, rx));
+                            self.working_missing = None;
+                        }
+                        if let Some(missing) = &self.working_missing {
+                            ui.label(format!("{} unavailable", missing.len()));
+                            if let Some(old) = missing.first().cloned() {
+                                if ui.button("Locate…").on_hover_text(old.display().to_string()).clicked() {
+                                    if let Some(replacement) = rfd::FileDialog::new().pick_file() {
+                                        if !decode::supported(&replacement) {
+                                            self.working_notice = Some(("Choose a supported photograph".into(), Instant::now()));
+                                        } else {
+                                            match self.working_set.locate_master(&old, replacement) {
+                                                Ok(()) => { self.sync_working_source(); self.working_notice = Some(("Reference updated".into(), Instant::now())); }
+                                                Err(error) => self.working_notice = Some((error.into(), Instant::now())),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(error) = &self.working_set.error { ui.colored_label(C::LIGHT_RED, error); }
+                });
+                if self.working_strip {
+                    let items = self.working_set.picks();
+                    let total = items.len();
+                    let height = (ui.available_height() - 3.).max(40.);
+                    egui::ScrollArea::horizontal().id_salt("working-strip-scroll").show_viewport(ui, |ui, viewport| {
+                        let width = 112.;
+                        let (rect, response) = ui.allocate_exact_size(vec2(width * total.max(1) as f32, height), Sense::hover());
+                        if let Some(payload) = response.dnd_release_payload::<working_set::DragPhotos>() { add = Some(payload.0.clone()); }
+                        let start = (viewport.min.x / width).floor().max(0.) as usize;
+                        let end = ((viewport.max.x / width).ceil() as usize + 1).min(total);
+                        for i in start.min(total)..end {
+                            let pick = &items[i];
+                            let path = &pick.path;
+                            let item = Rect::from_min_size(rect.min + vec2(i as f32 * width, 0.), vec2(width - 3., height));
+                            let hit = ui.interact(item, ui.id().with(("working-item", i)), Sense::click_and_drag());
+                            let identity = (path.clone(), pick.version.as_ref().map(|v| v.id.clone()));
+                            let active = self.paths.get(self.selected) == Some(path) && self.path_source.is_some()
+                                && self.working_pick.as_ref().map_or(pick.version.is_none(), |selected| selected == &identity);
+                            ui.painter().rect_filled(item, 3., if active { raised() } else { panel() });
+                            let picture = Rect::from_min_max(item.min + vec2(3., 3.), item.max - vec2(3., 22.));
+                            match self.nav.tiles.get(path) {
+                                Some(Ok(tile)) => {
+                                    let dim = tile.size_vec2(); let size = dim * (picture.width()/dim.x).min(picture.height()/dim.y);
+                                    ui.painter().image(tile.id(), Rect::from_center_size(picture.center(), size), Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.,1.)), C::WHITE);
+                                }
+                                Some(Err(_)) => { ui.painter().text(picture.center(), Align2::CENTER_CENTER, "Unavailable", FontId::proportional(12.), muted()); }
+                                None => {
+                                    if request.len() < 8 { request.push(path.clone()); }
+                                    ui.painter().text(picture.center(), Align2::CENTER_CENTER, "Loading…", FontId::proportional(12.), muted());
+                                }
+                            }
+                            ui.painter().with_clip_rect(item).text(item.center_bottom() - vec2(0., 10.), Align2::CENTER_CENTER, pick.version.as_ref().map_or_else(|| name(path), |v| format!("{} · {}", name(path), v.label)), FontId::proportional(11.), fg());
+                            if let Some(payload) = hit.dnd_release_payload::<working_set::DragPhotos>() { add = Some(payload.0.clone()); }
+                            if hit.drag_started() { hit.dnd_set_drag_payload(working_set::StripDrag(i)); }
+                            if let Some(from) = hit.dnd_release_payload::<working_set::StripDrag>() { reorder = Some((from.0, i)); }
+                            if let Some(version) = &pick.version {
+                                hit.clone().on_hover_text(format!("{} · {}\nDouble-click to open this saved version in Develop", path.display(), version.label));
+                            } else { hit.clone().on_hover_text(path.display().to_string()); }
+                            hit.context_menu(|ui| { if ui.button("Remove from Working Set").clicked() { reorder = Some((i, usize::MAX)); ui.close_menu(); } });
+                            if hit.clicked() || hit.double_clicked() { select = Some(i); develop = hit.double_clicked(); }
+                        }
+                    });
+                }
+            });
+        if !request.is_empty() && !self.pending && self.busy.is_none() && !self.nav.tiles.busy() {
+            let wait =
+                std::time::Duration::from_millis(300).saturating_sub(self.nav.scrolled.elapsed());
+            if wait.is_zero() {
+                let disk = if self.store.enabled {
+                    self.store.disk.clone()
+                } else {
+                    None
+                };
+                self.nav.tiles.visible_batch(ctx, request, disk);
+            } else {
+                ctx.request_repaint_after(wait);
+            }
+        }
+        if let Some(paths) = add {
+            self.add_to_working_set(&paths);
+        }
+        if let Some((from, to)) = reorder {
+            if to == usize::MAX {
+                self.working_set.remove_at(from);
+            } else {
+                self.working_set.move_to(from, to);
+            }
+            self.sync_working_source();
+        }
+        if let Some(i) = select {
+            let pick = self.working_set.picks().get(i).cloned();
+            let path = pick.as_ref().map(|p| p.path.clone());
+            if !matches!(self.path_source, Some(working_set::PathSource::WorkingSet)) {
+                self.switch_path_source(
+                    working_set::PathSource::WorkingSet,
+                    self.working_set.paths().to_vec(),
+                );
+            }
+            if let Some(i) = path.and_then(|p| self.paths.iter().position(|q| *q == p)) {
+                self.choose(i, egui::Modifiers::NONE);
+                self.working_pick = pick
+                    .as_ref()
+                    .map(|p| (p.path.clone(), p.version.as_ref().map(|v| v.id.clone())));
+                if develop {
+                    if let Some(pick) = pick.filter(|p| p.version.is_some()) {
+                        self.open_working_copy(ctx, &pick);
+                    } else {
+                        self.raw_editor(ctx);
+                    }
+                }
+            } else {
+                self.working_notice = Some((
+                    "Photo is hidden by the current filter. Clear the filter to open it.".into(),
+                    Instant::now(),
+                ));
+                ctx.request_repaint();
+            }
+        }
     }
     pub fn preview(&mut self, ui: &mut Ui, h: f32) -> egui::Response {
         let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
@@ -1128,7 +1522,10 @@ impl Browser {
                         let selected = i == self.selected || self.desk.multi.contains(path);
                         let (r, response) = ui.allocate_exact_size(
                             vec2(w, h),
-                            if manual || painting {
+                            if manual
+                                || painting
+                                || !touch.multi && !ui.input(|i| i.has_touch_screen())
+                            {
                                 Sense::click_and_drag()
                             } else {
                                 Sense::click()
@@ -1153,9 +1550,33 @@ impl Browser {
                                 });
                             }
                         }
-                        if !touch.multi && response.secondary_clicked() {
-                            secondary =
-                                Some((i, response.interact_pointer_pos().unwrap_or(r.center())));
+                        if !manual && !painting && response.drag_started() {
+                            let paths = if self.desk.multi.contains(path) {
+                                self.paths
+                                    .iter()
+                                    .filter(|p| self.desk.multi.contains(*p))
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                vec![path.clone()]
+                            };
+                            response.dnd_set_drag_payload(working_set::DragPhotos(paths));
+                        }
+                        if !touch.multi
+                            && (response.secondary_clicked()
+                                || ui.input(|input| {
+                                    input.pointer.secondary_clicked()
+                                        && input
+                                            .pointer
+                                            .interact_pos()
+                                            .is_some_and(|p| r.expand(gap * 0.5).contains(p))
+                                }))
+                        {
+                            secondary = Some((
+                                i,
+                                ui.input(|input| input.pointer.interact_pos())
+                                    .unwrap_or(r.center()),
+                            ));
                         }
                         if manual {
                             if response.drag_started() {
@@ -1226,10 +1647,7 @@ impl Browser {
                             );
                         }
                         let pic = if details {
-                            Rect::from_min_size(
-                                r.min + vec2(4., 4.),
-                                vec2(row_thumb, h - 8.),
-                            )
+                            Rect::from_min_size(r.min + vec2(4., 4.), vec2(row_thumb, h - 8.))
                         } else {
                             Rect::from_min_max(
                                 r.min + vec2(1., 1.) * if compact { 2. } else { 8. },
@@ -1281,6 +1699,9 @@ impl Browser {
                                 }
                             }
                         }
+                        if self.working_set.contains(path) {
+                            painter_working_badge(ui.painter(), r.right_top() + vec2(-12., 12.));
+                        }
                         let badge_area = if details && w > 340. {
                             Rect::from_min_size(r.right_center() - vec2(150., 11.), vec2(140., 24.))
                         } else {
@@ -1312,7 +1733,8 @@ impl Browser {
                                 fg(),
                             );
                         } else if details {
-                            let text_width = (w - text_start - if w > 340. { 152. } else { 10. }).max(20.);
+                            let text_width =
+                                (w - text_start - if w > 340. { 152. } else { 10. }).max(20.);
                             let pos = r.left_center() + vec2(text_start, -19.);
                             let columns = self.nav.facts.columns(
                                 path,
@@ -1494,6 +1916,20 @@ impl Browser {
                     request.truncate(2);
                 }
                 if request.is_empty() {
+                    // Keep the first grid responsive: sharpen only visible large
+                    // tiles after the user and preview workers have become idle.
+                    if !details && !self.pressure && self.desk.captions.preview_quality != 1 {
+                        let edge =
+                            (w.max(h - caption_height) * ui.ctx().pixels_per_point()).ceil() as u32;
+                        let visible = self.nav.viewport.clone();
+                        if self
+                            .nav
+                            .tiles
+                            .upgrade_visible(ui.ctx(), &self.paths[visible], edge)
+                        {
+                            return;
+                        }
+                    }
                     if self.nav.scan.is_none()
                         && self.editor.is_none()
                         && let Some(cache) = disk()
@@ -1566,6 +2002,15 @@ impl Browser {
                 self.slide_button(ui);
                 if let Some(p) = self.paths.get(self.selected) {
                     ui.strong(name(p));
+                }
+                if self
+                    .paths
+                    .get(self.selected)
+                    .is_some_and(|p| self.working_set.contains(p))
+                {
+                    let (r, _) = ui.allocate_exact_size(vec2(19., 19.), Sense::hover());
+                    painter_working_badge(ui.painter(), r.center());
+                    ui.colored_label(accent(), "Working Set");
                 }
                 self.summary_mark(ui);
                 self.org.status(ui);

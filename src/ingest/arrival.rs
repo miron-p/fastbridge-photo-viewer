@@ -76,40 +76,60 @@ pub(super) fn open_settings() {
 }
 
 type Sources = HashMap<String, String>;
-fn sources() -> Result<Sources> {
-    // A disconnected or busy camera must not suppress a mounted SD card.
-    let mut list = wpd::names().unwrap_or_default();
+struct Observation {
+    cameras: Option<Sources>,
+    cards: Sources,
+}
+fn sources() -> Observation {
+    // Preserve the last known camera inventory if WPD is temporarily unavailable.
+    let cameras = wpd::names().ok();
+    let mut cards = Sources::new();
     for drive in discover() {
         let path = drive.display().to_string();
-        list.insert(path.clone(), format!("Card {path}"));
+        cards.insert(path.clone(), format!("Card {path}"));
     }
-    Ok(list)
+    Observation { cameras, cards }
+}
+fn retry_delay(remaining: u8) -> u64 {
+    match remaining {
+        3 => 2,
+        2 => 4,
+        _ => 8,
+    }
 }
 #[derive(Default)]
 pub(super) struct Arrival {
     watch: Option<Watch>,
     observed: usize,
     previous: Option<Sources>,
-    pending: Option<String>,
+    cameras: Option<Sources>,
+    cards: Option<Sources>,
+    pending: std::collections::BTreeSet<String>,
+    retries: u8,
     deadline: Option<Instant>,
     offer: Option<bool>,
-    reading: Option<thread::JoinHandle<Result<Sources>>>,
+    reading: Option<thread::JoinHandle<Observation>>,
 }
 impl Arrival {
-    fn update(&mut self, list: Sources) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|id| !list.contains_key(id))
-        {
-            self.pending = None;
-        }
-        if let Some(old) = &self.previous {
-            if let Some(id) = list.keys().find(|id| !old.contains_key(*id)) {
-                self.pending = Some(id.clone());
+    fn update(&mut self, observation: Observation) {
+        fn merge(
+            old: &mut Option<Sources>,
+            new: Sources,
+            pending: &mut std::collections::BTreeSet<String>,
+        ) {
+            if let Some(previous) = old.as_ref() {
+                pending.retain(|id| !previous.contains_key(id) || new.contains_key(id));
+                pending.extend(new.keys().filter(|id| !previous.contains_key(*id)).cloned());
             }
+            *old = Some(new);
         }
-        self.previous = Some(list);
+        if let Some(cameras) = observation.cameras {
+            merge(&mut self.cameras, cameras, &mut self.pending);
+        }
+        merge(&mut self.cards, observation.cards, &mut self.pending);
+        let mut combined = self.cameras.clone().unwrap_or_default();
+        combined.extend(self.cards.clone().unwrap_or_default());
+        self.previous = Some(combined);
     }
     fn tick(&mut self, ctx: &egui::Context) {
         if self.watch.is_none() {
@@ -121,23 +141,32 @@ impl Arrival {
             return;
         }
         // Just an atomic comparison at idle. No periodic WPD or volume scan.
-        ctx.request_repaint_after(Duration::from_secs(2));
         let version = CHANGES.load(Ordering::Relaxed);
         if version != self.observed {
             self.observed = version;
             self.deadline = Some(Instant::now() + Duration::from_millis(850));
+            self.retries = 3;
         }
         if self.reading.as_ref().is_some_and(|j| j.is_finished()) {
-            if let Ok(Ok(list)) = self.reading.take().unwrap().join() {
+            if let Ok(list) = self.reading.take().unwrap().join() {
                 self.update(list);
+            }
+            if self.deadline.is_none() && self.retries > 0 {
+                let delay = retry_delay(self.retries);
+                self.retries -= 1;
+                self.deadline = Some(Instant::now() + Duration::from_secs(delay));
             }
         }
         if self.reading.is_none() && self.deadline.is_some_and(|d| Instant::now() >= d) {
             self.deadline = None;
             self.reading = Some(thread::spawn(sources));
         }
-        if self.reading.is_some() || self.deadline.is_some() {
+        if self.reading.is_some() {
             ctx.request_repaint_after(Duration::from_millis(180));
+        } else if let Some(deadline) = self.deadline {
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(2));
         }
     }
 }
@@ -149,7 +178,8 @@ impl Dialog {
         }
         self.arrival.tick(ctx);
         if self.visible {
-            if self.arrival.pending.take().is_some() && !self.running() && !self.review {
+            if !self.arrival.pending.is_empty() && !self.running() && !self.review {
+                self.arrival.pending.clear();
                 self.native.refresh();
                 self.discovery = Some(thread::spawn(discover));
             }
@@ -158,7 +188,7 @@ impl Dialog {
         if !allow_prompt || ctx.wants_keyboard_input() || ctx.input(|i| !i.focused) {
             return;
         }
-        let Some(id) = &self.arrival.pending else {
+        let Some(id) = self.arrival.pending.first() else {
             return;
         };
         let Some(name) = self.arrival.previous.as_ref().and_then(|list| list.get(id)) else {
@@ -166,7 +196,7 @@ impl Dialog {
         };
         let offer = *self.arrival.offer.get_or_insert_with(offer_setup);
         if self.defaults.open_on_arrival && !offer && !self.running() {
-            self.arrival.pending = None;
+            self.arrival.pending.clear();
             self.open(false);
             if !self.defaults.discover {
                 self.native.refresh();
@@ -184,7 +214,14 @@ impl Dialog {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(265.);
-                    ui.heading(format!("{name} connected"));
+                    if self.arrival.pending.len() == 1 {
+                        ui.heading(format!("{name} connected"));
+                    } else {
+                        ui.heading(format!(
+                            "{} cameras or cards connected",
+                            self.arrival.pending.len()
+                        ));
+                    }
                     if offer {
                         ui.label("Use FastBridge when the app is closed?");
                         setup = ui.button("Choose in Windows AutoPlay...").clicked();
@@ -206,7 +243,7 @@ impl Dialog {
             open_settings();
         }
         if import || dismiss {
-            self.arrival.pending = None;
+            self.arrival.pending.clear();
         }
         if import {
             self.open(false);
@@ -218,15 +255,50 @@ impl Dialog {
     }
 }
 #[cfg(test)]
-#[test]
-fn only_new_connections_prompt() {
-    let mut state = Arrival::default();
-    let one = Sources::from([("a".into(), "camera".into())]);
-    state.update(one.clone());
-    assert!(state.pending.is_none());
-    state.update(Sources::default());
-    state.update(one.clone());
-    assert_eq!(state.pending.take().as_deref(), Some("a"));
-    state.update(one);
-    assert!(state.pending.is_none());
+mod tests {
+    use super::*;
+    fn obs(cameras: Option<&[(&str, &str)]>, cards: &[(&str, &str)]) -> Observation {
+        let map = |items: &[(&str, &str)]| {
+            items
+                .iter()
+                .map(|(id, name)| (id.to_string(), name.to_string()))
+                .collect()
+        };
+        Observation {
+            cameras: cameras.map(map),
+            cards: map(cards),
+        }
+    }
+    #[test]
+    fn grouped_arrivals_survive_wpd_errors_and_ignore_disconnections() {
+        let mut state = Arrival::default();
+        state.update(obs(Some(&[]), &[]));
+        state.update(obs(
+            Some(&[("a", "camera"), ("b", "camera")]),
+            &[("c", "card")],
+        ));
+        assert_eq!(state.pending.len(), 3);
+        state.update(obs(None, &[]));
+        assert_eq!(
+            state.pending.iter().cloned().collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        state.pending.clear();
+        state.update(obs(Some(&[("a", "camera"), ("b", "camera")]), &[]));
+        assert!(state.pending.is_empty());
+        state.update(obs(Some(&[("b", "camera")]), &[]));
+        state.update(obs(Some(&[("a", "camera"), ("b", "camera")]), &[]));
+        assert_eq!(state.pending.iter().cloned().collect::<Vec<_>>(), ["a"]);
+    }
+    #[test]
+    fn failed_initial_wpd_scan_does_not_invent_new_camera_arrival() {
+        let mut state = Arrival::default();
+        state.update(obs(None, &[]));
+        state.update(obs(Some(&[("a", "camera")]), &[]));
+        assert!(state.pending.is_empty());
+    }
+    #[test]
+    fn retry_schedule_is_bounded_and_delayed() {
+        assert_eq!([retry_delay(3), retry_delay(2), retry_delay(1)], [2, 4, 8]);
+    }
 }

@@ -87,7 +87,14 @@ impl Review {
             },
             |ctx| {
                 assert_eq!(
-                    review_frame(&mut self.survey, ctx, &self.store, true, 0),
+                    review_frame(
+                        &mut self.survey,
+                        ctx,
+                        &self.store,
+                        true,
+                        0,
+                        &crate::working_set::WorkingSet::default()
+                    ),
                     (false, false, None)
                 );
             },
@@ -267,7 +274,14 @@ fn retry_reloads_only_the_reconnected_photo() {
             ..Default::default()
         },
         |ctx| {
-            review_frame(&mut review.survey, ctx, &review.store, true, 0);
+            review_frame(
+                &mut review.survey,
+                ctx,
+                &review.store,
+                true,
+                0,
+                &crate::working_set::WorkingSet::default(),
+            );
         },
     );
     reload(&mut review.survey);
@@ -332,7 +346,14 @@ fn retry_detail_preserves_pinned_reference_and_selection() {
             ..Default::default()
         },
         |ctx| {
-            review_frame(&mut review.survey, ctx, &review.store, true, 0);
+            review_frame(
+                &mut review.survey,
+                ctx,
+                &review.store,
+                true,
+                0,
+                &crate::working_set::WorkingSet::default(),
+            );
         },
     );
     wait(&mut review, 2, false);

@@ -298,3 +298,34 @@ fn xmp_preference_is_opt_out_and_reversible() {
     crate::catalog::set_xmp(&path, true).unwrap();
     assert!(enabled());
 }
+
+#[test]
+fn mixed_source_discovers_sidecars_in_unsorted_order() {
+    let f = Fixtures::new();
+    let first = f.0.join("z.raw");
+    let second = f.0.join("a.raw");
+    std::fs::write(&first, b"test").unwrap();
+    std::fs::write(&second, b"test").unwrap();
+    let xml = |rating: i32| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/" xmlns:a="http://ns.adobe.com/xap/1.0/" a:Rating="{rating}"/>"#
+        )
+    };
+    std::fs::write(f.0.join("z.xmp"), xml(3)).unwrap();
+    std::fs::write(f.0.join("z.raw.xmp"), xml(5)).unwrap();
+    std::fs::write(f.0.join("a.xmp"), xml(2)).unwrap();
+    let job = crate::xmp::start_sources(Default::default(), &[first.clone(), second.clone()], None);
+    let mut rows = crate::catalog::Rows::new();
+    loop {
+        let report = job
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        rows.extend(report.rows);
+        if report.done {
+            break;
+        }
+    }
+    assert_eq!(rows[crate::catalog::key(&first)].stars, 5);
+    assert_eq!(rows[crate::catalog::key(&second)].stars, 2);
+}

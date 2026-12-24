@@ -5,6 +5,7 @@ pub(super) struct Selection<'a> {
     pub paths: &'a [PathBuf],
     pub selected: &'a BTreeSet<PathBuf>,
     pub active: usize,
+    pub working_set: &'a [crate::working_set::Pick],
 }
 impl Selection<'_> {
     pub fn len(&self) -> usize {
@@ -161,6 +162,16 @@ impl Workspace {
                         if self.dirty {self.confirm=Some(Confirm::Open)} else {self.open()}
                     }
                 }
+                if !selection.working_set.is_empty() {
+                    ui.add_space(10.);
+                    if ui.button(format!("Use Working Set ({})", selection.working_set.len())).clicked() {
+                        self.include_working_set(selection.working_set.to_vec(), false);
+                        if base == 0 && !self.project.items.is_empty() {
+                            action = Some(if self.project.items.iter().any(|item| item.version.is_some()) { Action::Workflow } else { Action::Export });
+                        }
+                        if base == 5 { self.page = Some(0); }
+                    }
+                }
                 ui.add_space(14.);
                 ui.weak("Your originals stay untouched. Selecting other photos won’t change this project.");
                 if self.web_mode {ui.weak("Keep the private project file outside your gallery folder.");}
@@ -183,6 +194,7 @@ mod tests {
             paths: &paths,
             selected: &selected,
             active: 1,
+            working_set: &[],
         };
         assert_eq!(selection.sample(2).len(), 2);
         assert_eq!(

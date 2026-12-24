@@ -175,7 +175,7 @@ impl Browser {
                         (p, m)
                     })
                     .collect();
-                self.metadata.open(files, self.org.read_xmp);
+                self.metadata.open(files, self.org.read_xmp, self.desk.adobe_xmp_naming, self.desk.xmp_develop);
             }
             Some(8) => self.extra.second = !self.extra.second,
             _ => {}
@@ -670,4 +670,10 @@ fn bridge_tab_bindings_and_custom_conflicts() {
         )
         .unwrap();
     assert_eq!(keys.tab_hint(New), "Ctrl+J");
+}
+
+impl Browser {
+    pub(crate) fn apply_browse_bindings(&self, ctx: &egui::Context) {
+        self.desk.keys.bindings.apply(ctx, false);
+    }
 }

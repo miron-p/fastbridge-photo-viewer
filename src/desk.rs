@@ -6,6 +6,98 @@ mod maintenance;
 #[path = "productivity.rs"]
 mod productivity;
 use crate::browser_ui::edited_badge;
+
+pub(crate) struct WorkingOutputChoice {
+    snapshot: Vec<crate::working_set::Pick>,
+    selected: Vec<bool>,
+    route_named: bool,
+}
+impl WorkingOutputChoice {
+    fn new(snapshot: Vec<crate::working_set::Pick>, route_named: bool) -> Self {
+        let selected = vec![true; snapshot.len()];
+        Self {
+            snapshot,
+            selected,
+            route_named,
+        }
+    }
+    fn chosen(&self) -> Vec<crate::working_set::Pick> {
+        self.snapshot
+            .iter()
+            .zip(&self.selected)
+            .filter_map(|(p, selected)| selected.then(|| p.clone()))
+            .collect()
+    }
+}
+
+#[test]
+fn working_output_choice_keeps_order_and_distinct_versions() {
+    use crate::working_set::{CopyVersion, Pick};
+    let path = std::path::PathBuf::from("photo.jpg");
+    let picks = vec![
+        Pick {
+            path: path.clone(),
+            version: None,
+        },
+        Pick {
+            path: path.clone(),
+            version: Some(CopyVersion {
+                label: "B&W".into(),
+                id: "one".into(),
+                digest: 1,
+            }),
+        },
+        Pick {
+            path,
+            version: Some(CopyVersion {
+                label: "Colour".into(),
+                id: "two".into(),
+                digest: 2,
+            }),
+        },
+    ];
+    let mut choice = WorkingOutputChoice::new(picks.clone(), false);
+    choice.selected[1] = false;
+    assert_eq!(choice.chosen(), vec![picks[0].clone(), picks[2].clone()]);
+    choice.selected.fill(false);
+    assert!(choice.chosen().is_empty());
+    choice.selected.fill(true);
+    assert_eq!(choice.chosen(), picks);
+}
+
+fn plain_develop_key(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: egui::Key::D, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none())
+}
+
+fn collection_source_label(name: &str) -> String {
+    format!("Collection: {name}")
+}
+
+fn collection_scope_name(label: &str) -> &str {
+    label.strip_prefix("Collection: ").unwrap_or(label)
+}
+
+#[test]
+fn collection_scope_identity_keeps_the_full_name() {
+    let name = "Collection: family";
+    let label = collection_source_label(name);
+    assert_eq!(collection_scope_name(&label), name);
+    assert_ne!(label, collection_source_label("family"));
+}
+
+#[test]
+fn develop_shortcut_uses_press_modifiers() {
+    let press = |modifiers, repeat| egui::Event::Key {
+        key: egui::Key::D,
+        physical_key: None,
+        pressed: true,
+        repeat,
+        modifiers,
+    };
+    assert!(plain_develop_key(&press(egui::Modifiers::NONE, false)));
+    assert!(!plain_develop_key(&press(egui::Modifiers::ALT, false)));
+    assert!(!plain_develop_key(&press(egui::Modifiers::NONE, true)));
+}
 use actions::Slides;
 use egui::{Key, Modifiers, Ui, vec2};
 use hotkeys::TabAction;
@@ -238,6 +330,7 @@ pub struct Captions {
     pub hover_info: bool,
     pub hide_empty: bool,
     pub metadata_view: u8,
+    pub metadata_fields: MetadataFields,
     pub serial_export: bool,
     pub warm_raw: bool,
     pub preview_quality: u8,
@@ -259,9 +352,31 @@ impl Default for Captions {
             hover_info: true,
             hide_empty: true,
             metadata_view: 0,
+            metadata_fields: Default::default(),
             serial_export: false,
             warm_raw: true,
             preview_quality: 0,
+        }
+    }
+}
+/// Display choices use only information already loaded for the selected photo.
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct MetadataFields {
+    pub filename: bool,
+    pub file_type: bool,
+    pub dimensions: bool,
+    pub exposure: bool,
+    pub adjusted: bool,
+}
+impl Default for MetadataFields {
+    fn default() -> Self {
+        Self {
+            filename: true,
+            file_type: true,
+            dimensions: true,
+            exposure: true,
+            adjusted: true,
         }
     }
 }
@@ -395,6 +510,9 @@ struct Prefs {
     disk: bool,
     disk_gib: u64,
     prefer_vulkan: bool,
+    adobe_xmp_naming: bool,
+    xmp_develop: bool,
+    offer_adobe_edits: bool,
     #[serde(skip)]
     xmp: bool,
 }
@@ -418,6 +536,9 @@ impl Default for Prefs {
             disk: true,
             disk_gib: 3,
             prefer_vulkan: false,
+            adobe_xmp_naming: true,
+            xmp_develop: false,
+            offer_adobe_edits: true,
             xmp: true,
         }
     }
@@ -434,6 +555,9 @@ struct Tab {
 }
 #[derive(Default)]
 pub struct Desk {
+    pub(crate) adobe_xmp_naming: bool,
+    pub(crate) xmp_develop: bool,
+    pub(crate) offer_adobe_edits: bool,
     pub(crate) panel_rects: [Option<egui::Rect>; 4],
     pub(crate) maximized: Option<Maximized>,
     pub scrub: Option<PathBuf>,
@@ -720,6 +844,7 @@ impl Browser {
             warm_raw: current.warm_raw,
             hide_empty: current.hide_empty,
             metadata_view: current.metadata_view,
+            metadata_fields: current.metadata_fields.clone(),
             ..l.captions
         };
         self.org.dirty = true;
@@ -760,6 +885,7 @@ impl Browser {
         self.desk.captions.warm_raw = p.layout.captions.warm_raw;
         self.desk.captions.hide_empty = p.layout.captions.hide_empty;
         self.desk.captions.metadata_view = p.layout.captions.metadata_view;
+        self.desk.captions.metadata_fields = p.layout.captions.metadata_fields.clone();
         self.load_layout(p.layout);
         crate::output::serial_exports(self.desk.captions.serial_export);
         crate::develop::warm_sources(self.desk.captions.warm_raw);
@@ -767,6 +893,9 @@ impl Browser {
         self.store.resize(self.preview_budget());
         self.desk.disk_gib = p.disk_gib.clamp(1, 32);
         self.desk.prefer_vulkan = p.prefer_vulkan;
+        self.desk.adobe_xmp_naming = p.adobe_xmp_naming;
+        self.desk.xmp_develop = p.xmp_develop;
+        self.desk.offer_adobe_edits = p.offer_adobe_edits;
         if let Some(cache) = &self.store.disk {
             cache.set_budget(self.desk.disk_gib);
         }
@@ -992,6 +1121,228 @@ impl Browser {
             }
         }
     }
+    pub(crate) fn start_working_set_output(&mut self, route_named: bool) {
+        if self.working_output_check.is_some() {
+            return;
+        }
+        let snapshot = self.working_set.picks().to_vec();
+        self.check_working_set_output(snapshot.clone(), snapshot, route_named);
+    }
+    fn check_working_set_output(
+        &mut self,
+        snapshot: Vec<crate::working_set::Pick>,
+        picks: Vec<crate::working_set::Pick>,
+        route_named: bool,
+    ) {
+        if self.working_output_check.is_some() {
+            return;
+        }
+        if picks.is_empty() {
+            self.desk.message = "The Working Set is empty".into();
+            return;
+        }
+        let paths: Vec<_> = picks.iter().map(|p| p.path.clone()).collect();
+        let ctx = self.nav.ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let missing = paths.into_iter().filter(|p| !p.is_file()).collect();
+            let _ = tx.send(missing);
+            ctx.request_repaint();
+        });
+        self.working_output_check = Some((snapshot, picks, rx, route_named));
+        self.desk.message = "Checking Working Set availability…".into();
+    }
+    pub(crate) fn choose_working_set_output(&mut self, route_named: bool) {
+        if self.working_output_check.is_none() && !self.working_set.picks().is_empty() {
+            self.working_output_choice = Some(WorkingOutputChoice::new(
+                self.working_set.picks().to_vec(),
+                route_named,
+            ));
+        }
+    }
+    pub(crate) fn working_output_chooser_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut choice) = self.working_output_choice.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        let changed = choice.snapshot != self.working_set.picks();
+        egui::Window::new("Choose Working Set picks")
+            .open(&mut open)
+            .default_width(430.)
+            .show(ctx, |ui| {
+                if changed {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Working Set changed. Close and reopen this picker.",
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Select all").clicked() {
+                        choice.selected.fill(true);
+                    }
+                    if ui.button("Select none").clicked() {
+                        choice.selected.fill(false);
+                    }
+                });
+                egui::ScrollArea::vertical().max_height(340.).show_rows(
+                    ui,
+                    24.,
+                    choice.snapshot.len(),
+                    |ui, rows| {
+                        for i in rows {
+                            let pick = &choice.snapshot[i];
+                            let version = pick
+                                .version
+                                .as_ref()
+                                .map(|v| format!("Copy: {}", v.label))
+                                .unwrap_or_else(|| "Master".into());
+                            let label = format!(
+                                "{} — {}",
+                                version,
+                                pick.path.file_name().unwrap_or_default().to_string_lossy()
+                            );
+                            let tooltip = format!("{}\n{}", version, pick.path.display());
+                            ui.horizontal(|ui| {
+                                ui.set_height(24.);
+                                ui.checkbox(&mut choice.selected[i], "")
+                                    .on_hover_text(&tooltip);
+                                if ui
+                                    .add(
+                                        egui::Label::new(label)
+                                            .truncate()
+                                            .sense(egui::Sense::click()),
+                                    )
+                                    .on_hover_text(tooltip)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    choice.selected[i] = !choice.selected[i];
+                                }
+                            });
+                        }
+                    },
+                );
+                let count = choice.selected.iter().filter(|v| **v).count();
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                if ui
+                    .add_enabled(
+                        !changed && count > 0,
+                        egui::Button::new(format!("Use selected ({count})")),
+                    )
+                    .clicked()
+                {
+                    submit = true;
+                }
+            });
+        if submit {
+            let picks = choice.chosen();
+            self.check_working_set_output(choice.snapshot, picks, choice.route_named);
+        } else if open && !cancel {
+            self.working_output_choice = Some(choice);
+        }
+    }
+    pub(crate) fn poll_working_output_check(&mut self) {
+        let Some((_, _, rx, _)) = &self.working_output_check else {
+            return;
+        };
+        let missing = match rx.try_recv() {
+            Ok(missing) => missing,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.working_output_check = None;
+                self.desk.message = "Working Set availability check failed; try again.".into();
+                return;
+            }
+        };
+        let (snapshot, picks, _, route_named) = self.working_output_check.take().unwrap();
+        if self.editor.is_some() || self.desk.export_dialog.retained() {
+            self.desk.message = "Working Set output was not opened because another edit or output is active. Start it again when ready.".into();
+            return;
+        }
+        if snapshot != self.working_set.picks() {
+            self.desk.message =
+                "Working Set changed during the availability check; start output again.".into();
+        } else if !missing.is_empty() {
+            self.desk.message = format!(
+                "{} Working Set items unavailable. Reconnect or locate the files before output.",
+                missing.len()
+            );
+        } else {
+            self.desk.message.clear();
+            let named = picks.iter().any(|pick| pick.version.is_some());
+            self.prepare_working_set_output(&picks);
+            if route_named && named && self.desk.export_job.is_some() {
+                self.studio.project_flow();
+            }
+        }
+    }
+    fn prepare_working_set_output(&mut self, picks: &[crate::working_set::Pick]) {
+        if self.desk.export_dialog.retained() {
+            self.desk.export_dialog.foreground();
+            return;
+        }
+        let Some(first) = picks.first() else {
+            self.desk.message = "The Working Set is empty".into();
+            return;
+        };
+        let resolve = |pick: &crate::working_set::Pick| -> Result<develop::Recipe, String> {
+            if let Some(copy) = &pick.version {
+                crate::deliver::resolve_copy(
+                    &pick.path,
+                    &copy.label,
+                    Some(&crate::deliver::CopyCheck {
+                        digest: copy.digest,
+                        id: Some(copy.id.clone()),
+                    }),
+                    develop::versions::delivery_versions,
+                )
+            } else {
+                develop::saved_recipe(&pick.path)
+            }
+        };
+        let recipe = match resolve(first) {
+            Ok(recipe) => recipe,
+            Err(e) => {
+                self.desk.message = format!("Working Set not prepared: {e}");
+                return;
+            }
+        };
+        // Validate every named copy before changing the current output inputs.
+        for pick in picks.iter().skip(1).filter(|p| p.version.is_some()) {
+            if let Err(e) = resolve(pick) {
+                self.desk.message = format!("Working Set not prepared: {e}");
+                return;
+            }
+        }
+        let copies = picks
+            .iter()
+            .map(|pick| {
+                pick.version.as_ref().map(|v| {
+                    (
+                        v.label.clone(),
+                        Some(crate::deliver::CopyCheck {
+                            digest: v.digest,
+                            id: Some(v.id.clone()),
+                        }),
+                    )
+                })
+            })
+            .collect();
+        self.desk.export_job = Some((
+            first.path.clone(),
+            picks.iter().skip(1).map(|p| p.path.clone()).collect(),
+            recipe,
+        ));
+        self.desk
+            .export_dialog
+            .open_browser(&self.desk.output_defaults);
+        self.desk.export_dialog.project_unrated = true;
+        self.desk.export_dialog.set_project_copies(copies);
+    }
     pub fn output_ui(&mut self, ctx: &egui::Context) {
         if self.desk.export_dialog.busy() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1015,7 +1366,7 @@ impl Browser {
             })
             .collect::<Vec<_>>();
         if !files.is_empty() {
-            self.metadata.open(files, self.org.read_xmp);
+            self.metadata.open(files, self.org.read_xmp, self.desk.adobe_xmp_naming, self.desk.xmp_develop);
         }
     }
     pub(crate) fn show_places(&mut self, ctx: &egui::Context) {
@@ -1127,7 +1478,7 @@ impl Browser {
             return;
         }
         let len = self.desk.tabs.len();
-        if !m.command && !m.shift && !m.alt && key(Key::D) {
+        if ctx.input(|i| i.events.iter().any(plain_develop_key)) {
             self.raw_editor(ctx);
             return;
         }
@@ -1293,6 +1644,15 @@ impl Browser {
                         }
                         if command(ui, "Export…", "Ctrl+S") {
                             self.start_output();
+                        }
+                        let set_count = self.working_set.picks().len();
+                        if ui.add_enabled(set_count > 0, egui::Button::new(format!("Export Working Set ({set_count})…"))).clicked() {
+                            self.start_working_set_output(true);
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(set_count > 0, egui::Button::new("Choose Working Set picks…")).clicked() {
+                            self.choose_working_set_output(true);
+                            ui.close_menu();
                         }
                         if command(ui, "Close Tab", &self.desk.keys.tab_hint(TabAction::Close)) {
                             self.tab(self.desk.tab, true);
@@ -1535,23 +1895,110 @@ impl Browser {
                     });
                     modules(ui);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let search = ui.add(
+                        let was_empty = self.org.filter.text.trim().is_empty();
+                        let mut clear_search = false;
+                        let search = egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(4, 1)).show(ui, |ui| ui.horizontal(|ui| {
+                            if !self.org.filter.text.is_empty() { clear_search = ui.small_button("x").on_hover_text("Clear search").clicked(); }
+                            ui.add(
                             egui::TextEdit::singleline(&mut self.org.filter.text)
-                                .hint_text("Search current folder")
-                                .desired_width(176.),
-                        );
+                                .hint_text("Search")
+                                .desired_width(ui.available_width().clamp(70., 145.)),
+                        )})).inner.inner.on_hover_text("Search filenames, keywords and optional camera metadata");
                         if std::mem::take(&mut self.desk.focus_search) {
                             search.request_focus();
                         }
                         if search.changed() {
+                            if was_empty && !self.org.filter.text.trim().is_empty() {
+                                self.org.search_origin = self.paths.get(self.selected).cloned();
+                            }
                             self.org.dirty = true;
                             ctx.request_repaint();
                         }
-                        if !self.org.filter.text.is_empty()
-                            && ui.small_button("×").on_hover_text("Clear search").clicked()
-                        {
+                        if clear_search {
                             self.org.filter.text.clear();
                             self.org.dirty = true;
+                        }
+                        let scope = self.path_source.as_ref().map(|s| match s { crate::working_set::PathSource::Collection(name) => collection_scope_name(name).to_owned(), _ => s.label().to_owned() }).unwrap_or_else(|| {
+                            let folder = name(&self.nav.folder);
+                            if self.nav.recursive || !self.org.filter.roots.is_empty() { format!("{folder} + subfolders") } else { folder }
+                        });
+                        let short: String = scope.chars().take(12).collect();
+                        let mut choice = None;
+                        let mut collection_choice = None;
+                        let scope_button = ui.menu_button(format!("{}{}    ", short, if scope.chars().count() > 12 { "..." } else { "" }), |ui| {
+                            if ui.button("Current folder").clicked() { choice = Some(0); ui.close_menu(); }
+                            if ui.button("Folder and subfolders").clicked() { choice = Some(1); ui.close_menu(); }
+                            if self.path_source.is_some() { ui.label(format!("Current: {scope}")); }
+                            if ui.button("Working Set").clicked() { choice = Some(2); ui.close_menu(); }
+                            let collections = Self::collection_library_cached(ctx);
+                            if let Some(collections) = collections {
+                                if !collections.items.is_empty() {
+                                ui.separator();
+                                ui.label("Collections");
+                                egui::ScrollArea::vertical().id_salt("search-collections").max_height(240.).show(ui, |ui| {
+                                    for (name, paths) in &collections.items {
+                                        let count = collections.snapshots.get(name).map_or(paths.len(), Vec::len);
+                                        if ui.button(format!("{} ({count})", name)).clicked() {
+                                            collection_choice = Some((name.clone(), paths.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                }
+                            }
+                        }).response.on_hover_text(scope);
+                        if scope_button.clicked() {
+                            let needs_load = Self::collection_library_cached(ctx).is_none();
+                            let generation = ctx.data_mut(|d| {
+                                let id = egui::Id::new("search-scope-generation");
+                                let next = d.get_temp::<u64>(id).unwrap_or_default().wrapping_add(1);
+                                d.insert_temp(id, next);
+                                next
+                            });
+                            if needs_load {
+                                let context = ctx.clone();
+                                std::thread::spawn(move || {
+                                    if let Ok(library) = crate::collections::load() {
+                                        context.data_mut(|d| {
+                                            if d.get_temp::<u64>(egui::Id::new("search-scope-generation")) == Some(generation) {
+                                                let id = egui::Id::new("collection-scope-library");
+                                                if d.get_temp::<std::sync::Arc<crate::collections::Library>>(id).is_none() {
+                                                    d.insert_temp(id, std::sync::Arc::new(library));
+                                                }
+                                            }
+                                        });
+                                        context.request_repaint();
+                                    }
+                                });
+                            }
+                        }
+                        let c = egui::pos2(scope_button.rect.right() - 8., scope_button.rect.center().y);
+                        ui.painter().add(egui::Shape::convex_polygon(vec![c + egui::vec2(-3., -2.), c + egui::vec2(3., -2.), c + egui::vec2(0., 2.)], ui.visuals().text_color(), egui::Stroke::NONE));
+                        if let Some(choice) = choice {
+                            let filter = self.org.filter.view_criteria();
+                            if choice == 2 && !matches!(self.path_source, Some(crate::working_set::PathSource::WorkingSet)) {
+                                self.switch_path_source(crate::working_set::PathSource::WorkingSet, self.working_set.paths().to_vec());
+                            } else if choice != 2 {
+                                self.restore_folder_source();
+                                let selected = self.paths.get(self.selected).cloned();
+                                let recursive = choice == 1;
+                                if self.nav.recursive != recursive {
+                                    self.nav.recursive = recursive;
+                                    self.navigate(self.nav.folder.clone());
+                                    self.nav.target = selected;
+                                }
+                            }
+                            self.org.filter.recall_criteria(&filter);
+                            self.org.dirty = true;
+                        }
+                        if let Some((name, paths)) = collection_choice {
+                            let label = collection_source_label(&name);
+                            if !matches!(&self.path_source, Some(crate::working_set::PathSource::Collection(active)) if active == &label) {
+                                let filter = self.org.filter.view_criteria();
+                                self.open_path_source(label, paths);
+                                self.org.filter.recall_criteria(&filter);
+                                self.org.dirty = true;
+                            }
                         }
                     });
                 });
@@ -2009,6 +2456,9 @@ impl Browser {
             disk: self.desk.maintenance.enabled,
             disk_gib: self.desk.disk_gib.max(1),
             prefer_vulkan: self.desk.prefer_vulkan,
+            adobe_xmp_naming: self.desk.adobe_xmp_naming,
+            xmp_develop: self.desk.xmp_develop,
+            offer_adobe_edits: self.desk.offer_adobe_edits,
             xmp: self.org.read_xmp,
         };
         let p = self.desk.draft.get_or_insert(current);
@@ -2270,6 +2720,9 @@ impl Browser {
                         if show(2, "metadata xmp sidecar embedded") {
                             ui.heading("Metadata");
                             ui.checkbox(&mut p.xmp, "Read XMP metadata");
+                            ui.checkbox(&mut p.adobe_xmp_naming, "Use Adobe sidecar naming for RAW files");
+                            ui.checkbox(&mut p.xmp_develop, "Include compatible Develop settings when writing XMP");
+                            ui.checkbox(&mut p.offer_adobe_edits, "Offer saved XMP Develop settings when opening Develop");
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Details");
                                 for (i, t) in [(0, "All"), (1, "Photo"), (2, "Ratings only")] {
@@ -2280,6 +2733,14 @@ impl Browser {
                                 &mut p.layout.captions.hide_empty,
                                 "Hide empty photo details",
                             );
+                            ui.collapsing("Photo fields", |ui| {
+                                let fields = &mut p.layout.captions.metadata_fields;
+                                ui.checkbox(&mut fields.filename, "Filename");
+                                ui.checkbox(&mut fields.file_type, "File type");
+                                ui.checkbox(&mut fields.dimensions, "Image dimensions");
+                                ui.checkbox(&mut fields.exposure, "Camera and exposure details");
+                                ui.checkbox(&mut fields.adjusted, "Adjustment status");
+                            });
                             ui.collapsing("Color labels",|ui|{
                                 ui.small("Label text for new assignments. Existing labels stay unchanged.");
                                 for (i,(color,name)) in crate::organize::default_names().iter().zip(&mut p.label_names).enumerate(){
@@ -2288,6 +2749,7 @@ impl Browser {
                                         ui.add(egui::TextEdit::singleline(name).char_limit(48).id_salt(("label",i)));
                                     });
                                 }
+                                ui.small("XMP stores the name next to each color. Renaming a color leaves existing photo labels unchanged.");
                                 if ui.button("Restore color names").clicked(){p.label_names=crate::organize::default_names();}
                             });
                         }
@@ -2445,6 +2907,7 @@ impl Browser {
                                         serial_export: c.serial_export,
                                         warm_raw: c.warm_raw,
                                         metadata_view: c.metadata_view,
+                                        metadata_fields: c.metadata_fields.clone(),
                                         hide_empty: c.hide_empty,
                                         ..Default::default()
                                     };
@@ -2455,7 +2918,11 @@ impl Browser {
                                 _ => {
                                     p.label_names = defaults.label_names;
                                     p.xmp = true;
+                                    p.adobe_xmp_naming = true;
+                                    p.xmp_develop = false;
+                                    p.offer_adobe_edits = true;
                                     p.layout.captions.metadata_view = 0;
+                                    p.layout.captions.metadata_fields = Default::default();
                                     p.layout.captions.hide_empty = true;
                                 }
                             }
@@ -2854,11 +3321,19 @@ mod tests {
             .unwrap();
         let defaults: Prefs = get(&c, "prefs").unwrap();
         assert!(defaults.xmp);
+        assert!(defaults.adobe_xmp_naming && defaults.offer_adobe_edits && !defaults.xmp_develop);
+        let old: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(old.adobe_xmp_naming && old.offer_adobe_edits && !old.xmp_develop);
         assert!(defaults.pairs && defaults.external.is_none());
         assert!(serde_json::from_str::<Prefs>("{}").unwrap().pairs);
         let mut disabled = defaults.clone();
         disabled.pairs = false;
+        disabled.adobe_xmp_naming = false;
+        disabled.xmp_develop = true;
+        disabled.offer_adobe_edits = false;
         put(&c, "prefs", &disabled).unwrap();
+        let restored: Prefs = get(&c, "prefs").unwrap();
+        assert!(!restored.adobe_xmp_naming && restored.xmp_develop && !restored.offer_adobe_edits);
         assert!(!get::<Prefs>(&c, "prefs").unwrap().pairs);
         assert_eq!(defaults.ram, 64);
         assert!(!defaults.prefer_vulkan);

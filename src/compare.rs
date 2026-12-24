@@ -648,6 +648,9 @@ impl Browser {
 
 impl Browser {
     pub fn desk_smoke(&mut self, ctx: &egui::Context, mode: &str) -> bool {
+        if mode == "sets" {
+            return self.sets_smoke(ctx);
+        }
         if mode == "pinned-strip" {
             return self.pinned_strip_smoke(ctx);
         }

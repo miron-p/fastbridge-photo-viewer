@@ -193,8 +193,9 @@ pub(super) enum Review {
     Sidecars(Vec<Plan>),
 }
 impl Review {
-    pub(super) fn plan(rows: Vec<Row>, action: Action, marks: bool) -> Result<Self> {
+    pub(super) fn plan(rows: Vec<Row>, action: Action, marks: bool, adobe: bool, develop: bool) -> Result<Self> {
         let mut cache = Default::default();
+        let mut adobe_cache = AdobeStems::new();
         let c = connection()?;
         let mut unique = HashSet::new();
         let mut plans = vec![];
@@ -209,11 +210,11 @@ impl Review {
             }
             match action {
                 Action::Xmp | Action::Privacy(_) => {
-                    let before = with_directory(&row.path, &mut cache)?;
+                    let before = if matches!(action, Action::Xmp) { write_packet_cached(&row.path, adobe, &mut adobe_cache)? } else { with_directory(&row.path, &mut cache)? };
                     let proposed = if let Action::Privacy(personal) = action {
                         privacy::clean(row.path, row.identity, before, personal)?
                     } else {
-                        preview(&row, before, marks)?
+                        preview(&row, before, marks, develop)?
                     };
                     if let Some(p) = proposed {
                         bytes += p.before.data().len()
@@ -283,9 +284,26 @@ impl Review {
             }
             Self::Sidecars(plans) => {
                 ui.strong(format!("Review {} XMP sidecar changes", plans.len()));
-                ui.small("Only listed changes apply. Unlisted fields may contain private information. Originals, shared XMP and dated .bak copies retain their metadata. Earlier changes remain if writing fails.");
+                let review = plans.iter().filter_map(|p| p.compatibility.as_ref()).filter(|c| c.check).count();
+                if review > 0 {
+                    ui.colored_label(ui.visuals().warn_fg_color, format!("Check Adobe compatibility on {review} photo(s)"));
+                }
+                ui.label("Changes are saved to the paths below. Earlier files stay saved if a later write fails.");
+                if plans.iter().any(|p| p.recipe.is_some()) {
+                    ui.label("Supported Adobe settings will be replaced. Save any Lightroom catalog edits before reading metadata from disk.");
+                }
+                ui.small("Other fields and dated backups may contain private information.");
                 for p in plans {
+                    ui.separator();
                     ui.strong(p.before.path.display().to_string());
+                    if let Some(c) = &p.compatibility {
+                        let color = if c.check { ui.visuals().warn_fg_color } else { ui.visuals().strong_text_color() };
+                        ui.colored_label(color, c.route);
+                        if c.eligible + c.native > 0 {
+                            ui.label(format!("Masks translated to Adobe XMP  {}     FastBridge only  {}", c.eligible, c.native))
+                                .on_hover_text("Feathering, colour, brush and range rendering can differ between applications.");
+                        }
+                    }
                     for line in &p.diff {
                         ui.label(line);
                     }
@@ -340,11 +358,10 @@ impl Review {
             }
             Self::Sidecars(plans) => {
                 let mut seen = HashSet::new();
-                let mut cache = Default::default();
                 for p in &plans {
                     if !seen.insert(&p.before.path)
                         || safe_id(&p.file)? != p.id
-                        || with_directory(&p.file, &mut cache)? != p.before
+                        || write_packet(&p.file, p.before.adobe)? != p.before
                     {
                         return Err("Duplicate or changed file. No sidecars written.".into());
                     }

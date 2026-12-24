@@ -78,6 +78,42 @@ fn color(label: &str, names: &[String; 5]) -> C {
         .find(|(s, _)| label.eq_ignore_ascii_case(s))
         .map_or(fg(), |v| v.1)
 }
+const LITERAL_NONE_LABEL: &str = "\0(none)";
+fn filter_label_value(label: &str) -> String {
+    if label == "(none)" {
+        LITERAL_NONE_LABEL.into()
+    } else {
+        label.into()
+    }
+}
+fn filter_label_display(label: &str) -> &str {
+    if label == LITERAL_NONE_LABEL {
+        "(none)"
+    } else if label == "(none)" {
+        "No label"
+    } else {
+        label
+    }
+}
+fn other_labels(local: &Rows, external: &Rows, names: &[String; 5]) -> Vec<String> {
+    let mut labels = std::collections::BTreeMap::new();
+    for label in local
+        .values()
+        .chain(
+            external
+                .iter()
+                .filter(|(key, _)| !local.contains_key(*key))
+                .map(|(_, mark)| mark),
+        )
+        .map(|mark| mark.label.as_str())
+        .filter(|label| {
+            !label.is_empty() && !names.iter().any(|name| name.eq_ignore_ascii_case(label))
+        })
+    {
+        labels.entry(label.to_ascii_lowercase()).or_insert(label);
+    }
+    labels.into_values().map(str::to_owned).collect()
+}
 #[derive(Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Filter {
     #[serde(default)]
@@ -89,6 +125,8 @@ pub struct Filter {
     #[serde(skip)]
     pub gallery: Option<gallery::Picks>,
     pub text: String,
+    #[serde(default)]
+    pub(crate) search_metadata: bool,
     rating: u8,
     exact: bool,
     label: String,
@@ -96,8 +134,27 @@ pub struct Filter {
     pub(crate) keyword: String,
     pub(crate) collection: String,
     kind: u8,
+    #[serde(default)]
+    edited: u8,
 }
 impl Filter {
+    pub(crate) fn uses_edits(&self) -> bool {
+        self.edited != 0
+    }
+    fn inactive(&self) -> bool {
+        self.rule.is_none()
+            && self.roots.is_empty()
+            && self.facets.is_empty()
+            && self.gallery.is_none()
+            && self.text.trim().is_empty()
+            && self.rating == 0
+            && !self.exact
+            && self.label.is_empty()
+            && self.rejected == 0
+            && self.keyword.is_empty()
+            && self.kind == 0
+            && self.edited == 0
+    }
     /// A named view changes criteria within the current source. Never clone
     /// the folder list or a client shortlist, even temporarily.
     pub(crate) fn view_criteria(&self) -> Self {
@@ -105,6 +162,7 @@ impl Filter {
             rule: self.rule.clone(),
             facets: self.facets.clone(),
             text: self.text.clone(),
+            search_metadata: self.search_metadata,
             rating: self.rating,
             exact: self.exact,
             label: self.label.clone(),
@@ -112,6 +170,7 @@ impl Filter {
             keyword: self.keyword.clone(),
             collection: self.collection.clone(),
             kind: self.kind,
+            edited: self.edited,
             ..Default::default()
         }
     }
@@ -129,7 +188,6 @@ impl Filter {
             || self.rule.is_some()
             || !self.text.is_empty()
             || !self.keyword.is_empty()
-            || !self.collection.is_empty()
             || !self.label.is_empty()
     }
 
@@ -165,20 +223,13 @@ impl Filter {
             && !(if self.label == "(none)" {
                 m.label.is_empty()
             } else {
-                m.label.eq_ignore_ascii_case(&self.label)
+                m.label
+                    .eq_ignore_ascii_case(filter_label_display(&self.label))
             })
         {
             return false;
         }
         if self.kind == 1 && !decode::raw(p) || self.kind == 2 && decode::raw(p) {
-            return false;
-        }
-        if !self.collection.is_empty()
-            && !m
-                .collections
-                .iter()
-                .any(|k| k.eq_ignore_ascii_case(&self.collection))
-        {
             return false;
         }
         if !self.keyword.is_empty()
@@ -193,8 +244,22 @@ impl Filter {
             || name(p).to_lowercase().contains(&self.text)
             || m.keywords
                 .iter()
-                .chain(&m.collections)
                 .any(|k| k.to_lowercase().contains(&self.text))
+    }
+
+    pub(crate) fn matches_search(
+        &self,
+        basic: &Self,
+        p: &Path,
+        m: &Mark,
+        facts: &order::Facts,
+        edited: bool,
+    ) -> bool {
+        (self.edited == 0 || (self.edited == 1) == edited)
+            && basic.matches(p, m)
+            && (self.text.is_empty()
+                || self.matches(p, m)
+                || self.search_metadata && facts.search(p, &self.text))
     }
 }
 type Change = (PathBuf, Option<Mark>);
@@ -223,6 +288,7 @@ pub struct Organizer {
     collection: String,
     undo: VecDeque<Vec<Change>>,
     previous: Option<PathBuf>,
+    pub(crate) search_origin: Option<PathBuf>,
 }
 impl Organizer {
     #[cfg(test)]
@@ -260,6 +326,7 @@ impl Organizer {
             collection: String::new(),
             undo: VecDeque::new(),
             previous: None,
+            search_origin: None,
         }
     }
     pub fn reset(&mut self) {
@@ -276,6 +343,7 @@ impl Organizer {
         self.filter = Default::default();
         self.undo.clear();
         self.previous = None;
+        self.search_origin = None;
         self.dirty = false;
         self.selection_changed();
     }
@@ -304,6 +372,19 @@ impl Organizer {
                 std::mem::take(&mut self.stamps),
                 force,
             ));
+        }
+    }
+    pub(crate) fn start_path_source(&mut self, paths: &[PathBuf], ctx: egui::Context) {
+        self.generation += 1;
+        self.import = None;
+        self.local.clear();
+        self.external.clear();
+        self.sidecars.clear();
+        self.stamps.clear();
+        self.tag_revision += 1;
+        self.load(paths);
+        if self.read_xmp && !paths.is_empty() {
+            self.import = Some(xmp::start_sources(ctx, paths, None));
         }
     }
     pub fn toggle_xmp(&mut self, ctx: &egui::Context, visible: &[PathBuf], scanning: bool) {
@@ -502,9 +583,6 @@ impl Organizer {
         if !m.keywords.is_empty() {
             text.push_str("  #");
         }
-        if !m.collections.is_empty() {
-            text.push_str("  +");
-        }
         let g = painter.layout_no_wrap(
             text,
             egui::FontId::proportional(12.),
@@ -605,7 +683,7 @@ impl Browser {
         o.dirty = false;
         let grouped =
             order.active() || self.desk.may_group(o.all.as_deref().unwrap_or(&self.paths));
-        if !grouped && o.filter == Filter::default() && o.all.is_none() {
+        if !grouped && o.filter.inactive() && o.all.is_none() {
             return;
         }
         let had_selection = !self.paths.is_empty();
@@ -615,9 +693,12 @@ impl Browser {
             .cloned()
             .or_else(|| o.previous.take());
         let original = selected.clone();
-        if !grouped && o.filter == Filter::default() {
+        if o.filter.text.trim().is_empty() {
+            selected = o.search_origin.take().or(selected);
+        }
+        if !grouped && o.filter.inactive() {
             self.paths = o.all.take().unwrap();
-        } else if o.filter == Filter::default() {
+        } else if o.filter.inactive() {
             // Keep the original sorted list only when a stack or custom
             // order needs it. Skip a metadata lookup per photo.
             if let Some(all) = &o.all {
@@ -629,6 +710,8 @@ impl Browser {
             let mut f = o.filter.clone();
             f.text = f.text.trim().to_lowercase();
             f.keyword = f.keyword.trim().to_lowercase();
+            let mut basic = f.clone();
+            basic.text.clear();
             if o.all.is_none() {
                 o.all = Some(std::mem::take(&mut self.paths));
             }
@@ -639,7 +722,14 @@ impl Browser {
                 .unwrap()
                 .iter()
                 .filter(|p| {
-                    f.matches(p, o.mark(p).unwrap_or(&empty)) && self.nav.facts.accept(p, &f.facets)
+                    let mark = o.mark(p).unwrap_or(&empty);
+                    f.matches_search(
+                        &basic,
+                        p,
+                        mark,
+                        &self.nav.facts,
+                        f.uses_edits() && self.store.edits.contains(p),
+                    ) && self.nav.facts.accept(p, &f.facets)
                 })
                 .cloned()
                 .collect();
@@ -647,7 +737,11 @@ impl Browser {
         if let Some(path) = self.desk.scrub.take() {
             selected = Some(path);
         }
-        let pairs = self.desk.regroup(&mut self.paths);
+        let pairs = if self.path_source.is_some() {
+            Default::default()
+        } else {
+            self.desk.regroup(&mut self.paths)
+        };
         let source_changed = selected
             .as_ref()
             .is_some_and(|p| self.store.pairs.get(p) != pairs.get(p));
@@ -658,7 +752,9 @@ impl Browser {
             self.nav.tiles.pairs = pairs.clone();
             self.store.pairs = pairs;
         }
-        order.sort(&mut self.paths, o, &self.nav.facts);
+        if self.path_source.is_none() {
+            order.sort(&mut self.paths, o, &self.nav.facts);
+        }
         if let Some(p) = &selected
             && let Some(group) = self.desk.groups.get(p)
             && !self.desk.expanded.contains(p)
@@ -673,7 +769,7 @@ impl Browser {
         self.ahead.cancel();
         self.nav.reveal = true;
         let index = selected.as_ref().map_or(0, |p| {
-            if order.active() {
+            if order.active() || self.path_source.is_some() {
                 self.paths
                     .iter()
                     .position(|q| q == p)
@@ -853,7 +949,22 @@ impl Browser {
         }
     }
     pub fn filters(&mut self, ui: &mut Ui) {
-        self.facets_ui(ui);
+        ui.small(format!(
+            "Scope: {}",
+            self.path_source.as_ref().map(|s| s.label()).unwrap_or(
+                if self.nav.recursive || !self.org.filter.roots.is_empty() {
+                    "Folders and subfolders"
+                } else {
+                    "Current folder"
+                }
+            )
+        ));
+        if self.org.filter.search_metadata
+            && !self.org.filter.text.trim().is_empty()
+            && self.nav.facts.loading()
+        {
+            ui.small("Reading camera metadata · results updating…");
+        }
         let o = &mut self.org;
         let prev = o.filter.clone();
         if let Some(picks) = &o.filter.gallery {
@@ -865,10 +976,102 @@ impl Browser {
         let count = o.count(self.paths.len());
         ui.horizontal(|ui| {
             ui.small(count);
-            if ui.small_button("Clear").clicked() {
+            if ui.small_button("Clear all").clicked() {
                 o.filter.clear_criteria();
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            if !o.filter.text.trim().is_empty() {
+                if ui
+                    .small_button(format!("Search: {} x", o.filter.text))
+                    .clicked()
+                {
+                    o.filter.text.clear();
+                }
+            }
+            if o.filter.rating != 0 {
+                if ui
+                    .small_button(format!(
+                        "Stars {}{} x",
+                        o.filter.rating - 1,
+                        if o.filter.exact || o.filter.rating == 1 {
+                            ""
+                        } else {
+                            "+"
+                        }
+                    ))
+                    .clicked()
+                {
+                    o.filter.rating = 0;
+                    o.filter.exact = false;
+                }
+            }
+            if !o.filter.label.is_empty()
+                && ui
+                    .small_button(format!("{} x", filter_label_display(&o.filter.label)))
+                    .clicked()
+            {
+                o.filter.label.clear();
+            }
+            if o.filter.kind != 0
+                && ui
+                    .small_button(if o.filter.kind == 1 {
+                        "RAW x"
+                    } else {
+                        "Non-RAW x"
+                    })
+                    .clicked()
+            {
+                o.filter.kind = 0;
+            }
+            if o.filter.rejected != 0
+                && ui
+                    .small_button(if o.filter.rejected == 1 {
+                        "Hide rejected x"
+                    } else {
+                        "Rejected x"
+                    })
+                    .clicked()
+            {
+                o.filter.rejected = 0;
+            }
+            if !o.filter.keyword.is_empty()
+                && ui.small_button(format!("{} x", o.filter.keyword)).clicked()
+            {
+                o.filter.keyword.clear();
+            }
+            if o.filter.rule.is_some() && ui.small_button("Smart rule x").clicked() {
+                o.filter.rule = None;
+            }
+            if o.filter.edited != 0
+                && ui
+                    .small_button(if o.filter.edited == 1 {
+                        "Edited x"
+                    } else {
+                        "Unedited x"
+                    })
+                    .clicked()
+            {
+                o.filter.edited = 0;
+            }
+            let mut remove = None;
+            for (i, (field, value)) in o.filter.facets.iter().enumerate() {
+                if ui
+                    .small_button(format!(
+                        "{}: {value} x",
+                        order::COLS.get(*field).unwrap_or(&"Metadata")
+                    ))
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+            }
+            if let Some(i) = remove {
+                o.filter.facets.remove(i);
+            }
+        });
+        ui.checkbox(&mut o.filter.search_metadata, "Search camera metadata")
+            .on_hover_text("Reads camera, lens, capture date, ISO and aperture in the background for this source.");
         ui.add_enabled_ui(o.ready, |ui| {
             ui.spacing_mut().item_spacing.y = 5.;
             let f = &mut o.filter;
@@ -908,12 +1111,18 @@ impl Browser {
                 &mut f.kind,
                 &["All file types", "RAW only", "Non-RAW only"],
             );
+            choose(
+                ui,
+                "edited",
+                &mut f.edited,
+                &["All edit states", "Edited", "Unedited"],
+            );
             egui::ComboBox::from_id_salt("labels")
                 .width(ui.available_width())
                 .selected_text(if f.label.is_empty() {
                     "All labels"
                 } else {
-                    &f.label
+                    filter_label_display(&f.label)
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut f.label, String::new(), "All labels");
@@ -921,17 +1130,8 @@ impl Browser {
                     for (name, (_, c)) in o.names.iter().zip(LABELS) {
                         ui.selectable_value(&mut f.label, name.clone(), label_text(name, c));
                     }
-                    let custom = o
-                        .external
-                        .values()
-                        .chain(o.local.values())
-                        .map(|m| &m.label)
-                        .filter(|s| {
-                            !s.is_empty() && !o.names.iter().any(|l| l.eq_ignore_ascii_case(s))
-                        })
-                        .collect::<std::collections::BTreeSet<_>>();
-                    for label in custom {
-                        ui.selectable_value(&mut f.label, label.clone(), label);
+                    for label in other_labels(&o.local, &o.external, &o.names) {
+                        ui.selectable_value(&mut f.label, filter_label_value(&label), label);
                     }
                 });
             ui.add(
@@ -939,35 +1139,24 @@ impl Browser {
                     .hint_text("Keyword contains")
                     .desired_width(f32::INFINITY),
             );
-            egui::ComboBox::from_id_salt("collections")
-                .width(ui.available_width())
-                .selected_text(if f.collection.is_empty() {
-                    "All collections"
-                } else {
-                    &f.collection
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut f.collection, String::new(), "All collections");
-                    let names = o
-                        .local
-                        .values()
-                        .flat_map(|m| &m.collections)
-                        .collect::<std::collections::BTreeSet<_>>();
-                    for name in names {
-                        ui.selectable_value(&mut f.collection, name.clone(), name);
-                    }
-                });
             if !o.read_xmp {
                 ui.small("XMP off · Settings (P)");
             } else if !o.report.is_empty() {
                 ui.small(&o.report);
             }
         });
-        if prev != o.filter {
+        let mut previous_criteria = prev.clone();
+        let mut current_criteria = o.filter.clone();
+        if current_criteria.text.trim().is_empty() && previous_criteria.text.trim().is_empty() {
+            previous_criteria.search_metadata = false;
+            current_criteria.search_metadata = false;
+        }
+        if previous_criteria != current_criteria {
             o.dirty = true;
             ui.ctx().request_repaint();
         }
         ui.separator();
+        self.facets_ui(ui);
     }
 
     pub fn organize_editor(&mut self, ui: &mut Ui) {
@@ -1037,9 +1226,6 @@ impl Browser {
                 }
             });
             tags(ui, "Keywords", &mut o.keyword, &mut m.keywords);
-            ui.collapsing("Collections", |ui| {
-                tags(ui, "Collection", &mut o.collection, &mut m.collections)
-            });
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(!o.undo.is_empty(), egui::Button::new("Undo").small())
@@ -1152,6 +1338,43 @@ fn toggle_label(m: &mut Mark, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn label_choices_use_effective_marks_and_deduplicate() {
+        let mut external = Rows::new();
+        let mut local = Rows::new();
+        let mark = |label: &str| Mark {
+            label: label.into(),
+            ..Default::default()
+        };
+        external.insert(b"one".to_vec(), mark("Old foreign"));
+        local.insert(b"one".to_vec(), mark("Approved"));
+        external.insert(b"two".to_vec(), mark("approved"));
+        external.insert(b"three".to_vec(), mark("Red"));
+        let labels = other_labels(&local, &external, &default_names());
+        assert_eq!(labels.len(), 1);
+        assert!(labels[0].eq_ignore_ascii_case("Approved"));
+    }
+    #[test]
+    fn literal_none_label_is_distinct_from_unlabelled_and_survives_saved_view() {
+        let literal = Mark {
+            label: "(none)".into(),
+            ..Default::default()
+        };
+        let empty = Mark::default();
+        let mut filter = Filter {
+            label: filter_label_value("(none)"),
+            ..Default::default()
+        };
+        let path = Path::new("photo.jpg");
+        assert!(filter.matches(path, &literal));
+        assert!(!filter.matches(path, &empty));
+        let saved = serde_json::to_string(&filter).unwrap();
+        let restored: Filter = serde_json::from_str(&saved).unwrap();
+        assert!(restored.matches(path, &literal));
+        filter.label = "(none)".into();
+        assert!(filter.matches(path, &empty));
+        assert!(!filter.matches(path, &literal));
+    }
     #[test]
     fn painted_keywords_undo_as_one_gesture() {
         let root = std::env::temp_dir().join(format!("fb-keywords-{}", std::process::id()));
@@ -1295,6 +1518,26 @@ mod tests {
         assert!(f.matches(p, &m));
         f.kind = 2;
         assert!(!f.matches(p, &m));
+    }
+    #[test]
+    fn edited_filter_combines_with_text() {
+        let path = Path::new("portrait.nef");
+        let f = Filter {
+            edited: 1,
+            text: "portrait".into(),
+            ..Default::default()
+        };
+        let mut basic = f.clone();
+        basic.text.clear();
+        let facts = order::Facts::default();
+        assert!(f.matches_search(&basic, path, &Mark::default(), &facts, true));
+        assert!(!f.matches_search(&basic, path, &Mark::default(), &facts, false));
+        let unedited = Filter {
+            edited: 2,
+            ..f.clone()
+        };
+        assert!(unedited.matches_search(&basic, path, &Mark::default(), &facts, false));
+        assert!(!unedited.matches_search(&basic, path, &Mark::default(), &facts, true));
     }
     #[test]
     fn local_fields_win_when_xmp_arrives_late() {

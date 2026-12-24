@@ -154,6 +154,7 @@ impl Bindings {
             (false, F11 | Space) => Some("Full screen"),
             (false, Z) => Some("Native detail"),
             (false, P) => Some("Preferences"),
+            (false, W) => Some("Toggle Working Set"),
             (false, F5) => Some("Refresh"),
             (false, ArrowUp | ArrowDown | ArrowLeft | ArrowRight | Home | End) => {
                 Some("Photo navigation")

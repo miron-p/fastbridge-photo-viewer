@@ -59,6 +59,7 @@ pub(crate) struct Workspace {
 }
 enum Confirm {
     Replace(Vec<PathBuf>),
+    ReplaceWorkingSet(Vec<crate::working_set::Pick>),
     Open,
     New,
 }
@@ -221,6 +222,16 @@ impl Workspace {
         self.status.clear();
         self.note.clear();
     }
+    fn include_working_set(&mut self, picks: Vec<crate::working_set::Pick>, replace: bool) {
+        match self.project.include_picks(&picks, replace) {
+            Ok(()) => {
+                self.dirty = true;
+                self.status.clear();
+                self.note = "Working Set added to the delivery project.".into();
+            }
+            Err(why) => self.note = format!("Working Set not added: {why}"),
+        }
+    }
     fn toolbar(&mut self, ui: &mut egui::Ui, selection: &welcome::Selection<'_>) {
         let n = selection.len();
         ui.horizontal_wrapped(|ui| {
@@ -261,7 +272,7 @@ impl Workspace {
             let mut keep = true;
             ui.horizontal_wrapped(|ui| {
                 ui.label(match &pending {
-                    Confirm::Replace(_) => {
+                    Confirm::Replace(_) | Confirm::ReplaceWorkingSet(_) => {
                         "Replace the list? Missing entries leave the list only. Files stay on disk."
                     }
                     _ => "Discard unsaved changes?",
@@ -269,6 +280,9 @@ impl Workspace {
                 if ui.button("Continue").clicked() {
                     match &pending {
                         Confirm::Replace(paths) => self.include(paths.clone(), true),
+                        Confirm::ReplaceWorkingSet(paths) => {
+                            self.include_working_set(paths.clone(), true)
+                        }
                         Confirm::Open => self.open(),
                         Confirm::New => self.new_project(),
                     }
@@ -300,6 +314,24 @@ impl Workspace {
                     if ui.button(format!("Replace with {n}…")).clicked() {
                         self.confirm = Some(Confirm::Replace(selection.ordered()))
                     }
+                }
+            });
+        });
+        let set = selection.working_set;
+        ui.add_enabled_ui(!set.is_empty(), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(format!("Append Working Set ({})", set.len()))
+                    .clicked()
+                {
+                    self.include_working_set(set.to_vec(), false);
+                }
+                if count > 0
+                    && ui
+                        .button(format!("Replace with Working Set ({})…", set.len()))
+                        .clicked()
+                {
+                    self.confirm = Some(Confirm::ReplaceWorkingSet(set.to_vec()));
                 }
             });
         });
@@ -653,6 +685,7 @@ impl Browser {
             paths: &self.paths,
             selected: &self.desk.multi,
             active: self.selected,
+            working_set: self.working_set.picks(),
         };
         let action = d.columns(ui, &selection, &mut self.nav.tiles);
         if let Some(action) = action {

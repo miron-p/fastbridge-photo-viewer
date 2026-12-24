@@ -115,6 +115,7 @@ pub struct Facts {
     pub manual: HashMap<PathBuf, usize>,
     rows: HashMap<PathBuf, [String; 5]>,
     job: Option<mpsc::Receiver<HashMap<PathBuf, [String; 5]>>>,
+    job_cancel: Option<speed::Cancel>,
 }
 fn info(p: &Path) -> [String; 5] {
     use exif::{In, Tag};
@@ -185,6 +186,26 @@ impl Browser {
         }
         let facts = &mut self.nav.facts;
         let field = self.desk.captions.order.field;
+        let other_facts = (5..=7).contains(&field)
+            || facts.requested
+            || !self.org.filter.facets.is_empty()
+            || self.desk.details
+                && self
+                    .desk
+                    .captions
+                    .columns
+                    .iter()
+                    .any(|&v| (2..=6).contains(&v))
+            || self.desk.captions.extra == desk::Caption::Camera
+            || self.desk.captions.second == desk::Caption::Camera;
+        if !other_facts
+            && !(self.org.filter.search_metadata && !self.org.filter.text.trim().is_empty())
+        {
+            if let Some(cancel) = facts.job_cancel.take() {
+                speed::stop(&cancel);
+                facts.job = None;
+            }
+        }
         if let Some(rx) = &facts.files_job {
             match rx.try_recv() {
                 Ok((rows, imports)) => {
@@ -245,14 +266,19 @@ impl Browser {
                 Ok(map) => {
                     facts.rows = map;
                     facts.job = None;
+                    facts.job_cancel = None;
                     self.org.dirty = true;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => facts.job = None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    facts.job = None;
+                    facts.job_cancel = None;
+                }
                 _ => {}
             }
         } else if facts.rows.is_empty()
             && ((5..=7).contains(&self.desk.captions.order.field)
                 || facts.requested
+                || self.org.filter.search_metadata && !self.org.filter.text.trim().is_empty()
                 || !self.org.filter.facets.is_empty()
                 || self.desk.details
                     && self
@@ -269,12 +295,14 @@ impl Browser {
             facts.job = Some(rx);
             let ctx = ctx.clone();
             let cancel = self.nav.fact_cancel.clone();
+            let job_cancel = speed::Cancel::default();
+            facts.job_cancel = Some(job_cancel.clone());
             std::thread::spawn(move || {
                 speed::background_io();
                 let connection = desk::db().ok();
                 let mut map = HashMap::new();
                 for p in paths {
-                    if speed::cancelled(&cancel) {
+                    if speed::cancelled(&cancel) || speed::cancelled(&job_cancel) {
                         return;
                     }
                     let mut v = info(&p);
@@ -293,6 +321,11 @@ impl Browser {
     }
 }
 impl Facts {
+    pub(crate) fn search(&self, p: &Path, query: &str) -> bool {
+        self.rows
+            .get(p)
+            .is_some_and(|row| row.iter().any(|value| value.to_lowercase().contains(query)))
+    }
     pub(crate) fn loading(&self) -> bool {
         self.job.is_some() || self.files_job.is_some()
     }
@@ -373,7 +406,7 @@ impl Order {
     }
 }
 
-const COLS: [&str; 10] = [
+pub(crate) const COLS: [&str; 10] = [
     "Type", "Folder", "Date", "Lens", "Camera", "ISO", "Aperture", "Stars", "Label", "Keywords",
 ];
 pub fn columns_ui(ui: &mut egui::Ui, cols: &mut Vec<usize>) {
@@ -480,10 +513,18 @@ impl Browser {
                         other.facets.retain(|(f, _)| *f != k);
                         other.text = other.text.trim().to_lowercase();
                         other.keyword = other.keyword.trim().to_lowercase();
+                        let mut basic = other.clone();
+                        basic.text.clear();
                         let empty = catalog::Mark::default();
                         for path in self.org.all.as_ref().unwrap_or(&self.paths) {
-                            if other.matches(path, self.org.mark(path).unwrap_or(&empty))
-                                && facts.accept(path, &other.facets)
+                            let mark = self.org.mark(path).unwrap_or(&empty);
+                            if other.matches_search(
+                                &basic,
+                                path,
+                                mark,
+                                facts,
+                                other.uses_edits() && self.store.edits.contains(path),
+                            ) && facts.accept(path, &other.facets)
                             {
                                 *counts.entry(facts.value(path, k, None)).or_insert(0usize) += 1;
                             }
@@ -559,6 +600,38 @@ fn matching_facets() {
     let facts = Facts::default();
     assert!(facts.accept(&p, &[(0, "ARW".into()), (0, "CR2".into())]));
     assert!(!facts.accept(&p, &[(0, "CR2".into()), (5, "400".into())]));
+}
+
+#[test]
+fn metadata_search_combines_with_existing_criteria() {
+    let path = PathBuf::from("photo.nef");
+    let mut facts = Facts::default();
+    facts.rows.insert(
+        path.clone(),
+        [
+            "2024:05:01".into(),
+            "Nikkor 50".into(),
+            "Nikon Z f".into(),
+            "400".into(),
+            "2.8".into(),
+        ],
+    );
+    let mark = catalog::Mark {
+        stars: 4,
+        keywords: vec!["portrait".into()],
+        ..Default::default()
+    };
+    let mut filter = organize::Filter::default();
+    filter.text = "nikon".into();
+    let mut basic = filter.clone();
+    basic.text.clear();
+    assert!(!filter.matches_search(&basic, &path, &mark, &facts, false));
+    filter.search_metadata = true;
+    assert!(filter.matches_search(&basic, &path, &mark, &facts, false));
+    assert!(facts.accept(&path, &[(0, "NEF".into()), (3, "Nikkor 50".into())]));
+    assert!(!facts.accept(&path, &[(0, "JPG".into()), (3, "Nikkor 50".into())]));
+    filter.text = "portrait".into();
+    assert!(filter.matches_search(&basic, &path, &mark, &facts, false));
 }
 fn merge_visible(all: &mut [PathBuf], moved: Vec<PathBuf>) {
     let visible: std::collections::HashSet<_> = moved.iter().cloned().collect();

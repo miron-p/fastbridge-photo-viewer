@@ -26,6 +26,7 @@ unsafe extern "C" {
     );
     fn grainstride_metadata(ctx: Handle, model: *mut u8, values: *mut f32) -> c_int;
     fn grainstride_as_shot(ctx: Handle, values: *mut f32);
+    fn grainstride_active_size(ctx: Handle, out: *mut u32);
     fn grainstride_lens(ctx: Handle, text: *mut u8, crop: *mut f32, nikon_id: *mut u64);
     fn grainstride_small_preview(ctx: Handle, edge: u32, out: *mut u32) -> c_int;
     fn grainstride_display(ctx: Handle);
@@ -158,6 +159,12 @@ pub(crate) fn migration_header(path: &Path) -> Option<(i32, Option<f32>)> {
         let flip = grainstride_metadata(ptr, [0u8; 64].as_mut_ptr(), [0f32; 4].as_mut_ptr());
         Some((flip, as_shot::estimate(&wb).map(|w| w.kelvin)))
     }
+}
+pub(crate) fn migration_aspect(path: &Path) -> Option<f32> {
+    let ctx = header(path)?;
+    let mut size = [0u32; 2];
+    unsafe { grainstride_active_size(ctx.0, size.as_mut_ptr()); }
+    (size[0] > 0 && size[1] > 0).then(|| size[1] as f32 / size[0] as f32)
 }
 impl Drop for Context {
     fn drop(&mut self) {

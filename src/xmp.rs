@@ -187,16 +187,46 @@ pub fn start(
     stamps: crate::index::Stamps,
     force: bool,
 ) -> Job {
+    start_inner(ctx, files, sidecars, index, stamps, force, false)
+}
+pub fn start_sources(ctx: egui::Context, files: &[PathBuf], index: Option<PathBuf>) -> Job {
+    start_inner(ctx, files, &[], index, Default::default(), false, true)
+}
+fn start_inner(
+    ctx: egui::Context,
+    files: &[PathBuf],
+    sidecars: &[PathBuf],
+    index: Option<PathBuf>,
+    stamps: crate::index::Stamps,
+    force: bool,
+    discover: bool,
+) -> Job {
     let cancel = crate::speed::Cancel::default();
     let token = cancel.clone();
     let (tx, rx) = mpsc::channel();
     let paths = files.to_vec();
-    let sides = sidecars.to_vec();
+    let mut sides = sidecars.to_vec();
     std::thread::spawn(move || {
         crate::speed::background_io();
         let started = std::time::Instant::now();
         let mut cache = crate::index::Index::new(index, stamps);
         cache.force = force;
+        if discover {
+            let mut found = std::collections::HashSet::new();
+            for path in &paths {
+                if crate::speed::cancelled(&token) {
+                    return;
+                }
+                let mut explicit = path.as_os_str().to_os_string();
+                explicit.push(".xmp");
+                for side in [path.with_extension("xmp"), PathBuf::from(explicit)] {
+                    if found.insert(side.clone()) && side.is_file() {
+                        sides.push(side);
+                    }
+                }
+            }
+        }
+        let exact_paths: std::collections::HashSet<_> = paths.iter().collect();
         let mut stems: HashMap<PathBuf, Vec<&PathBuf>> = HashMap::new();
         for p in &paths {
             stems.entry(p.with_extension("")).or_default().push(p);
@@ -223,11 +253,11 @@ pub fn start(
                     return;
                 }
                 let base = s.with_extension("");
-                let exact = paths.binary_search(&base).ok();
+                let exact = exact_paths.get(&base).copied();
                 if exact.is_some() != explicit {
                     continue;
                 }
-                let target = exact.map(|i| &paths[i]).or_else(|| {
+                let target = exact.or_else(|| {
                     let v = stems.get(&base)?;
                     if v.len() == 1 {
                         return v.first().copied();
@@ -295,4 +325,44 @@ fn standard_rdf() {
             .reject
     );
     assert!(parse("bad").is_none());
+}
+#[test]
+fn opt_in_sidecar_index_benchmark() {
+    let Some(example) = std::env::var_os("FASTBRIDGE_XMP_BENCH") else { return };
+    let bytes = std::fs::read(example).expect("read FASTBRIDGE_XMP_BENCH sidecar");
+    let text = std::str::from_utf8(&bytes).expect("example must be UTF-8 XMP");
+    let expected = parse(text.trim_matches(['\0', '\u{feff}'])).expect("example must be valid XMP");
+    struct Temp(PathBuf);
+    impl Drop for Temp { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let dir = Temp(std::env::temp_dir().join(format!("fastbridge-xmp-bench-{}-{unique}", std::process::id())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let mut files = Vec::new();
+    let mut sides = Vec::new();
+    let mut stamps = crate::index::Stamps::new();
+    for i in 0..500 {
+        let raw = dir.0.join(format!("photo-{i:04}.nef"));
+        let side = raw.with_extension("xmp");
+        std::fs::write(&raw, []).unwrap();
+        std::fs::write(&side, &bytes).unwrap();
+        stamps.insert(side.clone(), crate::index::stamp(std::fs::metadata(&side).unwrap()).unwrap());
+        files.push(raw);
+        sides.push(side);
+    }
+    let index = dir.0.join("index.sqlite");
+    for (name, expected_hits) in [("cold", 0), ("warm", 500)] {
+        let now = std::time::Instant::now();
+        let job = start(egui::Context::default(), &files, &sides, Some(index.clone()), stamps.clone(), false);
+        let mut rows = Rows::new();
+        let report = loop {
+            let mut r = job.rx.recv_timeout(std::time::Duration::from_secs(120)).expect("XMP job timed out");
+            rows.extend(std::mem::take(&mut r.rows));
+            if r.done { break r; }
+        };
+        assert_eq!(report.read, 500);
+        assert_eq!(report.hits, expected_hits);
+        assert_eq!(rows.len(), 500);
+        assert!(rows.values().all(|mark| mark == &expected));
+        println!("XMP {name}: {} ms wall, {} ms job, {} reads, {} index hits", now.elapsed().as_millis(), report.ms, report.read, report.hits);
+    }
 }

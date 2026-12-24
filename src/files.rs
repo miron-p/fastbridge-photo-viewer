@@ -6,7 +6,6 @@ use crate::{
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
-    io::{Read, Write},
     path::{Path, PathBuf},
     thread,
 };
@@ -54,10 +53,11 @@ fn plan(files: &[PathBuf], target: &Path, mode: Action) -> Result<Vec<Step>> {
         .collect::<std::io::Result<Vec<_>>>()
         .map_err(err)?;
     let selected: HashSet<_> = files.iter().collect();
+    let selected_names: HashSet<_> = files.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase()).collect();
     let mut share = std::collections::HashMap::new();
     for p in &entries {
         if decode::supported(p) {
-            let stem = p.with_extension("");
+            let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
             let overlap = share.entry(stem).or_insert((false, false));
             if selected.contains(p) {
                 overlap.0 = true
@@ -68,17 +68,23 @@ fn plan(files: &[PathBuf], target: &Path, mode: Action) -> Result<Vec<Step>> {
     }
     let mut paths: BTreeSet<_> = files.iter().cloned().collect();
     for p in &entries {
-        if decode::extension(p) != "xmp" {
+        if !["xmp", "acr"].contains(&decode::extension(p).as_str()) {
             continue;
         }
-        let stem = p.with_extension("");
-        if selected.contains(&stem) {
+        let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+        if selected_names.contains(&stem) {
+            if mode == Action::Recycle && decode::extension(p) == "acr" {
+                return Err(format!("Protected ACR sidecar must be preserved • {}", p.display()));
+            }
             paths.insert(p.clone());
             continue;
         }
         if let Some((true, other)) = share.get(&stem) {
             if *other {
                 return Err(format!("Select all photos sharing {}", p.display()));
+            }
+            if mode == Action::Recycle && decode::extension(p) == "acr" {
+                return Err(format!("Protected ACR sidecar must be preserved • {}", p.display()));
             }
             paths.insert(p.clone());
         }
@@ -88,7 +94,7 @@ fn plan(files: &[PathBuf], target: &Path, mode: Action) -> Result<Vec<Step>> {
     if mode != Action::Recycle {
         for entry in fs::read_dir(target).map_err(err)? {
             let path = entry.map_err(err)?.path();
-            if decode::supported(&path) || decode::extension(&path) == "xmp" {
+            if decode::supported(&path) || ["xmp", "acr"].contains(&decode::extension(&path).as_str()) {
                 let stem = path
                     .file_stem()
                     .unwrap_or_default()
@@ -130,35 +136,7 @@ fn plan(files: &[PathBuf], target: &Path, mode: Action) -> Result<Vec<Step>> {
     }
     Ok(steps)
 }
-fn copy(step: &Step) -> Result<()> {
-    if rename::identity(&step.from)? != step.id {
-        return Err("Source changed.".into());
-    }
-    let mut src = fs::File::open(&step.from).map_err(err)?;
-    let mut dest = fs::File::create_new(&step.to).map_err(err)?;
-    std::io::copy(&mut src, &mut dest).map_err(err)?;
-    dest.flush().map_err(err)?;
-    dest.sync_all().map_err(err)?;
-    drop(dest);
-    let mut src = fs::File::open(&step.from).map_err(err)?;
-    let mut dest = fs::File::open(&step.to).map_err(err)?;
-    let mut left = vec![0; 128 * 1024];
-    let mut right = vec![0; left.len()];
-    loop {
-        let n = src.read(&mut left).map_err(err)?;
-        if n == 0 {
-            break;
-        }
-        dest.read_exact(&mut right[..n]).map_err(err)?;
-        if left[..n] != right[..n] {
-            return Err("The copy differs from its source.".into());
-        }
-    }
-    if dest.read(&mut right).map_err(err)? != 0 || rename::identity(&step.from)? != step.id {
-        return Err("Source or destination changed.".into());
-    }
-    Ok(())
-}
+mod verified_copy;
 #[cfg(windows)]
 fn shell(paths: &[PathBuf], recycle: bool) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
@@ -220,11 +198,7 @@ fn execute(files: Vec<PathBuf>, target: PathBuf, mode: Action, steps: Vec<Step>)
     }
     match mode {
         Action::Copy => {
-            for (i, step) in steps.iter().enumerate() {
-                copy(step).map_err(|why| {
-                    format!("{i} verified copies. Check {} • {why}", step.to.display())
-                })?
-            }
+            verified_copy::run(&steps)?;
         }
         Action::Move => {
             rename::execute(&mut desk::db()?, &steps).map_err(|e| {
@@ -378,14 +352,14 @@ impl Dialog {
             self.steps.clear();
             self.confirm = false
         }
-        ui.small("Includes matching XMP sidecars. Other related files stay behind. Pause other file operations first.");
+        ui.small("Includes matching XMP and ACR sidecars. Photos with ACR cannot be recycled here. Pause other file operations first.");
         if self.mode == Action::Recycle {
             ui.colored_label(ui.visuals().warn_fg_color,"Fixed Windows drives only. Cancel if Windows offers permanent deletion. Catalog data stays at the old paths.");
         } else {
             ui.small(if self.mode == Action::Move {
                 "Move on the same drive, including catalog edits."
             } else {
-                "Verify every file after copying. Catalog edits remain at the source."
+                "Copies are verified before they appear. Catalog edits stay at the source."
             });
             if ui.button("Choose destination…").clicked()
                 && let Some(dir) = rfd::FileDialog::new().pick_folder()
@@ -471,14 +445,18 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let dest = folder(&root, "copy").unwrap();
         assert!(folder(&root, "..").is_err());
-        let files = ["photo.nef", "photo.jpg", "photo.xmp", "photo.nef.xmp"].map(|s| root.join(s));
+        let files = ["photo.nef", "photo.jpg", "photo.xmp", "photo.nef.xmp", "photo.acr", "photo.nef.acr"].map(|s| root.join(s));
         for p in &files {
             fs::write(p, b"placeholder").unwrap()
         }
         assert!(plan(&files[..1], &dest, Action::Copy).is_err());
         let steps = plan(&files[..2], &dest, Action::Copy).unwrap();
-        assert_eq!(steps.len(), 4);
-        copy(&steps[0]).unwrap();
+        assert_eq!(steps.len(), 6);
+        assert!(plan(&files[..2], &dest, Action::Recycle).is_err());
+        fs::write(dest.join("photo.ACR"), b"existing").unwrap();
+        assert!(plan(&files[..2], &dest, Action::Copy).is_err());
+        fs::remove_file(dest.join("photo.ACR")).unwrap();
+        verified_copy::run(&steps[..1]).unwrap();
         assert!(plan(&files[..2], &dest, Action::Copy).is_err());
         fs::remove_file(&steps[0].to).unwrap();
         for p in files {

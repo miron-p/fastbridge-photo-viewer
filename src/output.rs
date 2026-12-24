@@ -632,6 +632,7 @@ impl Progress {
     }
 }
 struct Running {
+    parallel: bool,
     pause: Arc<std::sync::atomic::AtomicBool>,
     batch: Arc<Batch>,
     cancel: speed::Cancel,
@@ -644,6 +645,8 @@ impl Drop for Running {
     }
 }
 struct Batch {
+    // Resolved off the UI thread during Workflow review; absent means serial.
+    schedule_folder: Option<PathBuf>,
     placement: Option<studio::PlacementGuard>,
     // All saved-edit branches share one immutable review snapshot, including retries.
     copies: Option<Arc<BTreeMap<usize, Arc<Recipe>>>>,
@@ -799,6 +802,16 @@ pub(crate) fn enqueue_sample_export(ctx: &egui::Context, source: PathBuf, folder
         .unwrap();
 }
 
+// Distinct reviewed directories are a conservative independence test. A missing
+// canonical path or a PDF stays in FIFO order. Staged no-replace writes remain
+// authoritative if the filesystem changes after review.
+fn independent_batches(a: &Batch, b: &Batch) -> bool {
+    match (&a.schedule_folder, &b.schedule_folder) {
+        (Some(a), Some(b)) => !a.starts_with(b) && !b.starts_with(a),
+        _ => false,
+    }
+}
+
 impl Batch {
     fn task_count(&self) -> usize {
         if self.pdf.is_some() {
@@ -810,6 +823,7 @@ impl Batch {
 
     fn benchmark_fixture(folder: PathBuf, path: PathBuf, recipe: Recipe) -> Self {
         Self {
+            schedule_folder: None,
             placement: None,
             copies: None,
             sync: None,
@@ -1052,6 +1066,7 @@ impl Batch {
             })
             .map_err(err)?;
         Ok(Running {
+            parallel,
             pause,
             batch,
             cancel,
@@ -1060,6 +1075,58 @@ impl Batch {
         })
     }
 }
+#[test]
+fn workflow_independence_is_conservative() {
+    let mut a = Batch::benchmark_fixture(PathBuf::from("unused"), PathBuf::from("a.jpg"), Recipe::default());
+    let mut b = Batch::benchmark_fixture(PathBuf::from("unused"), PathBuf::from("b.jpg"), Recipe::default());
+    assert!(!independent_batches(&a, &b));
+    a.schedule_folder = Some(PathBuf::from("root/one"));
+    b.schedule_folder = Some(PathBuf::from("root/two"));
+    assert!(independent_batches(&a, &b));
+    b.schedule_folder = Some(PathBuf::from("root/one/subfolder"));
+    assert!(!independent_batches(&a, &b));
+    b.schedule_folder = a.schedule_folder.clone();
+    assert!(!independent_batches(&a, &b));
+}
+
+#[test]
+fn workflow_stopping_one_job_keeps_the_other_and_its_retry() {
+    fn fake() -> Running {
+        let cancel = speed::Cancel::default();
+        let token = cancel.clone();
+        let thread = std::thread::spawn(move || {
+            while !speed::cancelled(&token) { std::thread::yield_now(); }
+        });
+        Running {
+            parallel: false,
+            batch: Arc::new(Batch::benchmark_fixture(PathBuf::from("unused"), PathBuf::from("a.jpg"), Recipe::default())),
+            cancel,
+            pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            progress: Arc::new(std::sync::Mutex::new(Progress { total: 1, unfinished: vec![true], ..Default::default() })),
+            thread,
+        }
+    }
+    let mut first = fake();
+    Arc::get_mut(&mut first.batch).unwrap().schedule_folder = Some(PathBuf::from("root/one"));
+    let mut second = Batch::benchmark_fixture(PathBuf::from("unused"), PathBuf::from("b.jpg"), Recipe::default());
+    second.schedule_folder = Some(PathBuf::from("root/two"));
+    let mut dialog = Dialog { running: Some(first), workflow_parallel: true, ..Default::default() };
+    dialog.queue.push_back(second);
+    dialog.poll(&egui::Context::default(), &mut String::new());
+    assert!(dialog.secondary.is_some(), "independent queued job should start");
+    speed::stop(&dialog.secondary.as_ref().unwrap().cancel);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while dialog.secondary.is_some() {
+        assert!(Instant::now() < deadline);
+        dialog.poll(&egui::Context::default(), &mut String::new());
+        std::thread::yield_now();
+    }
+    assert!(dialog.running.is_some());
+    assert!(!speed::cancelled(&dialog.running.as_ref().unwrap().cancel));
+    assert_eq!(dialog.retry.as_ref().unwrap().1, vec![0]);
+    speed::stop(&dialog.running.as_ref().unwrap().cancel);
+}
+
 #[test]
 fn mixed_runs_keep_selection_order_retry_indices_and_name_priority() {
     let token = speed::Cancel::default();
@@ -1671,6 +1738,8 @@ pub struct Dialog {
     notice: String,
     issues: Vec<String>,
     running: Option<Running>,
+    workflow_parallel: bool,
+    secondary: Option<Running>,
     hidden_job: bool,
     retry: Option<(Arc<Batch>, Vec<usize>)>,
     plan: Option<Review>,
@@ -1729,7 +1798,7 @@ impl Dialog {
         self.visible
     }
     pub fn busy(&self) -> bool {
-        self.running.is_some() || self.sheet_job.is_some()
+        self.running.is_some() || self.secondary.is_some() || self.sheet_job.is_some()
     }
     pub(crate) fn open_selection(&mut self, prefs: &Defaults, multiple: bool) {
         self.open_browser(prefs);
@@ -2201,10 +2270,18 @@ impl Dialog {
         if self.busy() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        if let Some(job) = self.running.as_ref()
-            && job.thread.is_finished()
-        {
-            let job_folder = job.batch.folder.display().to_string();
+        let mut finished = false;
+        for secondary in [false, true] {
+            let slot = if secondary {
+                &mut self.secondary
+            } else {
+                &mut self.running
+            };
+            if !slot.as_ref().is_some_and(|job| job.thread.is_finished()) {
+                continue;
+            }
+            let job = slot.take().unwrap();
+            finished = true;
             let cancelled = speed::cancelled(&job.cancel);
             let final_state = job
                 .progress
@@ -2221,44 +2298,65 @@ impl Dialog {
                 .filter_map(|(i, &pending)| pending.then_some(i))
                 .collect();
             self.retry = (!unfinished.is_empty()).then(|| (job.batch.clone(), unfinished));
-            self.last = final_state.last.clone();
+            self.last = final_state.last.clone().or(self.last.take());
             self.plan = None;
             self.workflows.preview = None;
-            self.running = None;
             self.notice = final_state.summary(cancelled);
-            self.issues = final_state.issues;
+            self.issues.extend(final_state.issues);
             if !cancelled && final_state.done + final_state.errors < final_state.total {
                 self.notice
                     .push_str(" • Export worker stopped unexpectedly");
             }
             status.clone_from(&self.notice);
             self.history
-                .push(format!("{} • {}", job_folder, self.notice));
+                .push(format!("{} • {}", job.batch.folder.display(), self.notice));
             if self.retry.is_none() {
                 self.retry = self.failures.pop();
             }
-            while let Some(batch) = self.queue.pop_front() {
-                let tasks: Vec<_> = (0..batch.task_count()).collect();
-                let batch = Arc::new(batch);
-                match batch.clone().run(ctx.clone(), tasks.clone()) {
-                    Ok(job) => {
+        }
+        if self.running.is_none() {
+            self.running = self.secondary.take();
+        }
+        while let Some(batch) = self.queue.front() {
+            let concurrent = self.running.is_some();
+            if concurrent
+                && (!self.workflow_parallel
+                    || self.secondary.is_some()
+                    || SERIAL_EXPORTS.load(std::sync::atomic::Ordering::Relaxed)
+                    || self.running.as_ref().unwrap().parallel
+                    || self.running.as_ref().unwrap().pause.load(std::sync::atomic::Ordering::Relaxed)
+                    || !independent_batches(&self.running.as_ref().unwrap().batch, batch))
+            {
+                break;
+            }
+            let batch = Arc::new(self.queue.pop_front().unwrap());
+            let tasks: Vec<_> = (0..batch.task_count()).collect();
+            let parallel = !self.workflow_parallel || (!concurrent &&
+                (SERIAL_EXPORTS.load(std::sync::atomic::Ordering::Relaxed)
+                || !self.queue.front().is_some_and(|next| independent_batches(&batch, next))));
+            match batch.clone().run_with_schedule(ctx.clone(), tasks.clone(), parallel) {
+                Ok(job) => {
+                    if concurrent {
+                        self.secondary = Some(job);
+                    } else {
                         self.running = Some(job);
-                        break;
                     }
-                    Err(e) => {
-                        self.history
-                            .push(format!("{} • {e}", batch.folder.display()));
-                        if let Some(prev) = self.retry.replace((batch, tasks)) {
-                            self.failures.push(prev);
-                        }
+                }
+                Err(e) => {
+                    self.history
+                        .push(format!("{} • {e}", batch.folder.display()));
+                    if let Some(prev) = self.retry.replace((batch, tasks)) {
+                        self.failures.push(prev);
                     }
                 }
             }
-            if self.running.is_none() {
-                self.configuring = false;
-            }
+        }
+        if finished && self.running.is_none() && self.secondary.is_none() && self.queue.is_empty() {
+            self.configuring = false;
+            self.workflow_parallel = false;
         }
     }
+
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
@@ -2373,6 +2471,22 @@ impl Dialog {
                     ui.weak("Stopping after the current operation…");
                 } else if ui.button("Stop current job").clicked() {
                     speed::stop(&job.cancel);
+                }
+                if let Some(other) = &self.secondary {
+                    let p = other.progress.lock().unwrap_or_else(|e| e.into_inner());
+                    ui.add(
+                        egui::ProgressBar::new((p.done + p.errors) as f32 / p.total.max(1) as f32)
+                            .text(format!(
+                                "{} of {} • {} failed • {}",
+                                p.done + p.errors,
+                                p.total,
+                                p.errors,
+                                p.active
+                            )),
+                    );
+                    if ui.button("Stop other job").clicked() {
+                        speed::stop(&other.cancel);
+                    }
                 }
                 self.waiting_ui(ui);
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -2566,6 +2680,7 @@ impl Dialog {
                 let first_job = if let Some(mut jobs) = workflow {
                     for prefs in jobs.drain(1..) {
                         next.push(Batch {
+                            schedule_folder: None,
                             placement: None,
                             copies: None,
                             sync: None,
@@ -2585,6 +2700,7 @@ impl Dialog {
                     self.settings.clone()
                 };
                 let batch = Batch {
+                    schedule_folder: None,
                     placement: None,
                     copies: None,
                     sync: None,
@@ -2831,6 +2947,7 @@ mod tests {
         let token = speed::Cancel::default();
         for format in [Format::Jpeg, Format::Webp, Format::Png, Format::Tiff] {
             let mut batch = Batch {
+                schedule_folder: None,
                 placement: None,
                 copies: None,
                 sync: None,
@@ -2890,6 +3007,7 @@ mod tests {
         let other = dir.join("other.jpg");
         fs::copy(&file, &other).unwrap();
         let batch = Batch {
+            schedule_folder: None,
             placement: None,
             copies: None,
             sync: None,

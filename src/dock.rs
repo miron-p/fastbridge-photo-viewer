@@ -512,9 +512,8 @@ impl Browser {
                     }
                 }
                 Panel::Loupe => self.preview_loupe(&mut body_ui),
-                Panel::Collections | Panel::Keywords => {
-                    self.tag_panel(&mut body_ui, p == Panel::Collections);
-                }
+                Panel::Collections => self.collections_panel(&mut body_ui),
+                Panel::Keywords => self.tag_panel(&mut body_ui, false),
                 Panel::Preview => {
                     if self.preview(&mut body_ui, body.height()).double_clicked() {
                         self.nav.focus = !self.nav.focus;
@@ -530,53 +529,7 @@ impl Browser {
                             Panel::Filter => self.filters(ui),
                             Panel::Histogram => self.histogram(ui),
                             Panel::Metadata => {
-                                if let Some(path) = self.paths.get(self.selected) {
-                                    ui.add(
-                                        egui::Label::new(Text::new(name(path)).strong()).truncate(),
-                                    )
-                                    .on_hover_text(path.display().to_string());
-                                    if let Some(photo) = &self.photo {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.small(decode::extension(path).to_ascii_uppercase());
-                                            ui.small(&photo.dims);
-                                            if self.is_edited(path) {
-                                                ui.colored_label(accent(), "Adjusted");
-                                            }
-                                        });
-                                        if self.desk.captions.metadata_view != 2
-                                            && !photo.metadata.is_empty()
-                                        {
-                                            ui.separator();
-                                            ui.horizontal_wrapped(|ui| {
-                                                for field in photo
-                                                    .metadata
-                                                    .split('·')
-                                                    .map(str::trim)
-                                                    .filter(|v| !v.is_empty())
-                                                {
-                                                    egui::Frame::NONE
-                                                        .fill(bg())
-                                                        .corner_radius(2.)
-                                                        .inner_margin(egui::Margin::symmetric(6, 4))
-                                                        .show(ui, |ui| {
-                                                            ui.label(Text::new(field).size(12.));
-                                                        });
-                                                }
-                                            });
-                                        }
-                                    }
-                                } else {
-                                    ui.weak("No photo selected");
-                                }
-                                if self.desk.captions.metadata_view != 2
-                                    && !self.desk.captions.hide_empty
-                                    && self.photo.as_ref().is_some_and(|p| p.metadata.is_empty())
-                                {
-                                    ui.weak("No exposure details available");
-                                }
-                                if self.desk.captions.metadata_view != 1 {
-                                    self.organize_editor(ui);
-                                }
+                                self.metadata_panel(ui);
                             }
 
                             _ => unreachable!(),
@@ -595,6 +548,65 @@ impl Browser {
 }
 
 impl Browser {
+    fn metadata_panel(&mut self, ui: &mut Ui) {
+        let captions = &self.desk.captions;
+        let fields = &captions.metadata_fields;
+        if captions.metadata_view != 2 {
+            if !fields.filename
+                && !fields.file_type
+                && !fields.dimensions
+                && !fields.exposure
+                && !fields.adjusted
+            {
+                ui.weak("Enable photo fields in Preferences → Metadata.");
+            }
+            if let Some(path) = self.paths.get(self.selected) {
+                if fields.filename {
+                    ui.add(egui::Label::new(Text::new(name(path)).strong()).truncate())
+                        .on_hover_text(path.display().to_string());
+                }
+                if let Some(photo) = &self.photo {
+                    ui.horizontal_wrapped(|ui| {
+                        if fields.file_type {
+                            ui.small(decode::extension(path).to_ascii_uppercase());
+                        }
+                        if fields.dimensions {
+                            ui.small(&photo.dims);
+                        }
+                        if fields.adjusted && self.is_edited(path) {
+                            ui.colored_label(accent(), "Adjusted");
+                        }
+                    });
+                    if fields.exposure && !photo.metadata.is_empty() {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            for field in photo
+                                .metadata
+                                .split('\u{b7}')
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                            {
+                                egui::Frame::NONE
+                                    .fill(bg())
+                                    .corner_radius(2.)
+                                    .inner_margin(egui::Margin::symmetric(6, 4))
+                                    .show(ui, |ui| {
+                                        ui.label(Text::new(field).size(12.));
+                                    });
+                            }
+                        });
+                    } else if fields.exposure && !captions.hide_empty && photo.metadata.is_empty() {
+                        ui.weak("No exposure details available");
+                    }
+                }
+            } else {
+                ui.weak("No photo selected");
+            }
+        }
+        if captions.metadata_view != 1 {
+            self.organize_editor(ui);
+        }
+    }
     pub fn floating_panels(&mut self, ctx: &egui::Context) {
         if !self.dock.floating.iter().any(|(p, _)| *p == Panel::Preview) {
             self.extra.panel_preview = Default::default();
@@ -632,9 +644,8 @@ impl Browser {
                                 self.open(path);
                             }
                         }
-                        Panel::Keywords | Panel::Collections => {
-                            self.tag_panel(ui, p == Panel::Collections)
-                        }
+                        Panel::Collections => self.collections_panel(ui),
+                        Panel::Keywords => self.tag_panel(ui, false),
                         Panel::Preview => {
                             self.preview(ui, ui.available_height());
                         }
@@ -644,10 +655,7 @@ impl Browser {
                                 Panel::Filter => self.filters(ui),
                                 Panel::Histogram => self.histogram(ui),
                                 Panel::Metadata => {
-                                    if let Some(photo) = &self.photo {
-                                        ui.label(&photo.metadata);
-                                    }
-                                    self.organize_editor(ui);
+                                    self.metadata_panel(ui);
                                 }
                                 Panel::Favorites => self.favorite_panel(ui),
                                 _ => {}
@@ -662,6 +670,18 @@ impl Browser {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metadata_choices_round_trip_and_old_preferences_default_to_visible() {
+        let old: crate::desk::Captions = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.metadata_fields, crate::desk::MetadataFields::default());
+        let mut captions = old;
+        captions.metadata_fields.dimensions = false;
+        captions.metadata_fields.exposure = false;
+        let restored: crate::desk::Captions =
+            serde_json::from_str(&serde_json::to_string(&captions).unwrap()).unwrap();
+        assert_eq!(restored.metadata_fields, captions.metadata_fields);
+        assert!(restored.metadata_fields.filename);
+    }
     #[test]
     fn compact_docks_leave_two_photo_columns_and_preserve_layout() {
         let dock = Dock::default();

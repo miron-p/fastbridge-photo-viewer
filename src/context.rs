@@ -149,6 +149,10 @@ impl Browser {
         };
         ui.add(egui::Label::new(Text::new(title).small().color(accent())).truncate());
         ui.separator();
+        if action(ui, true, "Add to Working Set", "") {
+            let paths = self.working_selection();
+            self.add_to_working_set(&paths);
+        }
         if action(ui, true, "Develop", "Ctrl+R") {
             self.raw_editor(ui.ctx());
         }

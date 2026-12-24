@@ -4,7 +4,8 @@ use super::{Advanced, Finish, Mask, Spot};
 #[derive(PartialEq)]
 pub(crate) struct Compact {
     depth: super::depth::Map,
-    curves: [[i16; 9]; 4],
+    // Most indexed edits have no point curve. Keep its 72 bytes out of the hot record.
+    curves: Option<Box<[[i16; 9]; 4]>>,
     curve_inputs: super::point_curve::Inputs,
     free_curves: Option<Box<super::point_curve::Channels>>,
     regions: super::regions::Regions,
@@ -18,6 +19,7 @@ pub(crate) struct Compact {
     effects: [i8; 3],
     finish: Finish,
     groups: Option<super::groups::Bank>,
+    adobe_masks: Option<Box<Vec<super::migration::AdobeIdentity>>>,
     masks: Box<[(usize, Mask)]>,
     spots: Box<[(usize, Spot)]>,
 }
@@ -48,13 +50,14 @@ impl From<Advanced> for Compact {
             effects,
             finish,
             groups,
+            adobe_masks,
             masks,
             more,
             spots,
         } = a;
         Self {
             depth,
-            curves,
+            curves: (curves != [[0; 9]; 4]).then(|| Box::new(curves)),
             curve_inputs,
             free_curves,
             regions,
@@ -68,6 +71,7 @@ impl From<Advanced> for Compact {
             effects,
             finish,
             groups,
+            adobe_masks,
             masks: sparse(masks.into_iter().chain(more.iter().copied())),
             spots: sparse(spots.iter().copied()),
         }
@@ -77,7 +81,7 @@ impl Compact {
     pub(crate) fn expand(&self) -> Advanced {
         let mut a = Advanced {
             depth: self.depth.clone(),
-            curves: self.curves,
+            curves: self.curves.as_deref().copied().unwrap_or_default(),
             curve_inputs: self.curve_inputs,
             free_curves: self.free_curves.clone(),
             regions: self.regions,
@@ -93,6 +97,7 @@ impl Compact {
             effects: self.effects,
             finish: self.finish,
             groups: self.groups.clone(),
+            adobe_masks: self.adobe_masks.clone(),
             masks: Default::default(),
             more: Default::default(),
             spots: Default::default(),
@@ -113,6 +118,9 @@ impl Compact {
 #[test]
 fn sparse_edits_preserve_hidden_masks_and_independent_sources() {
     let mut a = Advanced::default();
+    let neutral = Compact::from(a.clone());
+    assert!(neutral.curves.is_none());
+    assert_eq!(neutral.expand(), a);
     a.curves[2][4] = -4;
     a.balance = 15;
     let color = Compact::from(a.clone());

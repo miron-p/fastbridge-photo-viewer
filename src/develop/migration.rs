@@ -8,13 +8,21 @@ use std::{
     thread,
 };
 const CRS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
+mod brush_xml;
+mod diagnostics;
 mod geometry;
+mod export;
+mod mask_export;
+mod composite;
+pub(crate) use export::{has_develop, merge_develop_for_photo};
+pub(crate) use mask_export::mask_projection;
 mod gradients;
 #[cfg(test)]
 mod rendered;
 mod rollback;
 #[derive(Default, PartialEq, Debug)]
 struct Settings {
+    exact: Option<Recipe>,
     gradients: gradients::Layers,
     camera: geometry::Camera,
     curves: [Option<[i16; 9]>; 4],
@@ -23,6 +31,7 @@ struct Settings {
 }
 impl Settings {
     fn recipe(&self) -> Result<Recipe> {
+        if let Some(r) = &self.exact { return r.clone().validate(); }
         let mut r = Recipe::default();
         if let Some(crop) = self.camera.crop {
             r.crop = crop
@@ -125,8 +134,12 @@ impl Settings {
     }
 }
 fn parse(xml: &str) -> Result<Settings> {
+    parse_packet(xml, None).map(|p| p.0)
+}
+fn parse_packet(xml: &str, photo: Option<&Path>) -> Result<(Settings, Vec<String>)> {
+    let xml = xml.trim_matches(['\0', '\u{feff}']);
     let doc = roxmltree::Document::parse_with_options(
-        xml.trim_matches(['\0', '\u{feff}']),
+        xml,
         roxmltree::ParsingOptions {
             nodes_limit: 50000,
             ..Default::default()
@@ -210,24 +223,28 @@ fn parse(xml: &str) -> Result<Settings> {
             .report
             .insert("Already rendered · double application prevented".into());
     }
+    export::restore(&doc, xml, &mut settings)?;
     settings.recipe()?;
-    Ok(settings)
+    let details = photo.map(|path| diagnostics::describe(&doc, path)).unwrap_or_default();
+    Ok((settings, details))
 }
 #[derive(PartialEq)]
 struct Candidate {
     stamp: Stamp,
     data: Settings,
     source: &'static str,
+    diagnostics: Vec<String>,
 }
 fn inspect(path: &Path, cache: &mut HashMap<PathBuf, metadata::Stems>) -> Result<Candidate> {
     let s = stamp(path)?;
-    let (source, mut data) = if let Some(xml) = metadata::migration_sidecar(path, cache)? {
-        ("Sidecar", parse(&xml)?)
+    let (source, xml) = if let Some(xml) = metadata::migration_sidecar(path, cache)? {
+        ("Sidecar", xml)
     } else if let Some(xml) = xmp::embedded_packet(path) {
-        ("Embedded", parse(std::str::from_utf8(&xml).map_err(err)?)?)
+        ("Embedded", std::str::from_utf8(&xml).map_err(err)?.to_owned())
     } else {
         return Err("No readable XMP packet".into());
     };
+    let (mut data, diagnostics) = parse_packet(&xml, Some(path))?;
     data.camera.resolve(path, &mut data.report);
     data.gradients
         .resolve(path, &mut data.camera, &mut data.report);
@@ -236,12 +253,20 @@ fn inspect(path: &Path, cache: &mut HashMap<PathBuf, metadata::Stems>) -> Result
         stamp: s,
         data,
         source,
+        diagnostics,
     })
+}
+struct CopyCandidate {
+    candidate: Candidate,
+    master: Recipe,
+    identity: metadata::PhotoId,
+    copies: super::versions::ImportCopies,
 }
 struct Row {
     path: PathBuf,
     candidate: Option<Candidate>,
     summary: String,
+    copy: Option<CopyCandidate>,
     selected: bool,
     undo: Option<i64>,
 }
@@ -263,6 +288,7 @@ fn scan_db(paths: Vec<PathBuf>, db: &rusqlite::Connection) -> Result<Vec<Row>> {
         .into_iter()
         .map(|path| {
             let mut candidate = None;
+            let mut copy = None;
             let undo = if journal {
                 rollback::ticket(db, &path)?
             } else {
@@ -274,6 +300,7 @@ fn scan_db(paths: Vec<PathBuf>, db: &rusqlite::Connection) -> Result<Vec<Row>> {
                 Ok(c) => {
                     let mut lines = vec![c.source.to_owned()];
                     lines.extend(c.data.camera.summary.iter().cloned());
+                    lines.extend(c.diagnostics.iter().cloned());
                     for (i, curve) in c.data.curves.iter().enumerate() {
                         if let Some(values) = curve {
                             lines.push(format!(
@@ -282,9 +309,9 @@ fn scan_db(paths: Vec<PathBuf>, db: &rusqlite::Connection) -> Result<Vec<Row>> {
                             ));
                         }
                     }
-                    if c.data.mapped.is_empty()
+                    if c.data.exact.is_none() && c.data.mapped.is_empty()
                         && c.data.curves.iter().all(Option::is_none)
-                        && c.data.camera.summary.is_empty()
+                        && c.data.camera.summary.is_empty() && c.data.gradients.ready.is_empty()
                     {
                         lines.push("No transferable edits".into())
                     } else if !c.data.mapped.is_empty() {
@@ -303,7 +330,19 @@ fn scan_db(paths: Vec<PathBuf>, db: &rusqlite::Connection) -> Result<Vec<Row>> {
                             c.data.report.iter().cloned().collect::<Vec<_>>().join(", ")
                         ));
                     }
-                    if !protected && c.data.recipe()? != Recipe::default() {
+                    let recipe = c.data.recipe()?;
+                    if protected {
+                        let master = super::load(db, &path, c.stamp)?;
+                        let copies = super::versions::import_snapshot(db, &path, c.stamp)?;
+                        if recipe != master && (c.data.exact.is_some() || !c.data.mapped.is_empty()
+                            || c.data.curves.iter().any(Option::is_some) || !c.data.camera.summary.is_empty()
+                            || !c.data.gradients.ready.is_empty()) && !copies.contains(&recipe) {
+                            if let Some(copy_name) = copies.next_name() {
+                                lines.push(format!("Available as new copy: {copy_name}"));
+                                copy = Some(CopyCandidate { identity: super::file_id(&path)?, master, copies, candidate: c });
+                            } else { lines.push("No free named-copy slot".into()); }
+                        }
+                    } else if recipe != Recipe::default() {
                         candidate = Some(c);
                     }
                     lines.join(" · ")
@@ -323,6 +362,7 @@ fn scan_db(paths: Vec<PathBuf>, db: &rusqlite::Connection) -> Result<Vec<Row>> {
                 path,
                 candidate,
                 summary,
+                copy,
                 selected: false,
                 undo,
             })
@@ -354,6 +394,32 @@ fn apply_db(rows: &[Row], db: &mut rusqlite::Connection) -> Result<usize> {
     tx.commit().map_err(err)?;
     Ok(selected.len())
 }
+fn apply_copies(rows: &[Row], db: &mut rusqlite::Connection) -> Result<usize> {
+    let selected = rows.iter().filter(|r| r.selected).collect::<Vec<_>>();
+    let mut cache = HashMap::new();
+    for row in &selected {
+        let copy = row.copy.as_ref().ok_or("Missing reviewed copy")?;
+        if inspect(&row.path, &mut cache)? != copy.candidate || super::file_id(&row.path)? != copy.identity {
+            return Err(format!("Source changed · {}. Scan again.", name(&row.path)));
+        }
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+    for row in &selected {
+        let copy = row.copy.as_ref().ok_or("Missing reviewed copy")?;
+        if !existing(&tx, &row.path)? || super::file_id(&row.path)? != copy.identity
+            || stamp(&row.path)? != copy.candidate.stamp
+            || super::load(&tx, &row.path, copy.candidate.stamp)? != copy.master {
+            return Err("Photo or master edit changed. Scan again.".into());
+        }
+        // Re-read the sidecar after obtaining the writer lock as well.
+        if inspect(&row.path, &mut HashMap::new())? != copy.candidate {
+            return Err("XMP changed. Scan again.".into());
+        }
+        super::versions::import_copy(&tx, &row.path, copy.candidate.stamp, &copy.copies, copy.candidate.data.recipe()?)?;
+    }
+    tx.commit().map_err(err)?;
+    Ok(selected.len())
+}
 enum Done {
     Scan(Vec<Row>),
     Changed(String, Result<Vec<Row>>),
@@ -361,16 +427,16 @@ enum Done {
 }
 impl Row {
     fn partial(&self) -> bool {
-        self.candidate
-            .as_ref()
+        self.candidate.as_ref().or_else(|| self.copy.as_ref().map(|c| &c.candidate))
             .is_some_and(|c| !c.data.report.is_empty())
     }
     fn fits(&self, filter: u8) -> bool {
         match filter {
             1 => self.candidate.is_some() && !self.partial(),
-            2 => self.partial(),
-            3 => self.candidate.is_none() && self.undo.is_none(),
+            2 => self.candidate.is_some() && self.partial(),
+            3 => self.candidate.is_none() && self.undo.is_none() && self.copy.is_none(),
             4 => self.undo.is_some(),
+            5 => self.copy.is_some(),
             _ => true,
         }
     }
@@ -416,6 +482,7 @@ impl Dialog {
     fn commit(&mut self) {
         let rows = std::mem::take(&mut self.rows);
         let undo = self.filter == 4;
+        let copies = self.filter == 5;
         self.status = "Rechecking originals and catalog…".into();
         self.confirm = false;
         self.detail = None;
@@ -429,6 +496,8 @@ impl Dialog {
                 desk::db()
                     .and_then(|mut db| rollback::revert(&mut db, &req))
                     .map(|n| format!("Undid {n} unchanged imports"))
+            } else if copies {
+                desk::db().and_then(|mut db| apply_copies(&rows, &mut db)).map(|n| format!("Imported {n} new named copies"))
             } else {
                 apply(&rows).map(|n| format!("Imported {n} edits into the catalog"))
             };
@@ -492,12 +561,12 @@ impl Dialog {
                 ui.separator();
                 if self.filter==4{ui.strong(format!("Remove {n} imported recipes from the catalog?"));
                     ui.label("Only unchanged imports can be removed. Later edits and other catalog data stay intact.");
-                }else{ui.strong(format!("Add {n} recipes to the catalog?"));
+                }else{ui.strong(if self.filter==5 {format!("Create {n} new named copies?")} else {format!("Add {n} recipes to the catalog?")});
                     if partial>0{ui.colored_label(egui::Color32::from_rgb(223,144,63),format!("{partial} include omitted fields. Review the report before continuing."));}
                 }
                 let selected=self.rows.iter().filter(|r|r.selected).collect::<Vec<_>>();
                 egui::ScrollArea::vertical().id_salt("migration_review").max_height(ctx.screen_rect().height()*0.32).show_rows(ui,20.,n,|ui,range|{
-                    for r in &selected[range]{ui.add(egui::Label::new(r.path.display().to_string()).truncate()).on_hover_text(&r.summary);}
+                    for r in &selected[range]{let title=if self.filter==5 {format!("{} → {}",r.path.display(),r.copy.as_ref().and_then(|c|c.copies.next_name()).unwrap_or_default())}else{r.path.display().to_string()}; ui.add(egui::Label::new(title).truncate()).on_hover_text(&r.summary);}
                 });
                 ui.horizontal(|ui|{
                     if ui.button("Back").clicked(){self.confirm=false}
@@ -506,7 +575,7 @@ impl Dialog {
                 return
             }
             ui.horizontal_wrapped(|ui|{
-                for (id,title) in ["All","Mapped","Partial","Unavailable","Undo imports"].iter().enumerate(){
+                for (id,title) in ["All","Mapped","Partial","Unavailable","Undo imports","New copies"].iter().enumerate(){
                     let id=id as u8;
                     let count=self.rows.iter().filter(|r|r.fits(id)).count();
                     if ui.selectable_label(self.filter==id,format!("{title}  {count}")).clicked()&&self.filter!=id{
@@ -517,13 +586,14 @@ impl Dialog {
             });
             let undo=self.filter==4;
             if undo{ui.small("Select only imported edits you want to remove. Later changes disable undo.");}
+            else if self.filter==5 {ui.small("Create a named copy from external XMP; the master edit and existing copies stay intact. Review Details first.");}
             else{ui.small("Partial includes unsupported fields. Point curves use nine knots. Choose Details to inspect a file.");}
             let indices=self.rows.iter().enumerate().filter_map(|(i,r)|r.fits(self.filter).then_some(i)).collect::<Vec<_>>();
             ui.horizontal_wrapped(|ui|{
-                if ui.button(if undo{"Select unchanged imports"}else if self.filter==2{"Select partial edits"}else{"Select mapped edits"}).clicked(){
+                if ui.button(if undo{"Select unchanged imports"}else if self.filter==5{"Select new copies"}else if self.filter==2{"Select partial edits"}else{"Select mapped edits"}).clicked(){
                     for &i in &indices{
                         let r=&mut self.rows[i];
-                        r.selected=if undo{r.undo.is_some()}else{r.candidate.is_some()&&(self.filter==2||!r.partial())}
+                        r.selected=if undo{r.undo.is_some()}else if self.filter==5{r.copy.is_some()}else{r.candidate.is_some()&&(self.filter==2||!r.partial())}
                     }
                 }
                 if ui.button("None").clicked(){for r in &mut self.rows{r.selected=false;}}
@@ -534,12 +604,12 @@ impl Dialog {
             egui::ScrollArea::vertical().id_salt(("report",self.filter)).max_height((height*0.49-if self.detail.is_some(){130.}else{0.}).max(85.)).show_rows(ui,49.,indices.len(),|ui,range|{
                 for &i in &indices[range]{
                     let row=&mut self.rows[i];
-                    let label=if row.partial(){"Partial"}else if row.candidate.is_some(){"Mapped"}else if row.undo.is_some(){"Imported"}else{"Skipped"};
+                    let label=if self.filter==5 {if row.partial(){"Partial copy"}else{"New copy"}}else if row.partial(){"Partial"}else if row.candidate.is_some(){"Mapped"}else if row.undo.is_some(){"Imported"}else{"Skipped"};
                     ui.push_id(i,|ui|{
                         ui.horizontal(|ui|{
                             if ui.small_button(if self.detail==Some(i){"Hide"}else{"Details"}).clicked(){self.detail=if self.detail==Some(i){None}else{Some(i)}}
                             ui.small(label);
-                            ui.add_enabled(if undo{row.undo.is_some()}else{row.candidate.is_some()},egui::Checkbox::new(&mut row.selected,name(&row.path))).on_hover_text(row.path.display().to_string());
+                            ui.add_enabled(if undo{row.undo.is_some()}else if self.filter==5{row.copy.is_some()}else{row.candidate.is_some()},egui::Checkbox::new(&mut row.selected,name(&row.path))).on_hover_text(row.path.display().to_string());
                         });
                         ui.add(egui::Label::new(&row.summary).truncate()).on_hover_text(&row.summary);
                     });
@@ -605,12 +675,24 @@ mod tests {
         assert!(parse(&packet("c:Dehaze='NaN'", "")).is_err());
     }
     #[test]
+    fn native_xmp_readback_from_real_photos() {
+        let Some(root) = std::env::var_os("FASTBRIDGE_XMP_READBACK") else { return };
+        let files = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).filter(|p| crate::decode::raw(p)).collect::<Vec<_>>();
+        assert!(!files.is_empty(), "No RAW fixture photos found");
+        let mut cache = HashMap::new();
+        for path in files {
+            let candidate = inspect(&path, &mut cache).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(candidate.data.exact.is_some(), "{} missing exact recipe", path.display());
+            assert_eq!(candidate.data.recipe().unwrap().exposure, 0.75, "{}", path.display());
+        }
+    }
+    #[test]
     fn migration_roundtrip() {
         let Some(root) = std::env::var_os("GRAINSTRIDE_MIGRATION_TEST") else {
             return;
         };
         let mut db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL)")
+        db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE browser04(k TEXT PRIMARY KEY, v TEXT NOT NULL)")
             .unwrap();
         let files = std::fs::read_dir(root)
             .unwrap()
@@ -651,6 +733,35 @@ mod tests {
         assert_eq!(apply_db(&rows, &mut db).unwrap(), 40);
         assert!(rollback::revert(&mut db, &receipts).is_err());
     }
+    #[test]
+    fn reviewed_copy_rechecks_master_and_xmp_without_overwriting_master() {
+        let dir = std::env::temp_dir().join(format!("fastbridge-reviewed-copy-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let photo = dir.join("photo.nef");
+        let sidecar = dir.join("photo.xmp");
+        std::fs::write(&photo, b"test raw").unwrap();
+        std::fs::write(&sidecar, packet("c:Exposure2012='1'", "")).unwrap();
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE recipes(path BLOB PRIMARY KEY,v TEXT NOT NULL); CREATE TABLE browser04(k TEXT PRIMARY KEY, v TEXT NOT NULL)").unwrap();
+        let mut master = Recipe::default(); master.exposure = -1.;
+        persist(&db, &photo, stamp(&photo).unwrap(), master.clone()).unwrap();
+        let mut rows = scan_db(vec![photo.clone()], &db).unwrap();
+        assert!(rows[0].copy.is_some()); rows[0].selected = true;
+        let mut changed_master = master.clone(); changed_master.exposure = -2.;
+        persist(&db, &photo, stamp(&photo).unwrap(), changed_master.clone()).unwrap();
+        assert!(apply_copies(&rows, &mut db).is_err());
+        assert_eq!(super::super::load(&db, &photo, stamp(&photo).unwrap()).unwrap(), changed_master);
+        let mut rows = scan_db(vec![photo.clone()], &db).unwrap(); rows[0].selected = true;
+        std::fs::write(&sidecar, packet("c:Exposure2012='2'", "")).unwrap();
+        assert!(apply_copies(&rows, &mut db).is_err());
+        let mut rows = scan_db(vec![photo.clone()], &db).unwrap(); rows[0].selected = true;
+        assert_eq!(apply_copies(&rows, &mut db).unwrap(), 1);
+        assert_eq!(super::super::load(&db, &photo, stamp(&photo).unwrap()).unwrap(), changed_master);
+        let copies = super::super::versions::import_snapshot(&db, &photo, stamp(&photo).unwrap()).unwrap();
+        assert!(copies.contains(&rows[0].copy.as_ref().unwrap().candidate.data.recipe().unwrap()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn skips_baked_and_invalid() {
         assert!(

@@ -5,6 +5,12 @@
 
 Open a folder and start reviewing photos. FastBridge uses embedded previews, a local disk cache and GPU rendering to keep browsing responsive. It works offline without an account, AI models or an Adobe subscription.
 
+## Version 1.9.4 preview
+
+[Download the Windows x64 preview installer](https://github.com/miron-p/fastbridge-photo-viewer/releases/download/v1.9.4/FastBridge-Photo-Viewer-1.9.4-x64.msi)
+
+Press **W** to add or remove picks from the Working Set. Save a collection, search across folders and review Adobe XMP compatibility in File Info. Develop exchange is optional. Try it on copies first and read the [mask compatibility notes](MASK-XMP-INTEROP.md) before sharing edits.
+
 ## Version 1.9.3
 
 Browse loads visible thumbnails in parallel, prepares nearby rows in memory and builds distant thumbnails on disk while idle. Develop can keep a matching preview visible while the full image loads. See [large-folder measurements and limitations](benchmarks/pipeline/remote03/README.md).

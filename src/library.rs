@@ -146,6 +146,7 @@ struct Entry {
     tile: Tile,
     seen: u64,
     cost: usize,
+    upgraded: u32,
 }
 // Cache identity includes the requested preview source, including when a
 // missing or corrupt JPEG forces a RAW fallback. Borrow both paths for hot
@@ -245,6 +246,8 @@ pub struct Thumbs {
     tick: u64,
     busy: Option<Receiver<(Vec<Delivery>, bool)>>,
     heavy_batch: bool,
+    upgrading: u32,
+    upgrade_protected: std::collections::HashSet<TileKey>,
     idle: bool,
     sweep: usize,
     sweep_start: Option<usize>,
@@ -332,7 +335,16 @@ impl Thumbs {
         columns: usize,
     ) -> Vec<PathBuf> {
         // Keep the entire working set resident even with maximum-size RGBA tiles.
-        let room = (LIMIT / (224 * 168 * 4)).saturating_sub(window.len());
+        let visible_cost: usize = files[window.clone()]
+            .iter()
+            .map(|path| {
+                let pair = self.pairs.get(path).map(PathBuf::as_path);
+                self.entries
+                    .get(&(path.as_path(), pair) as &dyn Identity)
+                    .map_or(224 * 168 * 4, |entry| entry.cost.max(224 * 168 * 4))
+            })
+            .sum();
+        let room = LIMIT.saturating_sub(visible_cost) / (224 * 168 * 4);
         let count = room.min(window.len() * 2 + columns);
         let back = (0..window.start).rev();
         let ahead = window.end..files.len();
@@ -436,6 +448,7 @@ impl Thumbs {
                     )
                 }),
                 cost,
+                upgraded: 0,
                 seen: self.tick,
             },
         );
@@ -448,12 +461,54 @@ impl Thumbs {
             match rx.try_recv() {
                 Ok((batch, finished)) => {
                     for (p, img) in batch {
-                        if !self.discard && !self.entries.contains_key(&p) {
+                        if !self.discard && self.upgrading != 0 {
+                            if let Some(entry) = self.entries.get_mut(&p) {
+                                entry.upgraded = entry.upgraded.max(self.upgrading);
+                                let old_cost = entry.cost;
+                                let new_cost = img.as_ref().map_or(0, |i| i.pixels.len() * 4);
+                                let visible_cost: usize = self
+                                    .upgrade_protected
+                                    .iter()
+                                    .filter_map(|key| self.entries.get(key))
+                                    .map(|entry| entry.cost.max(224 * 168 * 4))
+                                    .sum();
+                                let visible_after = visible_cost
+                                    .saturating_sub(old_cost.max(224 * 168 * 4))
+                                    .saturating_add(new_cost.max(224 * 168 * 4));
+                                if img.is_ok()
+                                    && new_cost > old_cost
+                                    && visible_after <= LIMIT.saturating_sub(2 * 224 * 168 * 4)
+                                {
+                                    // Free stale neighbors, never the current viewport.
+                                    while self.used - old_cost + new_cost > LIMIT {
+                                        let victim = self
+                                            .entries
+                                            .iter()
+                                            .filter(|(key, _)| {
+                                                !self.upgrade_protected.contains(*key)
+                                            })
+                                            .min_by_key(|(_, entry)| entry.seen)
+                                            .map(|(key, _)| key.clone());
+                                        let Some(victim) = victim else {
+                                            break;
+                                        };
+                                        self.used -= self.entries.remove(&victim).unwrap().cost;
+                                    }
+                                    if self.used - old_cost + new_cost <= LIMIT {
+                                        self.insert(ctx, p.clone(), img);
+                                        self.entries.get_mut(&p).unwrap().upgraded = self.upgrading;
+                                        uploaded += 1;
+                                    }
+                                }
+                            }
+                        } else if !self.discard && !self.entries.contains_key(&p) {
                             self.insert(ctx, p, img);
                             uploaded += 1;
                         }
                     }
                     if finished {
+                        self.upgrading = 0;
+                        self.upgrade_protected.clear();
                         self.busy = None;
                         self.discard = false;
                         self.sweep_start = None;
@@ -465,6 +520,8 @@ impl Thumbs {
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.upgrading = 0;
+                    self.upgrade_protected.clear();
                     self.busy = None;
                     self.discard = false;
                     if let Some(start) = self.sweep_start.take() {
@@ -474,6 +531,78 @@ impl Thumbs {
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
+    }
+    // Upgrade only already visible, successfully loaded tiles. Attempts are
+    // remembered even when an embedded preview is small or decoding fails.
+    pub fn upgrade_visible(&mut self, ctx: &egui::Context, paths: &[PathBuf], edge: u32) -> bool {
+        let edge = edge.min(512);
+        if self.busy() || edge <= 224 {
+            return false;
+        }
+        let key = paths.iter().find_map(|path| {
+            let pair = self.pairs.get(path).cloned();
+            let key = TileKey(path.clone(), pair);
+            self.entries
+                .get(&key)
+                .filter(|entry| entry.tile.is_ok() && entry.upgraded < edge)
+                .map(|_| key)
+        });
+        let Some(key) = key else {
+            return false;
+        };
+        let edits = self.edits.clone();
+        self.cancel = Default::default();
+        let cancel = self.cancel.clone();
+        self.idle = true;
+        self.upgrading = edge;
+        self.upgrade_protected = paths
+            .iter()
+            .map(|path| TileKey(path.clone(), self.pairs.get(path).cloned()))
+            .collect();
+        self.heavy_batch = !self.lightweight(&key.0);
+        self.discard = false;
+        let (tx, rx) = mpsc::channel();
+        self.busy = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let load = |path: &Path| {
+                if let Some(edit) = edits.get(path) {
+                    crate::develop::edited_pixels(path, edit, edge, &cancel)
+                } else {
+                    decode::browse(path, edge, &cancel, &mut None)
+                        .map(|p| p.0.into_rgba8())
+                        .or_else(|e| {
+                            if decode::raw(path) && !crate::speed::cancelled(&cancel) {
+                                decode::browser_fallback(path, edge, &cancel)
+                                    .map(|p| p.0.into_rgba8())
+                            } else {
+                                Err(e)
+                            }
+                        })
+                }
+                .map(|img| {
+                    let scale = (edge as f32 / img.width() as f32)
+                        .min(edge as f32 / img.height() as f32)
+                        .min(1.0);
+                    let width = (img.width() as f32 * scale).round().max(1.0) as u32;
+                    let height = (img.height() as f32 * scale).round().max(1.0) as u32;
+                    tile(&image::imageops::thumbnail(&img, width, height))
+                })
+            };
+            let img = if let Some(pair) = &key.1
+                && edits.get(&key.0).is_none()
+            {
+                load(pair).or_else(|_| load(&key.0))
+            } else {
+                load(&key.0)
+            };
+            if !crate::speed::cancelled(&cancel) {
+                let _ = tx.send((vec![(key, img)], false));
+            }
+            let _ = tx.send((Vec::new(), true));
+            ctx.request_repaint();
+        });
+        true
     }
     pub fn request(
         &mut self,
@@ -964,6 +1093,90 @@ mod tests {
         t.poll(&ctx);
         assert!(!t.busy());
         assert_eq!(t.len(), 0);
+    }
+    #[test]
+    fn upgrade_attempts_preserve_tiles_and_do_not_repeat() {
+        let ctx = egui::Context::default();
+        let mut t = Thumbs::default();
+        let path = PathBuf::from("tiny.png");
+        let image = || egui::ColorImage::new([8, 8], egui::Color32::WHITE);
+        t.put(&ctx, path.clone(), Ok(image()));
+        let (tx, rx) = mpsc::channel();
+        t.busy = Some(rx);
+        t.upgrading = 400;
+        tx.send((vec![(TileKey(path.clone(), None), Ok(image()))], true))
+            .unwrap();
+        t.poll(&ctx);
+        assert_eq!(t.get(&path).unwrap().as_ref().unwrap().size(), [8, 8]);
+        assert!(!t.upgrade_visible(&ctx, std::slice::from_ref(&path), 400));
+        t.invalidate(std::slice::from_ref(&path));
+        assert!(t.get(&path).is_none());
+    }
+    #[test]
+    fn upgrade_promotes_visible_tile_by_evicting_stale_neighbor() {
+        let ctx = egui::Context::default();
+        let mut t = Thumbs::default();
+        let path = PathBuf::from("visible.png");
+        let key = TileKey(path.clone(), None);
+        t.put(
+            &ctx,
+            path.clone(),
+            Ok(egui::ColorImage::new([8, 8], egui::Color32::WHITE)),
+        );
+        t.put(
+            &ctx,
+            "stale.png".into(),
+            Ok(egui::ColorImage::new([8, 8], egui::Color32::WHITE)),
+        );
+        // Simulate a full cache without allocating a large texture.
+        let stale = TileKey("stale.png".into(), None);
+        let extra = LIMIT - t.used;
+        t.entries.get_mut(&stale).unwrap().cost += extra;
+        t.used += extra;
+        t.upgrade_protected.insert(key.clone());
+        t.upgrading = 400;
+        let (tx, rx) = mpsc::channel();
+        t.busy = Some(rx);
+        tx.send((
+            vec![(
+                key,
+                Ok(egui::ColorImage::new([32, 32], egui::Color32::WHITE)),
+            )],
+            true,
+        ))
+        .unwrap();
+        t.poll(&ctx);
+        assert_eq!(t.get(&path).unwrap().as_ref().unwrap().size(), [32, 32]);
+        assert!(t.get(Path::new("stale.png")).is_none());
+        assert!(t.used <= LIMIT);
+    }
+    #[test]
+    fn cancelled_upgrade_does_not_replace_or_mark_tile() {
+        let ctx = egui::Context::default();
+        let mut t = Thumbs::default();
+        let path = PathBuf::from("photo.png");
+        t.put(
+            &ctx,
+            path.clone(),
+            Ok(egui::ColorImage::new([8, 8], egui::Color32::WHITE)),
+        );
+        let (tx, rx) = mpsc::channel();
+        t.busy = Some(rx);
+        t.idle = true;
+        t.upgrading = 400;
+        t.cancel_idle();
+        tx.send((
+            vec![(
+                TileKey(path.clone(), None),
+                Ok(egui::ColorImage::new([32, 32], egui::Color32::WHITE)),
+            )],
+            true,
+        ))
+        .unwrap();
+        t.poll(&ctx);
+        let entry = t.entries.get(&TileKey(path, None)).unwrap();
+        assert_eq!(entry.upgraded, 0);
+        assert_eq!(entry.tile.as_ref().unwrap().size(), [8, 8]);
     }
     #[test]
     fn obsolete_thumbnail_never_repopulates_folder() {

@@ -365,6 +365,30 @@ fn identified_delivery_survives_rename_and_rejects_reuse_after_restart() {
         .unwrap()
         .pop()
         .unwrap();
+    let picks = vec![
+        crate::working_set::Pick {
+            path: file.clone(),
+            version: None,
+        },
+        crate::working_set::Pick {
+            path: file.clone(),
+            version: Some(crate::working_set::CopyVersion {
+                label: version.clone(),
+                id: id.clone(),
+                digest: copy_hash(&edit).unwrap(),
+            }),
+        },
+    ];
+    let mut mixed = Project::default();
+    mixed.include_picks(&picks, false).unwrap();
+    assert_eq!(mixed.items.len(), 2);
+    assert!(mixed.items[0].version.is_none());
+    assert_eq!(mixed.items[1].copy_id.as_deref(), Some(id.as_str()));
+    let ids = (mixed.items[0].id, mixed.items[1].id);
+    mixed
+        .include_picks(&[picks[1].clone(), picks[0].clone()], true)
+        .unwrap();
+    assert_eq!((mixed.items[0].id, mixed.items[1].id), (ids.1, ids.0));
     let mut p = Project::default();
     p.include(vec![file.clone()], false);
     p.items[0].version = Some(version);
@@ -453,4 +477,53 @@ fn compact_project_menu_adds_a_separate_proof() {
     assert!(row.caption.is_empty() && row.published.is_empty());
     assert_eq!(w.project.items[0].caption, "First edit");
     assert!(w.project.items[0].version.is_none());
+}
+
+#[test]
+fn working_set_paths_preserve_master_identity_and_order() {
+    let a = PathBuf::from("a.nef");
+    let b = PathBuf::from("b.nef");
+    let mut project = Project::default();
+    project
+        .receive_copy(a.clone(), "Print".into(), 42, "copy-id".into())
+        .unwrap();
+    project.include_working_set(vec![b.clone(), a.clone(), b.clone()], false);
+    assert_eq!(project.items.len(), 3);
+    assert_eq!(project.items[0].copy_id.as_deref(), Some("copy-id"));
+    assert_eq!(project.items[1].path, b);
+    assert_eq!(project.items[2].path, a);
+    assert!(project.items[2].version.is_none());
+    let master_id = project.items[2].id;
+    project.include_working_set(vec![a.clone(), b.clone()], true);
+    assert_eq!(project.items.len(), 2);
+    assert_eq!(project.items[0].path, a);
+    assert_eq!(project.items[0].id, master_id);
+    assert!(project.items.iter().all(|i| i.version.is_none()));
+}
+
+#[test]
+fn stale_working_set_copy_does_not_change_project() {
+    let lab = Lab::new();
+    let a = lab.0.join("a.nef");
+    let mut project = Project::default();
+    project.include(vec![a.clone()], false);
+    let original_id = project.items[0].id;
+    let picks = vec![
+        crate::working_set::Pick {
+            path: lab.0.join("new.nef"),
+            version: None,
+        },
+        crate::working_set::Pick {
+            path: lab.0.join("unavailable.nef"),
+            version: Some(crate::working_set::CopyVersion {
+                label: "Print".into(),
+                id: "00000000000000000000000000000000".into(),
+                digest: 1,
+            }),
+        },
+    ];
+    assert!(project.include_picks(&picks, true).is_err());
+    assert_eq!(project.items.len(), 1);
+    assert_eq!(project.items[0].id, original_id);
+    assert_eq!(project.items[0].path, a);
 }

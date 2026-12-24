@@ -286,6 +286,16 @@ fn load(db: &rusqlite::Connection, p: &Path, s: Stamp) -> Result<Recipe> {
 pub(crate) fn saved_recipe(path: &Path) -> Result<Recipe> {
     load(&desk::db()?, path, stamp(path)?)
 }
+pub(crate) fn saved_recipe_if_present(path: &Path) -> Result<Option<Recipe>> {
+    let db = desk::db()?;
+    let value: Option<String> = db.query_row(
+        "SELECT v FROM recipes WHERE path=?", [catalog::key(path)], |r| r.get(0),
+    ).optional().map_err(err)?;
+    match value {
+        None => Ok(None),
+        Some(v) => Ok(Some(checked_record(Some(&v), path, stamp(path)?)?.recipe)),
+    }
+}
 fn persist_draft(
     db: &rusqlite::Connection,
     p: &Path,
@@ -413,13 +423,21 @@ fn rotate_keeps_crop_perspective_and_sensor_mask_registered() {
     advanced::migration::gradients(
         &mut r.advanced,
         &[advanced::migration::Gradient {
+            color: None,
+            components: Vec::new(),
+            component_ratio: None,
+            brush: None,
             points: [[0.1, 0.2], [0.8, 0.7]],
             axis: None,
+            radial_angle: 0.,
+            luminance: None,
             invert: false,
             feather: 100,
+            hidden: false, amount: 100,
             exposure: 140,
             saturation: 0,
             light: [0; 5],
+            name: None, correction_id: None, component_id: None, baseline: None,
         }],
     );
     let expected = image::imageops::rotate90(&render(&source, r.clone(), 256));
@@ -549,6 +567,8 @@ impl Edits {
 impl Browser {
     // A single edit must not deserialize the entire catalog on the UI thread.
     pub fn update_saved(&mut self, changed: &[PathBuf]) {
+        self.org.dirty = true;
+        self.org.tag_revision = self.org.tag_revision.wrapping_add(1);
         self.extra.release_content_preview();
         let updates = (|| -> Result<Vec<_>> {
             let db = desk::db()?;
@@ -576,6 +596,8 @@ impl Browser {
         self.nav.tiles.edits = self.store.edits.clone();
     }
     pub fn refresh_edits(&mut self) {
+        self.org.dirty = true;
+        self.org.tag_revision = self.org.tag_revision.wrapping_add(1);
         self.extra.release_content_preview();
         match Edits::new() {
             Ok(index) => {
@@ -792,6 +814,43 @@ impl Browser {
             self.desk.message = "Select a supported photograph first".into();
             return;
         };
+        let working_pick = if matches!(
+            self.path_source,
+            Some(crate::working_set::PathSource::WorkingSet)
+        ) {
+            let id = self
+                .working_pick
+                .as_ref()
+                .filter(|(path, _)| path == p)
+                .map(|(_, id)| id.clone());
+            let mut candidates = self
+                .working_set
+                .picks()
+                .iter()
+                .filter(|pick| &pick.path == p);
+            let pick = if let Some(id) = id {
+                candidates
+                    .find(|pick| pick.version.as_ref().map(|v| v.id.clone()) == id)
+                    .cloned()
+            } else {
+                let matches: Vec<_> = candidates.collect();
+                matches
+                    .iter()
+                    .find(|pick| pick.version.is_none())
+                    .copied()
+                    .or_else(|| (matches.len() == 1).then(|| matches[0]))
+                    .cloned()
+            };
+            if pick.is_none() {
+                self.desk.message =
+                    "Select a specific Working Set pick in the strip before opening Develop."
+                        .into();
+                return;
+            }
+            pick
+        } else {
+            None
+        };
         self.ahead.cancel();
         self.spare = None;
         self.inspect.release();
@@ -812,6 +871,29 @@ impl Browser {
             &self.desk.output_defaults,
         ) {
             Ok(mut e) => {
+                if let Some(pick) = &working_pick {
+                    let visible: std::collections::HashSet<_> = self.paths.iter().collect();
+                    let picks: Vec<_> = self
+                        .working_set
+                        .picks()
+                        .iter()
+                        .filter(|p| visible.contains(&p.path))
+                        .cloned()
+                        .collect();
+                    let identity = (
+                        pick.path.clone(),
+                        pick.version.as_ref().map(|v| v.id.clone()),
+                    );
+                    e.use_working_strip(&picks, Some(&identity));
+                    if let Some(version) = &pick.version {
+                        if let Err(why) = e.open_identified_copy(&version.id, version.digest) {
+                            self.desk.message =
+                                format!("Could not open copy “{}”: {why}", version.label);
+                            return;
+                        }
+                    }
+                    self.working_pick = Some(identity);
+                }
                 e.copied = self.copied.clone();
                 self.reset_editor_view();
                 self.editor = Some(e)
@@ -1506,10 +1588,7 @@ fn remember_source(entry: SourceEntry) {
         std::thread::spawn(|| {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
-                SOURCES
-                    .lock()
-                    .unwrap()
-                    .retain(|e| e.used.elapsed() < e.ttl);
+                SOURCES.lock().unwrap().retain(|e| e.used.elapsed() < e.ttl);
             }
         });
     });

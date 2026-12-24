@@ -273,7 +273,7 @@ fn scan(settings: &Settings, work: &Work) -> Result<Vec<Entry>> {
             if ty.is_dir() {
                 dirs.push(path)
             } else if ty.is_file()
-                && (settings.all || decode::supported(&path) || decode::extension(&path) == "xmp")
+                && (settings.all || decode::supported(&path) || ["xmp", "acr"].contains(&decode::extension(&path).as_str()))
             {
                 let id = identity(&path)?;
                 files.push(Entry {
@@ -294,7 +294,7 @@ fn scan(settings: &Settings, work: &Work) -> Result<Vec<Entry>> {
 }
 // A later sidecar edit should not separate it from the capture on import.
 fn pair_sidecar_dates(files: &mut [Entry]) {
-    if !files.iter().any(|e| decode::extension(&e.src) == "xmp") {
+    if !files.iter().any(|e| ["xmp", "acr"].contains(&decode::extension(&e.src).as_str())) {
         return;
     }
     let mut dates = HashMap::new();
@@ -310,7 +310,7 @@ fn pair_sidecar_dates(files: &mut [Entry]) {
     }
     for e in files
         .iter_mut()
-        .filter(|e| decode::extension(&e.src) == "xmp")
+        .filter(|e| ["xmp", "acr"].contains(&decode::extension(&e.src).as_str()))
     {
         if let Some((day, capture)) = dates.get(&e.src.with_extension("")) {
             e.day = Some(*day);
@@ -726,10 +726,42 @@ fn complete(files: &[Entry], receipts: &[Receipt]) -> bool {
             .zip(receipts)
             .all(|(a, b)| a.src == b.entry.src && a.id == b.entry.id)
 }
+// Check each directory once before cleanup; no original is removed during this pass.
+fn protect_acr_bundles<'a>(paths: impl IntoIterator<Item = &'a Path>, work: &Work) -> Result<()> {
+    let mut folders = HashMap::<PathBuf, std::collections::HashSet<String>>::new();
+    for source in paths {
+        work.active()?;
+        if decode::extension(source) == "acr" {
+            return Err("ACR files are protected from card cleanup.".into());
+        }
+        let parent = source.parent().ok_or("Missing source folder")?;
+        if !folders.contains_key(parent) {
+            let mut stems = std::collections::HashSet::new();
+            for entry in fs::read_dir(parent).map_err(err)? {
+                work.active()?;
+                let path = entry.map_err(err)?.path();
+                if decode::extension(&path) == "acr" {
+                    stems.insert(path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase());
+                }
+            }
+            folders.insert(parent.to_path_buf(), stems);
+        }
+        let stem = source.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+        let name = source.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        let nested = Path::new(&stem).file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+        let stems = &folders[parent];
+        if stems.contains(&stem) || stems.contains(&name)
+            || (decode::extension(source) == "xmp" && stems.contains(&nested)) {
+            return Err(format!("Related ACR sidecar prevents cleanup: {}", source.display()));
+        }
+    }
+    Ok(())
+}
 fn cleanup(settings: &Settings, receipts: Vec<Receipt>, all: bool, work: &Work) -> Result<Report> {
     if !card(&settings.root) || receipts.is_empty() {
         return Err("An eligible removable card is required.".into());
     }
+    protect_acr_bundles(receipts.iter().map(|r| r.entry.src.as_path()), work)?;
     if all
         && (!settings.all
             || !complete(
@@ -2128,6 +2160,21 @@ fn folder(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cleanup_acr_bundle_guard_and_cancellation() {
+        let dir = std::env::temp_dir().join(format!("fb-acr-guard-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("A.acr"), b"protected").unwrap();
+        let a = dir.join("A.NEF"); let side = dir.join("A.NEF.xmp"); let b = dir.join("B.NEF");
+        let work = Work::default();
+        assert!(protect_acr_bundles([b.as_path()], &work).is_ok());
+        assert!(protect_acr_bundles([b.as_path(), a.as_path()], &work).is_err());
+        assert!(protect_acr_bundles([side.as_path()], &work).is_err());
+        assert!(protect_acr_bundles([dir.join("A.acr").as_path()], &work).is_err());
+        work.stop.store(true, Ordering::Release);
+        assert!(protect_acr_bundles([b.as_path()], &work).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn workflow_review_requires_a_clean_transfer_and_preserves_receipt_order() {
         let mut dialog = Dialog::default();

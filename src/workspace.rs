@@ -71,6 +71,7 @@ impl Browser {
     }
     pub fn extra_windows(&mut self, ctx: &egui::Context) {
         self.floating_panels(ctx);
+        self.collection_smart_window(ctx);
         let w = &mut self.extra;
         if w.detached {
             if let Some(photo) = &self.photo {

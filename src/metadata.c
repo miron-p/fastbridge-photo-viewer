@@ -24,6 +24,12 @@ int grainstride_metadata(const libraw_data_t *ctx, char *model, float *values) {
     return ctx->sizes.flip;
 }
 
+// Active image dimensions from the opened header, without unpacking raw pixels.
+void grainstride_active_size(const libraw_data_t *ctx, unsigned *out) {
+    out[0] = ctx->sizes.width;
+    out[1] = ctx->sizes.height;
+}
+
 // Read candidate offsets without changing LibRaw's default thumbnail. A bad
 // secondary JPEG must still permit unpacking the main camera preview.
 int grainstride_small_preview(const libraw_data_t *ctx, unsigned edge, unsigned *out) {

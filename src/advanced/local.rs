@@ -15,6 +15,10 @@ fn is_zero(v: &u8) -> bool {
     *v == 0
 }
 impl Local {
+    pub(super) fn set_export_amount(&mut self, amount: u8) { self.reduction = 100 - amount.min(100); }
+    pub(super) fn export_amount(&self) -> Option<u8> {
+        (!self.linear && self.sliders == [0; 5] && self.curve == [0; 9]).then_some(100 - self.reduction)
+    }
     pub fn amount(&self) -> f32 {
         1. - self.reduction as f32 * 0.01
     }

@@ -59,7 +59,8 @@ pub(crate) fn write_checked(
             .as_nanos(),
         SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let mut file = File::create_new(&temp).map_err(err)?;
+    // Verified copies read back through the same handle before publication.
+    let mut file = File::options().create_new(true).read(true).write(true).open(&temp).map_err(err)?;
     let id = handle_id(&file)?;
     let ours = || {
         folder().ok() == Some(reviewed) && rename::identity(&temp).is_ok_and(|t| (t.0, t.1) == id)

@@ -363,6 +363,112 @@ impl Project {
             }
         }
     }
+    // Working Set paths identify working edits, never named copies.
+    pub fn include_working_set(&mut self, paths: Vec<PathBuf>, replace: bool) {
+        let mut old = HashMap::new();
+        if replace {
+            for item in std::mem::take(&mut self.items) {
+                if item.version.is_none() {
+                    old.entry(item.path.clone()).or_insert(item);
+                }
+            }
+        }
+        let mut known: HashSet<_> = self
+            .items
+            .iter()
+            .filter(|i| i.version.is_none())
+            .map(|i| i.path.clone())
+            .collect();
+        for path in paths {
+            if known.insert(path.clone()) {
+                if let Some(item) = old.remove(&path) {
+                    self.items.push(item);
+                } else {
+                    let id = self.next;
+                    self.next += 1;
+                    self.items.push(Item {
+                        id,
+                        path,
+                        version: None,
+                        workflow_source: None,
+                        copy_hash: None,
+                        copy_id: None,
+                        caption: String::new(),
+                        published: vec![],
+                    });
+                }
+            }
+        }
+    }
+    pub fn include_picks(
+        &mut self,
+        picks: &[crate::working_set::Pick],
+        replace: bool,
+    ) -> Result<()> {
+        // Prepare in a clone so a stale copy cannot partially alter a project.
+        let mut next = self.clone();
+        let mut index: HashMap<(PathBuf, Option<String>), usize> = HashMap::new();
+        for (i, row) in next.items.iter().enumerate() {
+            // Legacy named rows have no stable identity and cannot match a pick.
+            if row.version.is_none() || row.copy_id.is_some() {
+                index
+                    .entry((row.path.clone(), row.copy_id.clone()))
+                    .or_insert(i);
+            }
+        }
+        let mut order = Vec::with_capacity(picks.len());
+        for pick in picks {
+            let (label, digest, id) = if let Some(copy) = &pick.version {
+                let (label, recipe) = develop::versions::delivery_by_id(&pick.path, &copy.id)?;
+                if copy_hash(&recipe)? != copy.digest {
+                    return Err(format!("Copy “{label}” changed. Review it before output."));
+                }
+                (Some(label), Some(copy.digest), Some(copy.id.clone()))
+            } else {
+                (None, None, None)
+            };
+            let key = (pick.path.clone(), id.clone());
+            let i = if let Some(&i) = index.get(&key) {
+                if id.is_some() {
+                    next.items[i].version = label;
+                    next.items[i].copy_hash = digest;
+                }
+                i
+            } else {
+                if next.next >= u32::MAX as u64 {
+                    return Err("No proof numbers left in this project.".into());
+                }
+                let i = next.items.len();
+                next.items.push(Item {
+                    id: next.next,
+                    path: pick.path.clone(),
+                    version: label,
+                    workflow_source: None,
+                    copy_hash: digest,
+                    copy_id: id,
+                    caption: String::new(),
+                    published: vec![],
+                });
+                next.next += 1;
+                index.insert(key, i);
+                i
+            };
+            order.push(i);
+        }
+        if replace {
+            let mut rows: Vec<_> = std::mem::take(&mut next.items)
+                .into_iter()
+                .map(Some)
+                .collect();
+            for i in order {
+                if let Some(row) = rows[i].take() {
+                    next.items.push(row);
+                }
+            }
+        }
+        *self = next;
+        Ok(())
+    }
     pub fn save(&self, path: &Path, previous: Option<u64>) -> Result<u64> {
         let dir = path.parent().ok_or("Choose a project folder")?;
         let mut disk = self.clone();

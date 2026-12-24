@@ -5,6 +5,7 @@ mod advanced;
 mod auto;
 mod camera;
 mod catalog;
+mod collections;
 mod colour;
 mod compare;
 mod context;
@@ -49,10 +50,12 @@ mod scaled;
 #[path = "scaled_linux.rs"]
 mod scaled;
 mod sequences;
+mod sets_check;
 mod speed;
 mod studio;
 mod touch;
 mod tree;
+mod working_set;
 mod workspace;
 mod xmp;
 use std::sync::Arc;
@@ -61,9 +64,9 @@ mod browser_ui;
 mod decode;
 #[cfg(test)]
 mod format_tests;
+mod gpu;
 #[cfg(test)]
 mod jump_trial;
-mod gpu;
 mod library;
 mod lossy_dng;
 use eframe::egui::{self, Color32 as C, RichText as Text};
@@ -175,6 +178,21 @@ struct Browser {
     desk: desk::Desk,
     org: organize::Organizer,
     paths: Vec<PathBuf>,
+    working_set: working_set::WorkingSet,
+    path_source: Option<working_set::PathSource>,
+    folder_snapshot: Option<working_set::FolderSnapshot>,
+    working_strip: bool,
+    working_pick: Option<(PathBuf, Option<String>)>,
+    working_notice: Option<(String, Instant)>,
+    working_check: Option<(Vec<PathBuf>, mpsc::Receiver<Vec<PathBuf>>)>,
+    working_missing: Option<Vec<PathBuf>>,
+    working_output_check: Option<(
+        Vec<working_set::Pick>,
+        Vec<working_set::Pick>,
+        mpsc::Receiver<Vec<PathBuf>>,
+        bool,
+    )>,
+    working_output_choice: Option<desk::WorkingOutputChoice>,
     nav: browser_ui::Navigation,
     store: speed::Store,
     ahead: speed::Ahead,
@@ -256,6 +274,16 @@ impl Browser {
             desk: Default::default(),
             org: organize::Organizer::new(cc.egui_ctx.clone()),
             paths: vec![],
+            working_set: working_set::WorkingSet::load(),
+            path_source: None,
+            folder_snapshot: None,
+            working_strip: false,
+            working_pick: None,
+            working_notice: None,
+            working_check: None,
+            working_missing: None,
+            working_output_check: None,
+            working_output_choice: None,
             store: speed::Store::new(),
             ahead: Default::default(),
             cancel: Default::default(),
@@ -322,6 +350,9 @@ impl Browser {
         app
     }
     fn select(&mut self, idx: usize) {
+        if self.paths.get(self.selected) != self.paths.get(idx) {
+            self.working_pick = None;
+        }
         self.nav.tiles.cancel_idle();
         if idx != self.selected {
             self.org.selection_changed();
@@ -334,14 +365,13 @@ impl Browser {
         if self.nav.last_selection.elapsed() >= std::time::Duration::from_millis(300) {
             self.ahead.poll(false);
         }
-        self.ahead
-            .selected(
-                self.selected,
-                idx,
-                &self.paths,
-                self.develop,
-                self.nav.columns,
-            );
+        self.ahead.selected(
+            self.selected,
+            idx,
+            &self.paths,
+            self.develop,
+            self.nav.columns,
+        );
         self.nav.last_selection = Instant::now();
         self.selected = idx;
         self.nav.reveal = true;
@@ -743,6 +773,7 @@ impl eframe::App for Browser {
         if !self.smoke || std::env::var("GRAINSTRIDE_RAW_TEST").as_deref() != Ok("shared-layout") {
             self.studio_windows(ctx);
         }
+        self.adobe_encounter(ctx);
         if let Some(trace) = self.bench.as_mut().and_then(|b| b.trace.as_mut()) {
             trace.end_update();
         }
@@ -857,6 +888,8 @@ impl Browser {
         {
             adjust::release_idle(&engine.sensor, ctx);
         }
+        self.poll_working_output_check();
+        self.working_output_chooser_ui(ctx);
         if self.workspace_frame(ctx) {
             return;
         }
@@ -1485,6 +1518,8 @@ impl Browser {
                         "metadata" => self.metadata.open(
                             paths.into_iter().map(|p| (p, Default::default())).collect(),
                             true,
+                            self.desk.adobe_xmp_naming,
+                            self.desk.xmp_develop,
                         ),
                         _ => panic!("Unknown dialog"),
                     }
@@ -1576,10 +1611,16 @@ impl Browser {
                         return;
                     }
                 }
+                // A smoke step may switch sources after the frame's initial
+                // readiness check and start a new decode.
+                let Some(photo) = self.photo.as_ref() else {
+                    ctx.request_repaint();
+                    return;
+                };
                 println!(
                     "{} thumbnails, metadata {}",
                     self.nav.tiles.len(),
-                    self.photo.as_ref().unwrap().metadata
+                    photo.metadata
                 );
                 println!("Rendered preview and RAW. CPU processing: {}", self.cpu);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);

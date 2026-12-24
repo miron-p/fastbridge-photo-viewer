@@ -274,7 +274,7 @@ fn supported_name(name: &str) -> bool {
         && shoot::valid(name)
         && name.encode_utf16().count() <= 180
         && path.file_name().is_some_and(|v| v == name)
-        && (decode::supported(path) || decode::extension(path) == "xmp")
+        && (decode::supported(path) || ["xmp", "acr"].contains(&decode::extension(path).as_str()))
 }
 fn inventory(device: Device, w: &Work) -> Result<Outcome> {
     let session = Session::open(&device)?;
@@ -714,7 +714,7 @@ impl Native {
                                         ui.visuals().faint_bg_color
                                     },
                                 );
-                                let sidecar = decode::extension(Path::new(&item.filename)) == "xmp";
+                                let sidecar = ["xmp", "acr"].contains(&decode::extension(Path::new(&item.filename)).as_str());
                                 if let Some(Some(texture)) = t.cache.get(&i) {
                                     egui::Image::new(texture)
                                         .fit_to_exact_size(rect.shrink(3.).size())

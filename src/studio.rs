@@ -1,6 +1,7 @@
 //! Workspace routing and native viewports. No secondary renderer or browser process.
 use super::*;
 use std::collections::BTreeSet;
+mod adobe_notice;
 mod handoff;
 mod hover;
 mod layout;
@@ -78,6 +79,7 @@ pub(crate) struct Session {
     restoring: [Option<layout::Restore>; 4],
     pending_layout: Option<layout::Recall>,
     detach_requested: bool,
+    adobe_notice: adobe_notice::Notice,
 }
 #[derive(Default)]
 struct Mirror {
@@ -174,6 +176,30 @@ impl Session {
     }
 }
 impl Browser {
+    pub(crate) fn open_working_copy(
+        &mut self,
+        ctx: &egui::Context,
+        pick: &crate::working_set::Pick,
+    ) {
+        if pick.version.is_none() {
+            return;
+        }
+        if self.editor.is_some() {
+            self.desk.message =
+                "Finish the current Develop session before opening a Working Set copy.".into();
+            return;
+        }
+        if self.paths.get(self.selected) != Some(&pick.path) {
+            self.desk.message = "Copy source is unavailable. Locate it before opening.".into();
+            return;
+        }
+        self.working_pick = Some((
+            pick.path.clone(),
+            pick.version.as_ref().map(|v| v.id.clone()),
+        ));
+        self.raw_editor(ctx);
+    }
+
     pub(crate) fn studio_allows_review(&self) -> bool {
         self.editor.is_none()
             && self.studio.browse_active()
@@ -301,6 +327,37 @@ impl Browser {
                             e.roll.export = true;
                             ui.close_menu()
                         }
+                        if let Some(editor) = self.editor.as_ref()
+                            && editor.named.branch.is_some()
+                        {
+                            let ready = editor.can_send_copy() && editor.copy_unchanged();
+                            if ui
+                                .add_enabled(
+                                    ready,
+                                    egui::Button::new("Add saved version to Working Set"),
+                                )
+                                .on_disabled_hover_text(
+                                    "Save the version first, then reopen it to add it.",
+                                )
+                                .clicked()
+                            {
+                                let path = editor.file.clone();
+                                match editor.working_copy_identity() {
+                                    Ok((label, id, digest)) => {
+                                        let added =
+                                            self.working_set.add_copy(path, label, id, digest);
+                                        self.desk.message = if added {
+                                            "Saved version added to Working Set"
+                                        } else {
+                                            "Version already in Working Set"
+                                        }
+                                        .into();
+                                    }
+                                    Err(why) => self.desk.message = why,
+                                }
+                                ui.close_menu();
+                            }
+                        }
                         ui.separator();
                         if ui.button("Quit FastBridge").clicked() {
                             ui.close_menu();
@@ -360,7 +417,9 @@ impl Browser {
                 Page::Browse
             }
             Page::Workflow => {
-                self.start_output();
+                if self.working_set.picks().is_empty() || self.desk.export_dialog.retained() {
+                    self.start_output();
+                }
                 self.studio.views.entering(target);
                 target
             }
@@ -428,9 +487,7 @@ impl Browser {
                 Ok("copy-workflow" | "copy-deliver" | "copy-proof")
             );
         // Keep the full menu and module rows in laptop-size UI checks.
-        if (self.smoke
-            && !copy_test
-            && std::env::var_os("GRAINSTRIDE_SMALL_TEST").is_none())
+        if (self.smoke && !copy_test && std::env::var_os("GRAINSTRIDE_SMALL_TEST").is_none())
             || self.fullscreen
             || editor.is_some_and(|e| e.single_paste.is_some())
         {
@@ -598,7 +655,36 @@ impl Browser {
                         );
                     } else if !self.desk.export_dialog.workflow_empty(ui) {
                         ui.heading("Workflow");
-                        ui.label("Select photos in Browse to prepare a workflow.");
+                        ui.label("Choose inputs for this workflow.");
+                        let selected_count = self.selection().len();
+                        if ui
+                            .add_enabled(
+                                selected_count > 0,
+                                egui::Button::new(format!("Use selected ({selected_count})")),
+                            )
+                            .clicked()
+                        {
+                            self.start_output();
+                        }
+                        let set_count = self.working_set.picks().len();
+                        if ui
+                            .add_enabled(
+                                set_count > 0,
+                                egui::Button::new(format!("Use Working Set ({set_count})")),
+                            )
+                            .clicked()
+                        {
+                            self.start_working_set_output(false);
+                        }
+                        if ui
+                            .add_enabled(
+                                set_count > 0,
+                                egui::Button::new("Choose Working Set picks…"),
+                            )
+                            .clicked()
+                        {
+                            self.choose_working_set_output(false);
+                        }
                         if ui.button("Return to Browse").clicked() {
                             self.studio.page = Page::Browse;
                         }

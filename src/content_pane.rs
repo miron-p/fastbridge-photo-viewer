@@ -1240,6 +1240,8 @@ impl Browser {
                         self.metadata.open(
                             rows.into_iter().map(|r| (r.path, r.effective)).collect(),
                             self.org.read_xmp,
+                            self.desk.adobe_xmp_naming,
+                            self.desk.xmp_develop,
                         );
                     } else {
                         let n = rows.len();

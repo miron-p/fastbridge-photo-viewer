@@ -2,6 +2,7 @@
 use super::*;
 use develop::{Editor, Recipe};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[derive(Clone)]
 pub struct Draft {
     pub stamp: develop::Stamp,
     pub(crate) photo_id: crate::metadata::PhotoId,
@@ -65,6 +66,8 @@ pub(crate) struct Film {
     all: bool,
     position: usize,
     last_selected: usize,
+    picks: Option<Vec<crate::working_set::Pick>>,
+    isolated_master: bool,
 }
 
 impl Film {
@@ -181,7 +184,39 @@ pub(crate) enum Switch {
     Failed(String),
 }
 impl Editor {
+    pub(crate) fn use_working_strip(
+        &mut self,
+        picks: &[crate::working_set::Pick],
+        selected: Option<&(PathBuf, Option<String>)>,
+    ) {
+        let paths: Vec<_> = picks.iter().map(|p| p.path.clone()).collect();
+        let hint = selected
+            .and_then(|(path, id)| {
+                picks.iter().position(|p| {
+                    &p.path == path && &p.version.as_ref().map(|v| v.id.clone()) == id
+                })
+            })
+            .or_else(|| {
+                picks
+                    .iter()
+                    .position(|p| p.path == self.file && p.version.is_none())
+            })
+            .unwrap_or(0);
+        let mut film = Film::open(&paths, &self.file, &[], hint);
+        film.all = true;
+        film.pinned = Some(paths);
+        film.picks = Some(picks.to_vec());
+        self.roll.film = Some(film);
+    }
     pub(crate) fn pin_strip(&mut self, paths: &[PathBuf], hint: usize, pin: bool) {
+        if self
+            .roll
+            .film
+            .as_ref()
+            .is_some_and(|film| film.picks.is_some() || film.isolated_master)
+        {
+            return;
+        }
         if pin {
             self.roll
                 .film
@@ -199,7 +234,9 @@ impl Browser {
         self.edit_film_controls(ctx);
         // Resolve after any filmstrip switch. Never paint the previous frame
         // or a Browser exposure simulation as the new document.
-        let Some(e) = self.editor.as_mut() else { return };
+        let Some(e) = self.editor.as_mut() else {
+            return;
+        };
         e.opening = None;
         if e.texture.is_some() || e.named.branch.is_some() || e.recipe != e.initial {
             return;
@@ -239,7 +276,7 @@ impl Browser {
         let Some(e) = self.editor.as_mut() else {
             return;
         };
-        if e.named.branch.is_some()
+        if (e.named.branch.is_some() && e.roll.film.as_ref().is_none_or(|f| f.picks.is_none()))
             || e.single_paste.is_some()
             || e.output.visible()
             || e.finishing
@@ -247,6 +284,36 @@ impl Browser {
         {
             e.roll.pending_page = None;
             return;
+        }
+        if e.named.branch.is_none() {
+            if let Some(film) = &mut e.roll.film {
+                if let Some(picks) = &film.picks {
+                    if picks
+                        .get(film.position)
+                        .is_some_and(|p| p.version.is_some())
+                    {
+                        if let Some(index) = picks
+                            .iter()
+                            .position(|p| p.path == e.file && p.version.is_none())
+                        {
+                            film.position = index;
+                            self.working_pick = Some((e.file.clone(), None));
+                            e.status = "Version closed. Editing the master.".into();
+                        } else {
+                            // There is no master pick to represent this editor.
+                            let mut master =
+                                Film::open(std::slice::from_ref(&e.file), &e.file, &[], 0);
+                            master.pinned = Some(vec![e.file.clone()]);
+                            master.isolated_master = true;
+                            e.roll.film = Some(master);
+                            self.working_pick = None;
+                            e.status =
+                                "Version closed. Editing the master outside the Working Set picks."
+                                    .into();
+                        }
+                    }
+                }
+            }
         }
         let film = e
             .roll
@@ -293,7 +360,9 @@ impl Browser {
             && self.nav.tiles.get(&e.file).is_none()
             && (self.photo.is_none() || self.paths.get(self.selected) != Some(&e.file))
         {
-            self.nav.tiles.request(ctx, e.file.clone(), self.store.disk.clone());
+            self.nav
+                .tiles
+                .request(ctx, e.file.clone(), self.store.disk.clone());
         }
         egui::TopBottomPanel::bottom("develop-film")
             .frame(
@@ -351,7 +420,9 @@ impl Browser {
                                     .tiles
                                     .request(ctx, path.clone(), self.store.disk.clone());
                             }
-                            if e.roll.filenames {
+                            if e.roll.filenames
+                                || film.picks.as_ref().is_some_and(|p| p[j].version.is_some())
+                            {
                                 paint.rect_filled(
                                     egui::Rect::from_min_max(
                                         r.left_bottom() - egui::vec2(0., 17.),
@@ -360,10 +431,16 @@ impl Browser {
                                     0.,
                                     C::from_black_alpha(185),
                                 );
-                                paint.text(
+                                paint.with_clip_rect(r).text(
                                     r.center_bottom() - egui::vec2(0., 2.),
                                     egui::Align2::CENTER_BOTTOM,
-                                    name(path),
+                                    film.picks
+                                        .as_ref()
+                                        .and_then(|p| p[j].version.as_ref())
+                                        .map_or_else(
+                                            || name(path),
+                                            |v| format!("{} · {}", v.label, name(path)),
+                                        ),
                                     egui::FontId::proportional(11.),
                                     C::WHITE,
                                 );
@@ -376,8 +453,18 @@ impl Browser {
                                     egui::StrokeKind::Inside,
                                 );
                             }
+                            let is_copy =
+                                film.picks.as_ref().is_some_and(|p| p[j].version.is_some());
                             let dirty = if j == i {
-                                e.recipe != e.initial
+                                if e.named.branch.is_some() {
+                                    !e.copy_unchanged()
+                                } else {
+                                    e.recipe != e.initial
+                                }
+                            } else if is_copy {
+                                false
+                            } else if path == &e.file && e.named.branch.is_some() {
+                                e.master_for_pick().0 != e.initial
                             } else {
                                 e.roll
                                     .drafts
@@ -393,7 +480,13 @@ impl Browser {
                             }
                             let b = b.on_hover_text(format!(
                                 "{} · Ctrl-click to select for Sync",
-                                name(path)
+                                film.picks
+                                    .as_ref()
+                                    .and_then(|p| p[j].version.as_ref())
+                                    .map_or_else(
+                                        || name(path),
+                                        |v| format!("{} · {}", v.label, name(path))
+                                    )
                             ));
                             if b.clicked() {
                                 if ctx.input(|s| s.modifiers.command) {
@@ -526,6 +619,9 @@ impl Browser {
                 });
             });
         let target = (next != i).then(|| paths[next].clone());
+        let target_pick = (next != i)
+            .then(|| film.picks.as_ref().and_then(|p| p.get(next)).cloned())
+            .flatten();
         let film = e.roll.film.insert(film);
         if let Some(p) = selection {
             film.toggle_sync(&e.file, p);
@@ -550,12 +646,89 @@ impl Browser {
             {
                 self.switch_to_file(ctx, p, !all);
             }
+        } else if let Some(pick) = target_pick {
+            if self.switch_to_working_pick(ctx, &pick) == Switch::Ready {
+                if let Some(film) = self.editor.as_mut().and_then(|e| e.roll.film.as_mut()) {
+                    film.position = next;
+                }
+                if let Some(index) = self.paths.iter().position(|path| path == &pick.path) {
+                    self.select(index);
+                    self.working_pick = Some((
+                        pick.path.clone(),
+                        pick.version.as_ref().map(|v| v.id.clone()),
+                    ));
+                }
+            }
         } else if let Some(p) = target {
             self.switch_to_file(ctx, p, all);
         }
     }
     pub(crate) fn switch_editor(&mut self, ctx: &egui::Context, next: usize) -> Switch {
         if let Some(p) = self.paths.get(next) {
+            if self
+                .editor
+                .as_ref()
+                .and_then(|e| e.roll.film.as_ref())
+                .is_some_and(|f| f.isolated_master)
+            {
+                let why = "Reopen a Working Set pick to follow Browse.".to_owned();
+                if let Some(e) = &mut self.editor {
+                    e.status = why.clone();
+                }
+                return Switch::Failed(why);
+            }
+            let pick_mode = self
+                .editor
+                .as_ref()
+                .and_then(|e| e.roll.film.as_ref())
+                .and_then(|f| f.picks.as_ref());
+            if let Some(picks) = pick_mode {
+                let requested = self.working_pick.as_ref().filter(|(path, _)| path == p);
+                let candidates: Vec<_> = picks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pick)| &pick.path == p)
+                    .collect();
+                let found = if let Some((_, id)) = requested {
+                    candidates
+                        .iter()
+                        .find(|(_, pick)| &pick.version.as_ref().map(|v| v.id.clone()) == id)
+                        .copied()
+                } else {
+                    candidates
+                        .iter()
+                        .find(|(_, pick)| pick.version.is_none())
+                        .copied()
+                        .or_else(|| (candidates.len() == 1).then(|| candidates[0]))
+                };
+                let Some((index, pick)) = found.map(|(i, p)| (i, p.clone())) else {
+                    let why = "Select a specific visible Working Set pick before following Browse."
+                        .to_owned();
+                    if let Some(e) = &mut self.editor {
+                        e.status = why.clone();
+                    }
+                    return Switch::Failed(why);
+                };
+                if self
+                    .editor
+                    .as_ref()
+                    .and_then(|e| e.roll.film.as_ref())
+                    .is_some_and(|f| f.position == index)
+                {
+                    return Switch::Ready;
+                }
+                let result = self.switch_to_working_pick(ctx, &pick);
+                if result == Switch::Ready {
+                    if let Some(film) = self.editor.as_mut().and_then(|e| e.roll.film.as_mut()) {
+                        film.position = index;
+                    }
+                    self.working_pick = Some((
+                        pick.path.clone(),
+                        pick.version.as_ref().map(|v| v.id.clone()),
+                    ));
+                }
+                return result;
+            }
             let all = self
                 .editor
                 .as_ref()
@@ -565,6 +738,142 @@ impl Browser {
         }
         Switch::Deferred
     }
+    // Build and validate the next document before touching the current editor or its drafts.
+    pub(crate) fn switch_to_working_pick(
+        &mut self,
+        ctx: &egui::Context,
+        pick: &crate::working_set::Pick,
+    ) -> Switch {
+        let Some(e) = self.editor.as_mut() else {
+            return Switch::Deferred;
+        };
+        if e.state.advanced_ui.mask_drag_active()
+            || e.output.visible()
+            || e.finishing
+            || e.exporting
+            || e.state.framing.is_some()
+            || e.single_paste.is_some()
+            || e.sync.active()
+        {
+            return Switch::Deferred;
+        }
+        if e.named.branch.is_some() && !e.copy_unchanged() {
+            e.status =
+                "Save or cancel this version before selecting another Working Set pick.".into();
+            return Switch::Failed(e.status.clone());
+        }
+        if self
+            .paste_plan
+            .as_deref()
+            .is_some_and(|b| b.writing() && b.includes_path(&pick.path))
+            || self.studio.working_reserved(&pick.path)
+        {
+            e.status = "This photo is busy in another operation or Develop window.".into();
+            return Switch::Failed(e.status.clone());
+        }
+        let same = e.file == pick.path;
+        let rs = self
+            .engine
+            .as_ref()
+            .filter(|_| !self.cpu && self.desk.camera.gpu)
+            .map(|g| (g.rs.clone(), g.sensor.clone()));
+        let others = e
+            .roll
+            .film
+            .as_ref()
+            .map(|f| f.others(&pick.path))
+            .unwrap_or_default();
+        let mut new = match Editor::open_document(
+            pick.path.clone(),
+            ctx.clone(),
+            rs,
+            others,
+            &self.desk.camera,
+            &self.desk.output_defaults,
+            None,
+            if same { None } else { Some(e) },
+        ) {
+            Ok(new) => new,
+            Err(why) => {
+                e.status = why.clone();
+                return Switch::Failed(why);
+            }
+        };
+        if self
+            .paste_plan
+            .as_deref()
+            .is_some_and(|b| b.writing() && b.includes_file(new.photo_id))
+        {
+            e.status = "Browse is updating this photo. Try again when the batch finishes.".into();
+            return Switch::Deferred;
+        }
+        if same {
+            if new.photo_id != e.photo_id || new.stamp != e.stamp || new.initial != e.initial {
+                e.status =
+                    "Photo or master settings changed. Reopen before switching picks.".into();
+                return Switch::Failed(e.status.clone());
+            }
+            let (recipe, undo, redo, proof) = e.master_for_pick();
+            new.recipe = recipe;
+            new.state.undo = undo;
+            new.state.redo = redo;
+            new.state.proof = proof;
+            new.roll.pins = e.roll.pins.clone();
+        } else if let Some(d) = e.roll.drafts.get(&pick.path) {
+            new.recipe = d.recipe.clone();
+            new.state.undo = d.undo.clone();
+            new.state.redo = d.redo.clone();
+            new.roll.pins = d.pins.clone();
+        }
+        if let Some(version) = &pick.version {
+            if let Err(why) = new.open_identified_copy(&version.id, version.digest) {
+                e.status = format!("Could not open copy “{}”: {why}", version.label);
+                return Switch::Failed(e.status.clone());
+            }
+        }
+        // From here no fallible operation may discard the old state.
+        if e.named.branch.is_some() {
+            e.finish_branch(false);
+        }
+        if e.recipe != e.initial
+            || !e.state.undo.is_empty()
+            || !e.state.redo.is_empty()
+            || !e.roll.pins.is_empty()
+        {
+            e.roll.drafts.insert(
+                e.file.clone(),
+                Draft {
+                    stamp: e.stamp,
+                    photo_id: e.photo_id,
+                    recipe: std::mem::take(&mut e.recipe),
+                    initial: std::mem::take(&mut e.initial),
+                    undo: std::mem::take(&mut e.state.undo),
+                    redo: std::mem::take(&mut e.state.redo),
+                    pins: std::mem::take(&mut e.roll.pins),
+                },
+            );
+        }
+        e.roll.drafts.remove(&pick.path);
+        new.roll.drafts = std::mem::take(&mut e.roll.drafts);
+        new.roll.draft_history = std::mem::take(&mut e.roll.draft_history);
+        new.roll.trim_drafts(&e.file, &pick.path, 16 << 20);
+        new.roll.hidden = e.roll.hidden;
+        new.roll.filenames = e.roll.filenames;
+        new.roll.film = e.roll.film.take();
+        new.show_grid = e.show_grid;
+        new.alt_preview = e.alt_preview;
+        new.clipping = e.clipping;
+        new.copied = e.copied.take();
+        new.named.reference = e.named.reference.take();
+        new.named.target = e.named.target;
+        let proof = new.state.proof.clone();
+        new.state.inherit_panels(&mut e.state);
+        new.state.proof = proof;
+        self.editor = Some(new);
+        ctx.request_repaint();
+        Switch::Ready
+    }
+
     fn switch_to_file(&mut self, ctx: &egui::Context, p: PathBuf, all: bool) -> Switch {
         let Some(e) = self.editor.as_mut() else {
             return Switch::Deferred;
@@ -862,4 +1171,14 @@ mod history_tests {
         assert_eq!(a.pins, [[0.5, 0.5]]);
         assert_eq!(roll.drafts[Path::new("b")].undo.len(), 1);
     }
+}
+
+#[test]
+fn full_source_film_keeps_active_position_with_subset() {
+    let paths = ["a.nef", "b.nef", "c.nef"].map(PathBuf::from);
+    let mut film = Film::open(&paths, &paths[1], &[paths[2].clone()], 1);
+    assert!(!film.all);
+    film.all = true;
+    assert_eq!(film.locate(&paths, &paths[1]), Some(1));
+    assert_eq!(film.folder(&paths), &paths);
 }

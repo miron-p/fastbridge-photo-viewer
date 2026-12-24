@@ -108,7 +108,7 @@ fn plan(files: &[PathBuf], prefix: &str, start: u32, width: usize) -> Result<Vec
     for e in fs::read_dir(dir).map_err(err)? {
         let p = e.map_err(err)?.path();
         let n = name(&p).to_lowercase();
-        if decode::supported(&p) || n.ends_with(".xmp") {
+        if decode::supported(&p) || n.ends_with(".xmp") || n.ends_with(".acr") {
             let stem = p
                 .file_stem()
                 .unwrap_or_default()
@@ -312,7 +312,7 @@ impl Browser {
                     "Interrupted rename · restore original names before continuing.",
                 );
             } else {
-                ui.label("Includes matching RAW + JPEG and XMP sidecars, even when hidden.");
+                ui.label("Includes matching RAW + JPEG, XMP and ACR sidecars, even when hidden.");
                 ui.small(
                     "Use one folder. Pause other file operations in that folder before renaming.",
                 );
@@ -429,7 +429,7 @@ mod tests {
         ));
         fs::create_dir(&root).unwrap();
         let c = catalog::open(&root.join("test.db")).unwrap();
-        for f in ["A.NEF", "A.JPG", "A.XMP", "A.NEF.xmp", "B.dng"] {
+        for f in ["A.NEF", "A.JPG", "A.XMP", "A.NEF.xmp", "A.acr", "A.NEF.acr", "B.dng"] {
             fs::write(root.join(f), f).unwrap();
         }
         let steps = plan(
@@ -439,7 +439,7 @@ mod tests {
             3,
         )
         .unwrap();
-        assert_eq!(steps.len(), 5);
+        assert_eq!(steps.len(), 7);
         (Scratch(root), c, steps)
     }
     #[test]
@@ -512,6 +512,8 @@ mod tests {
             "Shoot_009.JPG",
             "Shoot_009.XMP",
             "Shoot_009.NEF.xmp",
+            "Shoot_009.acr",
+            "Shoot_009.NEF.acr",
             "Shoot_010.dng",
         ] {
             assert!(dir.0.join(n).exists());
