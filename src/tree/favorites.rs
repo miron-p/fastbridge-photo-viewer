@@ -234,9 +234,9 @@ impl Favorites {
     fn toggle(&mut self, ui: &mut Ui, folder: &Path) {
         let pinned = self.pins.iter().any(|p| p.path == folder);
         let label = if pinned {
-            "★  Pinned"
+            "★  Remove favorite"
         } else {
-            "+  Pin folder"
+            "+  Add favorite"
         };
         let button = ui
             .add_enabled(

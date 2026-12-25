@@ -219,73 +219,97 @@ impl Browser {
             self.restore_import(id);
             ctx.request_repaint();
         }
-        egui::TopBottomPanel::top("transfer_header").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_min_height(31.);
-                let title = if failures > 0 {
-                    format!("Jobs · {failures} need attention")
-                } else if active > 0 {
-                    format!("Jobs ({active})")
-                } else {
-                    format!("Jobs · {} finished", rows.len())
-                };
-                if ui
-                    .selectable_label(self.activity.show, egui::RichText::new(title).size(15.))
-                    .clicked()
-                {
-                    self.activity.show = !self.activity.show;
-                }
-                if self.activity.scheduled.is_some() {
-                    if ui.button("Cancel scheduled quit").clicked() {
-                        self.activity.scheduled = None;
+        if active > 0 || self.activity.scheduled.is_some() {
+            egui::TopBottomPanel::top("transfer_header").show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(23.);
+                    let title = if failures > 0 {
+                        format!("Jobs · {failures} need attention")
+                    } else if active > 0 {
+                        format!("Jobs ({active})")
+                    } else {
+                        format!("Jobs · {} finished", rows.len())
+                    };
+                    if ui
+                        .selectable_label(self.activity.show, egui::RichText::new(title).size(15.))
+                        .clicked()
+                    {
+                        self.activity.show = !self.activity.show;
                     }
-                } else if !self.activity.notice.is_empty() {
-                    if ui.button(&self.activity.notice).clicked() {
-                        self.activity.notice.clear();
+                    if self.activity.scheduled.is_some() {
+                        if ui.button("Cancel scheduled quit").clicked() {
+                            self.activity.scheduled = None;
+                        }
+                    } else if !self.activity.notice.is_empty() {
+                        if ui.button(&self.activity.notice).clicked() {
+                            self.activity.notice.clear();
+                        }
                     }
-                }
-                if active == 0 && self.activity.scheduled.is_none() {
-                    if ui.button("Dismiss finished").clicked() {
+                    if active == 0 && self.activity.scheduled.is_none() {
+                        if ui.button("Dismiss finished").clicked() {
+                            self.activity.clear = true;
+                        }
+                    } else {
+                        let n = active.min(if ui.available_width() > 560. { 2 } else { 1 });
+                        let w = ((ui.available_width() - 68.) / n.max(1) as f32 - 10.).clamp(96., 365.);
+                        for (id, r) in rows.iter().take(n) {
+                            ui.push_id(id, |ui| {
+                                let fraction = r.progress.unwrap_or(0.).clamp(0., 1.);
+                                let pct = if r.paused {
+                                    "Paused".into()
+                                } else if r.progress.is_some() {
+                                    format!("{:.0}%", fraction * 100.)
+                                } else {
+                                    "Working".into()
+                                };
+                                let text = if let Id::Import(_) = id {
+                                    "Import"
+                                } else {
+                                    "Export"
+                                };
+                                let bar = egui::ProgressBar::new(fraction)
+                                    .desired_width(w)
+                                    .desired_height(18.)
+                                    .text(egui::RichText::new(format!("{text}   {pct}")).size(14.));
+                                if ui
+                                    .add(bar)
+                                    .interact(egui::Sense::click())
+                                    .on_hover_text(&r.detail)
+                                    .clicked()
+                                {
+                                    self.activity.show = true;
+                                }
+                            });
+                        }
+                        if active > n && ui.button(format!("+{}", active - n)).clicked() {
+                            self.activity.show = true;
+                        }
+                    }
+                });
+            });
+        } else {
+            egui::TopBottomPanel::bottom("finished_jobs_status")
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                    let title = if failures > 0 {
+                        format!("Jobs · {failures} need attention")
+                    } else if !self.activity.notice.is_empty() {
+                        self.activity.notice.clone()
+                    } else {
+                        format!("Jobs · {} finished", rows.len())
+                    };
+                    if ui.button(title).clicked() {
+                        if rows.is_empty() { self.activity.notice.clear(); }
+                        else { self.activity.show = !self.activity.show; }
+                    }
+                    if rows.iter().any(|(_, row)| row.finished && !row.failed)
+                        && ui.button("Dismiss finished").clicked()
+                    {
                         self.activity.clear = true;
                     }
-                } else {
-                    let n = active.min(if ui.available_width() > 560. { 2 } else { 1 });
-                    let w = ((ui.available_width() - 68.) / n.max(1) as f32 - 10.).clamp(96., 365.);
-                    for (id, r) in rows.iter().take(n) {
-                        ui.push_id(id, |ui| {
-                            let fraction = r.progress.unwrap_or(0.).clamp(0., 1.);
-                            let pct = if r.paused {
-                                "Paused".into()
-                            } else if r.progress.is_some() {
-                                format!("{:.0}%", fraction * 100.)
-                            } else {
-                                "Working".into()
-                            };
-                            let text = if let Id::Import(_) = id {
-                                "Import"
-                            } else {
-                                "Export"
-                            };
-                            let bar = egui::ProgressBar::new(fraction)
-                                .desired_width(w)
-                                .desired_height(22.)
-                                .text(egui::RichText::new(format!("{text}   {pct}")).size(14.));
-                            if ui
-                                .add(bar)
-                                .interact(egui::Sense::click())
-                                .on_hover_text(&r.detail)
-                                .clicked()
-                            {
-                                self.activity.show = true;
-                            }
-                        });
-                    }
-                    if active > n && ui.button(format!("+{}", active - n)).clicked() {
-                        self.activity.show = true;
-                    }
-                }
-            });
-        });
+                    });
+                });
+        }
         if self.activity.clear {
             self.activity.clear = false;
             for (id, _) in rows.iter().filter(|(_, r)| r.finished && !r.failed) {

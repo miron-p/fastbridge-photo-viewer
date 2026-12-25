@@ -44,6 +44,8 @@ pub(super) struct Layouts {
     pub(super) saved: std::collections::BTreeMap<String, Layout>,
     name: String,
     #[serde(skip)]
+    window_open: bool,
+    #[serde(skip)]
     loaded: bool,
     #[serde(skip)]
     msg: String,
@@ -69,9 +71,21 @@ impl Layouts {
             .filter(|&i| !self.current.removed[i])
             .collect()
     }
-    fn menu(&mut self, ui: &mut Ui) {
+    fn window(&mut self, ctx: &egui::Context) {
+        if !self.window_open { return; }
+        let mut open = self.window_open;
+        egui::Window::new("Panel layouts")
+            .id(egui::Id::new("develop-panel-layouts"))
+            .open(&mut open)
+            .default_width(340.)
+            .max_height((ctx.screen_rect().height() - 40.).max(100.))
+            .vscroll(true)
+            .show(ctx, |ui| self.controls(ui));
+        self.window_open = open;
+    }
+    fn controls(&mut self, ui: &mut Ui) {
         let mut persist = false;
-        ui.menu_button("Legacy panel layouts", |ui| {
+        {
             let mut del = None;
             for (name, l) in &self.saved {
                 ui.horizontal(|ui| {
@@ -106,7 +120,7 @@ impl Layouts {
                 persist = true;
             }
             for tools in [false, true] {
-                ui.menu_button(if tools { "Tool strip" } else { "Edit panels" }, |ui| {
+                let section = ui.collapsing(if tools { "Tool strip" } else { "Edit panels" }, |ui| {
                     let (order, off, labels) = if tools {
                         (
                             &mut self.current.tools,
@@ -151,11 +165,18 @@ impl Layouts {
                         });
                     }
                 });
+                #[cfg(test)]
+                ui.ctx().data_mut(|d| d.insert_temp(
+                    egui::Id::new(("layout-section", tools)),
+                    (section.header_response.rect, section.body_returned.is_some()),
+                ));
+                #[cfg(not(test))]
+                let _ = section;
             }
             if !self.msg.is_empty() {
                 ui.small(&self.msg);
             }
-        });
+        }
         if persist {
             self.save();
         }
@@ -167,6 +188,75 @@ impl Layouts {
             .unwrap_or_default();
     }
 }
+#[test]
+fn layout_window_opens_only_on_click_and_sections_expand_inline() {
+    let ctx = egui::Context::default();
+    let mut state = State::default();
+    let frame = |state: &mut State, events: Vec<egui::Event>| {
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 600.))),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| state.panel_menu(ui, true));
+            state.layout.window(ctx);
+        });
+    };
+    frame(&mut state, vec![]);
+    let button = ctx.data(|d| d.get_temp::<Rect>(egui::Id::new("panel-layout-button"))).unwrap().center();
+    frame(&mut state, vec![egui::Event::PointerMoved(button)]);
+    assert!(!state.layout.window_open);
+    let click = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut state, vec![click(button, true)]);
+    frame(&mut state, vec![click(button, false)]);
+    assert!(state.layout.window_open);
+    frame(&mut state, vec![]);
+    let id = egui::Id::new(("layout-section", false));
+    let (header, expanded) = ctx.data(|d| d.get_temp::<(Rect, bool)>(id)).unwrap();
+    assert!(!expanded);
+    let pos = header.center();
+    frame(&mut state, vec![egui::Event::PointerMoved(pos), click(pos, true)]);
+    frame(&mut state, vec![click(pos, false)]);
+    frame(&mut state, vec![]);
+    assert!(ctx.data(|d| d.get_temp::<(Rect, bool)>(id)).unwrap().1);
+    assert!(state.layout.window_open);
+    let saved = serde_json::to_value(&state.layout).unwrap();
+    assert!(saved.get("window_open").is_none());
+}
+
+#[test]
+fn expansion_supports_multiple_global_panels_and_empty_state() {
+    let mut state = State::default();
+    state.initialized = true;
+    for i in [1, 2, 3] { state.set_panel_expanded(i, true); }
+    assert_eq!(state.view.expanded[..10], [true, true, true, true, false, false, false, false, false, false]);
+    state.set_all_panels(false);
+    assert_eq!(state.view.expanded[..10], [false; 10]);
+    assert!(state.current_group().is_none());
+    state.set_all_panels(true);
+    assert_eq!(state.view.expanded[..10], [true; 10]);
+    assert!(!state.view.solo);
+    assert!(!state.view.expanded[10] && !state.view.expanded[11]);
+    state.view.solo = true;
+    state.set_panel_expanded(2, true);
+    assert_eq!(state.view.expanded[..10].iter().filter(|&&b| b).count(), 1);
+    assert!(state.view.expanded[2]);
+}
+
+#[test]
+fn returning_from_local_tool_keeps_all_panels_collapsed() {
+    let mut state = State::default();
+    state.show_group(Some(Basic(0)));
+    state.set_all_panels(false);
+    state.activate_tool(10);
+    assert_eq!(state.local_section(), Some(4));
+    state.activate_tool(9);
+    assert!(state.current_group().is_none());
+    assert_eq!(state.view.expanded[..10], [false; 10]);
+}
+
 #[test]
 fn laptop_strip_can_reopen_and_restores_view_on_resize() {
     let mut state = State::default();
@@ -334,8 +424,14 @@ impl State {
             10 => self.show_group(Some(Advanced(4))),
             11 => self.show_group(Some(Advanced(5))),
             _ => {
-                let previous = self.previous_global.unwrap_or(Basic(0));
-                self.show_group(Some(previous));
+                let previous = if local.is_some() {
+                    self.previous_global.filter(|g| GROUPS.iter().position(|(item, _)| item == g)
+                        .is_some_and(|i| i < 10 && self.view.expanded[i] && !self.layout.current.hidden[i]))
+                        .or_else(|| self.layout.current.panels.iter().copied()
+                            .find(|&i| i < 10 && self.view.expanded[i] && !self.layout.current.hidden[i])
+                            .map(|i| GROUPS[i].0))
+                } else { Some(self.previous_global.unwrap_or(Basic(0))) };
+                self.show_group(previous);
                 if local.is_some() {
                     self.jump = false;
                     self.loupe = self.view.compare;
@@ -349,18 +445,6 @@ impl State {
             && self.local_section().is_none()
         {
             self.previous_global = Some(global);
-        }
-        if !self.view.solo {
-            if let Some(Basic(i)) = self.current_group()
-                && let Some(n) = GROUPS.iter().position(|(g, _)| *g == Basic(i))
-            {
-                self.view.expanded[n] = group.is_some();
-            }
-            if let Some(Basic(i)) = group
-                && let Some(n) = GROUPS.iter().position(|(g, _)| *g == Basic(i))
-            {
-                self.view.expanded[n] = true;
-            }
         }
         self.advanced_ui.stop();
         match group {
@@ -380,26 +464,72 @@ impl State {
         self.jump = true;
     }
 
-    fn panel_menu(&mut self, ui: &mut Ui) {
-        self.layout.menu(ui);
+    fn set_panel_expanded(&mut self, index: usize, open: bool) {
+        if index >= 10 { return; }
+        if open && self.view.solo { self.view.expanded[..10].fill(false); }
+        self.view.expanded[index] = open;
+        let next = if open {
+            Some(GROUPS[index].0)
+        } else {
+            self.current_group().filter(|g| GROUPS.iter().position(|(item, _)| item == g)
+                .is_some_and(|i| i < 10 && self.view.expanded[i] && !self.layout.current.hidden[i]))
+                .or_else(|| self.layout.current.panels.iter().copied()
+                    .find(|&i| i < 10 && self.view.expanded[i] && !self.layout.current.hidden[i])
+                    .map(|i| GROUPS[i].0))
+        };
+        if self.current_group() != next { self.show_group(next); }
+        self.jump = false;
+        views::save_expansion(self);
+    }
+    fn set_all_panels(&mut self, open: bool) {
+        if open { self.view.solo = false; }
+        for i in 0..10 { self.view.expanded[i] = open && !self.layout.current.hidden[i]; }
+        let next = if open {
+            self.layout.current.panels.iter().copied().find(|&i| i < 10 && self.view.expanded[i]).map(|i| GROUPS[i].0)
+        } else { None };
+        self.show_group(next);
+        self.jump = false;
+        self.initialized = true;
+        views::save_expansion(self);
+    }
+    fn panel_bulk_actions(&mut self, ui: &mut Ui) {
+        if ui.button("Expand all").clicked() { self.set_all_panels(true); ui.close_menu(); }
+        if ui.button("Collapse all").clicked() { self.set_all_panels(false); ui.close_menu(); }
+        if ui.checkbox(&mut self.view.solo, "Solo mode").changed() {
+            if self.view.solo {
+                let selected = self.current_group().and_then(|g| GROUPS.iter().position(|(item, _)| *item == g)).filter(|&i| i < 10)
+                    .or_else(|| (0..10).find(|&i| self.view.expanded[i]));
+                self.view.expanded[..10].fill(false);
+                if let Some(i) = selected { self.view.expanded[i] = true; }
+            }
+            views::save_expansion(self);
+        }
+    }
+    fn panel_menu(&mut self, ui: &mut Ui, bulk: bool) {
+        let layout_button = ui.button("Panel layouts…");
+        #[cfg(test)]
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("panel-layout-button"), layout_button.rect));
+        if layout_button.clicked() {
+            self.layout.window_open = true;
+            ui.close_menu();
+        }
         ui.checkbox(&mut self.view.histogram, "Show histogram / scope");
         ui.checkbox(&mut self.compact, "Compact sliders")
             .on_hover_text("Short windows use compact sliders automatically");
-        if ui.button("Collapse all").clicked() {
-            self.view.expanded.fill(false);
-            self.show_group(None);
-            ui.close_menu();
-        }
-        ui.separator();
-        for (group, name) in GROUPS {
-            if ui
-                .selectable_label(self.current_group() == Some(group), name)
-                .clicked()
-            {
-                self.show_group(Some(group));
-                ui.close_menu();
+        if bulk { self.panel_bulk_actions(ui); }
+        ui.collapsing("Open panel", |ui| {
+            for (group, name) in GROUPS {
+                if ui.selectable_label(self.current_group() == Some(group), name).clicked() {
+                    if let Some(i) = GROUPS.iter().position(|(g, _)| *g == group).filter(|&i| i < 10)
+                        && self.search.is_empty() && !self.changed_only {
+                        self.set_panel_expanded(i, true);
+                    } else {
+                        self.show_group(Some(group));
+                    }
+                    ui.close_menu();
+                }
             }
-        }
+        });
     }
 }
 
@@ -472,31 +602,34 @@ impl develop::Editor {
                         }
                     }
                 });
-            if ui
-                .selectable_label(self.state.picker, "Pick")
-                .on_hover_text("White balance picker   W")
-                .clicked()
-            {
+            if super::chrome::icon(ui, 0, "White balance picker   W", self.state.picker, true, 23.) {
                 self.toggle_picker();
             }
         });
-        self.calibrate(ui);
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(self.state.sampler, "Sampler")
-                .on_hover_text("Place up to nine color pins")
-                .clicked()
-            {
-                self.state.toggle_sampler();
-            }
-            if !self.roll.pins.is_empty() && ui.small_button("Clear pins").clicked() {
-                self.roll.pins.clear();
-                self.save_pins();
-            }
-        });
-        if self.state.sampler {
-            self.pin_panel(ui);
-        }
+    }
+
+    fn white_balance_tools(&mut self, ui: &mut Ui) {
+        egui::CollapsingHeader::new(if self.state.kelvin.is_some() || self.state.sampler || !self.roll.pins.is_empty() { "White balance tools *" } else { "White balance tools" }).id_salt("white-balance-tools")
+            .default_open(self.state.kelvin.is_some() || self.state.sampler || !self.roll.pins.is_empty())
+            .show(ui, |ui| {
+                self.calibrate(ui);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(self.state.sampler, "Sampler")
+                        .on_hover_text("Place up to nine color pins")
+                        .clicked()
+                    {
+                        self.state.toggle_sampler();
+                    }
+                    if !self.roll.pins.is_empty() && ui.small_button("Clear pins").clicked() {
+                        self.roll.pins.clear();
+                        self.save_pins();
+                    }
+                });
+                if self.state.sampler {
+                    self.pin_panel(ui);
+                }
+            });
     }
 
     fn profile_row(&mut self, ui: &mut Ui) {
@@ -535,17 +668,16 @@ impl develop::Editor {
             self.state.changed_only = true;
         }
         let mut switch = None;
+        let mut pointer_activation = false;
         let query = self.state.search.trim().to_lowercase();
         let mut visible = 0;
         let mut profile_jump = false;
         for index in self.state.layout.current.panels {
             let (group, label) = GROUPS[index];
             let active = self.state.current_group() == Some(group);
-            let open = active
-                || (!self.state.view.solo
-                    && self.state.view.expanded[index]
-                    && matches!(group, Basic(_))
-                    && !self.state.layout.current.hidden[index]);
+            let open = if index < 10 {
+                (self.state.view.expanded[index] && !self.state.layout.current.hidden[index]) || active
+            } else { active };
             if (matches!(group, Advanced(4 | 5)) && query.is_empty() && !self.state.changed_only)
                 || !matches_tool(index, &query)
                 || (self.state.layout.current.hidden[index]
@@ -635,8 +767,8 @@ impl develop::Editor {
                 );
             }
             if header.clicked() {
-                if open && !active {
-                    self.state.view.expanded[index] = false;
+                if index < 10 && self.state.search.is_empty() && !self.state.changed_only {
+                    self.state.set_panel_expanded(index, !open);
                 } else {
                     switch = Some((!open).then_some(group));
                 }
@@ -654,13 +786,13 @@ impl develop::Editor {
                     ui.close_menu();
                 }
                 ui.separator();
-                self.state.panel_menu(ui);
+                self.state.panel_menu(ui, true);
             });
             if open {
                 if active && std::mem::take(&mut self.state.jump) {
                     header.scroll_to_me(Some(Align::Min));
                 }
-                ui.push_id(label, |ui| match group {
+                let panel = ui.push_id(label, |ui| match group {
                     Basic(i) => {
                         if i == 0 && raw && (self.recipe.recover || !self.state.search.is_empty()) {
                             ui.checkbox(&mut self.recipe.recover, "Recover RAW highlights")
@@ -670,26 +802,34 @@ impl develop::Editor {
                             ui.checkbox(&mut self.state.channels, "Show clipped RGB channels")
                                 .on_hover_text("Output clipping in channel colours. White means all three channels clip. Black means none.");
                         }
-                        if i == 4 {
-                            ui.checkbox(&mut self.recipe.process18, "1.8 detail and highlight processing")
-                                .on_hover_text("Use shadow-aware denoising and halo control. With RAW recovery, estimate clipped colours and compress bright tones on CPU.");
-                        }
                         if i == 1 {
                             self.white_balance(ui, raw);
                         }
                         adjustments(ui, &mut self.recipe, i, &mut self.state);
+                        if i == 1 { self.white_balance_tools(ui); }
+                        if i == 4 {
+                            egui::CollapsingHeader::new(if !self.recipe.process18 { "Processing options *" } else { "Processing options" }).id_salt("detail-processing")
+                                .default_open(!self.recipe.process18)
+                                .show(ui, |ui| {
+                                    ui.checkbox(&mut self.recipe.process18, "1.8 detail and highlight processing")
+                                        .on_hover_text("Use shadow-aware denoising and halo control. With RAW recovery, estimate clipped colours and compress bright tones on CPU.");
+                                });
+                        }
                         if i == 3 {
                             profile_jump = profile_link(ui).clicked();
                         }
                     }
-                    Advanced(_) => crate::advanced::ui(
-                        ui,
-                        &mut self.recipe,
-                        &mut self.state.advanced_ui,
-                        &self.hist,
-                        &self.file,
-                    ),
+                    Advanced(i) => {
+                        let saved = (!active).then(|| self.state.advanced_ui.display_section(i));
+                        crate::advanced::ui(ui, &mut self.recipe, &mut self.state.advanced_ui, &self.hist, &self.file);
+                        if let Some(saved) = saved { self.state.advanced_ui.restore_display_section(saved); }
+                    }
                 });
+                if !active && matches!(group, Advanced(_))
+                    && panel.response.contains_pointer() && ui.input(|input| input.pointer.any_pressed()) {
+                    switch = Some(Some(group));
+                    pointer_activation = true;
+                }
             }
         }
         if visible == 0 {
@@ -697,6 +837,7 @@ impl develop::Editor {
         }
         if let Some(next) = switch {
             self.state.show_group(next);
+            if pointer_activation { self.state.jump = false; }
             ui.ctx().request_repaint();
         }
         ui.separator();
@@ -709,6 +850,7 @@ impl develop::Editor {
     }
 
     pub(super) fn edit_panel(&mut self, ui: &mut Ui, ready: bool, raw: bool, automatic: &mut bool) {
+        self.state.layout.window(ui.ctx());
         if !self.state.initialized {
             self.state.initialized = true;
             self.state.basic = Some(if self.show_detail {
@@ -779,6 +921,9 @@ impl develop::Editor {
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button("…", |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.ctx().screen_rect().height() - 80.).max(100.))
+                        .show(ui, |ui| {
                     if compact_tools
                         && ui
                             .add_enabled(ready, egui::Button::new("History and snapshots"))
@@ -823,7 +968,7 @@ impl develop::Editor {
                         ui.close_menu();
                     }
                     if raw && self.state.filmstrip_before_resize.is_some() {
-                        ui.menu_button("Profile", |ui| {
+                        ui.collapsing("Profile", |ui| {
                             ui.add_enabled_ui(ready, |ui| {
                                 ui.selectable_value(
                                     &mut self.recipe.camera_colour,
@@ -838,8 +983,9 @@ impl develop::Editor {
                             });
                         });
                     }
-                    ui.menu_button("Panels", |ui| self.state.panel_menu(ui));
-                    ui.menu_button("Preview", |ui| {
+                    self.state.panel_bulk_actions(ui);
+                    ui.collapsing("Panels", |ui| self.state.panel_menu(ui, false));
+                    ui.collapsing("Preview", |ui| {
                         ui.set_min_width(230.);
                         ui.label(format!(
                             "{}    {} × {}",
@@ -892,7 +1038,7 @@ impl develop::Editor {
         });
                     });
                     self.state.quick.menu(ui);
-                    if !self.state.view.proof && self.state.proof.ui(ui) {
+                    if !self.state.view.proof && self.state.proof.nested_ui(ui) {
                         self.invalidate_display();
                     }
                     ui.separator();
@@ -909,6 +1055,7 @@ impl develop::Editor {
                             ui.close_menu();
                         }
                     }
+                        });
                 })
                 .response
                 .on_hover_text("More tools and panel settings");
@@ -1390,6 +1537,7 @@ mod laptop {
         for (touch, dx) in [(false, 0.), (true, 0.), (false, -20.), (true, -20.)] {
             let ctx = egui::Context::default();
             let mut s = State::default();
+            s.advanced_ui.select_point_curve_for_test();
             let mut r = Recipe::default();
             let mut frame = |events| {
                 run(&ctx, vec2(960., 600.), touch, events, |ui| {
@@ -1441,7 +1589,7 @@ mod laptop {
 #[test]
 fn pinned_tools_restore_global_panel_and_clear_filters() {
     let mut state = State::default();
-    state.show_group(Some(Advanced(0)));
+    state.set_panel_expanded(3, true);
     state.search = "curve".into();
     state.changed_only = true;
     state.activate_tool(10);

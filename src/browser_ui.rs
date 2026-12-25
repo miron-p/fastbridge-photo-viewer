@@ -1094,16 +1094,20 @@ impl Browser {
         let mut develop = false;
         let mut reorder = None;
         let mut request = Vec::new();
-        egui::TopBottomPanel::bottom(if self.working_strip { "working-set-strip-open" } else { "working-set-strip-closed" })
-            .resizable(self.working_strip)
-            .default_height(if self.working_strip { 145. } else { 30. })
-            .min_height(if self.working_strip { 105. } else { 30. })
-            .max_height(if self.working_strip { 240. } else { 30. })
+        let film_view = self.nav.focus && self.desk.film && !self.desk.hidden;
+        let show_working = if film_view {
+            matches!(self.path_source, Some(working_set::PathSource::WorkingSet))
+        } else { self.working_strip };
+        egui::TopBottomPanel::bottom(if show_working { "working-set-strip-open" } else { "working-set-strip-closed" })
+            .resizable(show_working)
+            .default_height(if show_working { 145. } else { 30. })
+            .min_height(if show_working { 105. } else { 30. })
+            .max_height(if show_working { 240. } else { 30. })
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let toggle = ui.add_sized(vec2(24., 22.), egui::Button::new(" ")).on_hover_text("Show or hide Working Set strip");
+                    let toggle = ui.add_enabled(!film_view, egui::Button::new(" ").min_size(vec2(24., 22.))).on_hover_text(if film_view { "Choose Folder or Working Set to switch the filmstrip" } else { "Show or hide Working Set strip" });
                     let c = toggle.rect.center();
-                    let points = if self.working_strip { vec![c + vec2(-5., -3.), c + vec2(5., -3.), c + vec2(0., 4.)] } else { vec![c + vec2(-3., -5.), c + vec2(-3., 5.), c + vec2(4., 0.)] };
+                    let points = if show_working { vec![c + vec2(-5., -3.), c + vec2(5., -3.), c + vec2(0., 4.)] } else { vec![c + vec2(-3., -5.), c + vec2(-3., 5.), c + vec2(4., 0.)] };
                     ui.painter().add(egui::Shape::convex_polygon(points, fg(), Stroke::NONE));
                     if toggle.clicked() { self.working_strip = !self.working_strip; }
                     if let Some(payload) = toggle.dnd_release_payload::<working_set::DragPhotos>() {
@@ -1157,7 +1161,7 @@ impl Browser {
                     }
                     if let Some(error) = &self.working_set.error { ui.colored_label(C::LIGHT_RED, error); }
                 });
-                if self.working_strip {
+                if show_working {
                     let items = self.working_set.picks();
                     let total = items.len();
                     let height = (ui.available_height() - 3.).max(40.);
@@ -1433,7 +1437,11 @@ impl Browser {
         });
         if self.paths.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.label(&self.info);
+                if !self.org.filter.view_criteria().inactive() && self.org.ready {
+                    ui.label("No photos match the current filters.");
+                } else {
+                    ui.label(&self.info);
+                }
                 self.clear_filter(ui);
             });
             return;
@@ -1463,7 +1471,7 @@ impl Browser {
         let caption_font = egui::TextStyle::Small.resolve(ui.style()).size;
         let line_height = (caption_font * 1.35).ceil();
         let marks_height = if captions.badges && !self.desk.details { line_height } else { 0. };
-        let caption_height = 7. + marks_height
+        let caption_height = 4. + marks_height
             + line_height
                 * (u8::from(captions.filename)
                     + u8::from(captions.extra != Caption::None)
@@ -1541,6 +1549,7 @@ impl Browser {
         }
         let mut secondary = None;
         let mut clicked = None;
+        let mut rating_click = None;
         let mut request = Vec::new();
 
         ui.spacing_mut().item_spacing = vec2(gap, gap);
@@ -1579,7 +1588,12 @@ impl Browser {
                                 Sense::click()
                             },
                         );
-                        if !painting {
+                        let rating_pointer = !details && captions.badges && !painting && self.org.can_rate_grid(path)
+                            && ui.input(|input| input.pointer.interact_pos()).is_some_and(|position| {
+                                let center = egui::pos2(r.center().x, r.bottom() - caption_height + line_height * 0.5);
+                                Rect::from_center_size(center, vec2((w / 5.).min(18.) * 5., line_height)).contains(position)
+                            });
+                        if !painting && !rating_pointer {
                             self.studio.pointer_tile(&response, path);
                         }
                         response.widget_info(|| {
@@ -1598,7 +1612,7 @@ impl Browser {
                                 });
                             }
                         }
-                        if !manual && !painting && response.drag_started() {
+                        if !manual && !painting && !rating_pointer && response.drag_started() {
                             let paths = if self.desk.multi.contains(path) {
                                 self.paths
                                     .iter()
@@ -1627,7 +1641,7 @@ impl Browser {
                             ));
                         }
                         if manual {
-                            if response.drag_started() {
+                            if !rating_pointer && response.drag_started() {
                                 self.desk.tools.drag = Some(path.clone());
                             }
                             if self.desk.tools.drag.is_some() && response.contains_pointer() {
@@ -1643,6 +1657,7 @@ impl Browser {
                         }
                         if !touch.multi
                             && !painting
+                            && !rating_pointer
                             && (response.clicked() || response.double_clicked())
                         {
                             clicked = Some((i, response.double_clicked()));
@@ -1823,7 +1838,20 @@ impl Browser {
                         } else {
                             let mut top = r.bottom() - caption_height;
                             if captions.badges {
-                                self.org.grid_marks(path, painter, egui::pos2(r.center().x, top + line_height * 0.5), w);
+                                let center = egui::pos2(r.center().x, top + line_height * 0.5);
+                                self.org.grid_marks(path, painter, center, w);
+                                if !painting && self.org.can_rate_grid(path) {
+                                    let star_width = (w / 5.).min(18.);
+                                    let hit = Rect::from_center_size(center, vec2(star_width * 5., line_height));
+                                    let response = ui.interact(hit, ui.id().with(("grid-stars", i)), Sense::click())
+                                        .on_hover_text("Click a star or dot to rate this photo");
+                                    if response.clicked() {
+                                        if let Some(position) = response.interact_pointer_pos() {
+                                            rating_click = Some((path.clone(), grid_star_at(hit, position)));
+                                            clicked = None;
+                                        }
+                                    }
+                                }
                                 top += line_height;
                             }
                             let mut line = |text: String, size: f32, color: C| {
@@ -1916,7 +1944,12 @@ impl Browser {
         {
             self.manual_move(src, dst);
         }
-        if let Some((i, at)) = secondary {
+        if let Some((path, stars)) = rating_click {
+            let mut mark = self.org.mark(&path).cloned().unwrap_or_default();
+            mark.set_stars(stars);
+            self.org.save_batch(vec![(path, mark)]);
+            ui.ctx().request_repaint();
+        } else if let Some((i, at)) = secondary {
             self.image_context(i, at);
         } else if let Some((i, focus)) = clicked {
             self.nav.target = None;
@@ -2411,4 +2444,47 @@ fn stack_faces_keep_layers_inside_the_tile() {
             }
         }
     }
+}
+
+fn grid_star_at(rect: Rect, position: egui::Pos2) -> u8 {
+    (((position.x - rect.left()) / (rect.width() / 5.)).floor() as i32 + 1).clamp(1, 5) as u8
+}
+
+#[test]
+fn grid_star_hit_maps_each_slot_and_clamps_edges() {
+    let rect = Rect::from_min_size(egui::pos2(10., 0.), vec2(90., 20.));
+    for i in 0..5 {
+        assert_eq!(grid_star_at(rect, egui::pos2(19. + i as f32 * 18., 10.)), i + 1);
+    }
+    assert_eq!(grid_star_at(rect, egui::pos2(0., 10.)), 1);
+    assert_eq!(grid_star_at(rect, egui::pos2(110., 10.)), 5);
+}
+
+#[test]
+fn grid_star_click_does_not_activate_overlapping_tile() {
+    use egui::{Context, Event, PointerButton, RawInput};
+    let ctx = Context::default();
+    let mut tile_rect = Rect::NOTHING;
+    let mut tile_clicked = false;
+    let mut star_clicked = false;
+    for press in [None, Some(true), Some(false)] {
+        let position = if tile_rect.is_positive() { tile_rect.center() } else { egui::pos2(60., 60.) };
+        let mut input = RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300., 200.))), ..Default::default() };
+        input.events.push(Event::PointerMoved(position));
+        if let Some(pressed) = press {
+            input.events.push(Event::PointerButton { pos: position, button: PointerButton::Primary, pressed, modifiers: Default::default() });
+        }
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (rect, tile) = ui.allocate_exact_size(vec2(100., 100.), Sense::click_and_drag());
+                tile_rect = rect;
+                let stars = Rect::from_center_size(rect.center(), vec2(90., 20.));
+                let rating_pointer = ui.input(|input| input.pointer.interact_pos()).is_some_and(|p| stars.contains(p));
+                if tile.clicked() && !rating_pointer { tile_clicked = true; }
+                if ui.interact(stars, ui.id().with("stars"), Sense::click()).clicked() { star_clicked = true; }
+            });
+        });
+    }
+    assert!(star_clicked);
+    assert!(!tile_clicked);
 }

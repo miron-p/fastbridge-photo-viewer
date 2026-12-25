@@ -121,7 +121,7 @@ fn factory(base: usize) -> View {
         histogram: true,
         scope: Default::default(),
         skin: false,
-        solo: true,
+        solo: base != 0,
         expanded: [false; 12],
         order: std::array::from_fn(|i| i),
         hidden: [false; 22],
@@ -160,8 +160,8 @@ fn factory(base: usize) -> View {
         .panels
         .sort_by_key(|i| priority.iter().position(|k| k == i).unwrap_or(12));
     v.expanded[priority[0]] = true;
-    if !v.solo {
-        v.expanded[priority[1]] = true;
+    if !v.solo && let Some(&next) = priority.get(1) {
+        v.expanded[next] = true;
     }
     v
 }
@@ -214,10 +214,7 @@ fn sketch_rows(v: &View) -> impl Iterator<Item = (usize, bool)> + '_ {
         if v.layout.hidden[id] || (local && active != Some(id)) {
             return None;
         }
-        let open = active == Some(id)
-            || (!v.solo
-                && v.expanded[id]
-                && matches!(GROUPS[id].0, super::panels::Group::Basic(_)));
+        let open = active == Some(id) || (!v.solo && v.expanded[id] && id < 10);
         Some((id, open))
     })
 }
@@ -562,10 +559,59 @@ pub(crate) fn configure(ui: &mut egui::Ui, base: usize, options: &mut String) {
 fn key(ctx: &egui::Context) -> egui::Id {
     egui::Id::new(("develop-view", ctx.viewport_id()))
 }
-pub(crate) fn apply(ctx: &egui::Context, base: usize, options: &str) {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Presentation { expanded: [bool; 12], solo: bool }
+type Presentations = std::collections::BTreeMap<String, Presentation>;
+const PRESENTATIONS_KEY: &str = "develop-panel-expansion-v1";
+#[derive(Clone, Default)]
+struct PendingView { view: View, key: String }
+
+fn load_expansion(db: &rusqlite::Connection, key: &str, view: &mut View) -> Result<bool, String> {
+    let saved = super::desk::get::<Presentations>(db, PRESENTATIONS_KEY)?;
+    if let Some(p) = saved.get(key) {
+        view.expanded = p.expanded;
+        view.expanded[10..].fill(false);
+        view.solo = p.solo;
+        Ok(true)
+    } else { Ok(false) }
+}
+
+fn write_expansion(db: &rusqlite::Connection, key: &str, view: &View) -> Result<(), String> {
+    let mut saved = super::desk::get::<Presentations>(db, PRESENTATIONS_KEY)?;
+    let mut expanded = view.expanded;
+    expanded[10..].fill(false);
+    saved.insert(key.to_owned(), Presentation { expanded, solo: view.solo });
+    super::desk::put(db, PRESENTATIONS_KEY, &saved)
+}
+
+pub(crate) fn apply(ctx: &egui::Context, base: usize, options: &str, name: &str) {
+    let mut view = decode(base, options).unwrap_or_default();
+    let view_key = format!("{base}:{name}:{options}");
+    if let Ok(db) = super::desk::db() {
+        let _ = load_expansion(&db, &view_key, &mut view);
+    }
     let id = key(ctx);
-    ctx.data_mut(|d| d.insert_temp(id, decode(base, options).unwrap_or_default()));
+    ctx.data_mut(|d| d.insert_temp(id, PendingView { view, key: view_key }));
     ctx.request_repaint();
+}
+
+pub(super) fn load_standalone_expansion(state: &mut super::State) {
+    if !state.view_key.is_empty() { return; }
+    state.view_key = "0:Standard:".into();
+    let loaded = super::desk::db().and_then(|db| load_expansion(&db, &state.view_key, &mut state.view));
+    if matches!(loaded, Ok(true)) {
+        let active = initial_group(&state.view);
+        state.show_group(active.map(|i| GROUPS[i].0));
+        state.jump = false;
+        state.initialized = true;
+    }
+}
+
+pub(super) fn save_expansion(state: &super::State) {
+    if state.view_key.is_empty() || !state.search.is_empty() || state.changed_only { return; }
+    if let Ok(db) = super::desk::db() {
+        let _ = write_expansion(&db, &state.view_key, &state.view);
+    }
 }
 /// Serialize a presentation-only snapshot. Never serialize the editor, tool
 /// snapshots, source paths, adjustment values, or any of the legacy layout names.
@@ -574,7 +620,6 @@ pub(crate) fn capture(editor: &super::develop::Editor) -> String {
     serde_json::to_string(&v).unwrap_or_default()
 }
 fn live_view(state: &super::State, filmstrip: bool, filenames: bool) -> View {
-    use super::panels::Group::Basic;
     let mut v = state.view.clone();
     v.layout = state.layout.current.clone();
     v.layout.removed[5] = false;
@@ -584,12 +629,6 @@ fn live_view(state: &super::State, filmstrip: bool, filenames: bool) -> View {
     if state.local_section().is_none() {
         v.compare = state.compare_loupe();
     }
-    let active = state.current_group();
-    for (i, (group, _)) in GROUPS.iter().enumerate() {
-        let open =
-            active == Some(*group) || (!v.solo && v.expanded[i] && matches!(group, Basic(_)));
-        v.expanded[i] = open && !v.layout.hidden[i];
-    }
     v
 }
 pub(super) fn consume(editor: &mut super::develop::Editor, ctx: &egui::Context) -> Option<f32> {
@@ -597,7 +636,8 @@ pub(super) fn consume(editor: &mut super::develop::Editor, ctx: &egui::Context) 
         return None;
     }
     let id = key(ctx);
-    let view = ctx.data_mut(|d| d.remove_temp::<View>(id))?;
+    let pending = ctx.data_mut(|d| d.remove_temp::<PendingView>(id))?;
+    let view = pending.view;
     let state = &mut editor.state;
     let width = view.width as f32;
     editor.roll.hidden = !view.filmstrip;
@@ -605,6 +645,7 @@ pub(super) fn consume(editor: &mut super::develop::Editor, ctx: &egui::Context) 
     state.fit_filmstrip(ctx.screen_rect().height() < 520., &mut editor.roll.hidden);
     editor.roll.filenames = view.filenames;
     install_layout(state, view);
+    state.view_key = pending.key;
     Some(width)
 }
 fn install_layout(state: &mut super::State, view: View) {
@@ -639,12 +680,11 @@ fn install_layout(state: &mut super::State, view: View) {
 }
 impl View {
     fn expand(&mut self, id: usize) {
-        use super::panels::Group::Advanced;
         for (i, (group, _)) in GROUPS.iter().enumerate() {
-            let conflict = matches!((*group, GROUPS[id].0), (Advanced(_), Advanced(_)));
+            let _ = group;
             if i == id {
                 self.expanded[i] = true;
-            } else if self.solo || id >= 10 || i >= 10 || conflict {
+            } else if self.solo || id >= 10 || i >= 10 {
                 self.expanded[i] = false;
             }
         }
@@ -696,15 +736,6 @@ impl View {
                 item.step,
                 compact,
             );
-            match id {
-                16 => {
-                    ui.small("Move right for barrel distortion, left for pincushion.");
-                }
-                17 => {
-                    ui.small("Positive values lighten the corners.");
-                }
-                _ => {}
-            }
         }
     }
     pub(super) fn changed_hidden(&self, r: &Recipe) -> bool {
@@ -834,7 +865,7 @@ mod tests {
         v.expand(3);
         assert!(v.expanded[0] && v.expanded[1] && v.expanded[3]);
         v.expand(4);
-        assert!(!v.expanded[3] && v.expanded[4]);
+        assert!(v.expanded[3] && v.expanded[4]);
         v.expand(10);
         assert!(v.expanded[10]);
         assert_eq!(v.expanded.iter().filter(|&&b| b).count(), 1);
@@ -844,14 +875,57 @@ mod tests {
         assert!(!v.expanded[0] && v.expanded[1] && !v.expanded[10]);
     }
     #[test]
+    fn saved_expansion_is_isolated_per_view_and_keeps_empty_state() {
+        let mut saved = Presentations::new();
+        let mut first = factory(0);
+        first.expanded[..10].fill(false);
+        for i in [0, 1, 2, 3] { first.expanded[i] = true; }
+        saved.insert("0:Standard:".into(), Presentation { expanded: first.expanded, solo: false });
+        saved.insert("1:Custom:options".into(), Presentation { expanded: [false; 12], solo: false });
+        let restored: Presentations = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(restored["0:Standard:"].expanded[..10], [true, true, true, true, false, false, false, false, false, false]);
+        assert_eq!(restored["1:Custom:options"].expanded, [false; 12]);
+        assert!(!restored.contains_key("1:Custom:changed options"));
+    }
+
+    #[test]
+    fn expansion_database_roundtrip_preserves_views_and_excludes_local_tools() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute("CREATE TABLE browser04 (k TEXT PRIMARY KEY, v TEXT)", []).unwrap();
+        let mut four = factory(0);
+        four.expanded = [false; 12];
+        for i in [0, 1, 2, 3, 10, 11] { four.expanded[i] = true; }
+        four.solo = false;
+        write_expansion(&db, "standard", &four).unwrap();
+        let mut empty = factory(1);
+        empty.expanded = [false; 12];
+        empty.solo = false;
+        write_expansion(&db, "custom", &empty).unwrap();
+        let mut restored = factory(0);
+        assert!(load_expansion(&db, "standard", &mut restored).unwrap());
+        let mut fresh = super::super::State::default();
+        install_layout(&mut fresh, restored);
+        assert_eq!(fresh.view.expanded, [true, true, true, true, false, false, false, false, false, false, false, false]);
+        assert!(fresh.local_section().is_none());
+        let mut restored = factory(1);
+        assert!(load_expansion(&db, "custom", &mut restored).unwrap());
+        let mut fresh = super::super::State::default();
+        install_layout(&mut fresh, restored);
+        assert_eq!(fresh.view.expanded, [false; 12]);
+        assert!(fresh.current_group().is_none());
+        assert!(fresh.local_section().is_none());
+        assert!(!load_expansion(&db, "unrelated", &mut fresh.view).unwrap());
+    }
+
+    #[test]
     fn applying_a_view_is_queued_once_per_editor_context() {
         let first = egui::Context::default();
         let other = egui::Context::default();
-        apply(&first, 7, "");
-        apply(&other, 8, "");
+        apply(&first, 7, "", "test compare");
+        apply(&other, 8, "", "test proof");
         let consume = |ctx: &egui::Context| {
             let id = key(ctx);
-            ctx.data_mut(|d| d.remove_temp::<View>(id))
+            ctx.data_mut(|d| d.remove_temp::<PendingView>(id)).map(|p| p.view)
         };
         assert!(consume(&first).unwrap().compare);
         assert!(consume(&other).unwrap().proof);

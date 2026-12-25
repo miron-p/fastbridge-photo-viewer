@@ -43,6 +43,7 @@ pub struct State {
     pub(crate) proof: crate::colour::proof::Proof,
     layout: panels::Layouts,
     view: views::View,
+    view_key: String,
     pub(crate) scope: Option<egui::TextureHandle>,
     local_snapshot: Option<crate::advanced::LocalSnapshot>,
     pub(crate) sample_rect: Option<Rect>,
@@ -140,6 +141,7 @@ impl State {
         self.proof = std::mem::take(&mut old.proof);
         self.layout = std::mem::take(&mut old.layout);
         self.view = std::mem::take(&mut old.view);
+        self.view_key = std::mem::take(&mut old.view_key);
         self.loupe = self.view.compare && old.loupe;
         self.initialized = old.initialized;
         self.compact = old.compact;
@@ -755,13 +757,22 @@ pub(crate) fn slider_reset(ui: &Ui, hit: &egui::Response, label: &str) -> bool {
 }
 // Keep reset scoped to the slider track: Home in a numeric text editor must
 // retain its normal cursor movement, and unfocused controls must not react.
-fn slider_key_reset(ui: &Ui, hit: &egui::Response) -> bool {
+pub(crate) fn slider_key_reset(ui: &Ui, hit: &egui::Response) -> bool {
     ui.is_enabled()
         && hit.has_focus()
         && ui.input(|i| i.modifiers.is_none())
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Home))
 }
 fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f64, compact: bool) {
+    ui.scope(|ui| {
+        let touch = ui.spacing().interact_size.y >= 30.;
+        ui.spacing_mut().item_spacing.y = 0.;
+        ui.spacing_mut().button_padding.y = 0.;
+        if !touch {
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            ui.style_mut().override_font_id = Some(font);
+            ui.spacing_mut().interact_size.y = 18.;
+        }
     let number = |ui: &mut Ui, value: &mut f32| {
         ui.add_sized(
             [51., 18.],
@@ -790,11 +801,16 @@ fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| number(ui, value));
         });
     }
+    if !touch && !compact {
+        if let Some(font) = ui.style_mut().text_styles.get_mut(&egui::TextStyle::Body) {
+            font.size = 12.;
+        }
+    }
+    ui.spacing_mut().interact_size.y = if touch { 34. } else if compact { 18. } else { 12. };
     ui.horizontal(|ui| {
         if compact {
             title(ui, value);
         }
-        ui.spacing_mut().interact_size.y = if compact { 18. } else { 12. };
         ui.spacing_mut().slider_width =
             (ui.available_width() - if compact { 58. } else { 0. }).max(60.);
         let response = ui.add(
@@ -806,35 +822,7 @@ fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f
                 .trailing_fill(false)
                 .show_value(false),
         );
-        if ui.is_rect_visible(response.rect) && ui.is_enabled() {
-            let rect = response.rect;
-            let rail = rect.shrink2(vec2(rect.height() / 2., 0.));
-            let (left, right) = match label {
-                "Temperature" => (C::from_rgb(95, 155, 236), C::from_rgb(243, 211, 85)),
-                "Tint" => (C::from_rgb(99, 190, 118), C::from_rgb(216, 109, 211)),
-                _ => (crate::muted(), crate::fg()),
-            };
-            let painter = ui.painter();
-            painter.rect_filled(rect, 0., crate::panel());
-            let y = rail.center().y;
-            painter.hline(rail.left()..=rail.center().x, y, (2., left));
-            painter.hline(rail.center().x..=rail.right(), y, (2., right));
-            let x = egui::remap_clamp(*value, min..=max, rail.x_range());
-            let fill = if response.hovered() || response.has_focus() || response.dragged() {
-                crate::accent()
-            } else {
-                crate::fg()
-            };
-            painter.add(egui::Shape::convex_polygon(
-                vec![
-                    egui::pos2(x, y - 5.),
-                    egui::pos2(x - 5., y + 5.),
-                    egui::pos2(x + 5., y + 5.),
-                ],
-                fill,
-                (1., crate::bg()),
-            ));
-        }
+        paint_slider_track(ui, &response, *value, min, max, label);
         if slider_reset(ui, &response, label) || slider_key_reset(ui, &response) {
             *value = reset_value(label);
         }
@@ -857,6 +845,63 @@ fn slider(ui: &mut Ui, label: &str, value: &mut f32, min: f32, max: f32, step: f
             number(ui, value);
         }
     });
+    });
+}
+
+fn slider_stops(label: &str, dark: bool) -> &'static [(f32, C)] {
+    const TONAL_DARK: [(f32, C); 2] = [(0., C::from_gray(62)), (1., C::from_gray(240))];
+    const TONAL_LIGHT: [(f32, C); 2] = [(0., C::from_gray(48)), (1., C::from_gray(250))];
+    const TEMP: [(f32, C); 2] = [(0., C::from_rgb(62, 129, 235)), (1., C::from_rgb(250, 210, 63))];
+    const TINT: [(f32, C); 2] = [(0., C::from_rgb(69, 184, 96)), (1., C::from_rgb(220, 79, 205))];
+    const HUE: [(f32, C); 7] = [
+        (0., C::from_rgb(230, 52, 52)), (0.17, C::from_rgb(235, 211, 52)),
+        (0.33, C::from_rgb(57, 198, 76)), (0.5, C::from_rgb(59, 206, 210)),
+        (0.67, C::from_rgb(65, 103, 232)), (0.83, C::from_rgb(207, 72, 222)),
+        (1., C::from_rgb(230, 52, 52)),
+    ];
+    const SAT: [(f32, C); 5] = [
+        (0., C::from_gray(125)), (0.3, C::from_rgb(164, 129, 119)),
+        (0.55, C::from_rgb(212, 151, 70)), (0.78, C::from_rgb(78, 177, 139)),
+        (1., C::from_rgb(120, 110, 228)),
+    ];
+    match label {
+        "Temperature" => &TEMP,
+        "Tint" => &TINT,
+        "Hue" => &HUE,
+        "Vibrance" | "Saturation" => &SAT,
+        _ if dark => &TONAL_DARK,
+        _ => &TONAL_LIGHT,
+    }
+}
+
+pub(crate) fn paint_slider_track(ui: &Ui, response: &egui::Response, value: f32, min: f32, max: f32, label: &str) {
+    if !ui.is_rect_visible(response.rect) || !ui.is_enabled() { return; }
+    let rect = response.rect;
+    let rail = rect.shrink2(vec2(rect.height() / 2., 0.));
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0., crate::panel());
+    let y = rail.center().y;
+    if !ui.visuals().dark_mode {
+        painter.rect_filled(Rect::from_min_max(egui::pos2(rail.left(), y - 2.5), egui::pos2(rail.right(), y + 2.5)), 0., C::from_gray(100));
+    }
+    let mut mesh = egui::Mesh::default();
+    for (i, &(at, color)) in slider_stops(label, ui.visuals().dark_mode).iter().enumerate() {
+        let x = egui::lerp(rail.x_range(), at);
+        mesh.colored_vertex(egui::pos2(x, y - 1.5), color);
+        mesh.colored_vertex(egui::pos2(x, y + 1.5), color);
+        if i > 0 {
+            let j = (i * 2) as u32;
+            mesh.add_triangle(j - 2, j - 1, j);
+            mesh.add_triangle(j - 1, j + 1, j);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    let x = egui::remap_clamp(value, min..=max, rail.x_range());
+    let fill = if response.hovered() || response.has_focus() || response.dragged() { crate::accent() } else { crate::fg() };
+    painter.add(egui::Shape::convex_polygon(
+        vec![egui::pos2(x, y - 5.), egui::pos2(x - 5., y + 5.), egui::pos2(x + 5., y + 5.)],
+        fill, (1., crate::bg()),
+    ));
 }
 
 const PANELS: [&str; 5] = ["Light", "Color", "Geometry", "Optics", "Detail"];
@@ -977,7 +1022,7 @@ fn history_jump_is_cancelled_when_mask_transaction_commits_without_final_delta()
 fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
     let show_all = !state.search.is_empty() || state.changed_only;
     ui.spacing_mut().item_spacing = vec2(5., 2.);
-    let compact = state.compact || ui.ctx().screen_rect().height() < 810.;
+    let compact = state.compact || (index != 0 && index != 1 && ui.ctx().screen_rect().height() < 810.);
     let slider = |ui: &mut Ui, label: &str, v: &mut f32, min, max, step| {
         slider(ui, label, v, min, max, step, compact)
     };
@@ -1004,7 +1049,7 @@ fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
             ui.add_space(4.);
             ui.strong("Chromatic Aberration");
             state.view.sliders(ui, r, 18..20, compact, show_all);
-            ui.small("Inspect high-contrast edges near corners at 100%.");
+
         }
         _ => {
             ui.strong("Auto straighten");
@@ -1039,7 +1084,7 @@ fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
             });
             ui.strong("Perspective");
             state.view.sliders(ui, r, 20..22, compact, show_all);
-            ui.small("Press G for an alignment grid.");
+
             ui.add_space(4.);
             ui.strong("Crop & Straighten");
             if ui
@@ -1059,16 +1104,21 @@ fn adjustments(ui: &mut Ui, r: &mut Recipe, index: usize, state: &mut State) {
                 ui.small(format!("{}°", u16::from(r.turns) * 90));
             });
             slider(ui, "Straighten", &mut r.angle, -45., 45., 0.1);
-            ui.small("Trim each edge (%)");
-            for (i, label) in ["Left", "Top", "Right", "Bottom"].into_iter().enumerate() {
-                let limit = (98.99 - r.crop[(i + 2) % 4] * 100.).max(0.01);
-                let value = &mut r.crop[i];
-                let mut percent = *value * 100.;
-                slider(ui, label, &mut percent, 0., limit, 0.1);
-                if percent != *value * 100. {
-                    *value = percent / 100.;
-                }
-            }
+            let crop_changed = r.crop != [0.; 4];
+            egui::CollapsingHeader::new(if crop_changed { "Trim edges (%) *" } else { "Trim edges (%)" })
+                .id_salt("trim-edges")
+                .default_open(crop_changed)
+                .show(ui, |ui| {
+                    for (i, label) in ["Left", "Top", "Right", "Bottom"].into_iter().enumerate() {
+                        let limit = (98.99 - r.crop[(i + 2) % 4] * 100.).max(0.01);
+                        let value = &mut r.crop[i];
+                        let mut percent = *value * 100.;
+                        slider(ui, label, &mut percent, 0., limit, 0.1);
+                        if percent != *value * 100. {
+                            *value = percent / 100.;
+                        }
+                    }
+                });
             if ui.button("Reset crop and rotation").clicked() {
                 r.crop = [0.; 4];
                 r.turns = 0;
@@ -1084,10 +1134,10 @@ impl develop::Editor {
     }
 
     fn sync_panel(&mut self, ui: &mut Ui) {
-        ui.small("Done applies selected settings to the checked photos. Review again after changing the source.");
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(self.sync_from.is_none(), "Current photo")
+                .on_hover_text("Done applies selected settings to checked photos. Review again after changing the source.")
                 .clicked()
             {
                 self.sync_from = None;
@@ -1167,6 +1217,13 @@ impl develop::Editor {
             92.
         };
         self.hist.draw(ui, height);
+        if let Some(shooting) = crate::quick_exif::shooting(ui.ctx(), "develop", &self.file) {
+            let text = shooting.compact.join("  ·  ");
+            if !text.is_empty() {
+                let details = shooting.exposure.join("  ·  ");
+                ui.add(egui::Label::new(egui::RichText::new(&text).small()).truncate()).on_hover_text(details);
+            }
+        }
         if self.texture.is_some() && !self.exporting && !self.output.visible() {
             histogram::edit(
                 ui,
@@ -1274,6 +1331,7 @@ impl develop::Editor {
         self.restore_pins();
         self.state.layout.load();
         let requested_width = views::consume(self, ctx);
+        views::load_standalone_expansion(&mut self.state);
         if let Some(workspace) = self.state.framing.as_mut()
             && let Some(src) = self.original.as_ref()
         {
@@ -1932,6 +1990,35 @@ mod tests {
     }
 
     #[test]
+    fn stacked_slider_density_and_directional_colors() {
+        let tonal = slider_stops("Exposure", true);
+        assert!(tonal[0].1.r() < tonal[1].1.r());
+        let light = slider_stops("Exposure", false);
+        assert!(light[0].1.r() < light[1].1.r());
+        let temp = slider_stops("Temperature", true);
+        assert!(temp[0].1.b() > temp[0].1.r() && temp[1].1.r() > temp[1].1.b());
+        let tint = slider_stops("Tint", true);
+        assert!(tint[0].1.g() > tint[0].1.r() && tint[1].1.r() > tint[1].1.g());
+        assert!(slider_stops("Saturation", true).len() > 2);
+        assert!(slider_stops("Hue", true).len() > 2);
+        for (touch, min_pitch, max_pitch) in [(false, 30., 38.), (true, 60., 85.)] {
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx, crate::theme::Appearance { larger_targets: touch, ..Default::default() });
+            let mut pitch = 0.;
+            let mut value = 0.;
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    let top = ui.cursor().min.y;
+                    slider(ui, "Exposure", &mut value, -5., 5., 0.05, false);
+                    pitch = ui.cursor().min.y - top;
+                });
+            });
+            assert!((min_pitch..=max_pitch).contains(&pitch), "touch={touch} pitch={pitch}");
+        }
+    }
+
+    #[test]
     fn opening_controls_preserves_precise_edits() {
         let ctx = egui::Context::default();
         for compact in [true, false] {
@@ -1949,6 +2036,22 @@ mod tests {
                 assert_eq!([exposure, shadows, radius], [0.427, -17.63, 1.152]);
             }
         }
+    }
+
+    #[test]
+    fn geometry_disclosure_preserves_existing_crop_on_idle() {
+        let ctx = egui::Context::default();
+        let mut state = State::default();
+        let mut recipe = Recipe { crop: [0.12, 0.03, 0.08, 0.04], angle: 1.25, ..Default::default() };
+        let before = recipe.clone();
+        for _ in 0..3 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    adjustments(ui, &mut recipe, 2, &mut state);
+                });
+            });
+        }
+        assert_eq!(recipe, before);
     }
 
     #[test]

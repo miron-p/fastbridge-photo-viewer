@@ -2118,7 +2118,8 @@ impl Browser {
         }
     }
     fn browse_film(&mut self, ctx: &egui::Context) {
-        if self.nav.focus && self.desk.film && !self.desk.hidden {
+        if self.nav.focus && self.desk.film && !self.desk.hidden
+            && !matches!(self.path_source, Some(working_set::PathSource::WorkingSet)) {
             egui::TopBottomPanel::bottom("film").show(ctx, |ui| self.strip(ui));
         }
     }

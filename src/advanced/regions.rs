@@ -151,7 +151,7 @@ pub(super) fn edit(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, r: Rect, res
     }
     for i in (0..4).rev() {
         let start = ui.cursor().min;
-        slider(ui, LABELS[i], &mut v.amount[i], -100..=100, 0);
+        global_slider(ui, LABELS[i], &mut v.amount[i], -100..=100, 0);
         if ui.rect_contains_pointer(Rect::from_min_max(start, ui.min_rect().max)) {
             focus = Some(i);
         }

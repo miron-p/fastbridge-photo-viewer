@@ -1,5 +1,10 @@
 # FastBridge 2.0 development and verification plan
 
+# Near-term release order
+
+Prioritize 1.9.6 UI, then 1.9.7 image quality and Nikon alignment, then HDR assessment and performance/testing before 2.0. See [UI-TODO.md](UI-TODO.md#release-order-and-working-method) for the scoped tasks and working method.
+
+
 The starting point is the 1.9.1 laptop and close-button patch over 11a3e6a. Keep [the existing roadmap](ROADMAP-2.0.md) for smart tools and its release tests. This plan adds the four workspaces and multi-screen design. Checkpoints below describe work to verify, not shipped capabilities.
 
 ## Performance priorities

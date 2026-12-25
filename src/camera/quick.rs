@@ -22,7 +22,10 @@ fn field(r: &mut Recipe, i: usize) -> &mut f32 {
 }
 impl Quick {
     pub(super) fn menu(&mut self, ui: &mut Ui) {
-        ui.menu_button("View & adjust", |ui| {
+        egui::CollapsingHeader::new("View & adjust")
+            .id_salt("nested-view-adjust")
+            .show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("view-adjust-controls").max_height(190.).show(ui, |ui| {
             ui.strong("Surround  ·  D");
             for (i, label) in ["Normal", "Dim", "Black", "Neutral grey"]
                 .iter()
@@ -44,6 +47,7 @@ impl Quick {
                     ui.close_menu();
                 }
             }
+            });
         });
         if let Some(i) = self.touch {
             if ui.button(format!("{} ×", CONTROLS[i].1)).clicked() {

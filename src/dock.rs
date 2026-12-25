@@ -271,6 +271,9 @@ impl Dock {
                         .min_size(vec2(0., 26.))
                         .sense(Sense::click_and_drag()),
                 );
+                if selected {
+                    ui.painter().hline((tab.rect.left() + 4.)..=(tab.rect.right() - 4.), tab.rect.bottom() - 2., (2., accent()));
+                }
                 if tab.hovered() && !selected {
                     ui.painter().rect_stroke(
                         tab.rect,
@@ -566,37 +569,41 @@ impl Browser {
                         .on_hover_text(path.display().to_string());
                 }
                 if let Some(photo) = &self.photo {
+                    let shooting = crate::quick_exif::shooting(ui.ctx(), "browse", path);
                     ui.horizontal_wrapped(|ui| {
                         if fields.file_type {
                             ui.small(decode::extension(path).to_ascii_uppercase());
                         }
                         if fields.dimensions {
-                            ui.small(&photo.dims);
+                            ui.small(photo.dims.split('·').next().unwrap_or(&photo.dims).trim());
+                            if let Some(bytes) = shooting.as_ref().and_then(|s| s.bytes) {
+                                ui.small(format!("{:.2} MB", bytes as f64 / 1_000_000.));
+                            }
                         }
                         if fields.adjusted && self.is_edited(path) {
                             ui.colored_label(accent(), "Adjusted");
                         }
                     });
-                    if fields.exposure && !photo.metadata.is_empty() {
-                        ui.separator();
-                        ui.horizontal_wrapped(|ui| {
-                            for field in photo
-                                .metadata
-                                .split('\u{b7}')
-                                .map(str::trim)
-                                .filter(|v| !v.is_empty())
-                            {
-                                egui::Frame::NONE
-                                    .fill(bg())
-                                    .corner_radius(2.)
-                                    .inner_margin(egui::Margin::symmetric(6, 4))
-                                    .show(ui, |ui| {
-                                        ui.label(Text::new(field).size(12.));
-                                    });
+                    if fields.exposure {
+                        let values: Vec<&str> = shooting.as_ref().map(|s| s.exposure.iter().map(String::as_str).collect()).unwrap_or_default();
+                        if !values.is_empty() {
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                for field in values {
+                                    egui::Frame::NONE.fill(bg()).corner_radius(2.)
+                                        .inner_margin(egui::Margin::symmetric(6, 4))
+                                        .show(ui, |ui| { ui.label(Text::new(field).size(12.)); });
+                                }
+                            });
+                            if shooting.as_ref().is_some_and(|s| s.compact.len() < 4)
+                                && !photo.metadata.is_empty() && photo.metadata != "Local development settings" {
+                                ui.small(&photo.metadata);
                             }
-                        });
-                    } else if fields.exposure && !captions.hide_empty && photo.metadata.is_empty() {
-                        ui.weak("No exposure details available");
+                        } else if shooting.is_some() && !photo.metadata.is_empty() && photo.metadata != "Local development settings" {
+                            ui.small(&photo.metadata);
+                        } else if shooting.is_some() && !captions.hide_empty {
+                            ui.weak("No exposure details available");
+                        }
                     }
                 }
             } else {

@@ -2,6 +2,38 @@
 
 This list supplements [the 2.0 plan](PLAN-2.0.md). A checked item describes the specific work completed. Hardware and visual comparisons have their own acceptance checks.
 
+## Release order and working method
+
+See the [reference audit and capture checklist](UI-REFERENCE-AUDIT-1.9.5.md) for matched baselines, evidence gaps and success criteria.
+See also [1.9.5 capture observations](UI-CAPTURES-1.9.5.md) for the matched Browse, Develop and mask states.
+
+**1.9.6 — UI**
+
+Implementation in progress: Browse has direct thumbnail ratings, an inline rating filter, explicit empty-filter feedback and a Folder / Working Set filmstrip switch. Import has background destination checks and a destination link. Deliver displays the destination and review controls together; completed jobs have a compact row. Crop double-click handling is implemented.
+
+Native acceptance still needed: compare these layouts against the saved captures; exercise star hit targets, filter combinations, filmstrip ordering and W; verify import duplicate checks and cancellation with real files and devices; test Deliver dry runs and failures; and verify crop gestures with mouse, pen and touch.
+
+- [ ] Replace the existing quick-rating UI with the compact inline control in the Lightroom capture: flag icons, a ≥ / = / ≤ dropdown and five clickable stars immediately above Working Set. Keep the full shared filters available.
+- [ ] Make zero-result filters explicit and ensure comparator choices are discoverable without obscuring rating choices; compare the captured Lightroom and FastBridge states.
+- [ ] Let users click a star or empty dot beneath a Browse thumbnail to set that photo’s 1–5 star rating directly. Reduce wasted vertical space and padding while keeping stars readable and easy to click or tap; preserve the colour band and do not open the photo.
+- [ ] Polish the folder tree hierarchy, icons, tabs and favorites, including hidden-folder handling.
+- [ ] In Crop, double-clicking inside the crop commits once and exits. Do not commit from handles, a drag or outside the crop.
+- [ ] Evaluate one strip in Filmstrip view, with a Folder / Working Set switch, instead of two filmstrips. Preserve W, ordering and selection; keep this as a proposal until evaluated.
+- [ ] Simplify crowded Develop panels through progressive disclosure without hiding active edits.
+  - Implemented: secondary white balance, detail processing and crop-edge controls have disclosures; Effects and grading use full-width tracks, and edited Effects options are marked. Curve, Mixer and History already use compact selectors or direct rows. Preset and sync guidance remains available in tooltips.
+  - Still to verify: active-option visibility after reopening and switching photos, narrow and high-DPI layouts, mouse/touch/keyboard interaction, and comparison against the saved Camera Raw and Lightroom captures.
+- [ ] Review mask group and component selection, overlay, Add, Subtract and Intersect controls against the captured Lightroom states; validate behavior and saved masks separately.
+- [ ] Make repair source and destination distinguishable. FastBridge's native Heal source move at 100% kept the target fixed and Refresh returned the source; verify persistence and undo. The Camera Raw drag captures do not show moved endpoints.
+- [ ] Surface identical destination duplicates as soon as the import destination is selected; keep sources untouched, provide a destination link and compact progress without pushing navigation down. Verify cancellation, error recovery and camera import.
+- [ ] Make the full Deliver destination and dry-run option easy to find; compare an actual FastBridge export and its failure and recovery states with the captured Bridge export.
+- [ ] Touch currently works as expected, according to the user. Retain touch regression coverage.
+
+**1.9.7 — Image quality**
+
+- [ ] Make substantial image-quality improvements, including investigating the Nikon RAW alignment and image-bound differences before claiming Adobe geometry parity.
+
+After UI and image quality, assess HDR; then complete performance and release testing before 2.0. Work in small scoped batches, use targeted tests and existing fixtures, avoid repeated broad reviews, and run the full suite at each milestone.
+
 ## Next Browse review
 
 - [ ] Plan and review the **Working Set** filmstrip alongside Collections. Gather across folders, carry the ordered set through all four modules, choose a subset or the whole set for output and optionally save as a collection. See [the interaction plan](../FastBridge-1.9.3/WORKING-SET.md).

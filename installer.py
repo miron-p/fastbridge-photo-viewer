@@ -127,7 +127,7 @@ if AUTOPLAY:
 for dest in ["ProgramMenuFolder", "DesktopFolder"]:
     add(exe, "Shortcut", Id="Launch"+dest, Directory=dest, Name=NAME, WorkingDirectory="INSTALLDIR",
         Icon="App.ico", Description="A fast desktop photo viewer, built with Rust.")
-for path in ["target/release/libraw.dll","LICENSE","README.md","RELEASE-1.9.5.md","NOTICES.md","HISTORY.md","RECOVERY.md",
+for path in ["target/release/libraw.dll","LICENSE","README.md","RELEASE-1.9.6.md","NOTICES.md","HISTORY.md","RECOVERY.md",
              "WORKFLOW-1.9.md","GALLERIES-1.9.md","DETAIL-1.9.md","VERSIONS-1.9.md","EDITING.md","MASKS-1.3.md","PERF-1.3.md","ROADMAP-2.0.md",
              "BROWSER-1.0.md","COLOUR-1.0.md","EXPORT-1.0.md","IMPORT-1.0.md","MERGE-1.0.md",
              "METADATA-1.0.md","MIGRATION-1.0.md","MASK-XMP-INTEROP.md","PLACES-1.0.md",

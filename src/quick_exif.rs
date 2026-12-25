@@ -2,6 +2,7 @@
 //! Classic TIFF containers can be hundreds of MB. The regular EXIF reader
 //! loads the whole TIFF, so give it a small in-memory copy of selected tags.
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use crate::egui;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Fields {
@@ -32,7 +33,7 @@ pub(crate) fn read<R: Read + Seek>(
         Fields::Camera => &[],
         // Original time, lens model, ISO and aperture.
         Fields::Browse => &[0x9003, 0xa434, 0x8827, 0x829d],
-        Fields::Technical => &[0x9003, 0xa434, 0x8827, 0x829d, 0x829a, 0x920a],
+        Fields::Technical => &[0x9003, 0xa434, 0x8827, 0x829d, 0x829a, 0x920a, 0xa403],
         // Original time, offset, subseconds and body serial.
         Fields::Capture => &[0x9003, 0x9011, 0x9291, 0xa431],
     };
@@ -226,6 +227,7 @@ mod tests {
                         Tag::FNumber,
                         Tag::ExposureTime,
                         Tag::FocalLength,
+                        Tag::WhiteBalance,
                     ],
                 ),
                 (
@@ -260,4 +262,124 @@ mod tests {
         bytes[14..18].fill(255);
         assert_eq!(primary(&mut Cursor::new(&bytes)).unwrap(), "");
     }
+}
+
+/// Small, path-scoped metadata snapshot loaded outside the UI thread.
+#[derive(Clone, Default)]
+pub(crate) struct Shooting {
+    pub exposure: Vec<String>,
+    pub compact: Vec<String>,
+    pub bytes: Option<u64>,
+}
+
+fn shooting_from_exif(ex: Option<&exif::Exif>, bytes: Option<u64>) -> Shooting {
+    use exif::{In, Tag};
+    let mut exposure = Vec::new();
+    if let Some(ex) = ex {
+        for (tag, prefix) in [(Tag::PhotographicSensitivity, "ISO "),
+            (Tag::FocalLength, ""), (Tag::FNumber, ""), (Tag::ExposureTime, "")] {
+            if let Some(field) = ex.get_field(tag, In::PRIMARY) {
+                let value = field.display_value().with_unit(ex).to_string();
+                let value = value.trim().trim_matches('"');
+                if !value.is_empty() { exposure.push(format!("{prefix}{value}")); }
+            }
+        }
+    }
+    let compact = exposure.clone();
+    if let Some(ex) = ex {
+        if let Some(field) = ex.get_field(Tag::LensModel, In::PRIMARY) {
+            let value = field.display_value().to_string();
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty() { exposure.push(value.to_owned()); }
+        }
+        if let Some(value) = ex.get_field(Tag::WhiteBalance, In::PRIMARY).and_then(|f| f.value.get_uint(0)) {
+            match value { 0 => exposure.push("Auto WB".into()), 1 => exposure.push("Manual WB".into()), _ => {} }
+        }
+    }
+    Shooting { exposure, compact, bytes }
+}
+
+#[derive(Default)]
+struct ShootingCache {
+    path: Option<std::path::PathBuf>,
+    result: Option<Shooting>,
+    running: bool,
+}
+
+/// One outstanding read per UI location. A late reply cannot replace another photo.
+pub(crate) fn shooting(ctx: &egui::Context, id: &'static str, path: &std::path::Path) -> Option<Shooting> {
+    use std::sync::{Arc, Mutex};
+    let key = egui::Id::new(("shooting-metadata", id, ctx.viewport_id()));
+    let cache = ctx.data_mut(|data| {
+        if let Some(cache) = data.get_temp::<Arc<Mutex<ShootingCache>>>(key) { cache }
+        else {
+            let cache = Arc::new(Mutex::new(ShootingCache::default()));
+            data.insert_temp(key, cache.clone());
+            cache
+        }
+    });
+    let start = {
+        let mut state = cache.lock().ok()?;
+        if state.path.as_deref() != Some(path) {
+            state.path = Some(path.to_owned());
+            state.result = None;
+        }
+        if !state.running && state.result.is_none() {
+            state.running = true;
+            true
+        } else { false }
+    };
+    if start {
+        let ctx = ctx.clone();
+        let cache = cache.clone();
+        std::thread::spawn(move || loop {
+            let path = match cache.lock() { Ok(state) => state.path.clone(), Err(_) => None };
+            let Some(path) = path else { break };
+            let file = std::fs::File::open(&path).ok();
+            let bytes = file.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len());
+            let ex = file.and_then(|f| read(&mut BufReader::new(f), Fields::Technical));
+            let result = shooting_from_exif(ex.as_ref(), bytes);
+            let done = if let Ok(mut state) = cache.lock() {
+                if state.path.as_deref() == Some(path.as_path()) {
+                    state.result = Some(result);
+                    state.running = false;
+                    true
+                } else { false }
+            } else { true };
+            ctx.request_repaint();
+            if done { break; }
+        });
+    }
+    let result = cache.lock().ok()?.result.clone();
+    result
+}
+
+#[test]
+fn shooting_metadata_does_not_invent_missing_values() {
+    let empty = shooting_from_exif(None, None);
+    assert!(empty.exposure.is_empty());
+    assert_eq!(empty.bytes, None);
+    assert_eq!(shooting_from_exif(None, Some(123)).bytes, Some(123));
+}
+
+#[test]
+fn shooting_reads_jpeg_exif_and_real_raw_fixture() {
+    // Minimal JPEG APP1 EXIF, with ISO 400 and automatic white balance.
+    let mut tiff = b"II*\0\x08\0\0\0\x01\0".to_vec();
+    tiff.extend_from_slice(&[0x69,0x87,4,0,1,0,0,0,26,0,0,0,0,0,0,0]);
+    tiff.extend_from_slice(&[2,0,0x27,0x88,3,0,1,0,0,0,0x90,1,0,0,
+        3,0xa4,3,0,1,0,0,0,0,0,0,0,0,0,0,0]);
+    let length = (tiff.len() + 8) as u16;
+    let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe1, (length >> 8) as u8, length as u8];
+    jpeg.extend_from_slice(b"Exif\0\0");
+    jpeg.extend_from_slice(&tiff);
+    jpeg.extend_from_slice(&[0xff, 0xd9]);
+    let ex = read(&mut BufReader::new(std::io::Cursor::new(jpeg)), Fields::Technical).unwrap();
+    let shot = shooting_from_exif(Some(&ex), None);
+    assert!(shot.compact.iter().any(|s| s == "ISO 400"));
+    assert!(shot.exposure.iter().any(|s| s == "Auto WB"));
+    let raw = std::fs::File::open("samples/Nikon D40X.NEF").unwrap();
+    let ex = read(&mut BufReader::new(raw), Fields::Technical).unwrap();
+    let shot = shooting_from_exif(Some(&ex), None);
+    assert!(!shot.compact.is_empty());
 }

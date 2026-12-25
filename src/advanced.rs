@@ -1107,6 +1107,7 @@ pub struct Controls {
     mask_base: Option<Box<(usize, Recipe, Linear)>>,
     sampled: Option<usize>,
     section: usize,
+    curve_initialized: bool,
     regional: bool,
     region_drag: Option<(usize, i16, f32)>,
     channel: usize,
@@ -1122,6 +1123,12 @@ pub struct Controls {
     curve_guides: bool,
 }
 impl Controls {
+    #[cfg(test)]
+    pub(crate) fn select_point_curve_for_test(&mut self) {
+        self.curve_initialized = true;
+        self.regional = false;
+        self.channel = 0;
+    }
     pub(crate) fn mask_drag_active(&self) -> bool {
         self.gradient.is_some() || self.painting
     }
@@ -1230,6 +1237,15 @@ impl Controls {
         self.drawing = true;
         self.reveal_tool = true;
     }
+    pub(crate) fn display_section(&mut self, i: usize) -> (usize, bool) {
+        let saved = (self.section, self.drawing);
+        self.section = i;
+        self.drawing = false;
+        saved
+    }
+    pub(crate) fn restore_display_section(&mut self, saved: (usize, bool)) {
+        (self.section, self.drawing) = saved;
+    }
     pub fn open(&mut self, i: usize) {
         self.stop();
         if i != 4 {
@@ -1322,6 +1338,89 @@ fn slider<T: egui::emath::Numeric>(
             ui.ctx().request_repaint();
         }
     });
+}
+
+// Global adjustments use a full-width track with the value beside its label.
+fn global_slider<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut T,
+    range: std::ops::RangeInclusive<T>,
+    reset: T,
+) {
+    ui.scope(|ui| {
+        let touch = ui.spacing().interact_size.y >= 30.;
+        ui.spacing_mut().item_spacing.y = 0.;
+        ui.spacing_mut().button_padding.y = 0.;
+        if !touch {
+            let font = egui::TextStyle::Small.resolve(ui.style());
+            ui.style_mut().override_font_id = Some(font);
+            ui.spacing_mut().interact_size.y = 18.;
+        }
+    ui.horizontal(|ui| {
+        let label = ui.add(egui::Label::new(name).sense(egui::Sense::click()));
+        if crate::camera::slider_reset(ui, &label, name) {
+            *value = reset;
+        }
+        label.on_hover_text("Double-click the name to reset");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(egui::DragValue::new(value).range(range.clone()));
+        });
+    });
+    let min = range.start().to_f64() as f32;
+    let max = range.end().to_f64() as f32;
+    let previous_width = ui.spacing().slider_width;
+    let previous_height = ui.spacing().interact_size.y;
+    if !touch {
+        if let Some(font) = ui.style_mut().text_styles.get_mut(&egui::TextStyle::Body) {
+            font.size = 12.;
+        }
+    }
+    ui.spacing_mut().interact_size.y = if touch { 34. } else { 12. };
+    ui.spacing_mut().slider_width = ui.available_width();
+    let track = ui.add(egui::Slider::new(value, range)
+        .clamping(egui::SliderClamping::Edits)
+        .show_value(false));
+    crate::camera::paint_slider_track(ui, &track, value.to_f64() as f32, min, max, name);
+    if crate::camera::slider_reset(ui, &track, name) || crate::camera::slider_key_reset(ui, &track) {
+        *value = reset;
+    }
+    track.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), value.to_f64(), name));
+    track.on_hover_text("Double-click or press Home on the focused slider to reset");
+    ui.spacing_mut().slider_width = previous_width;
+    ui.spacing_mut().interact_size.y = previous_height;
+    });
+}
+
+#[test]
+fn global_slider_uses_compact_stacked_pitch() {
+    let ctx = egui::Context::default();
+    crate::theme::apply(&ctx, crate::theme::Appearance::default());
+    let mut value = 0_i16;
+    let mut pitch = 0.;
+    let _ = ctx.run(Default::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.;
+            let top = ui.cursor().min.y;
+            global_slider(ui, "Clarity", &mut value, -100..=100, 0);
+            pitch = ui.cursor().min.y - top;
+        });
+    });
+    assert!((30.0..=38.0).contains(&pitch), "pitch={pitch}");
+}
+
+#[test]
+fn global_sliders_keep_values_on_idle_frames() {
+    let ctx = egui::Context::default();
+    let mut value = -37_i16;
+    for _ in 0..3 {
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                global_slider(ui, "Clarity", &mut value, -100..=100, 0);
+            });
+        });
+        assert_eq!(value, -37);
+    }
 }
 
 #[test]
@@ -1425,7 +1524,37 @@ fn line_color(channel: usize) -> C {
         _ => crate::fg(),
     }
 }
+fn initialize_curve_mode(a: &Advanced, s: &mut Controls) {
+    if !s.curve_initialized {
+        s.curve_initialized = true;
+        if let Some(channel) = (0..4).find(|&i| a.curve_changed(i)) {
+            s.channel = channel;
+            s.regional = false;
+        } else {
+            s.regional = true;
+        }
+    }
+}
+
+#[test]
+fn initial_curve_mode_preserves_point_edits_and_user_choice() {
+    let neutral = Advanced::default();
+    let mut controls = Controls::default();
+    initialize_curve_mode(&neutral, &mut controls);
+    assert!(controls.regional);
+    controls.regional = false;
+    initialize_curve_mode(&neutral, &mut controls);
+    assert!(!controls.regional);
+    let mut edited = Advanced::default();
+    edited.curves[2][4] = 10;
+    let mut controls = Controls::default();
+    initialize_curve_mode(&edited, &mut controls);
+    assert!(!controls.regional);
+    assert_eq!(controls.channel, 2);
+}
+
 fn curves(ui: &mut Ui, a: &mut Advanced, s: &mut Controls, hist: &develop::Histogram) {
+    initialize_curve_mode(a, s);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 3.;
         if ui
@@ -2089,19 +2218,16 @@ fn split_band(ui: &mut Ui, title: &str, pair: &mut [i16; 2]) {
     let marker = bar.left() + *h as f32 * bar.width() / 360.;
     ui.painter().vline(marker, bar.y_range(), (4., C::BLACK));
     ui.painter().vline(marker, bar.y_range(), (2., C::WHITE));
-    slider(ui, "Hue", h, 0..=360, 0);
-    slider(ui, "Saturation", sat, 0..=100, 0);
+    global_slider(ui, "Hue", h, 0..=360, 0);
+    global_slider(ui, "Saturation", sat, 0..=100, 0);
 }
 fn grade_mix(ui: &mut Ui, a: &mut Advanced) {
     let mut blend = a.blend_offset + 50;
-    slider(ui, "Blending", &mut blend, 0..=100, 50);
+    global_slider(ui, "Blending", &mut blend, 0..=100, 50);
     a.blend_offset = blend - 50;
-    slider(ui, "Balance", &mut a.balance, -100..=100, 0);
+    global_slider(ui, "Balance", &mut a.balance, -100..=100, 0);
 }
 fn split_tone(ui: &mut Ui, a: &mut Advanced) {
-    ui.strong("Split Toning")
-        .on_hover_text("Shared with Color Grading. Midtones and Global stay unchanged.");
-    ui.separator();
     ui.push_id("split-high", |ui| {
         split_band(ui, "Highlights", &mut a.grade[2])
     });
@@ -2526,9 +2652,9 @@ pub fn ui(
                 let x = rect.left() + rect.width() * (*h as f32 / 360.);
                 ui.painter().vline(x, rect.y_range(), (4_f32, C::BLACK));
                 ui.painter().vline(x, rect.y_range(), (2_f32, C::WHITE));
-                slider(ui, "Hue", h, 0..=360, 0);
-                slider(ui, "Saturation", sat, 0..=100, 0);
-                slider(ui, "Luminance", &mut a.lightness[s.tone], -100..=100, 0);
+                global_slider(ui, "Hue", h, 0..=360, 0);
+                global_slider(ui, "Saturation", sat, 0..=100, 0);
+                global_slider(ui, "Luminance", &mut a.lightness[s.tone], -100..=100, 0);
                 ui.separator();
             }
             if !s.single_wheel || tone != 3 {
@@ -2540,21 +2666,29 @@ pub fn ui(
         }
         3 => {
             for (v, t) in a.effects.iter_mut().zip(["Texture", "Clarity", "Dehaze"]) {
-                slider(ui, t, v, -100..=100, 0);
+                global_slider(ui, t, v, -100..=100, 0);
             }
             let f = &mut a.finish;
-            slider(ui, "Vignette", &mut f.vignette, -100..=100, 0);
-            ui.collapsing("Vignette options", |ui| {
-                slider(ui, "Midpoint", &mut f.midpoint, 0..=100, 0);
-                slider(ui, "Feather", &mut f.feather, 0..=100, 0);
-                slider(ui, "Highlights", &mut f.preserve, 0..=100, 0);
+            global_slider(ui, "Vignette", &mut f.vignette, -100..=100, 0);
+            let vignette_options_changed = f.midpoint != 0 || f.feather != 0 || f.preserve != 0 || !r.finish_process;
+            egui::CollapsingHeader::new(if vignette_options_changed { "Vignette options *" } else { "Vignette options" })
+                .id_salt("vignette-options")
+                .default_open(vignette_options_changed)
+                .show(ui, |ui| {
+                global_slider(ui, "Midpoint", &mut f.midpoint, 0..=100, 0);
+                global_slider(ui, "Feather", &mut f.feather, 0..=100, 0);
+                global_slider(ui, "Highlights", &mut f.preserve, 0..=100, 0);
                 ui.checkbox(&mut r.finish_process, "Highlights affect darkening only")
                     .on_hover_text("Turn off to retain the legacy response for bright vignettes.");
             });
-            slider(ui, "Grain", &mut f.grain, 0..=100, 0);
-            ui.collapsing("Grain options", |ui| {
-                slider(ui, "Size", &mut f.size, 0..=10, 0);
-                slider(ui, "Roughness", &mut f.rough, 0..=100, 0);
+            global_slider(ui, "Grain", &mut f.grain, 0..=100, 0);
+            let grain_options_changed = f.size != 0 || f.rough != 0;
+            egui::CollapsingHeader::new(if grain_options_changed { "Grain options *" } else { "Grain options" })
+                .id_salt("grain-options")
+                .default_open(grain_options_changed)
+                .show(ui, |ui| {
+                global_slider(ui, "Size", &mut f.size, 0..=10, 0);
+                global_slider(ui, "Roughness", &mut f.rough, 0..=100, 0);
             });
         }
         _ => {
@@ -3260,6 +3394,14 @@ pub fn canvas(
                             painter.line_segment([prev, at], (2., col));
                         } else {
                             painter.circle_stroke(at, radius, (1., col));
+                            // Distinguish the two endpoints even without relying on colour.
+                            painter.text(
+                                at + vec2(radius + 4., 0.),
+                                egui::Align2::LEFT_CENTER,
+                                if source { "Source" } else { "Target" },
+                                egui::FontId::proportional(11.),
+                                col,
+                            );
                             if source && !editing {
                                 let hot = over || s.moving_drag;
                                 painter.circle_filled(

@@ -851,32 +851,29 @@ impl Histogram {
                     C::from_rgb(17, 72, 196),
                 ][i]
             };
-            let fill = if dark {
-                C::from_rgba_premultiplied(color.r(), color.g(), color.b(), 0)
-            } else {
-                color.gamma_multiply(0.48)
-            };
-            for (x, n) in bins.iter().enumerate() {
-                let h = (*n as f32 / max).min(1.).sqrt() * r.height();
-                if h > 0. {
-                    let a = r.left() + x as f32 * r.width() / 256.;
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(a, r.bottom() - h),
-                            egui::pos2(a + r.width() / 256., r.bottom()),
-                        ),
-                        0.,
-                        fill,
-                    );
-                    if !dark {
-                        painter.hline(
-                            a..=a + r.width() / 256.,
-                            r.bottom() - h,
-                            egui::Stroke::new(1_f32, color),
-                        );
-                    }
+            let fill = C::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if dark { 85 } else { 75 });
+            // Connected triangles cover every subpixel between bins. A small
+            // three-bin average removes isolated spikes without changing data.
+            let mut mesh = egui::Mesh::default();
+            let mut outline = Vec::with_capacity(256);
+            for x in 0usize..256 {
+                let left = bins[x.saturating_sub(1)] as f32;
+                let right = bins[(x + 1).min(255)] as f32;
+                let n = (left + 2. * bins[x] as f32 + right) / 4.;
+                let height = (n / max).min(1.).sqrt() * r.height();
+                let px = r.left() + x as f32 * r.width() / 255.;
+                let top = egui::pos2(px, r.bottom() - height);
+                outline.push(top);
+                mesh.colored_vertex(top, fill);
+                mesh.colored_vertex(egui::pos2(px, r.bottom()), fill);
+                if x > 0 {
+                    let j = (x * 2) as u32;
+                    mesh.add_triangle(j - 2, j - 1, j);
+                    mesh.add_triangle(j, j - 1, j + 1);
                 }
             }
+            painter.add(egui::Shape::mesh(mesh));
+            painter.add(egui::Shape::line(outline, egui::Stroke::new(1_f32, color.gamma_multiply(0.75))));
         }
     }
 }

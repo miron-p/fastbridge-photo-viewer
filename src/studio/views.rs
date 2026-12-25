@@ -553,7 +553,7 @@ impl Browser {
                 }
                 self.studio.explicit_browse = false;
             }
-            Page::Develop => camera::views::apply(ctx, v.base, &v.options),
+            Page::Develop => camera::views::apply(ctx, v.base, &v.options, &v.name),
             Page::Deliver => deliver::views::apply(&mut self.delivery, v.base, &v.options),
             Page::Workflow => {
                 output::views::apply(&mut self.desk.export_dialog, v.base, &v.options)

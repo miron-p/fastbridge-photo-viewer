@@ -51,6 +51,44 @@ fn before_reference_menu_restores_original() {
     assert_eq!(named.label, "Original");
 }
 
+fn inline_guide_choices(ui: &mut Ui) {
+    egui::CollapsingHeader::new(format!(
+        "Grid pattern · {}",
+        crate::crop::GUIDES[super::guide_style(ui.ctx())]
+    ))
+    .id_salt("develop-gear-grid-pattern")
+    .show(ui, super::guide_menu);
+}
+
+#[test]
+fn gear_grid_choices_open_on_click_not_hover() {
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
+    let ctx = egui::Context::default();
+    let frame = |events: Vec<Event>| ctx.run(egui::RawInput {
+        events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400., 500.))), ..Default::default()
+    }, |ctx| {
+        egui::CentralPanel::default().show(ctx, inline_guide_choices);
+    });
+    let rect_for = |out: &egui::FullOutput, label: &str| out.shapes.iter().find_map(|s| {
+        if let egui::Shape::Text(t) = &s.shape && t.galley.text() == label {
+            Some(Rect::from_min_size(t.pos, t.galley.size()))
+        } else { None }
+    });
+    let initial = frame(vec![]);
+    let header = rect_for(&initial, "Grid pattern · Thirds").unwrap().center();
+    let hovered = frame(vec![Event::PointerMoved(header)]);
+    assert!(rect_for(&hovered, "Golden ratio").is_none());
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::default() };
+    frame(vec![button(header, true)]);
+    frame(vec![button(header, false)]);
+    let mut expanded = frame(vec![]);
+    for _ in 0..20 { expanded = frame(vec![]); }
+    let choice = rect_for(&expanded, "Golden ratio").unwrap().center();
+    frame(vec![Event::PointerMoved(choice), button(choice, true)]);
+    frame(vec![button(choice, false)]);
+    assert_eq!(super::guide_style(&ctx), 4);
+}
+
 pub(super) fn icon(
     ui: &mut Ui,
     index: usize,
@@ -303,10 +341,7 @@ impl Editor {
                             ui.checkbox(&mut self.roll.hidden, "Hide filmstrip");
                             ui.checkbox(&mut self.roll.filenames, "Show filenames");
                             ui.checkbox(&mut self.show_grid, "Show grid");
-                            ui.menu_button(
-                                crate::crop::GUIDES[super::guide_style(ui.ctx())],
-                                super::guide_menu,
-                            );
+                            inline_guide_choices(ui);
                             ui.checkbox(&mut self.alt_preview, "Alt previews");
                             ui.add_enabled(
                                 self.gpu_available && ready,
@@ -341,25 +376,31 @@ impl Editor {
                     } else {
                         self.status.as_str()
                     };
-                    ui.add_sized(
-                        [(width * 0.29).min(325.), 28.],
-                        egui::Label::new(Text::new(status).small().color(muted())).truncate(),
-                    )
-                    .on_hover_text(status);
-                    let free = ui.available_width();
-                    if free > 315. {
-                        let center_width = (width - 2. * (width - free)).max(70.);
-                        let workflow = self.defaults.summary();
-                        self.roll.export |= ready
-                            && ui
-                                .add_sized(
-                                    [center_width, 28.],
-                                    egui::Label::new(Text::new(workflow).small().underline())
-                                        .truncate()
-                                        .sense(Sense::click()),
-                                )
-                                .on_hover_text("Open Save Options with export defaults")
-                                .clicked();
+                    let status_width = if width >= 820. { (width * 0.20).min(200.) } else { 0. };
+                    if status_width > 0. {
+                        ui.add_sized(
+                            [status_width, 28.],
+                            egui::Label::new(Text::new(status).small().color(muted())).truncate(),
+                        ).on_hover_text(status);
+                    }
+                    let center_width = (ui.available_width() - 190.).max(0.);
+                    if center_width > 0. {
+                        let workflow = self.defaults.develop_summary(self.source, &self.recipe);
+                        ui.allocate_ui_with_layout(
+                            vec2(center_width, 28.),
+                            Layout::centered_and_justified(egui::Direction::LeftToRight),
+                            |ui| {
+                                self.roll.export |= ui
+                                    .add_enabled(ready, egui::Label::new(Text::new(&workflow).small().underline())
+                                        .truncate().sense(Sense::click()))
+                                    .on_hover_text(if status_width == 0. && !status.is_empty() {
+                                        format!("{workflow}\n{status}\nOpen Save Options with export defaults")
+                                    } else {
+                                        format!("{workflow}\nOpen Save Options with export defaults")
+                                    })
+                                    .clicked();
+                            },
+                        );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let caption = if self.sync_count > 0 && self.sync.active() {

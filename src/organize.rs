@@ -143,15 +143,13 @@ impl Filter {
     pub(crate) fn uses_edits(&self) -> bool {
         self.edited != 0
     }
-    fn inactive(&self) -> bool {
+    pub(crate) fn inactive(&self) -> bool {
         self.rule.is_none()
             && self.roots.is_empty()
             && self.facets.is_empty()
             && self.gallery.is_none()
             && self.text.trim().is_empty()
             && self.rating == 0
-            && !self.exact
-            && !self.at_most
             && self.label.is_empty()
             && self.rejected == 0
             && self.keyword.is_empty()
@@ -610,10 +608,12 @@ impl Organizer {
             ui.small("Reading XMP…");
         }
     }
+    pub(crate) fn can_rate_grid(&self, p: &Path) -> bool {
+        self.marks_ready_for_sidecars() && !self.mark(p).is_some_and(|m| m.external_flag_conflict)
+    }
     pub(crate) fn grid_marks(&self, p: &Path, painter: &egui::Painter, at: egui::Pos2, width: f32) {
         let mark = self.mark(p);
         let stars = mark.map_or(0, |m| m.stars.min(5));
-        let text = format!("{}{}", "★".repeat(stars as usize), "·".repeat((5 - stars) as usize));
         if let Some(m) = mark {
             if !m.label.is_empty() {
                 painter.rect_filled(
@@ -623,7 +623,11 @@ impl Organizer {
                 );
             }
         }
-        painter.text(at, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(13.), fg());
+        let star_width = (width / 5.).min(18.);
+        for star in 1..=5 {
+            painter.text(at + egui::vec2((star as f32 - 3.) * star_width, 0.), egui::Align2::CENTER_CENTER,
+                if star <= stars { "★" } else { "·" }, egui::FontId::proportional(13.), fg());
+        }
     }
     pub(crate) fn grid_flag(&self, p: &Path, painter: &egui::Painter, image: egui::Rect) {
         if let Some(m) = self.mark(p) {
@@ -693,16 +697,36 @@ impl Browser {
         let previous = o.filter.clone();
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(o.ready, |ui| {
-                ui.label("Quick filter");
-                egui::ComboBox::from_id_salt("quick-stars")
-                    .selected_text(quick_rating_label(o.filter.rating, o.filter.exact, o.filter.at_most))
+                ui.label("Filter:");
+                for (value, tip) in [(3, "Picked only"), (4, "Unflagged only"), (2, "Rejected only")] {
+                    let hit = ui.add_sized([24., 22.], egui::Button::new("").selected(o.filter.rejected == value)).on_hover_text(tip);
+                    let origin = hit.rect.left_top() + egui::vec2(6., 4.);
+                    let ink = if value == 2 { ui.visuals().error_fg_color } else { fg() };
+                    ui.painter().line_segment([origin, origin + egui::vec2(0., 14.)], (1.5, ink));
+                    let flag = vec![origin, origin + egui::vec2(11., 2.), origin + egui::vec2(0., 8.)];
+                    if value == 4 { ui.painter().add(egui::Shape::closed_line(flag, (1., ink))); }
+                    else { ui.painter().add(egui::Shape::convex_polygon(flag, ink, egui::Stroke::NONE)); }
+                    if hit.clicked() { o.filter.rejected = if o.filter.rejected == value { 0 } else { value }; }
+                }
+                egui::ComboBox::from_id_salt("quick-comparison")
+                    .width(34.)
+                    .selected_text(if o.filter.exact { "=" } else if o.filter.at_most { "≤" } else { "≥" })
                     .show_ui(ui, |ui| {
-                        if ui.selectable_label(o.filter.rating == 0, "All ratings").clicked() { o.filter.rating = 0; o.filter.exact = false; o.filter.at_most = false; }
-                        for stars in 1..=5 { for (symbol, exact, at_most) in [("≥", false, false), ("=", true, false), ("≤", false, true)] { if ui.selectable_label(o.filter.rating == stars + 1 && o.filter.exact == exact && o.filter.at_most == at_most, format!("{symbol} {stars} stars")).clicked() { o.filter.rating = stars + 1; o.filter.exact = exact; o.filter.at_most = at_most; } } }
-                    });
-                choose(ui, "quick-flags", &mut o.filter.rejected, &["All flags", "Hide rejected", "Rejected only", "Picked only", "Unflagged only"]);
+                        if ui.selectable_label(!o.filter.exact && !o.filter.at_most, "≥ At least").clicked() { o.filter.exact = false; o.filter.at_most = false; }
+                        if ui.selectable_label(o.filter.exact, "= Exactly").clicked() { o.filter.exact = true; o.filter.at_most = false; }
+                        if ui.selectable_label(o.filter.at_most && !o.filter.exact, "≤ At most").clicked() { o.filter.exact = false; o.filter.at_most = true; }
+                    }).response.on_hover_text("Rating comparison");
+                for stars in 1..=5 {
+                    let active = o.filter.rating > 1 && stars < o.filter.rating;
+                    if ui.selectable_label(active, if active { "★" } else { "☆" })
+                        .on_hover_text(format!("Filter by {stars} stars; click again to clear"))
+                        .clicked() {
+                        o.filter.rating = if o.filter.rating == stars + 1 { 0 } else { stars + 1 };
+                    }
+                }
+                if o.filter.rating == 1 { ui.small("Unrated only"); }
                 if o.filter.rating != 0 && o.filter.rejected == 2 {
-                    ui.small("Rating filters exclude rejected photos; choose All ratings to see rejects.");
+                    ui.small("Rating filters exclude rejected photos.");
                 }
             });
         });
@@ -1878,4 +1902,18 @@ fn metadata_refresh_depends_on_sort_and_filter_not_stacks() {
             serde_json::from_value(serde_json::json!({"field":field,"reverse":true})).unwrap();
         assert_eq!(o.uses_marks(), matches!(field, 3 | 4));
     }
+}
+
+#[test]
+fn grid_rating_waits_for_safe_marks_and_rejects_conflicts() {
+    let mut org = Organizer::isolated(egui::Context::default());
+    let path = PathBuf::from("photo.jpg");
+    assert!(!org.can_rate_grid(&path));
+    org.ready = true;
+    assert!(org.can_rate_grid(&path));
+    org.pending = 1;
+    assert!(!org.can_rate_grid(&path));
+    org.pending = 0;
+    org.external.insert(key(&path).to_vec(), Mark { external_flag_conflict: true, ..Default::default() });
+    assert!(!org.can_rate_grid(&path));
 }

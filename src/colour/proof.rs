@@ -178,6 +178,22 @@ impl Proof {
     pub fn ui(&mut self, ui: &mut egui::Ui) -> bool {
         let mut dirty = false;
         ui.menu_button(if self.enabled { "Proof •" } else { "Proof" }, |ui| {
+            dirty |= self.controls(ui);
+        });
+        dirty
+    }
+    pub(crate) fn nested_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut dirty = false;
+        egui::CollapsingHeader::new(if self.enabled { "Proof •" } else { "Proof" })
+            .id_salt("nested-proof")
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("nested-proof-controls")
+                    .max_height(200.).show(ui, |ui| { dirty |= self.controls(ui); });
+            });
+        dirty
+    }
+    fn controls(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut dirty = false;
             if ui.button("Select printer ICC…").clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Printer ICC", &["icc", "icm"])
@@ -222,7 +238,6 @@ impl Proof {
             if !self.message.is_empty() {
                 ui.small(&self.message);
             }
-        });
         dirty
     }
     pub fn render(&mut self, img: &egui::ColorImage) -> Option<egui::ColorImage> {

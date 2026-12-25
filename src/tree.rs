@@ -67,6 +67,7 @@ impl Row {
                 raised()
             };
             paint.rect_filled(r, 3., fill);
+            if current { paint.vline(r.left() + 1., (r.top() + 3.)..=(r.bottom() - 3.), (2., accent())); }
             if response.has_focus() {
                 paint.rect_stroke(r, 3., (1., accent()), egui::StrokeKind::Inside);
             }
@@ -91,7 +92,7 @@ impl Row {
             );
         }
         paint.galley(r.left_center() + vec2(24., -text.size().y / 2.), text, fg());
-        response.on_hover_text(self.path.display().to_string())
+        response.on_hover_text(format!("{}\nRight-click for Favorites; drag to rearrange Favorites", self.path.display()))
     }
 }
 #[derive(Default)]
@@ -240,6 +241,7 @@ impl Tree {
         let mut refresh = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
+            ui.label(egui::RichText::new("Drives").weak());
             for root in &self.roots {
                 if ui
                     .selectable_label(folder.starts_with(root), root.display().to_string())
@@ -251,7 +253,7 @@ impl Tree {
             }
             refresh = ui
                 .small_button("↻")
-                .on_hover_text("Refresh drives and folders")
+                .on_hover_text("Refresh drives and folders. Hidden and system folders are omitted from the tree; open one directly by path if needed.")
                 .clicked();
         });
         if refresh {
@@ -300,7 +302,7 @@ impl Tree {
                         let start = ui.cursor().min;
                         if row.depth > 0 {
                             let x = start.x + (row.depth - 1) as f32 * indent + 10.;
-                            let guide = (1., muted().gamma_multiply(0.35));
+                            let guide = (1., muted().gamma_multiply(0.55));
                             ui.painter()
                                 .vline(x, start.y - 1. ..=start.y + height, guide);
                             ui.painter().hline(x..=x + 6., start.y + height / 2., guide);

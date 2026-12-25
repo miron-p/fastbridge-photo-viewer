@@ -288,10 +288,10 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Mask, id: u64, eyes: &mut Eyes) {
             Part::Curve => m.local.curve != [0; 9],
             Part::Layer => false,
         };
-        let key = ui.make_persistent_id(("local-section", label));
+        let key = ui.make_persistent_id(("local-section", id, label));
         let mut open = ui
             .data(|d| d.get_temp::<bool>(key))
-            .unwrap_or(matches!(part, Part::Tone));
+            .unwrap_or(matches!(part, Part::Tone) || active);
         ui.horizontal(|ui| {
             let width = (ui.available_width() - ui.spacing().item_spacing.x - 22.).max(40.);
             let (row, response) = ui.allocate_exact_size(vec2(width, 22.), egui::Sense::click());
@@ -314,6 +314,9 @@ pub(super) fn panel(ui: &mut Ui, m: &mut Mask, id: u64, eyes: &mut Eyes) {
                 for side in [-1., 1.] {
                     let end = centre - dir * 2. + dir.rot90() * (4. * side);
                     ui.painter().line_segment([tip, end], (1.5, color));
+                }
+                if active {
+                    ui.painter().circle_filled(row.right_center() - vec2(6., 0.), 3., crate::accent());
                 }
                 ui.painter().text(
                     row.left_center() + vec2(21., 0.),

@@ -203,6 +203,29 @@ impl Defaults {
         }
         summary
     }
+    /// Describe the next export, using the same crop and resize rounding as render_part.
+    pub(crate) fn develop_summary(&self, source: [u32; 2], recipe: &Recipe) -> String {
+        let mut text = format!("{} · {}", self.space.name(), if self.format == Format::Tiff { "16 bit" } else { "8 bit" });
+        if source[0] > 0 && source[1] > 0 {
+            let (w, h) = if recipe.turns % 2 == 1 {
+                (source[1] as f32, source[0] as f32)
+            } else {
+                (source[0] as f32, source[1] as f32)
+            };
+            let [l, t, right, bottom] = recipe.crop;
+            let (w, h) = (w * (1. - l - right), h * (1. - t - bottom));
+            let scale = (self.long_edge() as f32 / w.max(h)).min(1.);
+            let w = (w * scale).round().max(1.) as u32;
+            let h = (h * scale).round().max(1.) as u32;
+            text.push_str(&format!(" · {w} × {h} ({:.1} MP)", f64::from(w) * f64::from(h) / 1_000_000.));
+        } else {
+            text.push_str(" · dimensions unavailable");
+        }
+        if matches!(self.format, Format::Tiff | Format::Jpeg) {
+            text.push_str(&format!(" · {} ppi", self.ppi.clamp(1, 2400)));
+        }
+        text
+    }
     fn extension(&self) -> String {
         let ext = self.format.extension();
         if self.uppercase {
@@ -426,6 +449,28 @@ impl Defaults {
             u32::MAX
         }
     }
+}
+
+#[test]
+fn develop_summary_matches_export_dimensions_and_metadata() {
+    let mut prefs = Defaults::default();
+    prefs.space = colour::Space::P3;
+    prefs.format = Format::Tiff;
+    let mut recipe = Recipe::default();
+    assert_eq!(prefs.develop_summary([6048, 4032], &recipe),
+        "Display P3 · 16 bit · 6048 × 4032 (24.4 MP) · 300 ppi");
+    prefs.resize = true;
+    prefs.edge = 32;
+    prefs.format = Format::Png;
+    recipe.turns = 1;
+    recipe.crop = [0.1, 0.2, 0.05, 0.1];
+    let source = Linear::new(73, 51);
+    let rendered = develop::render(&source, recipe.clone(), prefs.long_edge());
+    let summary = prefs.develop_summary([73, 51], &recipe);
+    assert!(summary.contains(&format!("{} × {}", rendered.width(), rendered.height())));
+    assert!(summary.starts_with("Display P3 · 8 bit"));
+    assert!(!summary.contains("ppi"));
+    assert!(prefs.develop_summary([0, 0], &recipe).contains("dimensions unavailable"));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2045,8 +2090,8 @@ impl Dialog {
                 }
             });
             let path = self.folder.display().to_string();
-            ui.add(egui::Label::new(&path).truncate())
-                .on_hover_text(&path);
+            ui.add(egui::Label::new(&path).selectable(true).wrap());
+            self.review(ui, file, others);
         });
         section(ui, "File Naming", |ui| {
             self.settings.sequence_controls(ui);
@@ -2074,7 +2119,6 @@ impl Dialog {
                     ui.colored_label(ui.visuals().error_fg_color, e);
                 }
             }
-            self.review(ui, file, others);
         });
         let p = &mut self.settings;
         section(ui, "Format", |ui| {

@@ -56,7 +56,7 @@ struct Receipt {
     entry: Entry,
     copies: Vec<(PathBuf, Id)>,
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 struct Settings {
     match_models: bool,
     by_model: std::collections::BTreeMap<String, shoot::Definition>,
@@ -902,6 +902,27 @@ fn review(files: Vec<Entry>, work: &Work) -> Result<Report> {
     }
     Ok(report)
 }
+// A background destination check never changes the user's selection.
+#[derive(Clone, PartialEq)]
+struct PreflightKey {
+    settings: Settings,
+    revision: u64,
+}
+struct Preflight {
+    key: PreflightKey,
+    work: Work,
+    job: thread::JoinHandle<Result<Vec<Option<&'static str>>>>,
+}
+fn preflight(s: &Settings, files: &[Entry], work: &Work) -> Result<Vec<Option<&'static str>>> {
+    let dirs = targets(s)?;
+    work.total.store(files.len(), Ordering::Relaxed);
+    files.iter().map(|e| {
+        work.active()?;
+        let result = collision(e, &relative(s, e)?, &dirs, work)?;
+        work.tick();
+        Ok(result)
+    }).collect()
+}
 enum Outcome {
     #[cfg(windows)]
     DeviceFiles(wpd::Device, Vec<wpd::Object>, usize),
@@ -941,6 +962,10 @@ pub struct Dialog {
     thumbs: library::Thumbs,
     work: Work,
     job: Option<Job>,
+    preflight: Option<Preflight>,
+    files_revision: u64,
+    preflight_done: Option<PreflightKey>,
+    preflight_error: Option<String>,
     status: String,
     report: Option<Report>,
     clean: u8,
@@ -948,7 +973,8 @@ pub struct Dialog {
 }
 impl Drop for Dialog {
     fn drop(&mut self) {
-        speed::stop(&self.work.stop)
+        speed::stop(&self.work.stop);
+        if let Some(p) = &self.preflight { speed::stop(&p.work.stop); }
     }
 }
 impl crate::Browser {
@@ -1219,6 +1245,7 @@ impl Dialog {
                     self.sheet.sort(&files, &self.settings);
                     self.status = "Using capture dates with file date fallback".into();
                     self.files = files;
+                    self.files_revision = self.files_revision.wrapping_add(1);
                 }
                 Ok(Outcome::Preview(image)) => {
                     self.sheet.preview(ctx, image);
@@ -1233,6 +1260,7 @@ impl Dialog {
                     self.native.selected = Some(device);
                     self.native.thumbnails = Default::default();
                     self.files.clear();
+                    self.files_revision = self.files_revision.wrapping_add(1);
                     self.thumbs.clear();
                     self.settings.root.clear();
                     self.setup_page = false;
@@ -1253,6 +1281,7 @@ impl Dialog {
                     self.presets.loaded = false;
                     self.status = format!("{} staged files • originals kept", files.len());
                     self.files = files;
+                    self.files_revision = self.files_revision.wrapping_add(1);
                 }
                 Ok(Outcome::Files(files)) => {
                     self.setup_page = false;
@@ -1263,7 +1292,8 @@ impl Dialog {
                     } else {
                         format!("{} files found", files.len())
                     };
-                    self.files = files
+                    self.files = files;
+                    self.files_revision = self.files_revision.wrapping_add(1);
                 }
                 Ok(Outcome::Report(report)) => {
                     // The configuration is frozen while a transfer is running.
@@ -1341,7 +1371,8 @@ impl Dialog {
                         self.work.count.load(Ordering::Relaxed)
                     ));
                     if ui.button("Stop").clicked() {
-                        speed::stop(&self.work.stop)
+                        speed::stop(&self.work.stop);
+        if let Some(p) = &self.preflight { speed::stop(&p.work.stop); }
                     }
                 });
                 if self.tethering {
@@ -1446,16 +1477,56 @@ impl Dialog {
                     self.report = None;
                     self.clean = 0;
                     self.confirmation.clear();
-                    if !preview {self.files.clear();}
+                    if !preview {
+                        self.files.clear();
+                        self.files_revision = self.files_revision.wrapping_add(1);
+                    }
                     self.thumbs.clear();
                     self.status.clear()
                 }
                 ui.add(egui::Label::new(&self.status).truncate()).on_hover_text(&self.status);
             });
         });
+        self.update_preflight(ctx);
         if self.job.is_none() && (modal.should_close() || !self.visible) {
             self.reset()
         }
+    }
+    fn update_preflight(&mut self, ctx: &egui::Context) {
+        let eligible = self.visible && !self.review && self.report.is_none()
+            && self.job.is_none() && !self.files.is_empty()
+            && !self.settings.destination.as_os_str().is_empty()
+            && (self.presets.loaded || !(self.settings.match_models
+                || self.settings.template.capture || self.settings.prefix.contains("{camera}")));
+        let key = eligible.then(|| PreflightKey { settings: self.settings.clone(), revision: self.files_revision });
+        if key.is_none() { self.preflight_error = None; }
+        if self.preflight.as_ref().is_some_and(|p| Some(&p.key) != key.as_ref()) {
+            if let Some(p) = self.preflight.take() { speed::stop(&p.work.stop); }
+        }
+        if self.preflight_done.as_ref() != key.as_ref() {
+            self.preflight_done = None;
+        }
+        if self.preflight.as_ref().is_some_and(|p| p.job.is_finished()) {
+            let p = self.preflight.take().unwrap();
+            self.preflight_done = Some(p.key);
+            match p.job.join().unwrap_or_else(|_| Err("Destination check stopped".into())) {
+                Ok(results) => {
+                    for (entry, existing) in self.files.iter_mut().zip(results) { entry.existing = existing; }
+                    self.preflight_error = None;
+                }
+                Err(e) => self.preflight_error = Some(e),
+            }
+        }
+        if let Some(key) = key && self.preflight.is_none() && self.preflight_done.as_ref() != Some(&key) {
+            for e in &mut self.files { e.existing = None; }
+            self.preflight_error = None;
+            let work = Work::default();
+            let worker = work.clone();
+            let settings = self.settings.clone();
+            let files = self.files.clone();
+            self.preflight = Some(Preflight { key, work, job: thread::spawn(move || preflight(&settings, &files, &worker)) });
+        }
+        if self.preflight.is_some() { ctx.request_repaint_after(Duration::from_millis(150)); }
     }
     fn camera_selected(&self) -> bool {
         #[cfg(windows)]
@@ -1534,6 +1605,7 @@ impl Dialog {
             self.native.clear_selection();
             self.presets.loaded = false;
             self.files.clear();
+            self.files_revision = self.files_revision.wrapping_add(1);
             self.thumbs.clear();
             self.status.clear()
         }
@@ -1558,6 +1630,7 @@ impl Dialog {
                 && !self.settings.root.as_os_str().is_empty())
         {
             self.files.clear();
+            self.files_revision = self.files_revision.wrapping_add(1);
             self.thumbs.clear();
             let s = self.settings.clone();
             self.presets.loaded = false;
@@ -1584,6 +1657,12 @@ impl Dialog {
     fn destinations(&mut self, ui: &mut egui::Ui) {
         let mut replan = false;
         replan |= folder(ui, "Copy to…", &mut self.settings.destination);
+        if !self.settings.destination.as_os_str().is_empty()
+            && ui.link("Show destination in file manager").clicked()
+            && let Err(e) = crate::context::reveal(&self.settings.destination)
+        {
+            self.status = format!("Could not show destination: {e}");
+        }
         replan |= folder(ui, "Back up to…", &mut self.settings.backup);
         if !self.settings.backup.as_os_str().is_empty()
             && ui.button("Remove second destination").clicked()
@@ -1655,6 +1734,14 @@ impl Dialog {
         if let Some(summary) = self.presets.summary(&self.settings) {
             ui.add(egui::Label::new(&summary).truncate())
                 .on_hover_text(&summary);
+        }
+        if self.preflight.is_some() {
+            ui.small("Checking destination for existing files…");
+        } else if let Some(error) = &self.preflight_error {
+            ui.small(format!("Destination check: {error}"));
+        } else {
+            let duplicates = self.files.iter().filter(|e| e.existing == Some("Already present • identical")).count();
+            if duplicates > 0 { ui.small(format!("{duplicates} identical files already at the destination")); }
         }
         let mut preflight = false;
         let mut read = false;
@@ -2037,6 +2124,7 @@ impl Dialog {
             let receipts = r.receipts.clone();
             let all = self.clean == 2;
             self.files.clear();
+            self.files_revision = self.files_revision.wrapping_add(1);
             self.run("Rechecking and removing", move |work| {
                 cleanup(&s, receipts, all, &work).map(Outcome::Report)
             });
@@ -2337,6 +2425,34 @@ mod tests {
             );
             fs::remove_file(link).unwrap();
         }
+        // The automatic check applies labels asynchronously without changing selection.
+        let mut dialog = Dialog::default();
+        dialog.visible = true;
+        dialog.settings = s.clone();
+        dialog.files = entries.clone();
+        dialog.files[0].selected = false;
+        let ctx = egui::Context::default();
+        dialog.update_preflight(&ctx);
+        let start = std::time::Instant::now();
+        while !dialog.preflight.as_ref().unwrap().job.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        dialog.update_preflight(&ctx);
+        assert_eq!(dialog.files[0].existing, None);
+        assert!(!dialog.files[0].selected);
+        // A result for the old settings must never be applied after a change.
+        let old_key = dialog.preflight_done.take().unwrap();
+        dialog.preflight = Some(Preflight {
+            key: old_key,
+            work: Work::default(),
+            job: thread::spawn(|| Ok(vec![Some("Name conflict")])),
+        });
+        dialog.settings.prefix = "different-".into();
+        dialog.update_preflight(&ctx);
+        assert_eq!(dialog.files[0].existing, None);
+        assert!(!dialog.files[0].selected);
+        drop(dialog);
         let report = transfer(&s, entries.clone(), &w).unwrap();
         assert!(report.ready_for_review());
         assert_eq!(
@@ -2354,6 +2470,11 @@ mod tests {
         let photo = s.destination.join("test-photo.jpg");
         let backup = s.backup.join("test-photo.jpg");
         fs::remove_file(&backup).unwrap();
+        let original_selection = entries[0].selected;
+        let observed = preflight(&s, &entries, &Work::default()).unwrap();
+        assert_eq!(observed[0], Some("Incomplete backup pair"));
+        assert_eq!(entries[0].selected, original_selection);
+        assert!(!backup.exists());
         let partial = select_new(&s, entries.clone(), &Work::default()).unwrap();
         assert_eq!(partial[0].existing, Some("Incomplete backup pair"));
         assert!(!partial[0].selected);

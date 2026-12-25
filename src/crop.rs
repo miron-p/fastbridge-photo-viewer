@@ -85,6 +85,9 @@ fn handle(c: Rect, p: Pos2) -> Drag {
         Drag::Resize(x, y)
     }
 }
+fn crop_double_click(c: Rect, p: Pos2, dragging: bool) -> bool {
+    !dragging && c.contains(p) && matches!(handle(c, p), Drag::Move)
+}
 fn resized(c: Rect, b: Rect, p: Pos2, x: i8, y: i8, a: Option<f32>) -> Rect {
     let x = x as f32;
     let y = y as f32;
@@ -539,6 +542,11 @@ impl Workspace {
                         self.guide(ui, hit, b, size)
                     }
                 } else {
+                    if hit.double_clicked()
+                        && hit.interact_pointer_pos().is_some_and(|p| crop_double_click(box_at(self.draft.clone(), b), p, self.drag.is_some()))
+                    {
+                        apply = true;
+                    }
                     self.crop(ui, hit, b, size)
                 }
             });
@@ -853,4 +861,13 @@ pub(crate) fn draw_guides(p: &egui::Painter, b: Rect, id: usize) {
             _ => {}
         }
     }
+}
+
+#[test]
+fn crop_double_click_only_commits_inside_without_drag() {
+    let c = Rect::from_min_max(pos2(20., 20.), pos2(180., 180.));
+    assert!(crop_double_click(c, pos2(100., 100.), false));
+    assert!(!crop_double_click(c, pos2(20., 100.), false));
+    assert!(!crop_double_click(c, pos2(10., 100.), false));
+    assert!(!crop_double_click(c, pos2(100., 100.), true));
 }

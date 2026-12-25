@@ -103,17 +103,21 @@ fn preset_amount_keeps_baseline() {
 }
 impl Editor {
     pub fn preset_ui(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Adjustment presets", |ui| self.preset_controls(ui));
+        egui::CollapsingHeader::new("Adjustment presets")
+            .id_salt("nested-adjustment-presets")
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt("nested-preset-controls")
+                    .max_height(230.).show(ui, |ui| self.preset_controls(ui));
+            });
     }
     pub(crate) fn preset_controls(&mut self, ui: &mut egui::Ui) {
         ui.set_width(221.);
-        ui.small("Apply tone, colour, optics and detail. Keeps geometry and local masks.");
         let amount = self.presets.amount.get_or_insert(100);
         ui.add(
             egui::Slider::new(amount, 0..=100)
                 .text("Amount")
                 .suffix("%"),
-        );
+        ).on_hover_text("Apply tone, colour, optics and detail; geometry and local masks are kept.");
         let amount = *amount;
         if amount < 100 {
             ui.small("Partial strength blends basic numeric controls only. Curves, effects and processing switches stay unchanged.");
